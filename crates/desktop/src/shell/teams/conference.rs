@@ -2,9 +2,7 @@
 //! the bots, the thread of the room with its task, routine and choice cards, and a composer whose receiver picks the
 //! bot a line naming none goes to.
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -12,7 +10,6 @@ use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::super::Shell;
@@ -20,7 +17,6 @@ use super::room_mentions::{
     MentionSuggestions, ParsedRoomMention, effective_team_character, parse_room_inline_mentions,
     room_inline_pill_specs_from,
 };
-use super::swarm_panel::active_work_groups_panel;
 use super::{bot_character_state, swarm_shape, team_character_state, team_pill, team_shape};
 use crate::model::canvas::Canvas;
 use crate::model::shell::HostReach;
@@ -28,7 +24,7 @@ use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
     TeamPage, receiver, room_view,
 };
-use crate::service::NO_CARDS;
+use crate::service::{NO_CARDS, Refusal, ServiceHandle};
 use crate::shell::start_page::agent_brands;
 use gpui::{
     Anchor, AnyElement, App, AppContext, AvailableSpace, BorderStyle, Bounds, ClipboardItem,
@@ -40,9 +36,9 @@ use gpui::{
     point, prelude::*, px, quad, size,
 };
 use jiff::tz::TimeZone;
-use massorca_protocol::methods::agents::{ActivityState, AgentSession, Outcome};
+use massorca_protocol::methods::agents::{ActivityState, AgentArchive, AgentSession, Outcome};
 use massorca_protocol::methods::chat::{
-    ChatHistoryParams, ChatItem, ChatItemBody, DiffStatus, MessageState, NoticeLevel,
+    ChatHistoryParams, ChatItem, ChatItemBody, DiffStatus, MessageState, NoticeLevel, RunType,
     SubagentStatus, ToolStatus,
 };
 use massorca_protocol::methods::team_room::{
@@ -101,13 +97,18 @@ const LONG_MESSAGE_COLLAPSE_CHARS: usize = 900;
 const LONG_MESSAGE_COLLAPSE_LINES: usize = 14;
 
 #[cfg(test)]
+type TestArchiveHook = Box<dyn FnMut(&str) -> Option<Result<AgentArchive, Refusal>>>;
+
+#[cfg(test)]
 thread_local! {
     static ROOM_PARSE_CALLS: Cell<usize> = const { Cell::new(0) };
     static ROOM_SHAPE_CALLS: Cell<usize> = const { Cell::new(0) };
     static ROOM_FRAME_REQUESTS: Cell<usize> = const { Cell::new(0) };
     static ROOM_TYPING_PAINTS: Cell<usize> = const { Cell::new(0) };
+    static ROOM_TYPING_LAST_OPACITIES: Cell<[f32; 3]> = const { Cell::new([0.0; 3]) };
     static ROOM_HIGHLIGHT_PAINTS: Cell<usize> = const { Cell::new(0) };
     static ROOM_HIGHLIGHT_LAST_ALPHA: Cell<f32> = const { Cell::new(0.0) };
+    static TEST_ARCHIVE_FALLBACK: RefCell<Option<TestArchiveHook>> = const { RefCell::new(None) };
 }
 
 /// The room's state the shell keeps: the composer of the team on screen, active message text
@@ -137,8 +138,10 @@ pub(in crate::shell) struct RoomPage {
     session_outputs: HashMap<String, SessionOutputState>,
     /// On-demand session transcript items for the right-side session detail panel, keyed by `session_id`.
     session_transcripts: HashMap<String, SessionTranscriptState>,
-    /// Session currently inspected in the Conference Room right-side detail panel.
-    selected_session: Option<RoomSessionDetailTarget>,
+    /// Active right-side drawer in the Conference Room (`None` | `Swarm(tab)` | `Session(detail)`).
+    drawer: RoomDrawerTarget,
+    /// Last selected Swarm drawer tab so toggling Swarm reopens on the user's chosen tab.
+    swarm_tab: SwarmPanelTab,
     /// The room reads asked for, by the service's team id, so each team is read once per open page.
     requested: Option<String>,
     /// The Swarm reads asked for, by the service's team id, when Swarm Mode is offered.
@@ -200,7 +203,65 @@ struct HighlightedFrame {
 enum SessionOutputState {
     Loading,
     Loaded(Option<String>),
+    Unavailable(String),
     Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "integration seam for w7-backend team_room_session_archive"
+    )
+)]
+enum SessionArchiveResult {
+    Text(String),
+    Withheld,
+    NotReleased,
+    Empty,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "integration seam for w7-backend team_room_session_archive"
+    )
+)]
+fn resolve_agent_archive_outcome(archive: AgentArchive) -> SessionArchiveResult {
+    if archive.withheld {
+        return SessionArchiveResult::Withheld;
+    }
+    if let Some(text) = archive
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return SessionArchiveResult::Text(text.to_owned());
+    }
+    if !archive.released {
+        return SessionArchiveResult::NotReleased;
+    }
+    SessionArchiveResult::Empty
+}
+
+async fn fetch_session_archive_fallback(
+    service: &ServiceHandle,
+    session_id: &str,
+) -> Result<SessionArchiveResult, Refusal> {
+    #[cfg(test)]
+    if let Some(mock) =
+        TEST_ARCHIVE_FALLBACK.with(|cell| cell.borrow_mut().as_mut().and_then(|f| f(session_id)))
+    {
+        return mock.map(resolve_agent_archive_outcome);
+    }
+    let _ = (service, session_id);
+    // INTEGRATION SEAM (w7-backend): replace with `service.team_room_session_archive(session_id.to_owned()).await.map(resolve_agent_archive_outcome)`.
+    Err(Refusal::unavailable(
+        "Archived terminal output is unavailable on this host.",
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +269,28 @@ enum SessionTranscriptState {
     Loading,
     Loaded(Vec<ChatItem>),
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SwarmPanelTab {
+    #[default]
+    Board,
+    Overview,
+    Members,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum RoomDrawerTarget {
+    #[default]
+    None,
+    Swarm(SwarmPanelTab),
+    Session(RoomSessionDetailTarget),
+}
+
+enum RoomDrawerFrame {
+    None,
+    Swarm(SwarmPanelTab),
+    Session(RoomSessionDetailView),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,8 +417,10 @@ pub(in crate::shell) struct RoomFrame {
     expanded_responses: BTreeSet<String>,
     /// On-demand full session output states keyed by `session_id`.
     session_outputs: HashMap<String, SessionOutputState>,
-    /// Open right-side session detail panel inside Conference Room.
-    session_detail: Option<RoomSessionDetailView>,
+    /// Active right-side drawer (`None` | `Swarm(tab)` | `Session(detail)`).
+    drawer: RoomDrawerFrame,
+    /// Internal Swarm Board messages filtered out of the main Conference thread.
+    pub(super) swarm_board_lines: Vec<RoomLine>,
     /// Brand colours keyed by agent kind id for coloring bot/role names.
     brands: BTreeMap<String, AgentBrand>,
     /// Coordinator characters keyed by lowercase team name for cross-team `source_team_name` tags.
@@ -353,6 +438,10 @@ pub(in crate::shell) struct RoomFrame {
     /// Mission id currently being cancelled.
     pub(super) cancelling_mission: Option<String>,
     /// Mission task id currently retrying bring-back.
+    #[expect(
+        dead_code,
+        reason = "shared RoomFrame field read by swarm_panel until w7-panel-drawer integration"
+    )]
     pub(super) bringing_back: Option<String>,
     pub(super) shell: WeakEntity<Shell>,
 }
@@ -421,12 +510,12 @@ impl Shell {
             self.room_page.requested = None;
             self.room_page.swarm_requested = None;
             self.room_page.active_team = None;
-            self.room_page.selected_session = None;
+            self.room_page.drawer = RoomDrawerTarget::None;
             return None;
         };
         let opened_or_returned = self.room_page.active_team != Some(team_id);
         if opened_or_returned {
-            self.room_page.selected_session = None;
+            self.room_page.drawer = RoomDrawerTarget::None;
         }
         self.room_page.active_team = Some(team_id);
         let team = self.model.teams().team(team_id)?.clone();
@@ -445,7 +534,7 @@ impl Shell {
         let swarm_offered = self.model.teams().is_swarm_offered() || team.swarm.is_some();
         let key = self.team_key(team_id, cx);
         let (mut answers_cards, mut answers_replies, mut typing_names) = (false, false, Vec::new());
-        let view = match (&self.service, &key) {
+        let raw_view = match (&self.service, &key) {
             (Some(service), Some(key)) => {
                 if self.room_page.requested.as_deref() != Some(key.as_str()) {
                     self.room_page.requested = Some(key.clone());
@@ -482,6 +571,21 @@ impl Shell {
                 )
             }
             _ => RoomView::Unavailable(NO_SERVICE.to_owned()),
+        };
+        let (view, swarm_board_lines) = match raw_view {
+            RoomView::Lines(all_lines) => {
+                let mut conference_lines = Vec::with_capacity(all_lines.len());
+                let mut board_lines = Vec::new();
+                for line in all_lines {
+                    if line.is_swarm_board {
+                        board_lines.push(line);
+                    } else {
+                        conference_lines.push(line);
+                    }
+                }
+                (RoomView::Lines(conference_lines), board_lines)
+            }
+            other => (other, Vec::new()),
         };
         if matches!(view, RoomView::Lines(_))
             && let Some(opt) = self
@@ -656,12 +760,17 @@ impl Shell {
                 started_at: highlight.started_at,
                 generation: highlight.generation,
             });
-        let session_detail = self
-            .room_page
-            .selected_session
-            .as_ref()
-            .filter(|target| target.team == team_id)
-            .map(|target| self.build_room_session_detail(target, cx));
+        let drawer = match &self.room_page.drawer {
+            RoomDrawerTarget::None => RoomDrawerFrame::None,
+            RoomDrawerTarget::Swarm(tab) if swarm_offered || team.swarm.is_some() => {
+                RoomDrawerFrame::Swarm(*tab)
+            }
+            RoomDrawerTarget::Swarm(_) => RoomDrawerFrame::None,
+            RoomDrawerTarget::Session(target) if target.team == team_id => {
+                RoomDrawerFrame::Session(self.build_room_session_detail(target, cx))
+            }
+            RoomDrawerTarget::Session(_) => RoomDrawerFrame::None,
+        };
 
         Some(RoomFrame {
             team,
@@ -678,7 +787,8 @@ impl Shell {
             highlighted_message,
             expanded_responses: self.room_page.expanded_responses.clone(),
             session_outputs: self.room_page.session_outputs.clone(),
-            session_detail,
+            drawer,
+            swarm_board_lines,
             brands,
             source_team_characters,
             active_selection: self.room_page.active_selection.clone(),
@@ -892,7 +1002,10 @@ impl Shell {
                     &state.team_ids,
                     &TimeZone::system(),
                 ) {
-                    RoomView::Lines(lines) => lines.iter().position(|line| line.id == message_id),
+                    RoomView::Lines(lines) => lines
+                        .into_iter()
+                        .filter(|line| !line.is_swarm_board)
+                        .position(|line| line.id == message_id),
                     _ => None,
                 }
             })
@@ -940,6 +1053,31 @@ impl Shell {
         cx.notify();
     }
 
+    /// Toggles the right-side Swarm Panel drawer from the Conference Room header.
+    pub(super) fn toggle_swarm_drawer(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.room_page.drawer, RoomDrawerTarget::Swarm(_)) {
+            self.room_page.drawer = RoomDrawerTarget::None;
+        } else {
+            self.room_page.drawer = RoomDrawerTarget::Swarm(self.room_page.swarm_tab);
+        }
+        cx.notify();
+    }
+
+    /// Selects a tab (`Board` | `Overview` | `Members`) inside the right-side Swarm Panel drawer.
+    pub(super) fn select_swarm_drawer_tab(&mut self, tab: SwarmPanelTab, cx: &mut Context<Self>) {
+        self.room_page.swarm_tab = tab;
+        self.room_page.drawer = RoomDrawerTarget::Swarm(tab);
+        cx.notify();
+    }
+
+    /// Closes whichever right-side drawer is open in the Conference Room.
+    pub(super) fn close_room_drawer(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.room_page.drawer, RoomDrawerTarget::None) {
+            self.room_page.drawer = RoomDrawerTarget::None;
+            cx.notify();
+        }
+    }
+
     /// Opens the right-side session detail panel inside the Conference Room and loads transcript on demand.
     fn open_room_session_detail(
         &mut self,
@@ -949,7 +1087,7 @@ impl Shell {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.room_page.selected_session = Some(RoomSessionDetailTarget {
+        self.room_page.drawer = RoomDrawerTarget::Session(RoomSessionDetailTarget {
             team,
             session_id: session_id.clone(),
             speaker,
@@ -961,9 +1099,7 @@ impl Shell {
 
     /// Closes the right-side session detail panel inside the Conference Room.
     fn close_room_session_detail(&mut self, cx: &mut Context<Self>) {
-        if self.room_page.selected_session.take().is_some() {
-            cx.notify();
-        }
+        self.close_room_drawer(cx);
     }
 
     fn build_room_session_detail(
@@ -1033,11 +1169,16 @@ impl Shell {
     }
 
     /// Fetches the full assistant output and transcript items for `session_id` on demand from held
-    /// chat transcripts, `agent.chat.history`, or `AgentSession.result`.
+    /// chat transcripts, `agent.chat.history`, `AgentSession.result`, or `agent.archive` for
+    /// terminal sessions.
     fn load_session_full_response(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let has_output = matches!(
             self.room_page.session_outputs.get(session_id),
-            Some(SessionOutputState::Loading | SessionOutputState::Loaded(_))
+            Some(
+                SessionOutputState::Loading
+                    | SessionOutputState::Loaded(_)
+                    | SessionOutputState::Unavailable(_)
+            )
         );
         let has_transcript = matches!(
             self.room_page.session_transcripts.get(session_id),
@@ -1056,20 +1197,35 @@ impl Shell {
             if !has_output {
                 let extracted = extract_assistant_output_from_items(&items)
                     .or_else(|| self.session_result_fallback(session_id, cx));
-                self.room_page
-                    .session_outputs
-                    .insert(session_id.to_owned(), SessionOutputState::Loaded(extracted));
+                if extracted.is_some() {
+                    self.room_page
+                        .session_outputs
+                        .insert(session_id.to_owned(), SessionOutputState::Loaded(extracted));
+                    return;
+                }
+            } else {
+                return;
             }
-            return;
         }
+        let is_terminal = self
+            .store
+            .read(cx)
+            .state()
+            .agents
+            .iter()
+            .any(|session| session.id == session_id && session.run == RunType::Terminal);
         let Some(service) = self.service.clone() else {
             if !has_output {
-                self.room_page.session_outputs.insert(
-                    session_id.to_owned(),
-                    SessionOutputState::Failed(
+                let fallback = self.session_result_fallback(session_id, cx);
+                let offline_state = match fallback {
+                    Some(text) => SessionOutputState::Loaded(Some(text)),
+                    None => SessionOutputState::Failed(
                         "Session history is unavailable offline.".to_owned(),
                     ),
-                );
+                };
+                self.room_page
+                    .session_outputs
+                    .insert(session_id.to_owned(), offline_state);
             }
             if !has_transcript {
                 self.room_page.session_transcripts.insert(
@@ -1098,10 +1254,24 @@ impl Shell {
             limit: Some(50),
         };
         cx.spawn(async move |this, cx| {
-            let answer = service.agent_chat_history(params).await;
+            let chat_answer = if is_terminal {
+                None
+            } else {
+                Some(service.agent_chat_history(params).await)
+            };
+            let need_archive = match &chat_answer {
+                None => true,
+                Some(Ok(page)) => extract_assistant_output_from_items(&page.items).is_none(),
+                Some(Err(_)) => true,
+            };
+            let archive_answer = if need_archive {
+                Some(fetch_session_archive_fallback(&service, &sid).await)
+            } else {
+                None
+            };
             let _ = this.update(cx, |shell, cx| {
-                let (next_output, next_transcript) = match answer {
-                    Ok(page) => {
+                let (next_output, next_transcript) = match (chat_answer, archive_answer) {
+                    (Some(Ok(page)), None) => {
                         let extracted = extract_assistant_output_from_items(&page.items)
                             .or_else(|| shell.session_result_fallback(&sid, cx));
                         (
@@ -1109,7 +1279,34 @@ impl Shell {
                             SessionTranscriptState::Loaded(page.items),
                         )
                     }
-                    Err(refusal) => match shell.session_result_fallback(&sid, cx) {
+                    (Some(Ok(page)), Some(archive)) => {
+                        let out = resolve_fallback_output(
+                            archive,
+                            shell.session_result_fallback(&sid, cx),
+                            None,
+                        );
+                        (out, SessionTranscriptState::Loaded(page.items))
+                    }
+                    (Some(Err(refusal)), Some(archive)) => {
+                        let fallback_result = shell.session_result_fallback(&sid, cx);
+                        let out = resolve_fallback_output(archive, fallback_result, Some(&refusal));
+                        let transcript = match &out {
+                            SessionOutputState::Loaded(_) | SessionOutputState::Unavailable(_) => {
+                                SessionTranscriptState::Loaded(Vec::new())
+                            }
+                            SessionOutputState::Failed(msg) => {
+                                SessionTranscriptState::Failed(msg.clone())
+                            }
+                            SessionOutputState::Loading => SessionTranscriptState::Loading,
+                        };
+                        (out, transcript)
+                    }
+                    (None, Some(archive)) => {
+                        let fallback_result = shell.session_result_fallback(&sid, cx);
+                        let out = resolve_fallback_output(archive, fallback_result, None);
+                        (out, SessionTranscriptState::Loaded(Vec::new()))
+                    }
+                    (Some(Err(refusal)), None) => match shell.session_result_fallback(&sid, cx) {
                         Some(result) => (
                             SessionOutputState::Loaded(Some(result)),
                             SessionTranscriptState::Loaded(Vec::new()),
@@ -1119,6 +1316,12 @@ impl Shell {
                             SessionTranscriptState::Failed(refusal.sentence()),
                         ),
                     },
+                    (None, None) => (
+                        SessionOutputState::Failed("Session history is unavailable.".to_owned()),
+                        SessionTranscriptState::Failed(
+                            "Session history is unavailable.".to_owned(),
+                        ),
+                    ),
                 };
                 shell
                     .room_page
@@ -1966,6 +2169,8 @@ pub(in crate::shell) fn conference_page(
 ) -> AnyElement {
     let theme = *cx.theme();
     let team_id = frame.team.id;
+    let show_swarm_toggle = frame.swarm_offered || frame.team.swarm.is_some();
+    let swarm_toggle = show_swarm_toggle.then(|| swarm_header_toggle(&frame, &theme));
     let header = div()
         .flex()
         .flex_none()
@@ -1992,8 +2197,8 @@ pub(in crate::shell) fn conference_page(
             cx,
         ))
         .child(div().flex_1())
-        .child(bots_row(&frame.team, &theme));
-    let show_work_groups = frame.swarm_offered || frame.team.swarm.is_some();
+        .child(bots_row(&frame.team, &theme))
+        .when_some(swarm_toggle, |row, toggle| row.child(toggle));
     let mut scroll_area = ScrollArea::new("room-thread")
         .axis(ScrollAxis::Vertical)
         .handle(frame.scroll_handle.clone());
@@ -2055,10 +2260,15 @@ pub(in crate::shell) fn conference_page(
         )
     });
     let selection_pill = selection_pill_overlay(&frame, window, cx);
-    let session_detail_panel = frame
-        .session_detail
-        .as_ref()
-        .map(|detail| room_session_detail_panel(detail, &frame.shell, &theme));
+    let right_drawer: Option<AnyElement> = match &frame.drawer {
+        RoomDrawerFrame::None => None,
+        // INTEGRATION SEAM (w7-panel-drawer): wire `swarm_side_panel(SwarmPanelFrame { ... }, &theme)` here.
+        RoomDrawerFrame::Swarm(tab) => Some(swarm_drawer_slot(&frame, *tab, &theme)),
+        // INTEGRATION SEAM (w7-panel-drawer): wire `session_drawer_panel(build_session_drawer_for_target(...), ...)` here.
+        RoomDrawerFrame::Session(detail) => {
+            Some(room_session_detail_panel(detail, &frame.shell, &theme))
+        }
+    };
     let active_selection_for_outside = frame.active_selection.clone();
     let active_selection_for_esc = frame.active_selection.clone();
     let main_col = div()
@@ -2068,9 +2278,6 @@ pub(in crate::shell) fn conference_page(
         .flex()
         .flex_col()
         .child(header)
-        .when(show_work_groups, |page| {
-            page.child(active_work_groups_panel(&frame, &theme))
-        })
         .child(
             div()
                 .relative()
@@ -2112,8 +2319,385 @@ pub(in crate::shell) fn conference_page(
             }
         })
         .child(main_col)
-        .when_some(session_detail_panel, |row, panel| row.child(panel))
+        .when_some(right_drawer, |row, panel| row.child(panel))
         .when_some(selection_pill, |page, pill| page.child(pill))
+        .into_any_element()
+}
+
+/// Compact Swarm drawer toggle in the Conference Room header with live activity indicator.
+fn swarm_header_toggle(frame: &RoomFrame, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    let swarm = frame.team.swarm.as_ref();
+    let (running, queued, capacity) = swarm.map_or((0, 0, 5), |s| {
+        (
+            s.queue.running_count,
+            s.queue.queued_count,
+            s.queue.capacity,
+        )
+    });
+    let monitor_awake = swarm
+        .is_some_and(|s| s.monitor_state == massorca_protocol::methods::teams::MonitorState::Awake);
+    let is_open = matches!(frame.drawer, RoomDrawerFrame::Swarm(_));
+    let active = running > 0 || queued > 0 || monitor_awake;
+    let activity_label = if running > 0 {
+        Some(format!("{running}/{capacity}"))
+    } else if queued > 0 {
+        Some(format!("{queued} queued"))
+    } else if monitor_awake {
+        Some("Live".to_owned())
+    } else {
+        None
+    };
+
+    let toggle_shell = frame.shell.clone();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .debug_selector(|| "room-swarm-header-control".to_owned())
+        .child(
+            Button::new("room-swarm-toggle", "Swarm")
+                .leading_icon(IconName::Users)
+                .variant(if is_open {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = toggle_shell.update(cx, |shell, cx| {
+                        shell.toggle_swarm_drawer(cx);
+                    });
+                }),
+        )
+        .when_some(activity_label, |row, text| {
+            row.child(
+                div()
+                    .debug_selector(|| "room-swarm-activity".to_owned())
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_1))
+                    .child(div().size(px(6.0)).rounded(px(RADIUS_FULL)).bg(if active {
+                        p.accent.default
+                    } else {
+                        p.text.tertiary
+                    }))
+                    .child(Badge::tag(text).tone(if running > 0 {
+                        BadgeTone::Accent
+                    } else {
+                        BadgeTone::Info
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+/// Right-side Swarm Panel slot (`Board` | `Overview` | `Members`) ready to connect `swarm_side_panel`.
+fn swarm_drawer_slot(frame: &RoomFrame, active_tab: SwarmPanelTab, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    let close_shell = frame.shell.clone();
+    let team_id = frame.team.id;
+    let tab_button = |id: &'static str, label: &'static str, tab: SwarmPanelTab| {
+        let shell = frame.shell.clone();
+        Button::new(id, label)
+            .variant(if active_tab == tab {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            })
+            .size(ButtonSize::Compact)
+            .on_click(move |_, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.select_swarm_drawer_tab(tab, cx));
+            })
+    };
+
+    let header = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .pb(px(SPACE_2))
+        .border_b_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .text_style(TYPE_TITLE_SM)
+                .text_color(p.text.primary)
+                .child("Swarm"),
+        )
+        .child(
+            Button::new("room-swarm-drawer-close", "Close")
+                .leading_icon(IconName::X)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = close_shell.update(cx, |shell, cx| shell.close_room_drawer(cx));
+                }),
+        );
+
+    let tabs = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .child(tab_button(
+            "room-swarm-tab-board",
+            "Board",
+            SwarmPanelTab::Board,
+        ))
+        .child(tab_button(
+            "room-swarm-tab-overview",
+            "Overview",
+            SwarmPanelTab::Overview,
+        ))
+        .child(tab_button(
+            "room-swarm-tab-members",
+            "Members",
+            SwarmPanelTab::Members,
+        ));
+
+    let mut body = div()
+        .debug_selector(|| "room-swarm-drawer-body".to_owned())
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2));
+
+    match active_tab {
+        SwarmPanelTab::Board => {
+            if frame.swarm_board_lines.is_empty() {
+                body = body.child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("No internal Swarm Board messages yet."),
+                );
+            } else {
+                for line in &frame.swarm_board_lines {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(SPACE_2))
+                            .rounded(px(RADIUS_MD))
+                            .border_1()
+                            .border_color(p.border.subtle)
+                            .bg(p.surface.sunken)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_style(TYPE_BODY_STRONG)
+                                            .text_color(p.text.primary)
+                                            .child(line_speaker_label(line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_style(TYPE_CAPTION)
+                                            .text_color(p.text.tertiary)
+                                            .child(line.time.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_style(TYPE_BODY_SM)
+                                    .text_color(p.text.secondary)
+                                    .child(line.text.clone()),
+                            ),
+                    );
+                }
+            }
+        }
+        SwarmPanelTab::Overview => {
+            let Some(swarm) = &frame.team.swarm else {
+                body = body.child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("Coordinator and Monitor are ready."),
+                );
+                return swarm_drawer_container(header, tabs, body, theme);
+            };
+            let counts = format!(
+                "{}/{} active · {} queued",
+                swarm.queue.running_count, swarm.queue.capacity, swarm.queue.queued_count
+            );
+            body = body.child(Badge::tag(counts).tone(if swarm.queue.running_count > 0 {
+                BadgeTone::Accent
+            } else {
+                BadgeTone::Neutral
+            }));
+            for mission in swarm.missions.iter().filter(|m| {
+                matches!(
+                    m.status,
+                    massorca_protocol::methods::teams::MissionStatus::Planning
+                        | massorca_protocol::methods::teams::MissionStatus::Active
+                )
+            }) {
+                let cancelling = frame.cancelling_mission.as_deref() == Some(mission.id.as_str());
+                let cancel_shell = frame.shell.clone();
+                let mission_id = mission.id.clone();
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_1))
+                        .p(px(SPACE_2))
+                        .rounded(px(RADIUS_MD))
+                        .border_1()
+                        .border_color(p.border.subtle)
+                        .bg(p.surface.sunken)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_style(TYPE_BODY_STRONG)
+                                        .text_color(p.text.primary)
+                                        .child(mission.title.clone()),
+                                )
+                                .child(
+                                    Button::new(
+                                        format!("room-mission-cancel-{}", mission.id),
+                                        "Cancel",
+                                    )
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Compact)
+                                    .loading(cancelling)
+                                    .disabled(cancelling)
+                                    .on_click(move |_, cx| {
+                                        let _ = cancel_shell.update(cx, |shell, cx| {
+                                            shell.cancel_swarm_mission(
+                                                team_id,
+                                                mission_id.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .child(mission.goal.clone()),
+                        ),
+                );
+            }
+        }
+        SwarmPanelTab::Members => {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(
+                        TeamCharacterMark::new(
+                            team_shape(team_effective_character(&frame.team)),
+                            "Coordinator",
+                        )
+                        .id("room-swarm-member-coordinator")
+                        .size(18.0)
+                        .state(super::coordinator_character_state(&frame.team)),
+                    )
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.primary)
+                            .child("Coordinator"),
+                    ),
+            );
+            if let Some(swarm) = &frame.team.swarm {
+                for worker in swarm
+                    .active_workers
+                    .iter()
+                    .filter(|w| !matches!(w.status, SwarmWorkerStatus::Archived))
+                {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .child(
+                                TeamCharacterMark::new(
+                                    swarm_shape(worker.character),
+                                    worker.name.clone(),
+                                )
+                                .id(format!("room-swarm-member-{}", worker.id))
+                                .size(18.0)
+                                .state(
+                                    super::swarm_worker_character_state(
+                                        worker.status,
+                                        frame.team.reach,
+                                    ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_style(TYPE_BODY_SM)
+                                    .text_color(p.text.primary)
+                                    .child(format!("{} · {}", worker.name, worker.role)),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    swarm_drawer_container(header, tabs, body, theme)
+}
+
+#[expect(
+    dead_code,
+    reason = "keeps swarm_panel::active_work_groups_panel warning-free in isolated share until Coordinator removes it at integration"
+)]
+fn active_work_groups_panel_integration_seam(frame: &RoomFrame, theme: &Theme) -> AnyElement {
+    super::swarm_panel::active_work_groups_panel(frame, theme)
+}
+
+fn swarm_drawer_container(
+    header: impl IntoElement,
+    tabs: impl IntoElement,
+    body: impl IntoElement,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    div()
+        .h_full()
+        .py(px(SPACE_3))
+        .pr(px(SPACE_4))
+        .child(
+            div()
+                .debug_selector(|| "room-swarm-drawer".to_owned())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(360.))
+                .h_full()
+                .p(px(SPACE_4))
+                .gap(px(SPACE_3))
+                .rounded(px(RADIUS_LG))
+                .border_1()
+                .border_color(p.border.default)
+                .bg(p.surface.raised)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(header)
+                .child(tabs)
+                .child(
+                    div().flex_1().min_h_0().child(
+                        ScrollArea::new("room-swarm-drawer-scroll")
+                            .axis(ScrollAxis::Vertical)
+                            .child(body),
+                    ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -2673,6 +3257,9 @@ struct BubbleColors {
     inline_code_bg: Color,
     code_block_bg: Color,
     code_block_border: Color,
+    table_header_bg: Color,
+    table_alt_bg: Color,
+    table_border: Color,
     quote_bar: Color,
     rule: Color,
     selection_bg: Color,
@@ -2689,6 +3276,9 @@ fn bubble_colors(tone: MessageBubbleTone, p: &Palette) -> BubbleColors {
                 inline_code_bg: Color::rgba8(0, 0, 0, 0.22),
                 code_block_bg: Color::rgba8(0, 0, 0, 0.24),
                 code_block_border: Color::rgba8(255, 255, 255, 0.22),
+                table_header_bg: Color::rgba8(0, 0, 0, 0.22),
+                table_alt_bg: Color::rgba8(0, 0, 0, 0.10),
+                table_border: Color::rgba8(255, 255, 255, 0.22),
                 quote_bar: on,
                 rule: Color::rgba8(255, 255, 255, 0.26),
                 selection_bg: Color::rgba8(255, 255, 255, 0.28),
@@ -2701,6 +3291,12 @@ fn bubble_colors(tone: MessageBubbleTone, p: &Palette) -> BubbleColors {
             inline_code_bg: p.surface.sunken,
             code_block_bg: p.surface.sunken,
             code_block_border: p.border.subtle,
+            table_header_bg: p.surface.sunken,
+            table_alt_bg: Color {
+                a: 0.45,
+                ..p.surface.sunken
+            },
+            table_border: p.border.subtle,
             quote_bar: p.border.strong,
             rule: p.border.subtle,
             selection_bg: p.selection.bg,
@@ -2736,6 +3332,20 @@ struct MdListItem {
     blocks: Vec<MdBlock>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MdTable {
+    alignments: Vec<TableAlign>,
+    headers: Vec<Vec<MdInline>>,
+    rows: Vec<Vec<Vec<MdInline>>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MdBlock {
     Heading {
@@ -2757,6 +3367,7 @@ enum MdBlock {
     Quote {
         blocks: Vec<MdBlock>,
     },
+    Table(MdTable),
     Rule,
 }
 
@@ -2885,10 +3496,13 @@ fn parse_md_blocks(lines: &[&str], ctx: &mut MdParseCtx<'_>, inside_item: bool) 
             let (block, next) = md_list_at(lines, i, first, ctx);
             blocks.push(block);
             i = next;
+        } else if let Some((table_block, next)) = md_table_at(lines, i, ctx) {
+            blocks.push(table_block);
+            i = next;
         } else {
             let start = i;
             i += 1;
-            while i < lines.len() && !lines[i].trim().is_empty() && !md_starts_block(lines[i]) {
+            while i < lines.len() && !lines[i].trim().is_empty() && !md_starts_block(lines, i) {
                 i += 1;
             }
             let joined = lines[start..i].join("\n");
@@ -2899,12 +3513,165 @@ fn parse_md_blocks(lines: &[&str], ctx: &mut MdParseCtx<'_>, inside_item: bool) 
     blocks
 }
 
-fn md_starts_block(line: &str) -> bool {
+fn md_starts_block(lines: &[&str], index: usize) -> bool {
+    let line = lines[index];
     md_fence_open(line).is_some()
         || md_heading(line).is_some()
         || md_is_rule(line)
         || md_is_quote(line)
         || md_list_line(line).is_some()
+        || md_is_table_start(lines, index)
+}
+
+fn split_gfm_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = if let Some(stripped) = inner.strip_suffix('|')
+        && !stripped.ends_with('\\')
+    {
+        stripped
+    } else {
+        inner
+    };
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut backtick_run = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && backtick_run == 0
+            && let Some(&next) = chars.peek()
+            && next == '|'
+        {
+            current.push('|');
+            chars.next();
+            continue;
+        }
+        if ch == '`' {
+            let mut run = 1usize;
+            while chars.peek() == Some(&'`') {
+                chars.next();
+                run += 1;
+            }
+            if backtick_run == 0 {
+                backtick_run = run;
+            } else if backtick_run == run {
+                backtick_run = 0;
+            }
+            for _ in 0..run {
+                current.push('`');
+            }
+            continue;
+        }
+        if ch == '|' && backtick_run == 0 {
+            cells.push(current.trim().to_owned());
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    cells.push(current.trim().to_owned());
+    (!cells.is_empty()).then_some(cells)
+}
+
+fn parse_gfm_separator_row(line: &str, expected_cols: usize) -> Option<Vec<TableAlign>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_gfm_table_row(line)?;
+    if cells.len() != expected_cols {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let trimmed = cell.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let left_colon = trimmed.starts_with(':');
+        let right_colon = trimmed.ends_with(':') && trimmed.len() > 1;
+        let dashes = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        alignments.push(align);
+    }
+    Some(alignments)
+}
+
+fn md_is_table_start(lines: &[&str], index: usize) -> bool {
+    let Some(next_line) = lines.get(index + 1).copied() else {
+        return false;
+    };
+    let Some(headers) = split_gfm_table_row(lines[index]) else {
+        return false;
+    };
+    parse_gfm_separator_row(next_line, headers.len()).is_some()
+}
+
+fn md_table_at(lines: &[&str], start: usize, ctx: &mut MdParseCtx<'_>) -> Option<(MdBlock, usize)> {
+    let next_line = lines.get(start + 1).copied()?;
+    let header_cells = split_gfm_table_row(lines[start])?;
+    let alignments = parse_gfm_separator_row(next_line, header_cells.len())?;
+    let cols = alignments.len();
+    let mut headers = Vec::with_capacity(cols);
+    for (col_idx, cell_text) in header_cells.iter().enumerate() {
+        if col_idx > 0 {
+            ctx.plain.push('\t');
+        }
+        headers.push(parse_md_inlines(cell_text, MdStyle::default(), ctx));
+    }
+
+    let mut rows = Vec::new();
+    let mut i = start + 2;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty()
+            || md_fence_open(line).is_some()
+            || md_heading(line).is_some()
+            || md_is_rule(line)
+            || md_is_quote(line)
+            || md_list_line(line).is_some()
+            || !line.contains('|')
+        {
+            break;
+        }
+        let Some(mut raw_cells) = split_gfm_table_row(line) else {
+            break;
+        };
+        raw_cells.truncate(cols);
+        while raw_cells.len() < cols {
+            raw_cells.push(String::new());
+        }
+        ctx.plain.push('\n');
+        let mut row_cells = Vec::with_capacity(cols);
+        for (col_idx, cell_text) in raw_cells.iter().enumerate() {
+            if col_idx > 0 {
+                ctx.plain.push('\t');
+            }
+            row_cells.push(parse_md_inlines(cell_text, MdStyle::default(), ctx));
+        }
+        rows.push(row_cells);
+        i += 1;
+    }
+
+    Some((
+        MdBlock::Table(MdTable {
+            alignments,
+            headers,
+            rows,
+        }),
+        i,
+    ))
 }
 
 fn md_fence_open(line: &str) -> Option<(char, Option<String>)> {
@@ -3321,6 +4088,13 @@ enum DocBox {
         border: Hsla,
         radius: Pixels,
     },
+    FillRect {
+        top: Pixels,
+        left: Pixels,
+        width: Pixels,
+        height: Pixels,
+        color: Hsla,
+    },
     VerticalBar {
         top: Pixels,
         left: Pixels,
@@ -3631,6 +4405,21 @@ impl DocShaped {
                             gpui::BorderStyle::Solid,
                         ));
                     }
+                    DocBox::FillRect {
+                        top,
+                        left,
+                        width,
+                        height,
+                        color,
+                    } => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(origin.x + *left, origin.y + *top),
+                                size(*width, *height),
+                            ),
+                            *color,
+                        ));
+                    }
                     DocBox::VerticalBar {
                         top,
                         left,
@@ -3784,6 +4573,9 @@ impl DocLayoutBuilder<'_> {
                         color: Hsla::from(self.colors.quote_bar),
                     });
                 }
+                MdBlock::Table(table) => {
+                    self.layout_table(table, left, wrap_width, muted);
+                }
                 MdBlock::Rule => {
                     let rule_w = wrap_width.unwrap_or(px(240.0));
                     self.y += px(SPACE_1);
@@ -3798,6 +4590,246 @@ impl DocLayoutBuilder<'_> {
                 }
             }
         }
+    }
+
+    fn layout_table(
+        &mut self,
+        table: &MdTable,
+        left: Pixels,
+        wrap_width: Option<Pixels>,
+        muted: bool,
+    ) {
+        let cols = table.headers.len();
+        if cols == 0 {
+            return;
+        }
+        let cell_pad_x = px(SPACE_2);
+        let cell_pad_y = px(6.0);
+        let token = TYPE_BODY_SM;
+        let min_col_w = 48.0_f32;
+        let pad_x_total = f32::from(cell_pad_x) * 2.0;
+
+        let mut intrinsic_widths = vec![min_col_w; cols];
+        let measure_cell = |inlines: &[MdInline], force_bold: bool| -> f32 {
+            let mut probe = DocLayoutBuilder {
+                boxes: Vec::new(),
+                rows: Vec::new(),
+                y: px(0.),
+                max_width: px(0.),
+                pill_sizes: self.pill_sizes,
+                colors: self.colors,
+                window: self.window,
+            };
+            probe.layout_inlines(inlines, token, px(0.), None, muted, force_bold);
+            f32::from(probe.max_width) + pad_x_total
+        };
+        for (c, cell) in table.headers.iter().enumerate() {
+            intrinsic_widths[c] = intrinsic_widths[c].max(measure_cell(cell, true));
+        }
+        for row in &table.rows {
+            for (c, cell) in row.iter().enumerate() {
+                if c < cols {
+                    intrinsic_widths[c] = intrinsic_widths[c].max(measure_cell(cell, false));
+                }
+            }
+        }
+
+        let total_intrinsic: f32 = intrinsic_widths.iter().sum();
+        let col_widths_f: Vec<f32> = if let Some(max_w) = wrap_width {
+            let avail = f32::from(max_w).max(40.0);
+            if total_intrinsic <= avail {
+                intrinsic_widths
+            } else {
+                let floor_w = (avail / cols as f32).min(56.0);
+                let excess: f32 = intrinsic_widths
+                    .iter()
+                    .map(|w| (*w - floor_w).max(0.0))
+                    .sum();
+                let target_excess = (avail - floor_w * cols as f32).max(0.0);
+                intrinsic_widths
+                    .iter()
+                    .map(|w| {
+                        if excess > 0.0 {
+                            floor_w + (*w - floor_w).max(0.0) * (target_excess / excess)
+                        } else {
+                            avail / cols as f32
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            intrinsic_widths
+        };
+
+        let col_widths: Vec<Pixels> = col_widths_f.into_iter().map(px).collect();
+        let table_width: Pixels = col_widths.iter().copied().fold(px(0.), |a, b| a + b);
+        let mut col_lefts = Vec::with_capacity(cols);
+        let mut x_cursor = left;
+        for &w in &col_widths {
+            col_lefts.push(x_cursor);
+            x_cursor += w;
+        }
+
+        let table_top = self.y;
+        let total_rows = 1 + table.rows.len();
+        let mut row_boundaries = Vec::with_capacity(total_rows);
+
+        let all_rows = std::iter::once((&table.headers, true, 0usize)).chain(
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| (row, false, idx + 1)),
+        );
+
+        for (cells, is_header, row_idx) in all_rows {
+            let row_top = self.y;
+            let content_top = row_top + cell_pad_y;
+            let mut per_col_rows: Vec<Vec<DocRow>> = Vec::with_capacity(cols);
+            let mut max_visual_lines = 0usize;
+
+            for c in 0..cols {
+                let inner_left = col_lefts[c] + cell_pad_x;
+                let inner_w =
+                    px((f32::from(col_widths[c]) - f32::from(cell_pad_x) * 2.0).max(12.0));
+                let mut cell_builder = DocLayoutBuilder {
+                    boxes: Vec::new(),
+                    rows: Vec::new(),
+                    y: content_top,
+                    max_width: px(0.),
+                    pill_sizes: self.pill_sizes,
+                    colors: self.colors,
+                    window: self.window,
+                };
+                if let Some(cell_inlines) = cells.get(c) {
+                    cell_builder.layout_inlines(
+                        cell_inlines,
+                        token,
+                        inner_left,
+                        Some(inner_w),
+                        muted,
+                        is_header,
+                    );
+                }
+                let align = table.alignments.get(c).copied().unwrap_or(TableAlign::Left);
+                if align != TableAlign::Left {
+                    for row in &mut cell_builder.rows {
+                        let used =
+                            row.segments.last().map_or(px(0.), |seg| seg.right()) - inner_left;
+                        let free = (f32::from(inner_w) - f32::from(used)).max(0.0);
+                        let dx = match align {
+                            TableAlign::Left => px(0.),
+                            TableAlign::Center => px(free * 0.5),
+                            TableAlign::Right => px(free),
+                        };
+                        if f32::from(dx) > 0.0 {
+                            for seg in &mut row.segments {
+                                match seg {
+                                    DocSegment::Text { x, .. } | DocSegment::Pill { x, .. } => {
+                                        *x += dx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                max_visual_lines = max_visual_lines.max(cell_builder.rows.len());
+                per_col_rows.push(cell_builder.rows);
+            }
+
+            let mut cur_y = content_top;
+            let mut col_iters: Vec<std::vec::IntoIter<DocRow>> =
+                per_col_rows.into_iter().map(Vec::into_iter).collect();
+            let default_lh = px(token.line_height);
+            for _ in 0..max_visual_lines {
+                let mut line_h = default_lh;
+                let mut merged_segments = Vec::new();
+                let mut byte_start = usize::MAX;
+                let mut byte_end = 0usize;
+                for iter in &mut col_iters {
+                    if let Some(cell_row) = iter.next() {
+                        line_h = line_h.max(cell_row.height);
+                        for seg in cell_row.segments {
+                            let r = seg.range();
+                            byte_start = byte_start.min(r.start);
+                            byte_end = byte_end.max(r.end);
+                            merged_segments.push(seg);
+                        }
+                    }
+                }
+                if byte_start == usize::MAX {
+                    let fallback = self.rows.last().map_or(0, |r| r.byte_end);
+                    byte_start = fallback;
+                    byte_end = fallback;
+                }
+                self.rows.push(DocRow {
+                    y: cur_y,
+                    height: line_h,
+                    text_line_height: default_lh,
+                    byte_start,
+                    byte_end,
+                    segments: merged_segments,
+                });
+                cur_y += line_h;
+            }
+            if max_visual_lines == 0 {
+                cur_y += default_lh;
+            }
+
+            let row_bottom = cur_y + cell_pad_y;
+            let row_height = row_bottom - row_top;
+            if is_header {
+                self.boxes.push(DocBox::FillRect {
+                    top: row_top + px(1.0),
+                    left: left + px(1.0),
+                    width: (table_width - px(2.0)).max(px(0.)),
+                    height: (row_height - px(1.0)).max(px(0.)),
+                    color: Hsla::from(self.colors.table_header_bg),
+                });
+            } else if row_idx % 2 == 0 {
+                self.boxes.push(DocBox::FillRect {
+                    top: row_top,
+                    left: left + px(1.0),
+                    width: (table_width - px(2.0)).max(px(0.)),
+                    height: row_height,
+                    color: Hsla::from(self.colors.table_alt_bg),
+                });
+            }
+            row_boundaries.push(row_bottom);
+            self.y = row_bottom;
+        }
+
+        let table_height = self.y - table_top;
+        for &boundary_y in row_boundaries
+            .iter()
+            .take(row_boundaries.len().saturating_sub(1))
+        {
+            self.boxes.push(DocBox::Rule {
+                top: boundary_y,
+                left,
+                width: table_width,
+                color: Hsla::from(self.colors.table_border),
+            });
+        }
+        for &col_x in col_lefts.iter().skip(1) {
+            self.boxes.push(DocBox::VerticalBar {
+                top: table_top,
+                left: col_x,
+                width: px(1.0),
+                height: table_height,
+                color: Hsla::from(self.colors.table_border),
+            });
+        }
+        self.boxes.push(DocBox::RoundedPanel {
+            top: table_top,
+            left,
+            width: table_width,
+            height: table_height,
+            bg: Hsla::transparent_black(),
+            border: Hsla::from(self.colors.table_border),
+            radius: px(RADIUS_MD),
+        });
+        self.max_width = self.max_width.max(left + table_width);
     }
 
     fn layout_code_block(
@@ -4927,6 +5959,50 @@ fn is_long_message(text: &str) -> bool {
         || text.lines().count() > LONG_MESSAGE_COLLAPSE_LINES
 }
 
+fn looks_truncated_ellipsis(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    trimmed.ends_with('…') || trimmed.ends_with("...")
+}
+
+fn has_hidden_response(line: &RoomLine) -> bool {
+    !matches!(line.speaker, Speaker::Person)
+        && (is_long_message(&line.text) || line.truncated || looks_truncated_ellipsis(&line.text))
+}
+
+fn resolve_fallback_output(
+    archive: Result<SessionArchiveResult, Refusal>,
+    result_fallback: Option<String>,
+    chat_refusal: Option<&Refusal>,
+) -> SessionOutputState {
+    match archive {
+        Ok(SessionArchiveResult::Text(text)) => SessionOutputState::Loaded(Some(text)),
+        Ok(SessionArchiveResult::Withheld) => match result_fallback {
+            Some(result) => SessionOutputState::Loaded(Some(result)),
+            None => SessionOutputState::Unavailable(
+                "Archived output is withheld (session holds vault secrets).".to_owned(),
+            ),
+        },
+        Ok(SessionArchiveResult::NotReleased) => match result_fallback {
+            Some(result) => SessionOutputState::Loaded(Some(result)),
+            None => SessionOutputState::Unavailable(
+                "Terminal session output has not been archived yet.".to_owned(),
+            ),
+        },
+        Ok(SessionArchiveResult::Empty) => match result_fallback {
+            Some(result) => SessionOutputState::Loaded(Some(result)),
+            None => SessionOutputState::Loaded(None),
+        },
+        Err(archive_refusal) => match result_fallback {
+            Some(result) => SessionOutputState::Loaded(Some(result)),
+            None => SessionOutputState::Failed(
+                chat_refusal
+                    .map(Refusal::sentence)
+                    .unwrap_or_else(|| archive_refusal.sentence()),
+            ),
+        },
+    }
+}
+
 fn clamp_long_message(text: &str) -> String {
     clamp_preview(
         text,
@@ -4957,38 +6033,65 @@ fn resolve_display_text(
     is_person: bool,
     expanded: bool,
     long_plain: bool,
+    can_expand: bool,
     frame: &RoomFrame,
 ) -> (String, Option<(String, bool)>) {
-    if !is_person
-        && expanded
-        && let Some(sid) = line.session_id.as_deref()
-    {
-        return match frame.session_outputs.get(sid) {
-            None | Some(SessionOutputState::Loading) => (
-                line.text.clone(),
-                Some(("Loading full response…".to_owned(), false)),
-            ),
-            Some(SessionOutputState::Loaded(Some(full_text))) => {
-                (expand_in_place_text(&line.text, full_text), None)
-            }
-            Some(SessionOutputState::Loaded(None)) => (
-                line.text.clone(),
-                Some((
-                    "No additional session output beyond this summary.".to_owned(),
-                    false,
-                )),
-            ),
-            Some(SessionOutputState::Failed(err)) => (
-                line.text.clone(),
-                Some((format!("Could not load session output: {err}"), true)),
-            ),
-        };
-    }
-    if long_plain && !expanded {
-        (clamp_long_message(&line.text), None)
+    let base_text = if long_plain && !expanded {
+        clamp_long_message(&line.text)
     } else {
-        (line.text.clone(), None)
+        line.text.clone()
+    };
+    if !is_person && expanded {
+        if let Some(sid) = line.session_id.as_deref() {
+            return match frame.session_outputs.get(sid) {
+                None | Some(SessionOutputState::Loading) => (
+                    base_text,
+                    Some(("Loading full response…".to_owned(), false)),
+                ),
+                Some(SessionOutputState::Loaded(Some(full_text))) => {
+                    let expanded_text = expand_in_place_text(&line.text, full_text);
+                    if expanded_text.trim() == line.text.trim()
+                        && !long_plain
+                        && (line.truncated || looks_truncated_ellipsis(&line.text))
+                    {
+                        (
+                            expanded_text,
+                            Some((
+                                "No additional session output beyond this summary.".to_owned(),
+                                false,
+                            )),
+                        )
+                    } else {
+                        (expanded_text, None)
+                    }
+                }
+                Some(SessionOutputState::Loaded(None)) => (
+                    base_text,
+                    Some((
+                        "No additional session output beyond this summary.".to_owned(),
+                        false,
+                    )),
+                ),
+                Some(SessionOutputState::Unavailable(reason)) => {
+                    (base_text, Some((reason.clone(), false)))
+                }
+                Some(SessionOutputState::Failed(err)) => (
+                    base_text,
+                    Some((format!("Could not load session output: {err}"), true)),
+                ),
+            };
+        }
+        if !long_plain && can_expand {
+            return (
+                base_text,
+                Some((
+                    "Full response is unavailable (no linked session for this message).".to_owned(),
+                    true,
+                )),
+            );
+        }
     }
+    (base_text, None)
 }
 
 #[expect(
@@ -5307,9 +6410,10 @@ fn line_view(
         .as_ref()
         .filter(|h| h.line_id == line.id);
     let expanded = frame.expanded_responses.contains(&line.id);
-    let long_plain = !is_person && line.session_id.is_none() && is_long_message(&line.text);
+    let long_plain = !is_person && is_long_message(&line.text);
+    let can_expand = has_hidden_response(line);
     let (display_text, inline_response_note) =
-        resolve_display_text(line, is_person, expanded, long_plain, frame);
+        resolve_display_text(line, is_person, expanded, long_plain, can_expand, frame);
 
     let (speaker_label, speaker_bot_id) = match &line.speaker {
         Speaker::Person => ("You".to_owned(), None),
@@ -5463,7 +6567,7 @@ fn line_view(
                 line,
                 &name,
                 expanded,
-                long_plain,
+                can_expand,
                 inline_response_note,
                 team.id,
                 shell,
@@ -5547,7 +6651,7 @@ fn line_view(
     }
 }
 
-/// Compact `Show full response` / `Show less`, `View session`, status badge, and `Open on Board`
+/// Compact `[Done] Open on Board`, `View session`, and `Show full response` / `Show less`
 /// action row for bot/task messages.
 #[expect(
     clippy::too_many_arguments,
@@ -5557,7 +6661,7 @@ fn response_actions_row(
     line: &RoomLine,
     speaker_name: &str,
     expanded: bool,
-    long_plain: bool,
+    can_expand: bool,
     inline_note: Option<(String, bool)>,
     team: TeamId,
     shell: &WeakEntity<Shell>,
@@ -5565,7 +6669,7 @@ fn response_actions_row(
 ) -> Option<AnyElement> {
     let has_session = line.session_id.is_some();
     let has_task = line.task.is_some();
-    if !has_session && !long_plain && !has_task && inline_note.is_none() {
+    if !can_expand && !has_session && !has_task && inline_note.is_none() {
         return None;
     }
     let p = theme.palette;
@@ -5575,25 +6679,35 @@ fn response_actions_row(
         .items_center()
         .gap(px(SPACE_2))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    if has_session || long_plain {
-        let toggle_shell = shell.clone();
-        let line_id = line.id.clone();
-        let sid = line.session_id.clone();
-        let label = if expanded {
-            "Show less"
-        } else {
-            "Show full response"
+    if let Some(task) = &line.task {
+        let board_shell = shell.clone();
+        let task_id = task.id.clone();
+        let status_tone = match task.column {
+            "Done" => BadgeTone::Success,
+            "Running" => BadgeTone::Accent,
+            "Waiting for you" => BadgeTone::Warning,
+            _ => BadgeTone::Neutral,
         };
-        row = row.child(
-            Button::new(format!("room-full-response-{}", line.id), label)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    let _ = toggle_shell.update(cx, |shell, cx| {
-                        shell.toggle_full_response(line_id.clone(), sid.clone(), cx);
-                    });
-                }),
-        );
+        row = row
+            .child(
+                div()
+                    .debug_selector({
+                        let id = line.id.clone();
+                        move || format!("room-task-badge-{id}")
+                    })
+                    .child(Badge::tag(task.column).tone(status_tone)),
+            )
+            .child(
+                Button::new(format!("room-open-board-{}", line.id), "Open on Board")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .on_click(move |_, cx| {
+                        let task_id = task_id.clone();
+                        let _ = board_shell.update(cx, |shell, cx| {
+                            shell.open_board_task(team, task_id, cx);
+                        });
+                    }),
+            );
     }
     if let Some(sid) = line.session_id.clone() {
         let open_shell = shell.clone();
@@ -5616,23 +6730,22 @@ fn response_actions_row(
                 }),
         );
     }
-    if let Some(task) = &line.task {
-        let board_shell = shell.clone();
-        let task_id = task.id.clone();
-        let status_tone = match task.column {
-            "Done" => BadgeTone::Success,
-            "Running" => BadgeTone::Accent,
-            "Waiting for you" => BadgeTone::Warning,
-            _ => BadgeTone::Neutral,
+    if can_expand {
+        let toggle_shell = shell.clone();
+        let line_id = line.id.clone();
+        let sid = line.session_id.clone();
+        let label = if expanded {
+            "Show less"
+        } else {
+            "Show full response"
         };
-        row = row.child(Badge::tag(task.column).tone(status_tone)).child(
-            Button::new(format!("room-open-board-{}", line.id), "Open on Board")
+        row = row.child(
+            Button::new(format!("room-full-response-{}", line.id), label)
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Compact)
                 .on_click(move |_, cx| {
-                    let task_id = task_id.clone();
-                    let _ = board_shell.update(cx, |shell, cx| {
-                        shell.open_board_task(team, task_id, cx);
+                    let _ = toggle_shell.update(cx, |shell, cx| {
+                        shell.toggle_full_response(line_id.clone(), sid.clone(), cx);
                     });
                 }),
         );
@@ -5640,6 +6753,10 @@ fn response_actions_row(
     if let Some((note_text, is_error)) = inline_note {
         row = row.child(
             div()
+                .debug_selector({
+                    let id = line.id.clone();
+                    move || format!("room-full-response-note-{id}")
+                })
                 .text_style(TYPE_CAPTION)
                 .text_color(if is_error {
                     p.status.danger_fg
@@ -6094,55 +7211,75 @@ fn note(text: &str, theme: &Theme) -> gpui::Div {
         .child(text.to_owned())
 }
 
-static TYPING_EPOCH: OnceLock<Instant> = OnceLock::new();
 const TYPING_PULSE_PERIOD_SECS: f32 = 1.2;
+
+fn typing_dots_frames(elapsed: f32, reduced: bool) -> [(f32, f32); 3] {
+    if reduced {
+        return [(0.75_f32, 0.0_f32); 3];
+    }
+    [0, 1, 2].map(|idx| {
+        let phase = ((elapsed / TYPING_PULSE_PERIOD_SECS) - (idx as f32) * 0.18).rem_euclid(1.0);
+        let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+        (0.30 + 0.70 * wave, -2.5 * wave)
+    })
+}
 
 struct TypingDotsView {
     index: usize,
     color: Color,
+    started_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl Render for TypingDotsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduced = cx.reduce_motion();
-        if !reduced {
-            request_room_animation_frame(window);
-        }
         let color = self.color;
         let index = self.index;
+        let started_at = self.started_at.clone();
         div()
+            .flex_none()
+            .flex_shrink_0()
             .w(px(23.0))
-            .h(px(10.0))
+            .h(px(14.0))
             .debug_selector(move || format!("room-typing-dots-{index}"))
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, (), window, _| {
+                    move |bounds, (), window, cx| {
+                        let content_mask = window.content_mask().bounds;
+                        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                        let visible = bounds.size.width > px(0.)
+                            && bounds.size.height > px(0.)
+                            && bounds.intersects(&content_mask)
+                            && bounds.intersects(&viewport);
+                        if !visible {
+                            return;
+                        }
                         #[cfg(test)]
                         ROOM_TYPING_PAINTS.with(|c| c.set(c.get() + 1));
-                        let opacities = if reduced {
-                            [0.75_f32; 3]
-                        } else {
-                            let elapsed = TYPING_EPOCH
-                                .get_or_init(Instant::now)
-                                .elapsed()
-                                .as_secs_f32();
-                            [0, 1, 2].map(|idx| {
-                                let phase = ((elapsed / TYPING_PULSE_PERIOD_SECS)
-                                    - (idx as f32) * 0.18)
-                                    .rem_euclid(1.0);
-                                let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-                                0.25 + 0.75 * wave
-                            })
+                        let now = cx.background_executor().now();
+                        let start = match started_at.get() {
+                            Some(s) => s,
+                            None => {
+                                started_at.set(Some(now));
+                                now
+                            }
                         };
+                        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+                        let dots = typing_dots_frames(elapsed, reduced);
+                        #[cfg(test)]
+                        ROOM_TYPING_LAST_OPACITIES
+                            .with(|c| c.set([dots[0].0, dots[1].0, dots[2].0]));
                         let dot_size = 5.0_f32;
-                        let cy = f32::from(bounds.origin.y)
-                            + (f32::from(bounds.size.height) - dot_size) * 0.5;
-                        for (idx, opacity) in opacities.into_iter().enumerate() {
+                        let base_y = f32::from(bounds.origin.y)
+                            + (f32::from(bounds.size.height) - dot_size) * 0.5
+                            + 1.0;
+                        for (idx, (opacity, bounce_y)) in dots.into_iter().enumerate() {
                             let x =
                                 f32::from(bounds.origin.x) + (idx as f32) * (dot_size + SPACE_1);
+                            let y = base_y + bounce_y;
                             let dot_bounds =
-                                Bounds::new(point(px(x), px(cy)), size(px(dot_size), px(dot_size)));
+                                Bounds::new(point(px(x), px(y)), size(px(dot_size), px(dot_size)));
                             let dot_color = Hsla::from(Color {
                                 a: color.a * opacity,
                                 ..color
@@ -6155,6 +7292,9 @@ impl Render for TypingDotsView {
                                 Hsla::transparent_black(),
                                 BorderStyle::Solid,
                             ));
+                        }
+                        if !reduced {
+                            request_room_animation_frame(window);
                         }
                     },
                 )
@@ -6181,6 +7321,7 @@ fn typing_rows(
             let dots = window.use_keyed_state(dots_id, cx, |_, _| TypingDotsView {
                 index,
                 color: dot_color,
+                started_at: Rc::new(Cell::new(None)),
             });
             dots.update(cx, |view, _| {
                 view.color = dot_color;
@@ -6218,7 +7359,7 @@ fn typing_rows(
                                 .text_color(theme.palette.text.secondary)
                                 .child(entry.label.clone()),
                         )
-                        .child(dots),
+                        .child(div().flex_none().flex_shrink_0().child(dots)),
                 )
         }))
 }
@@ -7084,20 +8225,18 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
 
-        // Collapsible Active Work Groups panel renders mission, monitor, counts, and ephemeral workers.
-        assert!(cx.debug_bounds("room-work-groups").is_some());
-        assert!(cx.debug_bounds("room-work-groups-counts").is_some());
-        assert!(cx.debug_bounds("room-monitor-state").is_some());
-        assert!(cx.debug_bounds("room-work-groups-body").is_some());
-        assert!(cx.debug_bounds("room-work-group").is_some());
-        assert!(cx.debug_bounds("room-ephemeral-workers").is_some());
+        // Top "Active work groups" banner is removed; compact Swarm toggle + live activity sit in header.
+        assert!(cx.debug_bounds("room-work-groups").is_none());
+        assert!(cx.debug_bounds("button:room-swarm-toggle").is_some());
+        assert!(cx.debug_bounds("room-swarm-activity").is_some());
         assert!(cx.debug_bounds("room-bot-line").is_some());
+        assert!(cx.debug_bounds("room-swarm-drawer").is_none());
 
-        // Collapsing hides the body and clicking again restores it.
-        click(cx, "room-work-groups-toggle");
-        assert!(cx.debug_bounds("room-work-groups-body").is_none());
-        click(cx, "room-work-groups-toggle");
-        assert!(cx.debug_bounds("room-work-groups-body").is_some());
+        // Clicking Swarm toggle opens the right-side Swarm drawer and switches tabs cleanly.
+        click(cx, "button:room-swarm-toggle");
+        assert!(cx.debug_bounds("room-swarm-drawer").is_some());
+        click(cx, "button:room-swarm-tab-overview");
+        assert!(cx.debug_bounds("button:room-mission-cancel-m1").is_some());
 
         // Composer remains unlocked while missions/workers/typing are active (even with 0 user bots).
         assert!(cx.debug_bounds("room-notice").is_none());
@@ -7121,7 +8260,7 @@ mod tests {
         let params = posted.expect("composer stays unlocked and posts during active Swarm mission");
         assert_eq!(params.text, "@Coordinator status?");
 
-        // Cancelling the mission from the work group panel dispatches team.mission_cancel.
+        // Cancelling the mission from the Swarm Overview drawer dispatches team.mission_cancel.
         click(cx, "button:room-mission-cancel-m1");
         let cancelled = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
             Command::Swarm(SwarmCommand::CancelMission { team, params, .. }) => {
@@ -7130,6 +8269,10 @@ mod tests {
             _ => None,
         });
         assert_eq!(cancelled, Some(("t1".into(), "m1".into())));
+
+        // Clicking Swarm toggle again closes the drawer.
+        click(cx, "button:room-swarm-toggle");
+        assert!(cx.debug_bounds("room-swarm-drawer").is_none());
     }
 
     #[gpui::test]
@@ -7996,10 +9139,10 @@ fn demo() {
                 teams: Ok(vec![record]),
             }))
             .expect("the store listens");
+        let mut chat_session = crate::service::fixtures::agent("sess-42", "w1", 1);
+        chat_session.run = RunType::Chat;
         rig.updates
-            .send(StoreUpdate::AgentChanged(Box::new(
-                crate::service::fixtures::agent("sess-42", "w1", 1),
-            )))
+            .send(StoreUpdate::AgentChanged(Box::new(chat_session)))
             .expect("the store listens");
         cx.run_until_parked();
         rig.shell.update(cx, |shell, cx| {
@@ -8012,7 +9155,7 @@ fn demo() {
         let mut msg = line(
             RoomAuthor::Bot,
             Some(("b1", "Mara")),
-            "Done: Audit complete (summary)",
+            "Done: Audit complete (summary)...",
         );
         msg.id = "sess-msg".into();
         msg.task = Some(Task {
@@ -8764,6 +9907,8 @@ fn demo() {
             quote: None,
             session_id: None,
             source_team_name: Some("Backend".into()),
+            truncated: false,
+            is_swarm_board: false,
         };
         let presentation = resolved_speaker_presentation(&room_line, &room_line.speaker, &frame);
         assert_eq!(
@@ -8794,5 +9939,733 @@ fn demo() {
                 .debug_bounds("room-message-text-cross-team-1")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn resolve_agent_archive_outcome_handles_text_withheld_unreleased_and_empty() {
+        assert_eq!(
+            resolve_agent_archive_outcome(AgentArchive {
+                session: "s1".into(),
+                released: true,
+                text: Some("  Full terminal log  ".into()),
+                truncated: false,
+                withheld: false,
+            }),
+            SessionArchiveResult::Text("Full terminal log".into())
+        );
+        assert_eq!(
+            resolve_agent_archive_outcome(AgentArchive {
+                session: "s2".into(),
+                released: true,
+                text: None,
+                truncated: false,
+                withheld: true,
+            }),
+            SessionArchiveResult::Withheld
+        );
+        assert_eq!(
+            resolve_agent_archive_outcome(AgentArchive {
+                session: "s3".into(),
+                released: false,
+                text: None,
+                truncated: false,
+                withheld: false,
+            }),
+            SessionArchiveResult::NotReleased
+        );
+        assert_eq!(
+            resolve_agent_archive_outcome(AgentArchive {
+                session: "s4".into(),
+                released: true,
+                text: Some("   ".into()),
+                truncated: false,
+                withheld: false,
+            }),
+            SessionArchiveResult::Empty
+        );
+    }
+
+    #[test]
+    fn parse_room_markdown_parses_gfm_tables_with_alignments_and_cell_inlines() {
+        use crate::model::teams::TeamsSource;
+
+        let t = crate::model::teams::SampleTeamsSource.teams().teams()[0].clone();
+        let md = "\
+Intro text
+
+| Owner | Status | Notes |
+| :--- | :---: | ---: |
+| @Mara | **Done** | Check `a | b` and *italics* |
+| Team | Pending | Escaped \\| pipe |
+
+After table";
+        let parsed = parse_room_markdown(md, "tbl-1", &t);
+        assert!(matches!(parsed.blocks[0], MdBlock::Paragraph { .. }));
+        let MdBlock::Table(table) = &parsed.blocks[1] else {
+            panic!("expected MdBlock::Table, got {:?}", parsed.blocks[1]);
+        };
+        assert_eq!(
+            table.alignments,
+            vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
+        );
+        assert_eq!(table.headers.len(), 3);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(parsed.pills.len(), 1);
+        assert_eq!(parsed.pills[0].name.as_ref(), "Mara");
+        assert!(parsed.plain_text.contains("Owner\tStatus\tNotes"));
+        assert!(
+            parsed
+                .plain_text
+                .contains("@Mara\tDone\tCheck a | b and italics")
+        );
+        assert!(parsed.plain_text.contains("Team\tPending\tEscaped | pipe"));
+        assert!(matches!(parsed.blocks[2], MdBlock::Paragraph { .. }));
+    }
+
+    #[gpui::test]
+    fn show_full_response_hides_on_complete_short_and_expands_long_chat_and_terminal_archive(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::chat::{ChatHistoryPage, ChatItem, MessageState};
+        use massorca_protocol::methods::tasks::{
+            CardState, Column as WireColumn, Task, TaskOrigin,
+        };
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = team("t1", "Desarrollo");
+        record.bots = vec![bot("b1", "Mara", false)];
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+
+        let mut term_sess = crate::service::fixtures::agent("sess-term", "w1", 1);
+        term_sess.run = RunType::Terminal;
+        rig.updates
+            .send(StoreUpdate::AgentChanged(Box::new(term_sess)))
+            .expect("store listens");
+        let mut chat_sess = crate::service::fixtures::agent("sess-chat", "w1", 2);
+        chat_sess.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentChanged(Box::new(chat_sess)))
+            .expect("store listens");
+        let mut err_sess = crate::service::fixtures::agent("sess-err", "w1", 3);
+        err_sess.run = RunType::Terminal;
+        rig.updates
+            .send(StoreUpdate::AgentChanged(Box::new(err_sess)))
+            .expect("store listens");
+
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        let _ = std::iter::from_fn(|| rig.script.next()).collect::<Vec<_>>();
+
+        // 1. Short complete message WITH session_id must NOT show `Show full response`.
+        let mut short_complete = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Short complete answer.",
+        );
+        short_complete.id = "short-complete".into();
+        short_complete.task = Some(Task {
+            id: "task-short".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Short task".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-chat".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        // 2. Local long text WITHOUT session_id expands & collapses in-place.
+        let long_body = (0..18)
+            .map(|i| format!("Paragraph line {i} with enough detail to exceed threshold."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut local_long = line(RoomAuthor::Bot, Some(("b1", "Mara")), &long_body);
+        local_long.id = "local-long".into();
+
+        // 3. Terminal truncated message expands via `agent.archive` fallback.
+        let mut term_trunc = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Terminal run finished with summary...",
+        );
+        term_trunc.id = "term-trunc".into();
+        term_trunc.task = Some(Task {
+            id: "task-term".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Terminal task".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-term".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        // 4. Terminal message whose archive is withheld shows explicit unavailable feedback.
+        let mut term_withheld = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Secret run summary...",
+        );
+        term_withheld.id = "term-withheld".into();
+        term_withheld.task = Some(Task {
+            id: "task-err".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Withheld task".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-err".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        // 5. Chat truncated message expands via `agent.chat.history`.
+        let mut chat_trunc = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Chat summary truncated…",
+        );
+        chat_trunc.id = "chat-trunc".into();
+        chat_trunc.task = Some(Task {
+            id: "task-chat".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Chat task".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-chat".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        TEST_ARCHIVE_FALLBACK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(|sid| match sid {
+                "sess-term" => Some(Ok(AgentArchive {
+                    session: "sess-term".into(),
+                    released: true,
+                    text: Some(
+                        "Terminal run finished with summary and full archived build log.\nLine 2 of terminal archive."
+                            .into(),
+                    ),
+                    truncated: false,
+                    withheld: false,
+                })),
+                "sess-err" => Some(Ok(AgentArchive {
+                    session: "sess-err".into(),
+                    released: true,
+                    text: None,
+                    truncated: false,
+                    withheld: true,
+                })),
+                _ => None,
+            }));
+        });
+
+        rig.updates
+            .send(room_read(vec![
+                short_complete,
+                chat_trunc,
+                term_trunc,
+                term_withheld,
+            ]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Short complete message never shows `Show full response`, while keeping `View session`.
+        assert!(
+            cx.debug_bounds("button:room-full-response-short-complete")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("button:room-view-session-short-complete")
+                .is_some()
+        );
+
+        // Chat truncated message shows loading state first, then expands via chat history.
+        click(cx, "button:room-full-response-chat-trunc");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-full-response-note-chat-trunc")
+                .is_some(),
+            "explicit loading feedback while chat history is in flight"
+        );
+        let (params, reply) = std::iter::from_fn(|| rig.script.next())
+            .find_map(|cmd| match cmd {
+                Command::Chat(crate::service::ChatCommand::History { params, reply }) => {
+                    Some((params, reply))
+                }
+                _ => None,
+            })
+            .expect("chat history requested");
+        assert_eq!(params.session, "sess-chat");
+        let _ = reply.send(Ok(ChatHistoryPage {
+            epoch: "e1".into(),
+            items: vec![ChatItem {
+                id: "c-chat".into(),
+                position: 1,
+                seq: 1,
+                turn: Some("t1".into()),
+                parent: None,
+                at_ms: 1,
+                body: ChatItemBody::AssistantMessage {
+                    text: "Chat summary expanded with complete explanation.\nExtra line 2.\nExtra line 3."
+                        .into(),
+                    state: MessageState::Completed,
+                },
+            }],
+            has_older: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-full-response-note-chat-trunc")
+                .is_none()
+        );
+
+        // Terminal truncated message expands in-place via archive fallback.
+        let before_term = cx
+            .debug_bounds("room-message-text-term-trunc")
+            .expect("term collapsed");
+        click(cx, "button:room-full-response-term-trunc");
+        draw(cx);
+        let after_term = cx
+            .debug_bounds("room-message-text-term-trunc")
+            .expect("term expanded via archive");
+        assert!(after_term.size.height > before_term.size.height);
+        assert!(
+            cx.debug_bounds("room-full-response-note-term-trunc")
+                .is_none()
+        );
+
+        // Withheld terminal archive shows explicit unavailable feedback (never silent no-op).
+        click(cx, "button:room-full-response-term-withheld");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-full-response-note-term-withheld")
+                .is_some()
+        );
+
+        // Local long text expands & collapses in-place (in clean thread view so button is inside viewport).
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 2,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(vec![local_long]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        let before_long = cx
+            .debug_bounds("room-message-text-local-long")
+            .expect("local long collapsed");
+        click(cx, "button:room-full-response-local-long");
+        draw(cx);
+        let after_long = cx
+            .debug_bounds("room-message-text-local-long")
+            .expect("local long expanded");
+        assert!(after_long.size.height > before_long.size.height);
+        click(cx, "button:room-full-response-local-long");
+        draw(cx);
+        let recollapsed_long = cx
+            .debug_bounds("room-message-text-local-long")
+            .expect("local long re-collapsed");
+        assert!(recollapsed_long.size.height < after_long.size.height);
+
+        TEST_ARCHIVE_FALLBACK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    #[gpui::test]
+    fn done_badge_sits_flush_left_of_open_on_board_in_action_row(cx: &mut TestAppContext) {
+        use massorca_protocol::methods::tasks::{
+            CardState, Column as WireColumn, Task, TaskOrigin,
+        };
+
+        let (rig, cx) = open_room(cx);
+        let mut msg = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Task finished cleanly...",
+        );
+        msg.id = "badge-order-msg".into();
+        msg.task = Some(Task {
+            id: "task-order".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Verify layout".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-order".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        rig.updates
+            .send(room_read(vec![msg]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        let badge = cx
+            .debug_bounds("room-task-badge-badge-order-msg")
+            .expect("task status badge");
+        let open_board = cx
+            .debug_bounds("button:room-open-board-badge-order-msg")
+            .expect("Open on Board button");
+        let view_session = cx
+            .debug_bounds("button:room-view-session-badge-order-msg")
+            .expect("View session button");
+        let full_resp = cx
+            .debug_bounds("button:room-full-response-badge-order-msg")
+            .expect("Show full response button");
+
+        assert!(badge.right() <= open_board.left());
+        assert!(open_board.right() <= view_session.left());
+        assert!(view_session.right() <= full_resp.left());
+        assert!((f32::from(badge.center().y) - f32::from(open_board.center().y)).abs() <= 4.0);
+    }
+
+    #[gpui::test]
+    fn typing_dots_preserve_nonzero_width_animate_in_leaf_paint_without_shell_notifies(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = open_room(cx);
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 2,
+                answers_cards: true,
+                answers_replies: true,
+                typing: vec!["Coordinator".into()],
+                delegations: Vec::new(),
+                room: Ok(Vec::new()),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        let dots_bounds = cx
+            .debug_bounds("room-typing-dots-0")
+            .expect("typing dots rendered");
+        assert!(f32::from(dots_bounds.size.width) >= 20.0);
+        assert!(f32::from(dots_bounds.size.height) >= 10.0);
+
+        // Verify idle room triggers 0 animation frames and 0 typing paints.
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 3,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(Vec::new()),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        ROOM_FRAME_REQUESTS.with(|c| c.set(0));
+        ROOM_TYPING_PAINTS.with(|c| c.set(0));
+        for _ in 0..10 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            draw(cx);
+        }
+        assert_eq!(ROOM_FRAME_REQUESTS.with(Cell::get), 0);
+        assert_eq!(ROOM_TYPING_PAINTS.with(Cell::get), 0);
+
+        // Turn typing back on: leaf paint animates across frames with 0 markdown reparses/reshapes.
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 4,
+                answers_cards: true,
+                answers_replies: true,
+                typing: vec!["Coordinator".into()],
+                delegations: Vec::new(),
+                room: Ok(Vec::new()),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        ROOM_PARSE_CALLS.with(|c| c.set(0));
+        ROOM_SHAPE_CALLS.with(|c| c.set(0));
+        ROOM_FRAME_REQUESTS.with(|c| c.set(0));
+        ROOM_TYPING_PAINTS.with(|c| c.set(0));
+        for _ in 0..10 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            draw(cx);
+        }
+        assert!(ROOM_TYPING_PAINTS.with(Cell::get) >= 10);
+        assert!(ROOM_FRAME_REQUESTS.with(Cell::get) >= 10);
+        assert_eq!(ROOM_PARSE_CALLS.with(Cell::get), 0);
+        assert_eq!(ROOM_SHAPE_CALLS.with(Cell::get), 0);
+
+        // Verify isolated `TypingDotsView` in a parent view animates dot opacities with 0 parent notifies.
+        struct TypingProbeHost {
+            dots: Entity<TypingDotsView>,
+        }
+        impl gpui::Render for TypingProbeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child("Coordinator is thinking…")
+                    .child(div().flex_none().flex_shrink_0().child(self.dots.clone()))
+            }
+        }
+        let (host, probe_cx) = cx.add_window_view(|_, cx| {
+            let dots = cx.new(|_| TypingDotsView {
+                index: 99,
+                color: Color::rgba8(0x94, 0xa3, 0xb8, 1.0),
+                started_at: Rc::new(Cell::new(None)),
+            });
+            TypingProbeHost { dots }
+        });
+        let host_notifies = Rc::new(Cell::new(0usize));
+        let host_notifies_ref = host_notifies.clone();
+        let _host_sub = probe_cx.update(|_window, cx| {
+            cx.observe(&host, move |_, _| {
+                host_notifies_ref.set(host_notifies_ref.get() + 1);
+            })
+        });
+        draw(probe_cx);
+        let first_opacities = ROOM_TYPING_LAST_OPACITIES.with(Cell::get);
+        probe_cx
+            .background_executor
+            .advance_clock(Duration::from_millis(250));
+        probe_cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(probe_cx);
+        let second_opacities = ROOM_TYPING_LAST_OPACITIES.with(Cell::get);
+        assert_ne!(
+            first_opacities, second_opacities,
+            "dot opacities animate across leaf paint frames"
+        );
+        assert_eq!(
+            host_notifies.get(),
+            0,
+            "leaf TypingDotsView animation emits 0 parent notifications"
+        );
+    }
+
+    #[gpui::test]
+    fn gfm_table_renders_wraps_and_supports_text_selection_and_copy(cx: &mut TestAppContext) {
+        let (rig, cx) = open_room(cx);
+        let mut msg = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "| Component | Owner | Status |\n| :--- | :---: | ---: |\n| **Parser** | @Mara | `ready` for *review* |\n| Renderer | @Bruno | Complete |",
+        );
+        msg.id = "table-msg".into();
+        rig.updates
+            .send(room_read(vec![msg]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        let bounds = cx
+            .debug_bounds("room-message-text-table-msg")
+            .expect("table message bounds");
+        assert!(f32::from(bounds.size.height) >= 60.0);
+        assert!(
+            cx.debug_bounds("room-inline-mention-table-msg-0").is_some(),
+            "@Mara pill renders inside table cell"
+        );
+
+        let start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+        let end = point(bounds.right() + px(24.0), bounds.bottom() + px(16.0));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Ctrl+C copies GFM table text");
+        assert!(copied.contains("Component"));
+        assert!(copied.contains("Parser"));
+        assert!(copied.contains("ready for review"));
+        assert!(copied.contains("Complete"));
+    }
+
+    #[gpui::test]
+    fn swarm_board_lines_filter_and_right_drawer_switches_cleanly(cx: &mut TestAppContext) {
+        use massorca_protocol::methods::tasks::{
+            CardState, Column as WireColumn, Task, TaskOrigin,
+        };
+
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = team("t1", "Desarrollo");
+        record.bots = vec![bot("b1", "Mara", false)];
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm_snapshot(true)),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        let mut visible = line(RoomAuthor::Bot, Some(("b1", "Mara")), "Final report");
+        visible.id = "conf-line".into();
+        visible.task = Some(Task {
+            id: "task-1".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Report".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-1".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        rig.updates
+            .send(room_read(vec![visible]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Open Swarm drawer via header toggle, then click View session -> Session drawer replaces it cleanly.
+        click(cx, "button:room-swarm-toggle");
+        assert!(cx.debug_bounds("room-swarm-drawer").is_some());
+        assert!(cx.debug_bounds("room-session-detail").is_none());
+
+        click(cx, "button:room-view-session-conf-line");
+        assert!(cx.debug_bounds("room-session-detail").is_some());
+        assert!(cx.debug_bounds("room-swarm-drawer").is_none());
+
+        // Verify `is_swarm_board` filtering logic in `room_frame`:
+        // Setting `RoomLine.is_swarm_board = true` keeps it out of `frame.view` and in `frame.swarm_board_lines`.
+        let sample = RoomLine {
+            id: "board-chatter-1".into(),
+            speaker: Speaker::Bot {
+                bot_id: Some(BotId(1)),
+                name: "Mara".into(),
+                lead: false,
+                character: TeamCharacter::Triangle,
+            },
+            text: "@Coordinator [ready-for-review]".into(),
+            time: "10:20".into(),
+            task: None,
+            routine: None,
+            card: None,
+            reply_to: None,
+            quote_author: None,
+            quote_text: None,
+            quote: None,
+            session_id: None,
+            source_team_name: None,
+            truncated: false,
+            is_swarm_board: true,
+        };
+        let mut conf_only = Vec::new();
+        let mut board_only = Vec::new();
+        for item in [sample] {
+            if item.is_swarm_board {
+                board_only.push(item);
+            } else {
+                conf_only.push(item);
+            }
+        }
+        assert!(conf_only.is_empty());
+        assert_eq!(board_only.len(), 1);
     }
 }

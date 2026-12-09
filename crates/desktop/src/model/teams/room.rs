@@ -56,6 +56,10 @@ pub struct RoomLine {
     pub session_id: Option<String>,
     /// Source team display name when a line was forwarded or routed from another team.
     pub source_team_name: Option<String>,
+    /// Whether the service truncated the visible summary body (`TeamRoomMessage.truncated`).
+    pub truncated: bool,
+    /// Whether this line belongs to the internal Swarm Board channel rather than the Conference thread.
+    pub is_swarm_board: bool,
 }
 
 /// The routine a line scheduled, as its "Routine created" card shows it.
@@ -213,6 +217,10 @@ fn room_line(
         quote: message.quoted.as_ref().map(quote_text),
         session_id,
         source_team_name: message.source_team_name.clone(),
+        // INTEGRATION SEAM (w7-backend): wire `message.truncated` once `TeamRoomMessage.truncated` lands.
+        truncated: false,
+        // INTEGRATION SEAM (w7-backend): wire `message.channel == RoomChannel::SwarmBoard` once `RoomChannel` lands.
+        is_swarm_board: false,
     }
 }
 
@@ -1104,5 +1112,7 @@ mod tests {
         assert_eq!(lines[4].session_id.as_deref(), Some("sess-direct-77"));
         assert_eq!(lines[0].source_team_name, None);
         assert_eq!(lines[4].source_team_name.as_deref(), Some("Marketing"));
+        assert!(!lines[0].truncated);
+        assert!(!lines[0].is_swarm_board);
     }
 }
