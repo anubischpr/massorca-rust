@@ -54,6 +54,8 @@ pub struct RoomLine {
     pub quote: Option<String>,
     /// Associated agent session id for on-demand full response and `View session`, when available.
     pub session_id: Option<String>,
+    /// Source team display name when a line was forwarded or routed from another team.
+    pub source_team_name: Option<String>,
 }
 
 /// The routine a line scheduled, as its "Routine created" card shows it.
@@ -210,6 +212,8 @@ fn room_line(
         quote_text: quote_text_body,
         quote: message.quoted.as_ref().map(quote_text),
         session_id,
+        // Seam: wired from `TeamRoomMessage.source_team_name` once the protocol field lands.
+        source_team_name: None,
     }
 }
 
@@ -1098,5 +1102,6 @@ mod tests {
         assert_eq!(lines[2].session_id.as_deref(), Some("sess-worker-1"));
         assert_eq!(lines[3].session_id.as_deref(), Some("sess-ref-99"));
         assert_eq!(lines[4].session_id.as_deref(), Some("sess-direct-77"));
+        assert_eq!(lines[0].source_team_name, None);
     }
 }
