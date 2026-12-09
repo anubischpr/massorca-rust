@@ -1781,6 +1781,9 @@ pub(crate) mod fixtures {
             reply_to: None,
             quoted: None,
             source_team_name: None,
+            channel: massorca_protocol::methods::team_room::RoomChannel::Conference,
+            truncated: false,
+            session_id: None,
             created_at_ms: 1_700_000_000_000,
         }
     }

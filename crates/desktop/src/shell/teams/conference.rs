@@ -17,6 +17,10 @@ use super::room_mentions::{
     MentionSuggestions, ParsedRoomMention, effective_team_character, parse_room_inline_mentions,
     room_inline_pill_specs_from,
 };
+use super::session_drawer::{
+    SessionDrawerData, SessionDrawerTarget, build_session_drawer_for_target, session_drawer_panel,
+};
+use super::swarm_panel::{SwarmPanelFrame, SwarmPanelTab, swarm_side_panel};
 use super::{bot_character_state, swarm_shape, team_character_state, team_pill, team_shape};
 use crate::model::canvas::Canvas;
 use crate::model::shell::HostReach;
@@ -36,18 +40,14 @@ use gpui::{
     point, prelude::*, px, quad, size,
 };
 use jiff::tz::TimeZone;
-use massorca_protocol::methods::agents::{ActivityState, AgentArchive, AgentSession, Outcome};
-use massorca_protocol::methods::chat::{
-    ChatHistoryParams, ChatItem, ChatItemBody, DiffStatus, MessageState, NoticeLevel, RunType,
-    SubagentStatus, ToolStatus,
-};
+use massorca_protocol::methods::agents::AgentArchive;
+use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItem, ChatItemBody, RunType};
 use massorca_protocol::methods::team_room::{
     RoomAuthor, RoomCard, TeamRoomAnswerParams, TeamRoomPostParams,
 };
 use massorca_protocol::methods::teams::{
     SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamAccess, TeamCharacter,
 };
-use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
@@ -146,8 +146,6 @@ pub(in crate::shell) struct RoomPage {
     requested: Option<String>,
     /// The Swarm reads asked for, by the service's team id, when Swarm Mode is offered.
     swarm_requested: Option<String>,
-    /// Teams whose Active Work Groups header panel is collapsed.
-    collapsed_work_groups: BTreeSet<TeamId>,
     /// Mission id currently being cancelled.
     cancelling_mission: Option<String>,
     /// Mission task id currently running manual bring-back retry.
@@ -208,13 +206,6 @@ enum SessionOutputState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "integration seam for w7-backend team_room_session_archive"
-    )
-)]
 enum SessionArchiveResult {
     Text(String),
     Withheld,
@@ -222,13 +213,6 @@ enum SessionArchiveResult {
     Empty,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "integration seam for w7-backend team_room_session_archive"
-    )
-)]
 fn resolve_agent_archive_outcome(archive: AgentArchive) -> SessionArchiveResult {
     if archive.withheld {
         return SessionArchiveResult::Withheld;
@@ -257,11 +241,10 @@ async fn fetch_session_archive_fallback(
     {
         return mock.map(resolve_agent_archive_outcome);
     }
-    let _ = (service, session_id);
-    // INTEGRATION SEAM (w7-backend): replace with `service.team_room_session_archive(session_id.to_owned()).await.map(resolve_agent_archive_outcome)`.
-    Err(Refusal::unavailable(
-        "Archived terminal output is unavailable on this host.",
-    ))
+    service
+        .team_room_session_archive(session_id.to_owned())
+        .await
+        .map(resolve_agent_archive_outcome)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,14 +252,6 @@ enum SessionTranscriptState {
     Loading,
     Loaded(Vec<ChatItem>),
     Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SwarmPanelTab {
-    #[default]
-    Board,
-    Overview,
-    Members,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -290,7 +265,7 @@ enum RoomDrawerTarget {
 enum RoomDrawerFrame {
     None,
     Swarm(SwarmPanelTab),
-    Session(RoomSessionDetailView),
+    Session(Box<SessionDrawerData>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,17 +274,6 @@ struct RoomSessionDetailTarget {
     session_id: String,
     speaker: String,
     title: Option<String>,
-}
-
-struct RoomSessionDetailView {
-    session_id: String,
-    title: String,
-    speaker: String,
-    status_label: &'static str,
-    status_tone: BadgeTone,
-    activity: Option<String>,
-    result_fallback: Option<String>,
-    transcript: SessionTranscriptState,
 }
 
 struct RoomScroll {
@@ -433,15 +397,11 @@ pub(in crate::shell) struct RoomFrame {
     unseen_while_scrolled_up: usize,
     /// Whether Swarm Mode (`team-swarm/1` / Coordinator & Monitor) is available.
     pub(super) swarm_offered: bool,
-    /// Whether the Active Work Groups panel is collapsed for this team.
-    pub(super) work_groups_collapsed: bool,
+    /// Whether a connected service is backing interactive approval & reply actions.
+    connected: bool,
     /// Mission id currently being cancelled.
     pub(super) cancelling_mission: Option<String>,
     /// Mission task id currently retrying bring-back.
-    #[expect(
-        dead_code,
-        reason = "shared RoomFrame field read by swarm_panel until w7-panel-drawer integration"
-    )]
     pub(super) bringing_back: Option<String>,
     pub(super) shell: WeakEntity<Shell>,
 }
@@ -767,7 +727,32 @@ impl Shell {
             }
             RoomDrawerTarget::Swarm(_) => RoomDrawerFrame::None,
             RoomDrawerTarget::Session(target) if target.team == team_id => {
-                RoomDrawerFrame::Session(self.build_room_session_detail(target, cx))
+                let state = self.store.read(cx).state();
+                let fetched_transcript =
+                    match self.room_page.session_transcripts.get(&target.session_id) {
+                        Some(SessionTranscriptState::Loaded(items)) => Some(Ok(items.as_slice())),
+                        Some(SessionTranscriptState::Failed(err)) => Some(Err(err.as_str())),
+                        Some(SessionTranscriptState::Loading) | None => None,
+                    };
+                let close_shell = cx.entity().downgrade();
+                let on_close: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+                    let _ = close_shell.update(cx, |shell, cx| {
+                        shell.close_room_session_detail(cx);
+                    });
+                });
+                let data = build_session_drawer_for_target(
+                    Some(state),
+                    &self.chat_transcripts,
+                    SessionDrawerTarget {
+                        team: target.team,
+                        session_id: &target.session_id,
+                        speaker: &target.speaker,
+                        title: target.title.as_deref(),
+                        fetched_transcript,
+                    },
+                    on_close,
+                );
+                RoomDrawerFrame::Session(Box::new(data))
             }
             RoomDrawerTarget::Session(_) => RoomDrawerFrame::None,
         };
@@ -795,22 +780,14 @@ impl Shell {
             active_selection_actions_bounds: self.room_page.active_selection_actions_bounds.clone(),
             unseen_while_scrolled_up,
             swarm_offered,
-            work_groups_collapsed: self.room_page.collapsed_work_groups.contains(&team_id),
+            connected: self.service.is_some(),
             cancelling_mission: self.room_page.cancelling_mission.clone(),
             bringing_back: self.room_page.bringing_back.clone(),
             shell: cx.entity().downgrade(),
         })
     }
 
-    /// Toggles the collapsible Active Work Groups panel in `team`'s Conference Room.
-    pub(super) fn toggle_work_groups(&mut self, team: TeamId, cx: &mut Context<Self>) {
-        if !self.room_page.collapsed_work_groups.remove(&team) {
-            self.room_page.collapsed_work_groups.insert(team);
-        }
-        cx.notify();
-    }
-
-    /// Cancels an active or planning Swarm mission from the Active Work Groups panel.
+    /// Cancels an active or planning Swarm mission from the Swarm drawer.
     pub(super) fn cancel_swarm_mission(
         &mut self,
         team: TeamId,
@@ -1094,59 +1071,13 @@ impl Shell {
             title,
         });
         self.load_session_full_response(&session_id, cx);
+        self.watch_session_transcript(&session_id, cx);
         cx.notify();
     }
 
     /// Closes the right-side session detail panel inside the Conference Room.
     fn close_room_session_detail(&mut self, cx: &mut Context<Self>) {
         self.close_room_drawer(cx);
-    }
-
-    fn build_room_session_detail(
-        &self,
-        target: &RoomSessionDetailTarget,
-        cx: &App,
-    ) -> RoomSessionDetailView {
-        let state = self.store.read(cx).state();
-        let session = state.agents.iter().find(|s| s.id == target.session_id);
-        let title = session
-            .and_then(|s| s.title.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| target.title.clone())
-            .unwrap_or_else(|| format!("{} session", target.speaker));
-        let (status_label, status_tone) = session.map_or(("Recorded", BadgeTone::Neutral), |s| {
-            session_status_badge(s)
-        });
-        let activity = session.and_then(session_activity_summary);
-        let result_fallback = session
-            .and_then(|s| s.result.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let transcript = if let Some(live) = self
-            .chat_transcripts
-            .get(&target.session_id)
-            .or_else(|| state.chat.get(&target.session_id))
-            && !live.items().is_empty()
-        {
-            SessionTranscriptState::Loaded(live.items().to_vec())
-        } else if let Some(stored) = self.room_page.session_transcripts.get(&target.session_id) {
-            stored.clone()
-        } else {
-            SessionTranscriptState::Loading
-        };
-        RoomSessionDetailView {
-            session_id: target.session_id.clone(),
-            title,
-            speaker: target.speaker.clone(),
-            status_label,
-            status_tone,
-            activity,
-            result_fallback,
-            transcript,
-        }
     }
 
     /// Toggles inline full-response expansion for a bot message and loads its full session output
@@ -1768,78 +1699,6 @@ struct SideQuestionTarget {
     bot_id: Option<BotId>,
 }
 
-fn session_status_badge(session: &AgentSession) -> (&'static str, BadgeTone) {
-    if let Some(activity) = &session.activity {
-        match activity.state {
-            ActivityState::Working => return ("Running", BadgeTone::Accent),
-            ActivityState::Waiting => return ("Waiting for you", BadgeTone::Warning),
-            ActivityState::Idle => return ("Idle", BadgeTone::Neutral),
-            ActivityState::Done => {
-                return match activity.outcome {
-                    Some(Outcome::Failure) => ("Failed", BadgeTone::Danger),
-                    Some(Outcome::Cancelled | Outcome::Interrupted) => {
-                        ("Stopped", BadgeTone::Warning)
-                    }
-                    _ => ("Done", BadgeTone::Success),
-                };
-            }
-            ActivityState::Unknown => {}
-        }
-    }
-    if session.execution.state == TerminalState::Exited {
-        match session.execution.exit.as_ref().map(|e| e.reason) {
-            Some(ExitReason::Killed) => ("Stopped", BadgeTone::Warning),
-            Some(ExitReason::ServiceStopped | ExitReason::HostLost) => ("Lost", BadgeTone::Danger),
-            _ => ("Exited", BadgeTone::Neutral),
-        }
-    } else {
-        ("Running", BadgeTone::Accent)
-    }
-}
-
-fn session_activity_summary(session: &AgentSession) -> Option<String> {
-    if session.execution.state == TerminalState::Exited
-        && let Some(exit) = &session.execution.exit
-        && !session
-            .activity
-            .as_ref()
-            .is_some_and(|a| a.state == ActivityState::Done && a.outcome == Some(Outcome::Success))
-    {
-        let mut parts = Vec::new();
-        let reason = match exit.reason {
-            ExitReason::Exited => "Exited",
-            ExitReason::Killed => "Killed",
-            ExitReason::ServiceStopped => "Service stopped",
-            ExitReason::HostLost => "Host lost",
-            ExitReason::Unknown => "Stopped",
-        };
-        parts.push(reason.to_owned());
-        if let Some(code) = exit.code {
-            parts.push(format!("code {code}"));
-        }
-        if let Some(signal) = &exit.signal {
-            parts.push(format!("signal {signal}"));
-        }
-        return Some(parts.join(" · "));
-    }
-    session.activity.as_ref().map(|activity| {
-        let state = match activity.state {
-            ActivityState::Working => "Working",
-            ActivityState::Waiting => "Waiting for input",
-            ActivityState::Idle => "Idle",
-            ActivityState::Done => "Done",
-            ActivityState::Unknown => "Unknown",
-        };
-        match activity.outcome {
-            Some(Outcome::Success) => format!("{state} · succeeded"),
-            Some(Outcome::Failure) => format!("{state} · failed"),
-            Some(Outcome::Cancelled) => format!("{state} · cancelled"),
-            Some(Outcome::Interrupted) => format!("{state} · interrupted"),
-            Some(Outcome::Unknown) | None => state.to_owned(),
-        }
-    })
-}
-
 #[cfg(test)]
 impl Shell {
     pub(in crate::shell) fn room_scroll_handle(&self, team: TeamId) -> Option<ScrollHandle> {
@@ -2260,15 +2119,6 @@ pub(in crate::shell) fn conference_page(
         )
     });
     let selection_pill = selection_pill_overlay(&frame, window, cx);
-    let right_drawer: Option<AnyElement> = match &frame.drawer {
-        RoomDrawerFrame::None => None,
-        // INTEGRATION SEAM (w7-panel-drawer): wire `swarm_side_panel(SwarmPanelFrame { ... }, &theme)` here.
-        RoomDrawerFrame::Swarm(tab) => Some(swarm_drawer_slot(&frame, *tab, &theme)),
-        // INTEGRATION SEAM (w7-panel-drawer): wire `session_drawer_panel(build_session_drawer_for_target(...), ...)` here.
-        RoomDrawerFrame::Session(detail) => {
-            Some(room_session_detail_panel(detail, &frame.shell, &theme))
-        }
-    };
     let active_selection_for_outside = frame.active_selection.clone();
     let active_selection_for_esc = frame.active_selection.clone();
     let main_col = div()
@@ -2287,6 +2137,61 @@ pub(in crate::shell) fn conference_page(
                 .when_some(floating_scroll_btn, |area, btn| area.child(btn)),
         )
         .child(composer_dock(&frame, &theme));
+    let right_drawer: Option<AnyElement> = match frame.drawer {
+        RoomDrawerFrame::None => None,
+        RoomDrawerFrame::Swarm(tab) => {
+            let board_lines: Vec<&RoomLine> = frame.swarm_board_lines.iter().collect();
+            let tab_shell = frame.shell.clone();
+            let close_shell = frame.shell.clone();
+            let view_shell = frame.shell.clone();
+            let swarm_frame = SwarmPanelFrame {
+                team: &frame.team,
+                tab,
+                board_lines: &board_lines,
+                cancelling_mission: frame.cancelling_mission.as_deref(),
+                bringing_back: frame.bringing_back.as_deref(),
+                on_tab: Rc::new(move |next_tab, cx| {
+                    let _ = tab_shell.update(cx, |shell, cx| {
+                        shell.select_swarm_drawer_tab(next_tab, cx);
+                    });
+                }),
+                on_close: Rc::new(move |cx| {
+                    let _ = close_shell.update(cx, |shell, cx| {
+                        shell.close_room_drawer(cx);
+                    });
+                }),
+                on_view_session: Rc::new(move |session_id, speaker, title, cx| {
+                    let _ = view_shell.update(cx, |shell, cx| {
+                        shell.open_room_session_detail(team_id, session_id, speaker, title, cx);
+                    });
+                }),
+                shell: frame.shell.clone(),
+            };
+            Some(
+                div()
+                    .h_full()
+                    .py(px(SPACE_3))
+                    .pr(px(SPACE_4))
+                    .debug_selector(|| "room-swarm-drawer".to_owned())
+                    .child(swarm_side_panel(swarm_frame, &theme))
+                    .into_any_element(),
+            )
+        }
+        RoomDrawerFrame::Session(data) => Some(
+            div()
+                .h_full()
+                .py(px(SPACE_3))
+                .pr(px(SPACE_4))
+                .child(session_drawer_panel(
+                    *data,
+                    &frame.shell,
+                    frame.connected,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        ),
+    };
 
     div()
         .size_full()
@@ -2393,314 +2298,6 @@ fn swarm_header_toggle(frame: &RoomFrame, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// Right-side Swarm Panel slot (`Board` | `Overview` | `Members`) ready to connect `swarm_side_panel`.
-fn swarm_drawer_slot(frame: &RoomFrame, active_tab: SwarmPanelTab, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    let close_shell = frame.shell.clone();
-    let team_id = frame.team.id;
-    let tab_button = |id: &'static str, label: &'static str, tab: SwarmPanelTab| {
-        let shell = frame.shell.clone();
-        Button::new(id, label)
-            .variant(if active_tab == tab {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .size(ButtonSize::Compact)
-            .on_click(move |_, cx| {
-                let _ = shell.update(cx, |shell, cx| shell.select_swarm_drawer_tab(tab, cx));
-            })
-    };
-
-    let header = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_2))
-        .pb(px(SPACE_2))
-        .border_b_1()
-        .border_color(p.border.subtle)
-        .child(
-            div()
-                .text_style(TYPE_TITLE_SM)
-                .text_color(p.text.primary)
-                .child("Swarm"),
-        )
-        .child(
-            Button::new("room-swarm-drawer-close", "Close")
-                .leading_icon(IconName::X)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    let _ = close_shell.update(cx, |shell, cx| shell.close_room_drawer(cx));
-                }),
-        );
-
-    let tabs = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(SPACE_1))
-        .child(tab_button(
-            "room-swarm-tab-board",
-            "Board",
-            SwarmPanelTab::Board,
-        ))
-        .child(tab_button(
-            "room-swarm-tab-overview",
-            "Overview",
-            SwarmPanelTab::Overview,
-        ))
-        .child(tab_button(
-            "room-swarm-tab-members",
-            "Members",
-            SwarmPanelTab::Members,
-        ));
-
-    let mut body = div()
-        .debug_selector(|| "room-swarm-drawer-body".to_owned())
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2));
-
-    match active_tab {
-        SwarmPanelTab::Board => {
-            if frame.swarm_board_lines.is_empty() {
-                body = body.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.tertiary)
-                        .child("No internal Swarm Board messages yet."),
-                );
-            } else {
-                for line in &frame.swarm_board_lines {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .p(px(SPACE_2))
-                            .rounded(px(RADIUS_MD))
-                            .border_1()
-                            .border_color(p.border.subtle)
-                            .bg(p.surface.sunken)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_style(TYPE_BODY_STRONG)
-                                            .text_color(p.text.primary)
-                                            .child(line_speaker_label(line)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_style(TYPE_CAPTION)
-                                            .text_color(p.text.tertiary)
-                                            .child(line.time.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_style(TYPE_BODY_SM)
-                                    .text_color(p.text.secondary)
-                                    .child(line.text.clone()),
-                            ),
-                    );
-                }
-            }
-        }
-        SwarmPanelTab::Overview => {
-            let Some(swarm) = &frame.team.swarm else {
-                body = body.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.tertiary)
-                        .child("Coordinator and Monitor are ready."),
-                );
-                return swarm_drawer_container(header, tabs, body, theme);
-            };
-            let counts = format!(
-                "{}/{} active · {} queued",
-                swarm.queue.running_count, swarm.queue.capacity, swarm.queue.queued_count
-            );
-            body = body.child(Badge::tag(counts).tone(if swarm.queue.running_count > 0 {
-                BadgeTone::Accent
-            } else {
-                BadgeTone::Neutral
-            }));
-            for mission in swarm.missions.iter().filter(|m| {
-                matches!(
-                    m.status,
-                    massorca_protocol::methods::teams::MissionStatus::Planning
-                        | massorca_protocol::methods::teams::MissionStatus::Active
-                )
-            }) {
-                let cancelling = frame.cancelling_mission.as_deref() == Some(mission.id.as_str());
-                let cancel_shell = frame.shell.clone();
-                let mission_id = mission.id.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_1))
-                        .p(px(SPACE_2))
-                        .rounded(px(RADIUS_MD))
-                        .border_1()
-                        .border_color(p.border.subtle)
-                        .bg(p.surface.sunken)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_style(TYPE_BODY_STRONG)
-                                        .text_color(p.text.primary)
-                                        .child(mission.title.clone()),
-                                )
-                                .child(
-                                    Button::new(
-                                        format!("room-mission-cancel-{}", mission.id),
-                                        "Cancel",
-                                    )
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ButtonSize::Compact)
-                                    .loading(cancelling)
-                                    .disabled(cancelling)
-                                    .on_click(move |_, cx| {
-                                        let _ = cancel_shell.update(cx, |shell, cx| {
-                                            shell.cancel_swarm_mission(
-                                                team_id,
-                                                mission_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_style(TYPE_BODY_SM)
-                                .text_color(p.text.secondary)
-                                .child(mission.goal.clone()),
-                        ),
-                );
-            }
-        }
-        SwarmPanelTab::Members => {
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
-                    .child(
-                        TeamCharacterMark::new(
-                            team_shape(team_effective_character(&frame.team)),
-                            "Coordinator",
-                        )
-                        .id("room-swarm-member-coordinator")
-                        .size(18.0)
-                        .state(super::coordinator_character_state(&frame.team)),
-                    )
-                    .child(
-                        div()
-                            .text_style(TYPE_BODY_SM)
-                            .text_color(p.text.primary)
-                            .child("Coordinator"),
-                    ),
-            );
-            if let Some(swarm) = &frame.team.swarm {
-                for worker in swarm
-                    .active_workers
-                    .iter()
-                    .filter(|w| !matches!(w.status, SwarmWorkerStatus::Archived))
-                {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .child(
-                                TeamCharacterMark::new(
-                                    swarm_shape(worker.character),
-                                    worker.name.clone(),
-                                )
-                                .id(format!("room-swarm-member-{}", worker.id))
-                                .size(18.0)
-                                .state(
-                                    super::swarm_worker_character_state(
-                                        worker.status,
-                                        frame.team.reach,
-                                    ),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_style(TYPE_BODY_SM)
-                                    .text_color(p.text.primary)
-                                    .child(format!("{} · {}", worker.name, worker.role)),
-                            ),
-                    );
-                }
-            }
-        }
-    }
-
-    swarm_drawer_container(header, tabs, body, theme)
-}
-
-#[expect(
-    dead_code,
-    reason = "keeps swarm_panel::active_work_groups_panel warning-free in isolated share until Coordinator removes it at integration"
-)]
-fn active_work_groups_panel_integration_seam(frame: &RoomFrame, theme: &Theme) -> AnyElement {
-    super::swarm_panel::active_work_groups_panel(frame, theme)
-}
-
-fn swarm_drawer_container(
-    header: impl IntoElement,
-    tabs: impl IntoElement,
-    body: impl IntoElement,
-    theme: &Theme,
-) -> AnyElement {
-    let p = theme.palette;
-    div()
-        .h_full()
-        .py(px(SPACE_3))
-        .pr(px(SPACE_4))
-        .child(
-            div()
-                .debug_selector(|| "room-swarm-drawer".to_owned())
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(360.))
-                .h_full()
-                .p(px(SPACE_4))
-                .gap(px(SPACE_3))
-                .rounded(px(RADIUS_LG))
-                .border_1()
-                .border_color(p.border.default)
-                .bg(p.surface.raised)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(header)
-                .child(tabs)
-                .child(
-                    div().flex_1().min_h_0().child(
-                        ScrollArea::new("room-swarm-drawer-scroll")
-                            .axis(ScrollAxis::Vertical)
-                            .child(body),
-                    ),
-                ),
-        )
-        .into_any_element()
-}
-
 /// Floating scroll-to-latest pill anchored above the composer when scrolled up > 80px.
 fn scroll_to_latest_button(
     team_id: TeamId,
@@ -2764,315 +2361,6 @@ fn scroll_to_latest_button(
             inner,
         ))
         .into_any_element()
-}
-
-/// Right-side session detail panel opened inside the Conference Room by `View session`.
-fn room_session_detail_panel(
-    detail: &RoomSessionDetailView,
-    shell: &WeakEntity<Shell>,
-    theme: &Theme,
-) -> AnyElement {
-    let p = theme.palette;
-    let close_shell = shell.clone();
-    let header = div()
-        .debug_selector(|| "room-session-detail-header".to_owned())
-        .flex()
-        .flex_none()
-        .items_start()
-        .justify_between()
-        .gap(px(SPACE_2))
-        .pb(px(SPACE_3))
-        .border_b_1()
-        .border_color(p.border.subtle)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_1))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .text_style(TYPE_TITLE_SM)
-                        .text_color(p.text.primary)
-                        .debug_selector(|| "room-session-detail-title".to_owned())
-                        .child(detail.title.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(SPACE_1))
-                        .child(
-                            div()
-                                .debug_selector(|| "room-session-detail-status".to_owned())
-                                .child(Badge::tag(detail.status_label).tone(detail.status_tone)),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "room-session-detail-speaker".to_owned())
-                                .child(Badge::tag(detail.speaker.clone()).tone(BadgeTone::Neutral)),
-                        ),
-                ),
-        )
-        .child(
-            Button::new("room-session-detail-close", "Close")
-                .leading_icon(IconName::X)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    let _ = close_shell.update(cx, |shell, cx| {
-                        shell.close_room_session_detail(cx);
-                    });
-                }),
-        );
-
-    let mut body_card = div()
-        .debug_selector(|| "room-session-detail-body".to_owned())
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2))
-        .p(px(SPACE_3))
-        .rounded(px(RADIUS_MD))
-        .border_1()
-        .border_color(p.border.subtle)
-        .bg(p.surface.sunken);
-
-    if let Some(activity) = &detail.activity {
-        body_card = body_card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .pb(px(SPACE_2))
-                .border_b_1()
-                .border_color(p.border.subtle)
-                .child(
-                    div()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.secondary)
-                        .child("Activity"),
-                )
-                .child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.primary)
-                        .child(activity.clone()),
-                ),
-        );
-    }
-
-    match &detail.transcript {
-        SessionTranscriptState::Loading => {
-            body_card = body_card.child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.secondary)
-                    .child("Loading session transcript…"),
-            );
-        }
-        SessionTranscriptState::Failed(err) => {
-            body_card = body_card.child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.status.danger_fg)
-                    .child(format!("Could not load session transcript: {err}")),
-            );
-        }
-        SessionTranscriptState::Loaded(items) => {
-            let rendered_items: Vec<AnyElement> = items
-                .iter()
-                .filter_map(|item| session_detail_item_row(item, &detail.speaker, theme))
-                .collect();
-            if rendered_items.is_empty() {
-                let fallback = detail
-                    .result_fallback
-                    .as_deref()
-                    .unwrap_or("No transcript items recorded for this session yet.");
-                body_card = body_card.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.primary)
-                        .child(fallback.to_owned()),
-                );
-            } else {
-                body_card = body_card.children(rendered_items);
-            }
-        }
-    }
-
-    div()
-        .h_full()
-        .py(px(SPACE_3))
-        .pr(px(SPACE_4))
-        .child(
-            div()
-                .debug_selector(|| "room-session-detail".to_owned())
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(360.))
-                .h_full()
-                .p(px(SPACE_4))
-                .gap(px(SPACE_3))
-                .rounded(px(RADIUS_LG))
-                .border_1()
-                .border_color(p.border.default)
-                .bg(p.surface.raised)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(header)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.tertiary)
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_2))
-                        .child(div().child(format!("Session {}", detail.session_id)))
-                        .child(
-                            div().flex_1().min_h_0().child(
-                                ScrollArea::new("room-session-detail-scroll")
-                                    .axis(ScrollAxis::Vertical)
-                                    .child(body_card),
-                            ),
-                        ),
-                ),
-        )
-        .into_any_element()
-}
-
-fn session_detail_item_row(item: &ChatItem, speaker: &str, theme: &Theme) -> Option<AnyElement> {
-    let p = theme.palette;
-    let (label, label_color, body, is_mono) = match &item.body {
-        ChatItemBody::UserMessage { text } if !text.trim().is_empty() => (
-            "Prompt".to_owned(),
-            p.accent.fg,
-            text.trim().to_owned(),
-            false,
-        ),
-        ChatItemBody::AssistantMessage { text, state } if !text.trim().is_empty() => {
-            let label = if *state == MessageState::Running {
-                format!("{speaker} (streaming)")
-            } else {
-                speaker.to_owned()
-            };
-            (label, p.text.secondary, text.trim().to_owned(), false)
-        }
-        ChatItemBody::Thinking { text, .. } if !text.trim().is_empty() => (
-            "Reasoning".to_owned(),
-            p.text.tertiary,
-            text.trim().to_owned(),
-            false,
-        ),
-        ChatItemBody::ToolUse(tool) => {
-            let status = match tool.status {
-                ToolStatus::Started => "started",
-                ToolStatus::Updated => "running",
-                ToolStatus::Completed => "completed",
-                ToolStatus::Failed => "failed",
-                ToolStatus::Interrupted => "interrupted",
-                ToolStatus::Unknown => "tool",
-            };
-            let summary = tool
-                .output_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(tool.input_summary.as_str());
-            let detail = if summary.trim().is_empty() {
-                format!("Tool: {} ({status})", tool.name)
-            } else {
-                format!(
-                    "{} ({status})\n{}",
-                    tool.name,
-                    clamp_preview(summary, 4, 240)
-                )
-            };
-            ("Tool".to_owned(), p.text.secondary, detail, true)
-        }
-        ChatItemBody::Plan { entries, .. } if !entries.is_empty() => {
-            let lines = entries
-                .iter()
-                .map(|entry| format!("• {}", entry.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            ("Plan".to_owned(), p.text.secondary, lines, false)
-        }
-        ChatItemBody::Diff { path, status, .. } => {
-            let verb = match status {
-                DiffStatus::Added => "Added",
-                DiffStatus::Modified => "Modified",
-                DiffStatus::Deleted => "Deleted",
-                DiffStatus::Renamed => "Renamed",
-                DiffStatus::Unknown => "Changed",
-            };
-            (
-                "File change".to_owned(),
-                p.text.secondary,
-                format!("{verb}: {path}"),
-                true,
-            )
-        }
-        ChatItemBody::Subagent {
-            description,
-            status,
-            ..
-        } => {
-            let st = match status {
-                SubagentStatus::Running => "running",
-                SubagentStatus::Completed => "completed",
-                SubagentStatus::Failed => "failed",
-                SubagentStatus::Interrupted => "interrupted",
-                SubagentStatus::Unknown => "subagent",
-            };
-            (
-                "Subagent".to_owned(),
-                p.text.secondary,
-                format!("{description} ({st})"),
-                false,
-            )
-        }
-        ChatItemBody::Approval(approval) => (
-            "Approval".to_owned(),
-            p.status.warning_fg,
-            format!("{} ({:?})", approval.tool, approval.state),
-            false,
-        ),
-        ChatItemBody::Notice { level, text } if !text.trim().is_empty() => {
-            let color = match level {
-                NoticeLevel::Error => p.status.danger_fg,
-                NoticeLevel::Warning => p.status.warning_fg,
-                _ => p.text.secondary,
-            };
-            ("Notice".to_owned(), color, text.trim().to_owned(), false)
-        }
-        _ => return None,
-    };
-
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .pb(px(SPACE_2))
-            .border_b_1()
-            .border_color(p.border.subtle)
-            .child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(label_color)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_style(if is_mono { TYPE_MONO } else { TYPE_BODY_SM })
-                    .text_color(p.text.primary)
-                    .child(body),
-            )
-            .into_any_element(),
-    )
 }
 
 /// Compact floating pill shown below an active text selection with `Quote` and `Side question`.
@@ -8235,8 +7523,13 @@ mod tests {
         // Clicking Swarm toggle opens the right-side Swarm drawer and switches tabs cleanly.
         click(cx, "button:room-swarm-toggle");
         assert!(cx.debug_bounds("room-swarm-drawer").is_some());
-        click(cx, "button:room-swarm-tab-overview");
-        assert!(cx.debug_bounds("button:room-mission-cancel-m1").is_some());
+        assert!(cx.debug_bounds("swarm-side-panel").is_some());
+        rig.shell.update(cx, |shell, cx| {
+            shell.select_swarm_drawer_tab(SwarmPanelTab::Overview, cx);
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("swarm-panel-overview").is_some());
+        assert!(cx.debug_bounds("button:swarm-overview-cancel-m1").is_some());
 
         // Composer remains unlocked while missions/workers/typing are active (even with 0 user bots).
         assert!(cx.debug_bounds("room-notice").is_none());
@@ -8261,7 +7554,7 @@ mod tests {
         assert_eq!(params.text, "@Coordinator status?");
 
         // Cancelling the mission from the Swarm Overview drawer dispatches team.mission_cancel.
-        click(cx, "button:room-mission-cancel-m1");
+        click(cx, "button:swarm-overview-cancel-m1");
         let cancelled = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
             Command::Swarm(SwarmCommand::CancelMission { team, params, .. }) => {
                 Some((team, params.mission))

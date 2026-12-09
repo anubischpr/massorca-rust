@@ -6,7 +6,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use massorca_protocol::methods::tasks::Column as WireColumn;
 use massorca_protocol::methods::team_room::{
-    RoomAuthor, RoomCard, RoomQuote, TeamRoomMessage, WorkerOutcome,
+    RoomAuthor, RoomCard, RoomChannel, RoomQuote, TeamRoomMessage, WorkerOutcome,
 };
 use massorca_protocol::methods::teams::{
     DelegationLink, Routine, RoutineCadence, SwarmSenderKind, SystemRoleKind, TeamCharacter,
@@ -217,10 +217,8 @@ fn room_line(
         quote: message.quoted.as_ref().map(quote_text),
         session_id,
         source_team_name: message.source_team_name.clone(),
-        // INTEGRATION SEAM (w7-backend): wire `message.truncated` once `TeamRoomMessage.truncated` lands.
-        truncated: false,
-        // INTEGRATION SEAM (w7-backend): wire `message.channel == RoomChannel::SwarmBoard` once `RoomChannel` lands.
-        is_swarm_board: false,
+        truncated: message.truncated,
+        is_swarm_board: message.channel == RoomChannel::SwarmBoard,
     }
 }
 
@@ -314,6 +312,14 @@ fn resolve_line_session_id(
     speaker: &Speaker,
     team: &Team,
 ) -> Option<String> {
+    if let Some(sid) = message
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_owned());
+    }
     if let Some(sid) = message
         .task
         .as_ref()
@@ -1084,6 +1090,12 @@ mod tests {
         );
         direct_msg.source_team_name = Some("Marketing".to_owned());
 
+        let mut swarm_board_msg = message(RoomAuthor::Bot, None, "Internal handoff…");
+        swarm_board_msg.id = "board-msg-1".into();
+        swarm_board_msg.channel = RoomChannel::SwarmBoard;
+        swarm_board_msg.truncated = true;
+        swarm_board_msg.session_id = Some("sess-coord-full".into());
+
         let read = TeamRoomRead {
             team: "t".to_owned(),
             number: 1,
@@ -1091,7 +1103,14 @@ mod tests {
             answers_replies: true,
             typing: Vec::new(),
             delegations: Vec::new(),
-            room: Ok(vec![task_msg, coord_msg, worker_msg, ref_msg, direct_msg]),
+            room: Ok(vec![
+                task_msg,
+                coord_msg,
+                worker_msg,
+                ref_msg,
+                direct_msg,
+                swarm_board_msg,
+            ]),
         };
         let RoomView::Lines(lines) =
             room_view(Some(&read), &team, &TeamIds::default(), &TimeZone::UTC)
@@ -1114,5 +1133,8 @@ mod tests {
         assert_eq!(lines[4].source_team_name.as_deref(), Some("Marketing"));
         assert!(!lines[0].truncated);
         assert!(!lines[0].is_swarm_board);
+        assert!(lines[5].truncated);
+        assert!(lines[5].is_swarm_board);
+        assert_eq!(lines[5].session_id.as_deref(), Some("sess-coord-full"));
     }
 }

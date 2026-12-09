@@ -70,21 +70,7 @@ pub(super) struct DetailRoomUpdate {
 /// Loading/error/loaded state for the session transcript section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SessionTranscriptView {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Conference Room transcript loading state wired at integration"
-        )
-    )]
     Loading,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Conference Room transcript error state wired at integration"
-        )
-    )]
     Failed(String),
     Loaded(Vec<DetailTranscriptEntry>),
 }
@@ -947,13 +933,6 @@ fn render_reply_box(
 }
 
 /// Target inputs passed to [`build_session_drawer_for_target`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Conference Room View session seam wired at integration"
-    )
-)]
 pub(super) struct SessionDrawerTarget<'a> {
     pub(super) team: TeamId,
     pub(super) session_id: &'a str,
@@ -964,13 +943,6 @@ pub(super) struct SessionDrawerTarget<'a> {
 
 /// Resolves interactive session drawer inputs for a Conference Room / Swarm Panel `View session`
 /// target, reading live store state and optional fetched transcript state.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Conference Room View session seam wired at integration"
-    )
-)]
 pub(super) fn build_session_drawer_for_target(
     store: Option<&StoreState>,
     chat_transcripts: &std::collections::HashMap<
