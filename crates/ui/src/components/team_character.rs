@@ -5,12 +5,13 @@
 use crate::theme::ActiveTheme;
 use crate::tokens::{Color, SIZE_ICON_SM};
 use gpui::{
-    App, Bounds, Context, ElementId, Hsla, InteractiveElement, IntoElement, LineCap, LineJoin,
+    App, Bounds, ElementId, Hsla, InteractiveElement, IntoElement, LineCap, LineJoin,
     ParentElement, PathBuilder, PathStyle, Pixels, Point, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, StrokeOptions, Styled, Task, Transform, Window, canvas, div, point,
-    px,
+    StatefulInteractiveElement, StrokeOptions, Styled, Transform, Window, canvas, div, point, px,
 };
+use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Coordinate grid of the character art (`64 x 64` viewBox).
@@ -43,12 +44,6 @@ const RAINBOW: [Color; 6] = [
 const ORBIT_ANGLES: [f32; 3] = [-22.0, 38.0, 98.0];
 /// Minimum rendered pixel size before working effects simplify to a soft aura.
 pub const MIN_EFFECT_SIZE: f32 = 24.0;
-
-/// Minimum and maximum delay between idle personality motions.
-const IDLE_MIN_MS: u64 = 8_000;
-const IDLE_MAX_MS: u64 = 30_000;
-/// Period between periodic attention pulses while `Waiting`.
-const WAITING_PERIOD_MS: u64 = 2_800;
 
 /// The six Bot Teams character shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -320,7 +315,8 @@ pub enum ActiveEffect {
     Effect(CharacterEffect),
 }
 
-/// Persistent animation state held per rendered `TeamCharacterMark` instance.
+/// Persistent animation state held per rendered `TeamCharacterMark` instance inside element state
+/// (never subscribed to parent views via `observe_keyed_state`, and never spawning background timer loops).
 struct CharacterAnimState {
     shape: TeamShape,
     last_state: CharacterState,
@@ -328,8 +324,6 @@ struct CharacterAnimState {
     working_epoch: Option<Instant>,
     hovered: bool,
     rng_seed: u64,
-    _idle_task: Option<Task<()>>,
-    _move_clear_task: Option<Task<()>>,
 }
 
 impl CharacterAnimState {
@@ -341,8 +335,6 @@ impl CharacterAnimState {
             working_epoch: (initial_state == CharacterState::Working).then(Instant::now),
             hovered: false,
             rng_seed: key_seed ^ 0x9e37_79b9_7f4a_7c15,
-            _idle_task: None,
-            _move_clear_task: None,
         }
     }
 
@@ -359,107 +351,43 @@ impl CharacterAnimState {
         ((x >> 40) as f32) / ((1u64 << 24) as f32)
     }
 
-    fn start_move(&mut self, mv: CharacterMove, cx: &mut Context<Self>) {
-        self.active_move = Some((mv, Instant::now()));
-        let duration = mv.duration();
-        self._move_clear_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            this.update(cx, |state, cx| {
-                state.active_move = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+    fn start_move(&mut self, mv: CharacterMove, now: Instant) {
+        self.active_move = Some((mv, now));
     }
 
-    fn ensure_idle_loop(&mut self, active: bool, cx: &mut Context<Self>) {
-        if !active {
-            self._idle_task = None;
-            return;
-        }
-        if self._idle_task.is_some() {
-            return;
-        }
-        let unit = self.next_unit();
-        let wait_ms = match self.last_state {
-            CharacterState::Waiting => WAITING_PERIOD_MS,
-            _ => IDLE_MIN_MS + ((unit * (IDLE_MAX_MS - IDLE_MIN_MS) as f32) as u64),
-        };
-        self._idle_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(wait_ms))
-                .await;
-            this.update(cx, |state, cx| {
-                state._idle_task = None;
-                if state.active_move.is_none() {
-                    let mv = match state.last_state {
-                        CharacterState::Waiting => {
-                            if state.next_unit() < 0.5 {
-                                CharacterMove::Attend
-                            } else {
-                                CharacterMove::Tilt
-                            }
-                        }
-                        CharacterState::Idle => {
-                            pick_character_move(state.shape, false, state.next_unit())
-                        }
-                        CharacterState::Working => {
-                            pick_character_move(state.shape, true, state.next_unit())
-                        }
-                        CharacterState::Done
-                        | CharacterState::Stuck
-                        | CharacterState::Unreachable => {
-                            return;
-                        }
-                    };
-                    state.start_move(mv, cx);
-                }
-                state.ensure_idle_loop(true, cx);
-            })
-            .ok();
-        }));
-    }
-
-    fn sync(
+    fn sync_in_paint(
         &mut self,
         shape: TeamShape,
         next_state: CharacterState,
         animated: bool,
-        cx: &mut Context<Self>,
+        now: Instant,
     ) {
         self.shape = shape;
         if let Some((mv, started)) = self.active_move
-            && started.elapsed() >= mv.duration()
+            && now.saturating_duration_since(started) >= mv.duration()
         {
             self.active_move = None;
         }
 
         if next_state != self.last_state {
             self.last_state = next_state;
-            self._idle_task = None;
             if animated {
                 match next_state {
-                    CharacterState::Done => self.start_move(CharacterMove::Happy, cx),
-                    CharacterState::Stuck => self.start_move(CharacterMove::Shake, cx),
-                    CharacterState::Waiting => self.start_move(CharacterMove::Attend, cx),
+                    CharacterState::Done => self.start_move(CharacterMove::Happy, now),
+                    CharacterState::Stuck => self.start_move(CharacterMove::Shake, now),
+                    CharacterState::Waiting => self.start_move(CharacterMove::Attend, now),
                     _ => {}
                 }
+            } else {
+                self.active_move = None;
             }
         }
 
         if next_state == CharacterState::Working && animated {
-            self.working_epoch.get_or_insert_with(Instant::now);
+            self.working_epoch.get_or_insert(now);
         } else {
             self.working_epoch = None;
         }
-
-        let runs_loop = animated
-            && matches!(
-                next_state,
-                CharacterState::Idle | CharacterState::Working | CharacterState::Waiting
-            );
-        self.ensure_idle_loop(runs_loop, cx);
     }
 }
 
@@ -523,35 +451,22 @@ impl RenderOnce for TeamCharacterMark {
         let state_now = self.state;
         let key_seed = hash_name(self.name.as_ref()) ^ (shape as u64).wrapping_mul(0x9e37);
 
-        let anim = window.use_keyed_state(element_id.clone(), cx, |_, _| {
-            CharacterAnimState::new(shape, state_now, key_seed)
+        let now_init = cx.background_executor().now();
+        let anim = window.with_global_id(element_id.clone(), |global_id, window| {
+            window.with_element_state::<Rc<RefCell<CharacterAnimState>>, _>(
+                global_id,
+                |existing, _| {
+                    let state = existing.unwrap_or_else(|| {
+                        Rc::new(RefCell::new(CharacterAnimState {
+                            working_epoch: (state_now == CharacterState::Working)
+                                .then_some(now_init),
+                            ..CharacterAnimState::new(shape, state_now, key_seed)
+                        }))
+                    });
+                    (state.clone(), state)
+                },
+            )
         });
-        anim.update(cx, |anim, cx| {
-            anim.sync(shape, state_now, animated, cx);
-        });
-
-        let (active_move, working_elapsed) = {
-            let read = anim.read(cx);
-            let mv = read.active_move.and_then(|(mv, started)| {
-                let elapsed = started.elapsed();
-                (elapsed < mv.duration())
-                    .then_some((mv, elapsed.as_secs_f32() / mv.duration().as_secs_f32()))
-            });
-            let work = read
-                .working_epoch
-                .map(|epoch| epoch.elapsed().as_secs_f32());
-            (mv, work)
-        };
-
-        // Request frames ONLY when an animation is actively ticking (working or mid-move).
-        // Resting idle/done/stuck/unreachable characters schedule zero animation frames.
-        let needs_frame = !reduced
-            && (active_move.is_some() || (animated && state_now == CharacterState::Working));
-        if needs_frame {
-            #[cfg(test)]
-            FRAME_REQUESTS.with(|count| count.set(count.get() + 1));
-            window.request_animation_frame();
-        }
 
         let effect = active_effect(shape, state_now, animated, self.size);
         let indicator = match state_now {
@@ -575,11 +490,13 @@ impl RenderOnce for TeamCharacterMark {
             .role(Role::Image)
             .aria_label(self.name)
             .debug_selector(|| "team-character".to_owned())
-            .on_hover(move |hovered, _window, cx| {
+            .on_hover(move |hovered, window, cx| {
                 if reduced {
                     return;
                 }
-                hover_anim.update(cx, |anim, cx| {
+                let now = cx.background_executor().now();
+                let started = {
+                    let mut anim = hover_anim.borrow_mut();
                     let entered = *hovered && !anim.hovered;
                     anim.hovered = *hovered;
                     if entered
@@ -591,14 +508,48 @@ impl RenderOnce for TeamCharacterMark {
                             anim.last_state == CharacterState::Working,
                             anim.next_unit(),
                         );
-                        anim.start_move(mv, cx);
+                        anim.start_move(mv, now);
+                        true
+                    } else {
+                        false
                     }
-                });
+                };
+                if started {
+                    window.refresh();
+                }
             })
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, (), window, _| {
+                    move |bounds, (), window, cx| {
+                        // Never paint or schedule frames when clipped or offscreen.
+                        let content_mask = window.content_mask().bounds;
+                        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                        let visible = bounds.size.width > px(0.)
+                            && bounds.size.height > px(0.)
+                            && bounds.intersects(&content_mask)
+                            && bounds.intersects(&viewport);
+                        if !visible {
+                            return;
+                        }
+
+                        let now = cx.background_executor().now();
+                        let (active_move, working_elapsed) = {
+                            let mut anim = anim.borrow_mut();
+                            anim.sync_in_paint(shape, state_now, animated, now);
+                            let mv = anim.active_move.and_then(|(mv, started)| {
+                                let elapsed = now.saturating_duration_since(started);
+                                (elapsed < mv.duration()).then_some((
+                                    mv,
+                                    elapsed.as_secs_f32() / mv.duration().as_secs_f32(),
+                                ))
+                            });
+                            let work = anim
+                                .working_epoch
+                                .map(|epoch| now.saturating_duration_since(epoch).as_secs_f32());
+                            (mv, work)
+                        };
+
                         paint_character(
                             window,
                             bounds,
@@ -609,6 +560,16 @@ impl RenderOnce for TeamCharacterMark {
                             indicator,
                             dimmed,
                         );
+
+                        // Request frames ONLY inside leaf paint while actively animating and visible.
+                        let needs_frame = !reduced
+                            && (active_move.is_some()
+                                || (animated && state_now == CharacterState::Working));
+                        if needs_frame {
+                            #[cfg(test)]
+                            FRAME_REQUESTS.with(|count| count.set(count.get() + 1));
+                            window.request_animation_frame();
+                        }
                     },
                 )
                 .size_full(),
@@ -802,6 +763,8 @@ fn paint_character(
     indicator: Option<(Hsla, Hsla)>,
     dimmed: bool,
 ) {
+    #[cfg(test)]
+    PAINTS.with(|count| count.set(count.get() + 1));
     let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let scale = f32::from(bounds.size.width) / GRID;
     let alpha = if dimmed { 0.45 } else { 1.0 };
@@ -1425,15 +1388,23 @@ fn paint_marks(
 #[cfg(test)]
 thread_local! {
     static FRAME_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{
+        AnyView, AppContext, Context, Entity, Render, StyleRefinement, TestAppContext,
+        VisualTestContext,
+    };
 
     fn take_frame_requests() -> usize {
         FRAME_REQUESTS.with(|count| count.replace(0))
+    }
+
+    fn take_paint_count() -> usize {
+        PAINTS.with(|count| count.replace(0))
     }
 
     #[test]
@@ -1580,5 +1551,253 @@ mod tests {
         take_frame_requests();
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(take_frame_requests() > 0);
+    }
+
+    mod frame_renders_tests {
+        use super::*;
+
+        const FRAMES: usize = 20;
+
+        #[derive(Default)]
+        struct Renders {
+            root: std::cell::Cell<usize>,
+            parent: std::cell::Cell<usize>,
+            sibling: std::cell::Cell<usize>,
+        }
+
+        impl Renders {
+            fn reset(&self) {
+                self.root.set(0);
+                self.parent.set(0);
+                self.sibling.set(0);
+            }
+        }
+
+        struct FrameSibling {
+            renders: Rc<Renders>,
+        }
+
+        impl Render for FrameSibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.sibling.set(self.renders.sibling.get() + 1);
+                div().w(px(40.)).h_full()
+            }
+        }
+
+        struct FrameParent {
+            renders: Rc<Renders>,
+            shape: TeamShape,
+            state: CharacterState,
+            still: bool,
+            offset_x: f32,
+            clipped: bool,
+        }
+
+        impl Render for FrameParent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.parent.set(self.renders.parent.get() + 1);
+                let mark = TeamCharacterMark::new(self.shape, "mara")
+                    .size(28.0)
+                    .state(self.state)
+                    .still(self.still);
+                let content = div().pl(px(self.offset_x)).pt(px(48.)).child(mark);
+                if self.clipped {
+                    div()
+                        .size(px(32.))
+                        .overflow_hidden()
+                        .child(div().pt(px(120.)).child(content))
+                } else {
+                    content
+                }
+            }
+        }
+
+        struct FrameRoot {
+            renders: Rc<Renders>,
+            sibling: Entity<FrameSibling>,
+            parent: Entity<FrameParent>,
+            cache_sibling: bool,
+        }
+
+        impl Render for FrameRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.root.set(self.renders.root.get() + 1);
+                let sibling = if self.cache_sibling {
+                    AnyView::from(self.sibling.clone())
+                        .cached(StyleRefinement::default().w(px(40.)).h_full())
+                        .into_any_element()
+                } else {
+                    self.sibling.clone().into_any_element()
+                };
+                div()
+                    .flex()
+                    .size_full()
+                    .child(sibling)
+                    .child(self.parent.clone())
+            }
+        }
+
+        fn run_frames(cx: &mut VisualTestContext, frames: usize) {
+            for _ in 0..frames {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+        }
+
+        fn framed_character(
+            cx: &mut TestAppContext,
+            state: CharacterState,
+            still: bool,
+            offset_x: f32,
+            clipped: bool,
+            cache_sibling: bool,
+        ) -> (
+            Entity<FrameRoot>,
+            Entity<FrameParent>,
+            Rc<Renders>,
+            &mut VisualTestContext,
+        ) {
+            let renders = Rc::new(Renders::default());
+            let shared = renders.clone();
+            let (root, cx) = cx.add_window_view(move |_, cx| {
+                let sibling = cx.new(|_| FrameSibling {
+                    renders: shared.clone(),
+                });
+                let parent = cx.new(|_| FrameParent {
+                    renders: shared.clone(),
+                    shape: TeamShape::Hexagon,
+                    state,
+                    still,
+                    offset_x,
+                    clipped,
+                });
+                FrameRoot {
+                    renders: shared,
+                    sibling,
+                    parent,
+                    cache_sibling,
+                }
+            });
+            let parent = root.read_with(cx, |root, _| root.parent.clone());
+            (root, parent, renders, cx)
+        }
+
+        #[gpui::test]
+        fn idle_character_has_zero_background_ticks_and_zero_repaints(cx: &mut TestAppContext) {
+            let (_root, _parent, renders, cx) =
+                framed_character(cx, CharacterState::Idle, false, 48.0, false, true);
+            renders.reset();
+            take_frame_requests();
+            take_paint_count();
+
+            cx.executor().advance_clock(Duration::from_secs(35));
+            cx.run_until_parked();
+            run_frames(cx, FRAMES);
+
+            assert_eq!(take_frame_requests(), 0);
+            assert_eq!(take_paint_count(), 0);
+            assert_eq!(renders.root.get(), 0);
+            assert_eq!(renders.parent.get(), 0);
+            assert_eq!(renders.sibling.get(), 0);
+        }
+
+        #[gpui::test]
+        fn still_and_reduced_motion_working_characters_request_zero_frames(
+            cx: &mut TestAppContext,
+        ) {
+            for (reduced, still) in [(false, true), (true, false)] {
+                cx.update(|cx| cx.set_reduce_motion(reduced));
+                let (_root, _parent, renders, cx) =
+                    framed_character(cx, CharacterState::Working, still, 48.0, false, true);
+                renders.reset();
+                take_frame_requests();
+                take_paint_count();
+
+                run_frames(cx, FRAMES);
+
+                assert_eq!(take_frame_requests(), 0);
+                assert_eq!(take_paint_count(), 0);
+                assert_eq!(renders.root.get(), 0);
+                assert_eq!(renders.parent.get(), 0);
+                assert_eq!(renders.sibling.get(), 0);
+            }
+        }
+
+        #[gpui::test]
+        fn offscreen_and_clipped_working_characters_request_zero_frames(cx: &mut TestAppContext) {
+            for (offset_x, clipped) in [(5_000.0, false), (48.0, true)] {
+                let (_root, _parent, renders, cx) =
+                    framed_character(cx, CharacterState::Working, false, offset_x, clipped, true);
+                renders.reset();
+                take_frame_requests();
+                take_paint_count();
+
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(take_frame_requests(), 0);
+                assert_eq!(take_paint_count(), 0);
+
+                renders.reset();
+                run_frames(cx, FRAMES);
+                assert_eq!(take_frame_requests(), 0);
+                assert_eq!(take_paint_count(), 0);
+                assert_eq!(renders.root.get(), 0);
+                assert_eq!(renders.parent.get(), 0);
+                assert_eq!(renders.sibling.get(), 0);
+            }
+        }
+
+        #[gpui::test]
+        fn working_character_animates_with_bounded_paints_and_zero_cached_sibling_renders(
+            cx: &mut TestAppContext,
+        ) {
+            let (_root, _parent, renders, cx) =
+                framed_character(cx, CharacterState::Working, false, 48.0, false, true);
+            renders.reset();
+            take_frame_requests();
+            take_paint_count();
+
+            run_frames(cx, FRAMES);
+
+            assert_eq!(take_paint_count(), FRAMES);
+            assert_eq!(take_frame_requests(), FRAMES);
+            assert_eq!(renders.sibling.get(), 0);
+            assert!(renders.parent.get() <= FRAMES);
+            assert!(renders.root.get() <= FRAMES);
+        }
+
+        #[gpui::test]
+        fn transition_to_done_runs_bounded_gesture_then_stops(cx: &mut TestAppContext) {
+            let (_root, parent, renders, cx) =
+                framed_character(cx, CharacterState::Working, false, 48.0, false, true);
+            parent.update(cx, |parent, cx| {
+                parent.state = CharacterState::Done;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            take_frame_requests();
+            take_paint_count();
+
+            // First frame after transitioning to Done schedules frames while Happy move plays.
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(take_paint_count(), 1);
+            assert_eq!(take_frame_requests(), 1);
+
+            // Once Happy duration elapses, no further animation frames or repaints occur.
+            cx.executor()
+                .advance_clock(CharacterMove::Happy.duration() + Duration::from_millis(50));
+            run_frames(cx, 1);
+            take_frame_requests();
+            take_paint_count();
+            renders.reset();
+
+            run_frames(cx, FRAMES);
+            assert_eq!(take_frame_requests(), 0);
+            assert_eq!(take_paint_count(), 0);
+            assert_eq!(renders.root.get(), 0);
+            assert_eq!(renders.parent.get(), 0);
+            assert_eq!(renders.sibling.get(), 0);
+        }
     }
 }

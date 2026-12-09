@@ -6,7 +6,7 @@ use super::tooltip::with_tooltip;
 use super::usage_popover::{RingFocus, usage_popover_state, usage_ring};
 use super::{Shell, change};
 use crate::model::morph::{MorphFrame, ease, incoming, outgoing};
-use crate::model::navigation::Mode;
+use crate::model::navigation::{Mode, Page};
 use crate::model::rail::{RailEntry, RailItem, rail_items, theme_label};
 use crate::model::roving::{FocusStep, step};
 use crate::model::shell::Agent;
@@ -181,6 +181,13 @@ fn top_inset() -> f32 {
     }
 }
 
+/// Whether the rail's top mode button represents the active view. It is active only on
+/// Workspaces (`Home` / workspace / session) and Bot Teams (`Home` / `Team`) pages, never when
+/// a full page (`Tasks`, `Calendar`, `Marketplace`, `Settings`, etc.) covers the Canvas.
+pub(super) fn mode_button_active(page: Page) -> bool {
+    !page.is_full_page()
+}
+
 fn rail_item(
     item: RailItem,
     index: usize,
@@ -194,18 +201,19 @@ fn rail_item(
     match item {
         RailItem::Mode => {
             let mode = model.navigation().mode;
+            let active = mode_button_active(model.navigation().page);
             let slot = RailSlot {
                 id: "rail-mode".into(),
                 handle,
                 tab_stop,
-                active: true,
+                active,
                 name: mode.label().into(),
                 label: mode.switch_tooltip().into(),
             };
             let shell = shell.clone();
             rail_button(
                 slot,
-                mode_content(state, mode, theme),
+                mode_content(state, mode, active, theme),
                 move |_, cx| {
                     let reduced = cx.reduce_motion();
                     change(&shell, cx, move |shell| shell.press_mode(reduced));
@@ -312,8 +320,9 @@ fn rail_button(
         .active(move |style| style.bg(fills.pressed))
         .on_click(move |_, window, cx| activate(window, cx))
         .child(content);
+    let bar_id = slot.id.clone();
     if slot.active {
-        item = item.bg(fills.selected).child(active_bar(theme));
+        item = item.bg(fills.selected).child(active_bar(bar_id, theme));
     } else {
         item = item.hover(move |style| style.bg(fills.hover));
     }
@@ -321,8 +330,9 @@ fn rail_button(
 }
 
 /// The 2 px accent bar on the rail's left edge, inset from the top and bottom of the item.
-fn active_bar(theme: &Theme) -> impl IntoElement {
+fn active_bar(bar_id: SharedString, theme: &Theme) -> impl IntoElement {
     div()
+        .debug_selector(move || format!("{bar_id}-active"))
         .absolute()
         .left(px(-(SPACE_1 + SPACE_HALF)))
         .top(px(SPACE_2))
@@ -350,9 +360,9 @@ fn rail_icon(name: IconName, active: bool, theme: &Theme) -> AnyElement {
 }
 
 /// The mode icon, or the two icons of a morph in progress stacked in one box.
-fn mode_content(state: &RailState, mode: Mode, theme: &Theme) -> AnyElement {
+fn mode_content(state: &RailState, mode: Mode, active: bool, theme: &Theme) -> AnyElement {
     let Some(morph) = state.morph else {
-        return rail_icon(mode_icon(mode), true, theme);
+        return rail_icon(mode_icon(mode), active, theme);
     };
     div()
         .relative()

@@ -25,7 +25,7 @@ use gpui::{
 use massorca_protocol::methods::agents::{ActivityState, AgentPromptParams, AgentSession, Outcome};
 use massorca_protocol::methods::chat::{
     ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams, ChatItemBody,
-    NoticeLevel, RunType,
+    DiffStatus, MessageState, NoticeLevel, PlanStatus, RunType, SubagentStatus, ToolStatus,
 };
 use massorca_protocol::methods::tasks::{CardState, Task};
 use massorca_protocol::methods::team_room::{RoomAuthor, TeamRoomPostParams};
@@ -667,6 +667,21 @@ struct DetailRoomUpdate {
     text: String,
 }
 
+struct DetailSessionState {
+    execution: &'static str,
+    live: bool,
+    activity: Option<String>,
+    kind: String,
+    model: Option<String>,
+    notes: Vec<String>,
+}
+
+struct DetailTranscriptEntry {
+    label: String,
+    body: String,
+    is_user: bool,
+}
+
 struct TaskDetailView {
     task: crate::model::teams::Task,
     team_key: Option<String>,
@@ -681,10 +696,12 @@ struct TaskDetailView {
     error_code: Option<String>,
     session_id: Option<String>,
     session_live: bool,
+    session_state: Option<DetailSessionState>,
     exit_summary: Option<String>,
     pending_approval: Option<PendingApprovalView>,
     last_notice: Option<String>,
     last_bot_message: Option<String>,
+    transcript_entries: Vec<DetailTranscriptEntry>,
     room_updates: Vec<DetailRoomUpdate>,
 }
 
@@ -762,6 +779,7 @@ fn build_task_detail(
     let session_live = session
         .as_ref()
         .is_some_and(|s| s.execution.state != TerminalState::Exited);
+    let session_state = session.map(format_session_state);
     let exit_summary = session.and_then(format_session_exit);
 
     let transcript = store.and_then(|s| {
@@ -793,21 +811,33 @@ fn build_task_detail(
             _ => None,
         })
     });
+    let transcript_entries = transcript
+        .map(|chat| build_transcript_entries(chat, assignee.as_deref()))
+        .unwrap_or_default();
     let last_bot_message = session
         .as_ref()
-        .and_then(|s| s.result.as_deref())
+        .and_then(|s| s.result.as_deref().or(s.meta.preview.as_deref()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .filter(|msg| {
+            transcript_entries
+                .iter()
+                .rev()
+                .find(|entry| !entry.is_user)
+                .is_none_or(|entry| entry.body != *msg)
+        })
         .or_else(|| {
-            transcript.and_then(|chat| {
-                chat.items().iter().rev().find_map(|item| match &item.body {
-                    ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                        Some(text.trim().to_owned())
-                    }
-                    _ => None,
+            transcript_entries.is_empty().then(|| {
+                transcript.and_then(|chat| {
+                    chat.items().iter().rev().find_map(|item| match &item.body {
+                        ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                            Some(text.trim().to_owned())
+                        }
+                        _ => None,
+                    })
                 })
-            })
+            })?
         });
 
     let room_updates = store
@@ -859,12 +889,201 @@ fn build_task_detail(
         error_code,
         session_id,
         session_live,
+        session_state,
         exit_summary,
         pending_approval,
         last_notice,
         last_bot_message,
+        transcript_entries,
         room_updates,
     })
+}
+
+fn format_session_state(session: &AgentSession) -> DetailSessionState {
+    let live = session.execution.state != TerminalState::Exited;
+    let execution = match session.execution.state {
+        TerminalState::Live => "Live",
+        TerminalState::Exited => "Exited",
+        TerminalState::Unverifiable => "Unverifiable",
+        TerminalState::Unknown => "Unknown",
+    };
+    let activity = session.activity.as_ref().map(|activity| {
+        let state = match activity.state {
+            ActivityState::Working => "Working",
+            ActivityState::Waiting => "Waiting for input",
+            ActivityState::Idle => "Idle",
+            ActivityState::Done => match activity.outcome {
+                Some(Outcome::Success) => "Done · Success",
+                Some(Outcome::Failure) => "Done · Failure",
+                Some(Outcome::Cancelled) => "Done · Cancelled",
+                Some(Outcome::Interrupted) => "Done · Interrupted",
+                Some(Outcome::Unknown) | None => "Done",
+            },
+            ActivityState::Unknown => "Unknown",
+        };
+        state.to_owned()
+    });
+    DetailSessionState {
+        execution,
+        live,
+        activity,
+        kind: session.kind.clone(),
+        model: session.meta.model.clone(),
+        notes: session.notes.clone(),
+    }
+}
+
+fn build_transcript_entries(
+    chat: &crate::model::chat_transcript::ChatTranscript,
+    assignee: Option<&str>,
+) -> Vec<DetailTranscriptEntry> {
+    let speaker = assignee.unwrap_or("Assistant");
+    let mut entries = Vec::new();
+    for item in chat.items() {
+        match &item.body {
+            ChatItemBody::UserMessage { text } if !text.trim().is_empty() => {
+                entries.push(DetailTranscriptEntry {
+                    label: "Prompt".to_owned(),
+                    body: text.trim().to_owned(),
+                    is_user: true,
+                });
+            }
+            ChatItemBody::AssistantMessage { text, state } => {
+                let trimmed = text.trim();
+                let body = if trimmed.is_empty() && *state == MessageState::Running {
+                    "Writing response...".to_owned()
+                } else if trimmed.is_empty() {
+                    continue;
+                } else {
+                    trimmed.to_owned()
+                };
+                entries.push(DetailTranscriptEntry {
+                    label: speaker.to_owned(),
+                    body,
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Thinking { text, .. } if !text.trim().is_empty() => {
+                entries.push(DetailTranscriptEntry {
+                    label: "Thinking".to_owned(),
+                    body: text.trim().to_owned(),
+                    is_user: false,
+                });
+            }
+            ChatItemBody::ToolUse(tool) => {
+                let status = match tool.status {
+                    ToolStatus::Started | ToolStatus::Updated => "running",
+                    ToolStatus::Completed => "completed",
+                    ToolStatus::Failed => "failed",
+                    ToolStatus::Interrupted => "interrupted",
+                    ToolStatus::Unknown => "unknown",
+                };
+                let mut parts = Vec::new();
+                if !tool.input_summary.trim().is_empty() {
+                    parts.push(tool.input_summary.trim().to_owned());
+                }
+                if let Some(out) = tool
+                    .output_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(out.to_owned());
+                }
+                entries.push(DetailTranscriptEntry {
+                    label: format!("Tool · {} ({status})", tool.name),
+                    body: parts.join("\n"),
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Subagent {
+                description,
+                agent_type,
+                status,
+                ..
+            } => {
+                let status = match status {
+                    SubagentStatus::Running => "running",
+                    SubagentStatus::Completed => "completed",
+                    SubagentStatus::Failed => "failed",
+                    SubagentStatus::Interrupted => "interrupted",
+                    SubagentStatus::Unknown => "unknown",
+                };
+                let kind = agent_type.as_deref().unwrap_or("Subagent");
+                entries.push(DetailTranscriptEntry {
+                    label: format!("{kind} ({status})"),
+                    body: description.trim().to_owned(),
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Plan { entries: steps, .. } if !steps.is_empty() => {
+                let body = steps
+                    .iter()
+                    .map(|step| {
+                        let mark = match step.status {
+                            PlanStatus::Completed => "[x]",
+                            PlanStatus::InProgress => "[~]",
+                            PlanStatus::Pending | PlanStatus::Unknown => "[ ]",
+                        };
+                        format!("{mark} {}", step.text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                entries.push(DetailTranscriptEntry {
+                    label: "Plan".to_owned(),
+                    body,
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Diff {
+                path,
+                status,
+                patch,
+                ..
+            } => {
+                let status = match status {
+                    DiffStatus::Added => "added",
+                    DiffStatus::Modified => "modified",
+                    DiffStatus::Deleted => "deleted",
+                    DiffStatus::Renamed => "renamed",
+                    DiffStatus::Unknown => "changed",
+                };
+                entries.push(DetailTranscriptEntry {
+                    label: format!("File · {path} ({status})"),
+                    body: patch.trim().to_owned(),
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Approval(approval) if approval.state != ApprovalState::Pending => {
+                let state = match approval.state {
+                    ApprovalState::Allowed => "allowed",
+                    ApprovalState::Denied => "denied",
+                    ApprovalState::Cancelled => "cancelled",
+                    ApprovalState::Pending | ApprovalState::Unknown => "pending",
+                };
+                entries.push(DetailTranscriptEntry {
+                    label: format!("Approval · {} ({state})", approval.tool),
+                    body: approval.input_summary.trim().to_owned(),
+                    is_user: false,
+                });
+            }
+            ChatItemBody::Notice { level, text } if !text.trim().is_empty() => {
+                let level_label = match level {
+                    NoticeLevel::Info => "info",
+                    NoticeLevel::Warning => "warning",
+                    NoticeLevel::Error => "error",
+                    NoticeLevel::Unknown => "notice",
+                };
+                entries.push(DetailTranscriptEntry {
+                    label: format!("Notice ({level_label})"),
+                    body: text.trim().to_owned(),
+                    is_user: false,
+                });
+            }
+            _ => {}
+        }
+    }
+    entries
 }
 
 fn resolve_task_session<'a>(
@@ -1138,6 +1357,62 @@ fn board_task_detail_panel(
             );
     }
 
+    if let Some(session_state) = &detail.session_state {
+        has_diagnostic = true;
+        let mut session_badges = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(
+                Badge::tag(session_state.execution).tone(if session_state.live {
+                    BadgeTone::Accent
+                } else {
+                    BadgeTone::Neutral
+                }),
+            )
+            .children(
+                session_state
+                    .activity
+                    .as_ref()
+                    .map(|activity| Badge::tag(activity.clone()).tone(BadgeTone::Info)),
+            )
+            .when(!session_state.kind.is_empty(), |row| {
+                row.child(Badge::tag(session_state.kind.clone()).tone(BadgeTone::Neutral))
+            })
+            .children(
+                session_state
+                    .model
+                    .as_ref()
+                    .map(|model| Badge::tag(model.clone()).tone(BadgeTone::Neutral)),
+            );
+        for note in &session_state.notes {
+            if !note.trim().is_empty() {
+                session_badges = session_badges.child(
+                    div()
+                        .w_full()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(note.clone()),
+                );
+            }
+        }
+        reason_card = reason_card.child(
+            div()
+                .debug_selector(|| "board-detail-session-activity".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child("Session activity"),
+                )
+                .child(session_badges),
+        );
+    }
+
     if let Some(last_msg) = &detail.last_bot_message {
         has_diagnostic = true;
         reason_card = reason_card
@@ -1153,6 +1428,48 @@ fn board_task_detail_panel(
                     .text_color(p.text.primary)
                     .child(last_msg.clone()),
             );
+    }
+
+    if !detail.transcript_entries.is_empty() {
+        has_diagnostic = true;
+        let mut transcript_col = div()
+            .debug_selector(|| "board-detail-transcript".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.secondary)
+                    .child("Session transcript"),
+            );
+        for entry in &detail.transcript_entries {
+            transcript_col = transcript_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(if entry.is_user {
+                                p.accent.fg
+                            } else {
+                                p.text.secondary
+                            })
+                            .child(entry.label.clone()),
+                    )
+                    .when(!entry.body.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.primary)
+                                .child(entry.body.clone()),
+                        )
+                    }),
+            );
+        }
+        reason_card = reason_card.child(transcript_col);
     }
 
     if !detail.room_updates.is_empty() {
@@ -1188,7 +1505,7 @@ fn board_task_detail_panel(
     if !has_diagnostic {
         let fallback = match detail.task.column {
             Column::Waiting => {
-                "Task stopped or is waiting for your input. Open the session or retry below."
+                "Task stopped or is waiting for your input. Retry or send instructions below."
             }
             Column::Running => "Task is currently running.",
             Column::Open => "Task has not started yet.",
@@ -1202,7 +1519,7 @@ fn board_task_detail_panel(
         );
     }
 
-    // Action buttons row (kept pinned above scroll area so Retry / Open session stay reachable)
+    // Action buttons row (kept pinned above scroll area so Retry / Stop / Mark done stay reachable)
     let mut actions = div()
         .debug_selector(|| "board-detail-actions".to_owned())
         .flex()
@@ -1210,19 +1527,6 @@ fn board_task_detail_panel(
         .flex_wrap()
         .items_center()
         .gap(px(SPACE_2));
-    if let Some(sid) = detail.session_id.clone() {
-        let open_shell = shell.clone();
-        actions = actions.child(
-            Button::new("board-detail-open-session", "Open session")
-                .variant(ButtonVariant::Secondary)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    let _ = open_shell.update(cx, |shell, cx| {
-                        shell.open_session(&sid, cx);
-                    });
-                }),
-        );
-    }
     if let Some(task_key) = detail.task_key.clone() {
         if matches!(detail.task.column, Column::Waiting | Column::Open) {
             let retry_shell = shell.clone();
@@ -2334,9 +2638,11 @@ mod tests {
 
         assert!(cx.debug_bounds("board-task-detail").is_some());
         assert!(cx.debug_bounds("board-detail-reason").is_some());
+        assert!(cx.debug_bounds("board-detail-session-activity").is_some());
         assert!(
             cx.debug_bounds("button:board-detail-open-session")
-                .is_some()
+                .is_none(),
+            "inoperative Open session button must be removed from Board detail panel"
         );
         assert!(cx.debug_bounds("button:board-detail-approve").is_some());
         assert!(cx.debug_bounds("button:board-detail-deny").is_some());
@@ -2783,6 +3089,307 @@ mod tests {
             .unwrap();
             assert_eq!(same_detail.initial_bot, None);
             assert_eq!(same_detail.assignee.as_deref(), Some("Estrellita"));
+        });
+    }
+
+    #[gpui::test]
+    fn board_detail_panel_displays_inline_session_activity_and_full_transcript_without_open_session(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::fixtures::team;
+        use crate::service::{StoreUpdate, TeamSwarmRead, TeamsRead};
+        use crate::shell::service_tests::{click, draw, rig};
+        use massorca_protocol::methods::agents::{
+            Activity, ActivitySource, ActivityState, AgentSession, Execution, Outcome, SessionMeta,
+        };
+        use massorca_protocol::methods::chat::{
+            ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, DiffStatus, MessageState,
+            NoticeLevel, RunType, ToolStatus, ToolUse,
+        };
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn};
+        use massorca_protocol::methods::teams::{
+            Board, BoardCard as WireBoardCard, BoardColumn as WireBoardColumn, MissionStatus,
+            MissionTask, MissionTaskQueueState, MonitorState, SwarmCharacter, SwarmWorker,
+            SwarmWorkerStatus, TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSwarmState,
+        };
+        use massorca_protocol::methods::terminals::TerminalState;
+
+        let (rig, cx) = rig(cx, &[]);
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let mut record = team("t1", "QA");
+        record.board = Board {
+            team_id: "t1".into(),
+            project_id: None,
+            columns: vec![WireBoardColumn {
+                column: WireColumn::Done,
+                cards: vec![WireBoardCard {
+                    id: "k-chat".into(),
+                    title: "Audit diff".into(),
+                    bot: None,
+                    bot_id: None,
+                    state: CardState::Done,
+                    last_known: false,
+                    error: None,
+                    error_code: None,
+                    workspace_id: Some("ws-1".into()),
+                    branch: Some("swarm/audit".into()),
+                    at_ms: 20,
+                }],
+            }],
+        };
+        let worker = SwarmWorker {
+            id: "w-1".into(),
+            team_id: "t1".into(),
+            mission_id: "m-1".into(),
+            name: "Auditor".into(),
+            role: "Reviewer".into(),
+            brief: "Audit diff".into(),
+            character: SwarmCharacter::Triangle,
+            kind: "claude".into(),
+            model: Some("claude-sonnet-4".into()),
+            effort: None,
+            read_only: true,
+            status: SwarmWorkerStatus::Completed,
+            task_id: Some("k-chat".into()),
+            session_id: Some("s-audit".into()),
+            workspace_id: Some("ws-1".into()),
+            branch: Some("swarm/audit".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 20,
+            closed_at_ms: Some(20),
+        };
+        let mt = MissionTask {
+            id: "mt-audit".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-chat".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w-1".into()),
+            worker_name: Some("Auditor".into()),
+            worker_character: Some(SwarmCharacter::Triangle),
+            role: "Reviewer".into(),
+            brief: "Audit diff".into(),
+            read_only: true,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 1,
+            workspace_id: Some("ws-1".into()),
+            branch: Some("swarm/audit".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 20,
+        };
+        let session = AgentSession {
+            id: "s-audit".into(),
+            kind: "claude".into(),
+            workspace_id: "ws-1".into(),
+            title: Some("Audit diff".into()),
+            read_only: true,
+            run: RunType::Chat,
+            created_at_ms: 1,
+            execution: Execution {
+                state: TerminalState::Exited,
+                exit: None,
+            },
+            activity: Some(Activity {
+                state: ActivityState::Done,
+                outcome: Some(Outcome::Success),
+                source: ActivitySource::Hook,
+                at_ms: 20,
+                seen_at_ms: None,
+            }),
+            result: Some("Final summary ready.".into()),
+            meta: SessionMeta {
+                model: Some("claude-sonnet-4".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![session]))
+            .expect("agents");
+        rig.updates
+            .send(StoreUpdate::Chat {
+                session: "s-audit".into(),
+                event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                    cursor: ChatCursor {
+                        epoch: "e1".into(),
+                        seq: 4,
+                    },
+                    items: vec![
+                        ChatItem {
+                            id: "i1".into(),
+                            position: 1,
+                            seq: 1,
+                            turn: None,
+                            parent: None,
+                            at_ms: 2,
+                            body: ChatItemBody::UserMessage {
+                                text: "Review src/lib.rs".into(),
+                            },
+                        },
+                        ChatItem {
+                            id: "i2".into(),
+                            position: 2,
+                            seq: 2,
+                            turn: None,
+                            parent: None,
+                            at_ms: 3,
+                            body: ChatItemBody::ToolUse(ToolUse {
+                                tool_use_id: "tu-1".into(),
+                                name: "Read".into(),
+                                input_summary: "src/lib.rs".into(),
+                                status: ToolStatus::Completed,
+                                output_summary: Some("42 lines".into()),
+                                truncated: false,
+                            }),
+                        },
+                        ChatItem {
+                            id: "i3".into(),
+                            position: 3,
+                            seq: 3,
+                            turn: None,
+                            parent: None,
+                            at_ms: 4,
+                            body: ChatItemBody::Diff {
+                                path: "src/lib.rs".into(),
+                                status: DiffStatus::Modified,
+                                old_path: None,
+                                patch: "+fixed".into(),
+                                truncated: false,
+                            },
+                        },
+                        ChatItem {
+                            id: "i4".into(),
+                            position: 4,
+                            seq: 4,
+                            turn: None,
+                            parent: None,
+                            at_ms: 5,
+                            body: ChatItemBody::Notice {
+                                level: NoticeLevel::Info,
+                                text: "Checks passed".into(),
+                            },
+                        },
+                        ChatItem {
+                            id: "i5".into(),
+                            position: 5,
+                            seq: 5,
+                            turn: None,
+                            parent: None,
+                            at_ms: 6,
+                            body: ChatItemBody::AssistantMessage {
+                                text: "Final summary ready.".into(),
+                                state: MessageState::Completed,
+                            },
+                        },
+                    ],
+                    has_older: false,
+                    latest_turn: None,
+                    activity: None,
+                })),
+            })
+            .expect("chat");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    monitor_state: MonitorState::Sleeping,
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    missions: vec![TeamMission {
+                        id: "m-1".into(),
+                        team_id: "t1".into(),
+                        room_message_id: None,
+                        title: "Audit".into(),
+                        goal: "Audit diff".into(),
+                        status: MissionStatus::Completed,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Sleeping,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt],
+                        workers: vec![worker],
+                        created_at_ms: 1,
+                        updated_at_ms: 20,
+                        closed_at_ms: Some(20),
+                    }],
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("swarm");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        click(cx, "board-card-select");
+        draw(cx);
+
+        assert!(cx.debug_bounds("board-task-detail").is_some());
+        assert!(cx.debug_bounds("board-detail-session-activity").is_some());
+        assert!(cx.debug_bounds("board-detail-transcript").is_some());
+        assert!(
+            cx.debug_bounds("button:board-detail-open-session")
+                .is_none(),
+            "Open session button must not exist"
+        );
+
+        rig.shell.read_with(cx, |shell, cx| {
+            let store = shell.store.read(cx).state();
+            let task_id = shell
+                .model()
+                .teams()
+                .selected_board_task(BoardOwner::Team(TeamId(1)))
+                .expect("selected task");
+            let detail = build_task_detail(
+                shell.model().teams(),
+                Some(store),
+                BoardOwner::Team(TeamId(1)),
+                task_id,
+            )
+            .expect("detail");
+            let sstate = detail.session_state.as_ref().expect("session state");
+            assert_eq!(sstate.execution, "Exited");
+            assert_eq!(sstate.activity.as_deref(), Some("Done · Success"));
+            assert_eq!(sstate.model.as_deref(), Some("claude-sonnet-4"));
+            assert_eq!(detail.transcript_entries.len(), 5);
+            assert_eq!(detail.transcript_entries[0].label, "Prompt");
+            assert_eq!(
+                detail.transcript_entries[1].label,
+                "Tool · Read (completed)"
+            );
+            assert_eq!(
+                detail.transcript_entries[2].label,
+                "File · src/lib.rs (modified)"
+            );
+            assert_eq!(detail.transcript_entries[3].label, "Notice (info)");
+            assert_eq!(detail.transcript_entries[4].label, "Auditor");
+            assert_eq!(detail.last_bot_message, None);
         });
     }
 }
