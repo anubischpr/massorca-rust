@@ -30,10 +30,12 @@ use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 
+use super::room_reply_end::stop_run;
 use super::swarm::{
     build_mission_view, ensure_defaults, insert_swarm_room_line, mission_task_view,
     next_worker_character,
 };
+use super::swarm_route::RoomLanguage;
 use super::task::new_task_row;
 use super::task_start::{Changes, TaskActor, publish_changes, start_swarm_task};
 use super::task_state;
@@ -257,17 +259,23 @@ pub(super) fn launch_mission(
         used_worker_names.insert(existing.name.to_ascii_lowercase());
     }
 
+    let lang = mission_language(
+        store,
+        &team.id,
+        mission.room_message_id.as_deref(),
+        Some(goal),
+    );
+    let team_projects = store.list_team_projects(&team.id).map_err(store_error)?;
     let mut created_assignments = Vec::new();
     let mut worker_idx = 0usize;
     let project_selector = match project_id {
         Some(id) => Some(id.to_owned()),
         None => {
-            let team_projects = store.list_team_projects(&team.id).map_err(store_error)?;
             let mut linked = team_projects
-                .into_iter()
+                .iter()
                 .filter(|p| p.source_project_id.is_some());
             match (linked.next(), linked.next()) {
-                (Some(only), None) => Some(only.id),
+                (Some(only), None) => Some(only.id.clone()),
                 _ => None,
             }
         }
@@ -313,6 +321,8 @@ pub(super) fn launch_mission(
             }
         };
 
+        let subtask_project = project_id_for_brief(&subtask.brief, &team_projects)
+            .or_else(|| project_selector.clone());
         let task_title = task_title_from_subtask(&subtask.role, &subtask.brief);
         let task_row = new_task_row(
             store,
@@ -321,7 +331,7 @@ pub(super) fn launch_mission(
                 title: task_title,
                 body: Some(subtask.brief.clone()),
                 bot: assigned_bot_id.clone(),
-                project: project_selector.clone(),
+                project: subtask_project,
                 origin: Some(ProtocolTaskOrigin::Room),
             },
         )?;
@@ -334,7 +344,11 @@ pub(super) fn launch_mission(
                 .insert_team_swarm_worker(&worker)
                 .map_err(store_error)?;
             let id = worker.id.clone();
-            created_assignments.push(format!("{} (ephemeral: {})", subtask.role, worker.name));
+            let assignment = match lang {
+                RoomLanguage::English => format!("{} (ephemeral: {})", subtask.role, worker.name),
+                RoomLanguage::Spanish => format!("{} (efímero: {})", subtask.role, worker.name),
+            };
+            created_assignments.push(assignment);
             Some(id)
         } else {
             let bot_name = assigned_bot_id
@@ -371,10 +385,7 @@ pub(super) fn launch_mission(
         store.insert_team_mission_task(&mt).map_err(store_error)?;
     }
 
-    let summary = format!(
-        "Swarm mission started: {title}\nAssignments: {}",
-        created_assignments.join(", ")
-    );
+    let summary = format_mission_started(lang, &title, &created_assignments);
     let room_msg = insert_swarm_room_line(
         store,
         team,
@@ -547,8 +558,8 @@ pub(super) fn dispatch_team_lanes(
                     on_task_settled(store, agents, workspaces, &task.id, outcome, changes)?;
                 }
             }
-            Err(_) => {
-                // Failed to start (e.g. agent.not_installed): mark failed and keep lane free so queue doesn't wedge.
+            Err(err) => {
+                // Failed to start (e.g. agent.not_installed): mark failed, report the reason, and keep lane free so queue doesn't wedge.
                 let failed_at = now_ms();
                 store
                     .update_team_mission_task_queue(&mt.id, "failed", None, None, failed_at)
@@ -566,6 +577,15 @@ pub(super) fn dispatch_team_lanes(
                         )
                         .map_err(store_error)?;
                 }
+                let lang =
+                    mission_room_language(store, &team.id, &mt.mission_id, Some(&task.title));
+                let actor_label = actor_bot
+                    .as_ref()
+                    .map(|b| format!("@{}", b.name))
+                    .or_else(|| actor_worker.as_ref().map(|w| w.name.clone()))
+                    .unwrap_or_else(|| mt.role.clone());
+                let note = format_start_failure(lang, &actor_label, &task.title, &err.message);
+                post_bring_back_note(store, &team, note, Some(task.id.clone()), changes)?;
                 maybe_close_mission(store, &team, &mt.mission_id, changes)?;
             }
         }
@@ -631,6 +651,20 @@ pub(super) fn on_task_settled(
         .map_err(store_error)?;
 
     if let Some(worker_id) = mt.worker_id.as_deref() {
+        let task_session = store
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.session_id);
+        let worker_session = store
+            .get_team_swarm_worker(worker_id)
+            .ok()
+            .flatten()
+            .and_then(|w| w.session_id);
+        stop_run(
+            agents,
+            task_session.as_deref().or(worker_session.as_deref()),
+        );
         store
             .set_team_swarm_worker_bring_back(
                 worker_id,
@@ -768,6 +802,7 @@ fn execute_bring_back(
     let git = workspaces.git();
     let dir = Path::new(&repo_path);
 
+    let lang = mission_room_language(store, &team.id, &mt.mission_id, Some(&task.title));
     if git
         .operation_in_progress(dir)
         .map_err(|e| ErrorBody::from(DomainError::from(e)))?
@@ -776,15 +811,15 @@ fn execute_bring_back(
             .status_dirty(dir)
             .map_err(|e| ErrorBody::from(DomainError::from(e)))?
     {
-        post_bring_back_note(
-            store,
-            team,
-            format!(
+        let note = match lang {
+            RoomLanguage::English => format!(
                 "@Coordinator Bring-back deferred for branch `{branch}`: the target repository checkout has uncommitted changes or a git operation in progress."
             ),
-            Some(task.id),
-            changes,
-        )?;
+            RoomLanguage::Spanish => format!(
+                "@Coordinator Bring-back pospuesto para la rama `{branch}`: el repositorio de destino tiene cambios sin confirmar o una operación de git en curso."
+            ),
+        };
+        post_bring_back_note(store, team, note, Some(task.id), changes)?;
         return Ok(("failed".to_owned(), None, None));
     }
 
@@ -796,16 +831,16 @@ fn execute_bring_back(
         MergeOutcome::Conflict { paths } => {
             let conflicts_json = serde_json::to_string(&paths)
                 .map_err(|e| ErrorBody::new(codes::INTERNAL, e.to_string()))?;
-            post_bring_back_note(
-                store,
-                team,
-                format!(
-                    "@Coordinator Bring-back conflict merging `{branch}` (merge aborted cleanly). Conflicting paths: {}",
-                    paths.join(", ")
+            let joined = paths.join(", ");
+            let note = match lang {
+                RoomLanguage::English => format!(
+                    "@Coordinator Bring-back conflict merging `{branch}` (merge aborted cleanly). Conflicting paths: {joined}"
                 ),
-                Some(task.id),
-                changes,
-            )?;
+                RoomLanguage::Spanish => format!(
+                    "@Coordinator Conflicto de bring-back al fusionar `{branch}` (merge abortado limpiamente). Rutas en conflicto: {joined}"
+                ),
+            };
+            post_bring_back_note(store, team, note, Some(task.id), changes)?;
             Ok(("conflict".to_owned(), None, Some(conflicts_json)))
         }
     }
@@ -863,11 +898,13 @@ fn maybe_close_mission(
 
     if let Some(mission) = store.get_team_mission(mission_id).map_err(store_error)? {
         let done_count = tasks.iter().filter(|mt| mt.queue_state == "done").count();
-        let summary = format!(
-            "Swarm mission {status}: {} ({done_count}/{} subtasks completed).",
-            mission.title,
-            tasks.len()
+        let lang = mission_language(
+            store,
+            &team.id,
+            mission.room_message_id.as_deref(),
+            Some(&mission.goal),
         );
+        let summary = format_mission_closed(lang, status, &mission.title, done_count, tasks.len());
         let coordinator = store
             .get_team_system_role(&team.id, "coordinator")
             .map_err(store_error)?;
@@ -1033,5 +1070,188 @@ fn task_title_from_subtask(role: &str, brief: &str) -> String {
     } else {
         let cut: String = combined.chars().take(79).collect();
         format!("{}…", cut.trim_end())
+    }
+}
+
+fn mission_language(
+    store: &Store,
+    team_id: &str,
+    room_message_id: Option<&str>,
+    fallback_text: Option<&str>,
+) -> RoomLanguage {
+    if let Some(msg_id) = room_message_id
+        && let Ok(Some(msg)) = store.get_team_room_message(msg_id)
+    {
+        return RoomLanguage::from_text(&msg.text);
+    }
+    if let Some(text) = fallback_text
+        && !text.trim().is_empty()
+    {
+        let detected = RoomLanguage::from_text(text);
+        if detected != RoomLanguage::English {
+            return detected;
+        }
+    }
+    RoomLanguage::from_team_room(store, team_id, None)
+}
+
+fn mission_room_language(
+    store: &Store,
+    team_id: &str,
+    mission_id: &str,
+    fallback_text: Option<&str>,
+) -> RoomLanguage {
+    let mission = store.get_team_mission(mission_id).ok().flatten();
+    let msg_id = mission.as_ref().and_then(|m| m.room_message_id.as_deref());
+    let goal = mission.as_ref().map(|m| m.goal.as_str()).or(fallback_text);
+    mission_language(store, team_id, msg_id, goal)
+}
+
+fn format_mission_started(lang: RoomLanguage, title: &str, assignments: &[String]) -> String {
+    let joined = assignments.join(", ");
+    match lang {
+        RoomLanguage::English => format!("Swarm mission started: {title}\nAssignments: {joined}"),
+        RoomLanguage::Spanish => {
+            format!("Misión Swarm iniciada: {title}\nAsignaciones: {joined}")
+        }
+    }
+}
+
+fn format_mission_closed(
+    lang: RoomLanguage,
+    status: &str,
+    title: &str,
+    done_count: usize,
+    total_count: usize,
+) -> String {
+    match lang {
+        RoomLanguage::English => {
+            format!(
+                "Swarm mission {status}: {title} ({done_count}/{total_count} subtasks completed)."
+            )
+        }
+        RoomLanguage::Spanish => {
+            let status_es = match status {
+                "completed" => "completada",
+                "failed" => "fallida",
+                "cancelled" => "cancelada",
+                other => other,
+            };
+            format!(
+                "Misión Swarm {status_es}: {title} ({done_count}/{total_count} subtareas completadas)."
+            )
+        }
+    }
+}
+
+fn format_start_failure(
+    lang: RoomLanguage,
+    actor_label: &str,
+    title: &str,
+    error_message: &str,
+) -> String {
+    match lang {
+        RoomLanguage::English => {
+            format!("Could not start {actor_label} on \"{title}\": {error_message}")
+        }
+        RoomLanguage::Spanish => {
+            format!("No pude iniciar a {actor_label} en \"{title}\": {error_message}")
+        }
+    }
+}
+
+fn project_id_for_brief(
+    brief: &str,
+    projects: &[massorca_core_store::TeamProjectRow],
+) -> Option<String> {
+    let lower = brief.to_ascii_lowercase();
+    let mut best: Option<(usize, String)> = None;
+    for tp in projects {
+        let needle = format!("@project:{}", tp.name.to_ascii_lowercase());
+        let mut search_from = 0usize;
+        while let Some(offset) = lower[search_from..].find(&needle) {
+            let end = search_from + offset + needle.len();
+            let boundary_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '-');
+            if boundary_ok && best.as_ref().is_none_or(|(len, _)| needle.len() > *len) {
+                best = Some((needle.len(), tp.id.clone()));
+            }
+            search_from = end;
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_core_store::TeamProjectRow;
+
+    use super::*;
+
+    #[test]
+    fn resolves_project_mention_from_subtask_brief_with_boundary_check() {
+        let projects = vec![
+            TeamProjectRow {
+                id: "tp-du".to_owned(),
+                team_id: "t1".to_owned(),
+                name: "du".to_owned(),
+                goal: String::new(),
+                brief: String::new(),
+                source_project_id: Some("p-du".to_owned()),
+                code_source: None,
+                created_at: 1,
+            },
+            TeamProjectRow {
+                id: "tp-duwest".to_owned(),
+                team_id: "t1".to_owned(),
+                name: "duwest".to_owned(),
+                goal: String::new(),
+                brief: String::new(),
+                source_project_id: Some("p-duwest".to_owned()),
+                code_source: None,
+                created_at: 2,
+            },
+        ];
+        assert_eq!(
+            project_id_for_brief("Inspect @project:duwest logs", &projects).as_deref(),
+            Some("tp-duwest")
+        );
+        assert_eq!(
+            project_id_for_brief("Inspect @project:DUWEST.", &projects).as_deref(),
+            Some("tp-duwest")
+        );
+        assert_eq!(
+            project_id_for_brief("Inspect @project:unknown", &projects),
+            None
+        );
+    }
+
+    #[test]
+    fn localized_mission_messages_match_spanish_and_english() {
+        let en = format_mission_started(
+            RoomLanguage::English,
+            "Fix bug",
+            &["Reviewer (ephemeral: javier)".to_owned()],
+        );
+        assert!(en.starts_with("Swarm mission started: Fix bug"));
+
+        let es = format_mission_started(
+            RoomLanguage::Spanish,
+            "Revisar repo",
+            &["Reviewer (efímero: javier)".to_owned()],
+        );
+        assert!(es.starts_with("Misión Swarm iniciada: Revisar repo"));
+        assert!(es.contains("Asignaciones:"));
+
+        let err_es = format_start_failure(
+            RoomLanguage::Spanish,
+            "@Javier",
+            "Revisar duwest",
+            "missing binary",
+        );
+        assert!(err_es.contains("No pude iniciar a @Javier"));
+        assert!(err_es.contains("missing binary"));
     }
 }

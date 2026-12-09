@@ -384,4 +384,30 @@ mod tests {
             "Moved to Running, position 1 of 1."
         );
     }
+
+    #[test]
+    fn board_task_selection_persists_across_refresh_until_cleared_or_removed() {
+        let mut state = SampleTeamsSource.teams();
+        let board = BoardOwner::Team(team());
+        assert_eq!(state.selected_board_task(board), None);
+        assert_eq!(
+            state.select_board_task(board, TaskId(999)),
+            Err(TeamError::Missing)
+        );
+        state.select_board_task(board, TaskId(1)).unwrap();
+        assert_eq!(state.selected_board_task(board), Some(TaskId(1)));
+        assert_eq!(
+            state.selected_board_task(BoardOwner::Project(team(), ProjectId(1))),
+            None
+        );
+
+        let same_refresh = state.refreshed(SampleTeamsSource.teams());
+        assert_eq!(same_refresh.selected_board_task(board), Some(TaskId(1)));
+
+        let empty_refresh = state.refreshed(TeamsState::connected(Vec::new(), Vec::new()));
+        assert_eq!(empty_refresh.selected_board_task(board), None);
+
+        state.clear_board_task();
+        assert_eq!(state.selected_board_task(board), None);
+    }
 }

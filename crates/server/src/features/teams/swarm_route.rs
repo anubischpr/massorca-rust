@@ -12,6 +12,7 @@ use massorca_core_store::{
 };
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::ErrorBody;
+use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody, RunType};
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
 };
@@ -23,7 +24,9 @@ use crate::features::workspace_domain::for_mutation_in;
 
 use super::room::{Start, insert_row, new_line};
 use super::room_mention::Mentions;
-use super::room_reply_end::{ReplyEnd, reply_end, stop_run};
+use super::room_quote::cut;
+use super::room_quote::{LINE_CHARS, excerpt, speaker};
+use super::room_reply_end::{MAX_REPLY_CHARS, ReplyEnd, reply_end, stop_run};
 use super::swarm::{ensure_defaults, insert_swarm_room_line};
 use super::swarm_dispatch::{PlannedSubtask, launch_mission};
 use super::task_start::{Changes, RoomRun, publish_changes, start_room_run};
@@ -34,6 +37,260 @@ use super::{blocking_state, selectors, store_error};
 const COORDINATOR_PROMPT_END: &str = "End of the user request.";
 const SWARM_DECISION_PREFIX: &str = "SWARM_DECISION:";
 const NO_SECRETS: &str = "Coordinator classification runs without vault variables";
+const CONVERSATION_HISTORY_LINES: usize = 12;
+
+/// Detected language for Conference Room Coordinator, Monitor, and Swarm fallback messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoomLanguage {
+    English,
+    Spanish,
+}
+
+impl RoomLanguage {
+    /// Detects whether `text` is Spanish or English, ignoring `@mentions`.
+    pub(super) fn from_text(text: &str) -> Self {
+        let stripped = strip_all_mentions(text);
+        if stripped.chars().any(|c| {
+            matches!(
+                c,
+                'á' | 'é'
+                    | 'í'
+                    | 'ó'
+                    | 'ú'
+                    | 'ü'
+                    | 'ñ'
+                    | 'Á'
+                    | 'É'
+                    | 'Í'
+                    | 'Ó'
+                    | 'Ú'
+                    | 'Ü'
+                    | 'Ñ'
+                    | '¿'
+                    | '¡'
+            )
+        }) {
+            return Self::Spanish;
+        }
+        let lower = stripped.to_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let es_hits = tokens.iter().filter(|w| SPANISH_WORDS.contains(w)).count();
+        let en_hits = tokens.iter().filter(|w| ENGLISH_WORDS.contains(w)).count();
+        if es_hits > 0 && es_hits >= en_hits {
+            Self::Spanish
+        } else {
+            Self::English
+        }
+    }
+
+    /// Resolves the active user language from `preferred_msg_id` or the newest person line in the room.
+    pub(super) fn from_team_room(
+        store: &Store,
+        team_id: &str,
+        preferred_msg_id: Option<&str>,
+    ) -> Self {
+        if let Some(msg_id) = preferred_msg_id
+            && let Ok(Some(msg)) = store.get_team_room_message(msg_id)
+        {
+            return Self::from_text(&msg.text);
+        }
+        if let Ok(lines) = store.list_team_room(team_id, Some(30))
+            && let Some(person_line) = lines.iter().rev().find(|l| l.author == "person")
+        {
+            return Self::from_text(&person_line.text);
+        }
+        Self::English
+    }
+}
+
+const SPANISH_WORDS: &[&str] = &[
+    "hola",
+    "buenas",
+    "buenos",
+    "gracias",
+    "como",
+    "que",
+    "quien",
+    "donde",
+    "cual",
+    "cuando",
+    "cuanto",
+    "cuantos",
+    "cuantas",
+    "esta",
+    "estan",
+    "estoy",
+    "estamos",
+    "tienes",
+    "tengo",
+    "puedes",
+    "puede",
+    "podemos",
+    "haz",
+    "revisa",
+    "revisar",
+    "analiza",
+    "analizar",
+    "investiga",
+    "investigar",
+    "implementa",
+    "implementar",
+    "construye",
+    "construir",
+    "crea",
+    "crear",
+    "agrega",
+    "agregar",
+    "corrige",
+    "corregir",
+    "arregla",
+    "arreglar",
+    "muestra",
+    "explica",
+    "estado",
+    "tarea",
+    "tareas",
+    "mision",
+    "misiones",
+    "equipo",
+    "proyecto",
+    "proyectos",
+    "archivo",
+    "archivos",
+    "dime",
+    "necesito",
+    "quiero",
+    "hay",
+    "del",
+    "las",
+    "los",
+    "una",
+    "uno",
+    "unos",
+    "unas",
+    "por",
+    "para",
+    "con",
+    "sin",
+    "sobre",
+    "ayuda",
+    "busca",
+    "encuentra",
+    "lee",
+    "leer",
+    "verifica",
+    "verificar",
+    "comprueba",
+    "comprobar",
+    "explora",
+    "explorar",
+    "trabajadores",
+    "agentes",
+    "tablero",
+    "sala",
+    "favor",
+    "saludos",
+    "dias",
+    "tardes",
+    "noches",
+    "tal",
+    "pasa",
+    "paso",
+    "pasando",
+    "detuvo",
+    "esperando",
+    "listo",
+    "ahora",
+    "aqui",
+    "esto",
+    "eso",
+    "todo",
+    "nada",
+    "algo",
+];
+
+const ENGLISH_WORDS: &[&str] = &[
+    "hello",
+    "hi",
+    "hey",
+    "thanks",
+    "what",
+    "how",
+    "who",
+    "where",
+    "when",
+    "why",
+    "which",
+    "the",
+    "is",
+    "are",
+    "was",
+    "were",
+    "have",
+    "has",
+    "please",
+    "can",
+    "could",
+    "would",
+    "should",
+    "status",
+    "review",
+    "analyze",
+    "implement",
+    "fix",
+    "check",
+    "create",
+    "update",
+    "build",
+    "write",
+    "task",
+    "tasks",
+    "project",
+    "projects",
+    "team",
+    "with",
+    "from",
+    "this",
+    "that",
+    "about",
+    "help",
+    "inspect",
+    "investigate",
+    "audit",
+    "show",
+    "explain",
+    "running",
+    "waiting",
+    "stopped",
+    "stuck",
+    "done",
+    "subtask",
+    "subtasks",
+    "mission",
+    "missions",
+    "worker",
+    "workers",
+    "board",
+    "room",
+];
+
+fn strip_all_mentions(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let trimmed = word.trim_start_matches(['(', '[', '"', '\'']);
+        if trimmed.starts_with('@') {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intent {
@@ -107,11 +364,10 @@ pub(super) fn route_to_coordinator(
     insert_row(store, &person_line)?;
 
     let project_id = mentions.project.as_ref().map(|p| p.id.clone());
-    let forced_conversation = ask == Some(true)
-        || (ask.is_none() && quoted.is_some_and(is_coordinator_line))
-        || mentions_monitor(&text);
+    let forced_conversation =
+        ask == Some(true) || (ask.is_none() && quoted.is_some_and(is_coordinator_line));
 
-    // If Monitor is explicitly mentioned for status/check or explicit conversational reply, respond directly.
+    // If Monitor is explicitly mentioned without Coordinator, answer directly with live status in the user's language.
     if mentions_monitor(&text) && !mentions_coordinator(&text) {
         let reply = synthesize_status_reply(store, agents, team, bots, &text)?;
         let monitor = store
@@ -134,23 +390,7 @@ pub(super) fn route_to_coordinator(
         return Ok((vec![person_line, answer], false));
     }
 
-    if forced_conversation {
-        let reply = synthesize_status_reply(store, agents, team, bots, &text)?;
-        let answer = insert_swarm_room_line(
-            store,
-            team,
-            SwarmSenderKind::Coordinator,
-            Some(coordinator.id),
-            "Coordinator",
-            &coordinator.character,
-            reply,
-            None,
-        )?;
-        changes.room = Some(team.id.clone());
-        return Ok((vec![person_line, answer], false));
-    }
-
-    // Attempt non-blocking Coordinator agent classification when live execution is enabled.
+    // Attempt non-blocking Coordinator model turn when live execution is enabled (for both conversation and work).
     if start.at_once
         && coordinator.enabled
         && let Some(mode) = read_only_mode_of(agents, &coordinator.kind)
@@ -166,7 +406,15 @@ pub(super) fn route_to_coordinator(
             created_at: now,
         };
         if store.insert_team_room_swarm_route(&route_row).is_ok() {
-            let prompt = coordinator_prompt(team, bots, &text);
+            let prompt = coordinator_prompt(
+                store,
+                agents,
+                team,
+                bots,
+                quoted,
+                &text,
+                forced_conversation,
+            );
             let run = RoomRun {
                 kind: coordinator.kind.clone(),
                 prompt,
@@ -194,6 +442,11 @@ pub(super) fn route_to_coordinator(
                             .claim_team_room_swarm_route(&person_line.id)
                             .map_err(store_error)?
                     {
+                        let resolved_answer = resolve_coordinator_answer(
+                            agents,
+                            &session,
+                            answer_of(&end).map(str::to_owned),
+                        );
                         stop_run(agents, Some(&session));
                         let (extra, wake) = apply_coordinator_decision(
                             store,
@@ -204,14 +457,15 @@ pub(super) fn route_to_coordinator(
                             bots,
                             &claimed,
                             &person_line,
-                            answer_of(&end),
+                            resolved_answer.as_deref(),
+                            forced_conversation,
                             changes,
                         )?;
                         let mut lines = vec![person_line];
                         lines.extend(extra);
                         return Ok((lines, wake));
                     }
-                    // Non-blocking: return person's line immediately while Coordinator classifies in background.
+                    // Non-blocking: return person's line immediately while Coordinator responds in background.
                     changes.room = Some(team.id.clone());
                     return Ok((vec![person_line], false));
                 }
@@ -274,6 +528,18 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
                     .get_team_system_role(&team.id, "coordinator")
                     .map_err(store_error)?
                 {
+                    let lang =
+                        RoomLanguage::from_team_room(store, &team.id, Some(&claimed.message_id));
+                    let notice_text = match lang {
+                        RoomLanguage::Spanish => format!(
+                            "Coordinator no pudo resolver esta solicitud: {}",
+                            error.message
+                        ),
+                        RoomLanguage::English => format!(
+                            "Coordinator could not settle this request: {}",
+                            error.message
+                        ),
+                    };
                     let _ = insert_swarm_room_line(
                         store,
                         &team,
@@ -281,10 +547,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
                         Some(coordinator.id),
                         "Coordinator",
                         &coordinator.character,
-                        format!(
-                            "Coordinator could not settle this request: {}",
-                            error.message
-                        ),
+                        notice_text,
                         None,
                     );
                 }
@@ -306,6 +569,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         else {
             return Ok(None);
         };
+        let resolved_answer = resolve_coordinator_answer(agents, &session, answer);
         stop_run(agents, Some(&session));
         let team = selectors::team(store, &claimed.team_id)?;
         ensure_defaults(store, &team.id, now_ms())?;
@@ -322,6 +586,11 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         else {
             return Ok(None);
         };
+        let forced_conversation = person_line
+            .reply_to
+            .as_deref()
+            .and_then(|id| store.get_team_room_message(id).ok().flatten())
+            .is_some_and(|q| is_coordinator_line(&q));
         let mut changes = Changes::default();
         let (_lines, wake) = apply_coordinator_decision(
             store,
@@ -332,7 +601,8 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
             &bots,
             &claimed,
             &person_line,
-            answer.as_deref(),
+            resolved_answer.as_deref(),
+            forced_conversation,
             &mut changes,
         )?;
         Ok(Some((team.id, changes, wake)))
@@ -381,6 +651,7 @@ fn apply_coordinator_decision(
     route: &TeamRoomSwarmRouteRow,
     person_line: &TeamRoomMessageRow,
     answer: Option<&str>,
+    forced_conversation: bool,
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let grant = if route.admin {
@@ -388,11 +659,17 @@ fn apply_coordinator_decision(
     } else {
         SecretGrant::Withhold("non-admin room post")
     };
-    let decision = answer
-        .and_then(|raw| parse_coordinator_output(raw, &person_line.text))
-        .unwrap_or_else(|| {
-            deterministic_decision(store, agents, team, bots, &person_line.text, None)
-        });
+    let parsed = answer.and_then(|raw| parse_coordinator_output(raw, &person_line.text));
+    let decision = match (parsed, forced_conversation) {
+        (Some(CoordinatorDecision::Work { .. }), true) => {
+            deterministic_decision(store, agents, team, bots, &person_line.text, Some(true))
+        }
+        (Some(decision), _) => decision,
+        (None, _) => {
+            let ask = forced_conversation.then_some(true);
+            deterministic_decision(store, agents, team, bots, &person_line.text, ask)
+        }
+    };
 
     match decision {
         CoordinatorDecision::Conversation { reply } => {
@@ -510,6 +787,14 @@ pub(super) fn classify_intent(text: &str, ask: Option<bool>) -> Intent {
         "good evening",
         "buenas",
         "buenos dias",
+        "buenos días",
+        "buenas tardes",
+        "buenas noches",
+        "que tal",
+        "qué tal",
+        "gracias",
+        "muchas gracias",
+        "saludos",
     ];
     let bare = lower.trim_end_matches(['!', '.', '?', ',']).trim();
     if greetings.contains(&bare) {
@@ -544,6 +829,63 @@ pub(super) fn classify_intent(text: &str, ask: Option<bool>) -> Intent {
         "wire",
         "setup",
         "configure",
+        // Spanish work verbs
+        "implementa",
+        "implementar",
+        "construye",
+        "construir",
+        "crea",
+        "crear",
+        "agrega",
+        "agregar",
+        "añade",
+        "añadir",
+        "corrige",
+        "corregir",
+        "arregla",
+        "arreglar",
+        "refactoriza",
+        "refactorizar",
+        "escribe",
+        "escribir",
+        "actualiza",
+        "actualizar",
+        "edita",
+        "editar",
+        "modifica",
+        "modificar",
+        "despliega",
+        "desplegar",
+        "migra",
+        "migrar",
+        "elimina",
+        "eliminar",
+        "prueba",
+        "probar",
+        "analiza",
+        "analizar",
+        "revisa",
+        "revisar",
+        "audita",
+        "auditar",
+        "inspecciona",
+        "inspeccionar",
+        "investiga",
+        "investigar",
+        "ejecuta",
+        "ejecutar",
+        "diseña",
+        "diseñar",
+        "configura",
+        "configurar",
+        "lee",
+        "leer",
+        "verifica",
+        "verificar",
+        "comprueba",
+        "comprobar",
+        "explora",
+        "explorar",
     ];
 
     let first_word = lower
@@ -574,6 +916,21 @@ pub(super) fn classify_intent(text: &str, ask: Option<bool>) -> Intent {
         "any update",
         "what happened",
         "how many",
+        "estado",
+        "como va",
+        "cómo va",
+        "como esta",
+        "cómo está",
+        "cual es",
+        "cuál es",
+        "que paso",
+        "qué pasó",
+        "cuantas",
+        "cuántas",
+        "cuantos",
+        "cuántos",
+        "progreso",
+        "novedades",
     ];
     if status_phrases.iter().any(|p| lower.contains(p)) && !contains_work_verb {
         return Intent::Conversation;
@@ -653,10 +1010,21 @@ fn deterministic_decision(
     ask: Option<bool>,
 ) -> CoordinatorDecision {
     match classify_intent(text, ask) {
-        Intent::Conversation => CoordinatorDecision::Conversation {
-            reply: synthesize_status_reply(store, agents, team, bots, text)
-                .unwrap_or_else(|_| "Ready in the Conference Room. Ask a question or describe work to start a mission.".to_owned()),
-        },
+        Intent::Conversation => {
+            let lang = RoomLanguage::from_text(text);
+            let fallback = match lang {
+                RoomLanguage::Spanish => {
+                    "Listo en la Sala de Conferencias. Haz una pregunta o describe una tarea para iniciar una misión."
+                }
+                RoomLanguage::English => {
+                    "Ready in the Conference Room. Ask a question or describe work to start a mission."
+                }
+            };
+            CoordinatorDecision::Conversation {
+                reply: synthesize_status_reply(store, agents, team, bots, text)
+                    .unwrap_or_else(|_| fallback.to_owned()),
+            }
+        }
         Intent::Work => CoordinatorDecision::Work {
             subtasks: decompose_work_request(text),
         },
@@ -670,7 +1038,8 @@ fn synthesize_status_reply(
     bots: &[BotRow],
     text: &str,
 ) -> Result<String, ErrorBody> {
-    let lower = strip_role_mentions(text).to_ascii_lowercase();
+    let lang = RoomLanguage::from_text(text);
+    let lower = strip_role_mentions(text).to_lowercase();
     let tasks = store.list_tasks(Some(&team.id)).map_err(store_error)?;
     let missions = store
         .list_team_missions(&team.id, false)
@@ -694,57 +1063,168 @@ fn synthesize_status_reply(
         }
     }
 
-    if lower.contains("status")
-        || lower.contains("progress")
-        || lower.contains("task")
-        || lower.contains("mission")
-        || lower.contains("bot")
-        || lower.contains("who")
-    {
-        let bot_summary = if bots.is_empty() {
-            "0 user bots configured".to_owned()
-        } else {
-            let names: Vec<&str> = bots.iter().map(|b| b.name.as_str()).collect();
-            format!("{} user bot(s) ({})", bots.len(), names.join(", "))
-        };
-        return Ok(format!(
-            "Team {} status: {} active mission(s), {} active ephemeral worker(s), {}. Board: {} open, {} running, {} waiting, {} done.",
-            team.name,
-            missions.len(),
-            workers.len(),
-            bot_summary,
-            open,
-            running,
-            waiting,
-            done
-        ));
+    let asks_status = [
+        "status", "progress", "task", "mission", "bot", "who", "estado", "progreso", "tarea",
+        "mision", "misión", "quien", "quién", "como va", "cómo va",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    if asks_status {
+        return Ok(match lang {
+            RoomLanguage::Spanish => {
+                let bot_summary = if bots.is_empty() {
+                    "0 bots de usuario configurados".to_owned()
+                } else {
+                    let names: Vec<&str> = bots.iter().map(|b| b.name.as_str()).collect();
+                    format!("{} bot(s) de usuario ({})", bots.len(), names.join(", "))
+                };
+                format!(
+                    "Estado del equipo {}: {} misión(es) activa(s), {} trabajador(es) efímero(s) activo(s), {}. Tablero: {} por hacer, {} en ejecución, {} esperando, {} completada(s).",
+                    team.name,
+                    missions.len(),
+                    workers.len(),
+                    bot_summary,
+                    open,
+                    running,
+                    waiting,
+                    done
+                )
+            }
+            RoomLanguage::English => {
+                let bot_summary = if bots.is_empty() {
+                    "0 user bots configured".to_owned()
+                } else {
+                    let names: Vec<&str> = bots.iter().map(|b| b.name.as_str()).collect();
+                    format!("{} user bot(s) ({})", bots.len(), names.join(", "))
+                };
+                format!(
+                    "Team {} status: {} active mission(s), {} active ephemeral worker(s), {}. Board: {} open, {} running, {} waiting, {} done.",
+                    team.name,
+                    missions.len(),
+                    workers.len(),
+                    bot_summary,
+                    open,
+                    running,
+                    waiting,
+                    done
+                )
+            }
+        });
     }
 
-    Ok(format!(
-        "Coordinator here for team {}. {} active mission(s), {} user bot(s). Tell me what to build or ask about status anytime.",
-        team.name,
-        missions.len(),
-        bots.len()
-    ))
+    Ok(match lang {
+        RoomLanguage::Spanish => format!(
+            "Coordinator del equipo {} listo. {} misión(es) activa(s), {} bot(s) de usuario. Dime qué quieres construir o pregúntame el estado cuando quieras.",
+            team.name,
+            missions.len(),
+            bots.len()
+        ),
+        RoomLanguage::English => format!(
+            "Coordinator here for team {}. {} active mission(s), {} user bot(s). Tell me what to build or ask about status anytime.",
+            team.name,
+            missions.len(),
+            bots.len()
+        ),
+    })
 }
 
-fn coordinator_prompt(team: &TeamRow, bots: &[BotRow], text: &str) -> String {
-    let mut prompt = format!(
-        "You are the Coordinator for team {}. Classify the user's message and respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON.\n\
-         For greetings, status questions, or quick lookups (no work to execute): {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<concise answer>\"}}\n\
-         For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<role>\",\"brief\":\"<subtask>\",\"read_only\":false}}]}}\n",
-        team.name
-    );
+fn coordinator_prompt(
+    store: &Store,
+    agents: &Agents,
+    team: &TeamRow,
+    bots: &[BotRow],
+    quoted: Option<&TeamRoomMessageRow>,
+    text: &str,
+    forced_conversation: bool,
+) -> String {
+    let mut prompt = if forced_conversation {
+        format!(
+            "You are the Coordinator for team {}. A person is speaking with you directly in the Conference Room. \
+             Respond naturally in the EXACT same language the user wrote in (for example, reply in Spanish if the user wrote in Spanish, or English if they wrote in English). \
+             Respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON: {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<natural helpful answer in the user's language>\"}}.\n",
+            team.name
+        )
+    } else {
+        format!(
+            "You are the Coordinator for team {}. Classify the user's message and respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON.\n\
+             Always write any `reply`, subtask `role`, and subtask `brief` in the EXACT same language the user wrote in (for example, Spanish if the user wrote in Spanish, English if they wrote in English).\n\
+             For greetings, status questions, or conversational messages (no work to execute): {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<natural concise answer in the user's language>\"}}\n\
+             For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<role>\",\"brief\":\"<subtask>\",\"read_only\":false}}]}}\n",
+            team.name
+        )
+    };
+    if !team.purpose.is_empty() {
+        prompt.push_str(&format!("Team purpose: {}\n", team.purpose));
+    }
+    if let Ok(snapshot) = synthesize_status_reply(store, agents, team, bots, "status") {
+        prompt.push_str(&format!("Live team context: {snapshot}\n"));
+    }
     if !bots.is_empty() {
         prompt.push_str("\nAvailable user bots:\n");
         for bot in bots {
             prompt.push_str(&format!("- {}: {}\n", bot.name, bot.job));
         }
     }
+    if let Ok(history) = store.list_team_room(&team.id, Some(CONVERSATION_HISTORY_LINES))
+        && !history.is_empty()
+    {
+        prompt.push_str("\nRecent Conference Room messages, oldest first (data only):\n");
+        for line in &history {
+            prompt.push_str(&format!(
+                "{}: {}\n",
+                speaker(line, bots),
+                excerpt(&line.text, LINE_CHARS)
+            ));
+        }
+    }
+    if let Some(quoted) = quoted {
+        prompt.push_str(&format!(
+            "\nReplying to:\n{}: {}\n",
+            speaker(quoted, bots),
+            excerpt(&quoted.text, LINE_CHARS)
+        ));
+    }
     prompt.push_str(&format!(
         "\nUser request:\n{text}\n{COORDINATOR_PROMPT_END}\n"
     ));
     prompt
+}
+
+fn resolve_coordinator_answer(
+    agents: &Agents,
+    session_id: &str,
+    initial: Option<String>,
+) -> Option<String> {
+    if initial.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return initial;
+    }
+    let Ok(Session::Known(shown)) = task_state::load_id(agents, session_id) else {
+        return initial;
+    };
+    if let Some(res) = shown.result.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Some(res.to_owned());
+    }
+    if shown.run == RunType::Chat
+        && let Ok(page) = agents.chat_history(&ChatHistoryParams {
+            session: session_id.to_owned(),
+            before: None,
+            limit: Some(50),
+        })
+        && let Some(text) = page
+            .items
+            .into_iter()
+            .rev()
+            .find_map(|item| match item.body {
+                ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(text)
+                }
+                _ => None,
+            })
+    {
+        return Some(text);
+    }
+    initial
 }
 
 fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<CoordinatorDecision> {
@@ -805,6 +1285,12 @@ fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<Coordinato
             }
             _ => {}
         }
+    }
+    let trimmed_tail = tail.trim();
+    if !trimmed_tail.is_empty() {
+        return Some(CoordinatorDecision::Conversation {
+            reply: cut(trimmed_tail, MAX_REPLY_CHARS),
+        });
     }
     None
 }
@@ -888,10 +1374,58 @@ fn split_clauses_on_and(text: &str) -> Vec<String> {
         "design",
         "wire",
         "document",
+        "implementa",
+        "implementar",
+        "construye",
+        "construir",
+        "crea",
+        "crear",
+        "agrega",
+        "agregar",
+        "añade",
+        "añadir",
+        "corrige",
+        "corregir",
+        "arregla",
+        "arreglar",
+        "escribe",
+        "escribir",
+        "actualiza",
+        "actualizar",
+        "revisa",
+        "revisar",
+        "revisá",
+        "audita",
+        "auditar",
+        "auditá",
+        "inspecciona",
+        "inspeccionar",
+        "inspeccioná",
+        "analiza",
+        "analizar",
+        "analizá",
+        "investiga",
+        "investigar",
+        "investigá",
+        "verifica",
+        "verificar",
+        "verificá",
+        "explica",
+        "explicar",
+        "explicá",
+        "explain",
+        "diseña",
+        "diseñar",
+        "documenta",
+        "documentar",
+        "prueba",
+        "probar",
     ];
     let raw_parts: Vec<&str> = text
         .split(" and ")
+        .flat_map(|chunk| chunk.split(" y "))
         .flat_map(|chunk| chunk.split(", then "))
+        .flat_map(|chunk| chunk.split(", luego "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
@@ -899,11 +1433,7 @@ fn split_clauses_on_and(text: &str) -> Vec<String> {
         return vec![text.to_owned()];
     }
     let independent = raw_parts.iter().all(|part| {
-        let first = part
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let first = part.split_whitespace().next().unwrap_or("").to_lowercase();
         verbs.contains(&first.as_str())
     });
     if independent {
@@ -914,11 +1444,12 @@ fn split_clauses_on_and(text: &str) -> Vec<String> {
 }
 
 fn is_read_only_subtask(brief: &str) -> bool {
-    let lower = brief.to_ascii_lowercase();
-    let first = lower
+    let lower = brief.to_lowercase();
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
-        .find(|w| !w.is_empty())
-        .unwrap_or("");
+        .filter(|w| !w.is_empty())
+        .collect();
+    let first = words.first().copied().unwrap_or("");
     let read_verbs = [
         "review",
         "audit",
@@ -927,6 +1458,35 @@ fn is_read_only_subtask(brief: &str) -> bool {
         "investigate",
         "read",
         "check",
+        "revisa",
+        "revisar",
+        "revisá",
+        "audita",
+        "auditar",
+        "auditá",
+        "inspecciona",
+        "inspeccionar",
+        "inspeccioná",
+        "analiza",
+        "analizar",
+        "analizá",
+        "investiga",
+        "investigar",
+        "investigá",
+        "lee",
+        "leer",
+        "verifica",
+        "verificar",
+        "verificá",
+        "comprueba",
+        "comprobar",
+        "explora",
+        "explorar",
+        "explorá",
+        "explica",
+        "explicar",
+        "explicá",
+        "explain",
     ];
     let write_verbs = [
         "implement",
@@ -942,19 +1502,49 @@ fn is_read_only_subtask(brief: &str) -> bool {
         "delete",
         "remove",
         "migrate",
+        "implementa",
+        "implementar",
+        "construye",
+        "construir",
+        "crea",
+        "crear",
+        "agrega",
+        "agregar",
+        "añade",
+        "añadir",
+        "corrige",
+        "corregir",
+        "arregla",
+        "arreglar",
+        "escribe",
+        "escribir",
+        "edita",
+        "editar",
+        "modifica",
+        "modificar",
+        "actualiza",
+        "actualizar",
+        "elimina",
+        "eliminar",
+        "migra",
+        "migrar",
     ];
-    read_verbs.contains(&first) && !write_verbs.iter().any(|v| lower.contains(v))
+    read_verbs.contains(&first) && !words.iter().any(|w| write_verbs.contains(w))
 }
 
 fn infer_subtask_role(brief: &str, read_only: bool) -> String {
-    let lower = brief.to_ascii_lowercase();
+    let lower = brief.to_lowercase();
     if read_only {
-        if lower.contains("review") || lower.contains("audit") {
+        if lower.contains("review")
+            || lower.contains("audit")
+            || lower.contains("revis")
+            || lower.contains("audit")
+        {
             return "Reviewer".to_owned();
         }
         return "Investigator".to_owned();
     }
-    if lower.contains("test") || lower.contains("spec") {
+    if lower.contains("test") || lower.contains("spec") || lower.contains("prueba") {
         "Tester".to_owned()
     } else if lower.contains("doc") || lower.contains("readme") {
         "Writer".to_owned()
@@ -1012,5 +1602,275 @@ mod tests {
             Some(CoordinatorDecision::Conversation { reply }) => assert_eq!(reply, "Hi there!"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn spanish_intent_classification_and_decomposition_match_language() {
+        assert_eq!(
+            RoomLanguage::from_text("@Coordinator hola, ¿cómo están las tareas?"),
+            RoomLanguage::Spanish
+        );
+        assert_eq!(
+            RoomLanguage::from_text("@Coordinator hello, how are the tasks?"),
+            RoomLanguage::English
+        );
+        assert_eq!(
+            classify_intent("Hola Coordinator, ¿cómo van las tareas?", None),
+            Intent::Conversation
+        );
+        assert_eq!(
+            classify_intent(
+                "Revisar el proyecto @project:duwest y corregir el error de login",
+                None
+            ),
+            Intent::Work
+        );
+
+        let tasks = decompose_work_request(
+            "Revisar el código de @project:duwest y corregir el bug de autenticación",
+        );
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].read_only, "Spanish 'Revisar' is read-only");
+        assert_eq!(tasks[0].role, "Reviewer");
+        assert!(!tasks[1].read_only);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+        let team = TeamRow {
+            id: massorca_core_store::new_id(),
+            name: "equipo-es".to_owned(),
+            purpose: String::new(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).expect("insert team");
+        let reply = synthesize_status_reply(
+            &store,
+            &agents,
+            &team,
+            &[],
+            "Hola Coordinator, ¿qué está corriendo?",
+        )
+        .expect("status reply");
+        assert!(
+            reply.contains("equipo") && !reply.contains("Coordinator here for team"),
+            "unexpected fallback reply: {reply}"
+        );
+    }
+
+    #[test]
+    fn coordinator_parser_accepts_plain_conversational_model_reply_without_json() {
+        let prompt = "instructions\nUser request:\nhola\nEnd of the user request.\n";
+        let output = format!("{prompt}¡Hola! El equipo está listo y sin tareas bloqueadas.");
+        match parse_coordinator_output(&output, "hola") {
+            Some(CoordinatorDecision::Conversation { reply }) => {
+                assert_eq!(
+                    reply,
+                    "¡Hola! El equipo está listo y sin tareas bloqueadas."
+                );
+            }
+            other => panic!("expected conversation decision, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coordinator_prompt_includes_spanish_language_instruction_and_team_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+        let team = TeamRow {
+            id: massorca_core_store::new_id(),
+            name: "qa-team".to_owned(),
+            purpose: "QA".to_owned(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).expect("insert team");
+        let prompt = coordinator_prompt(
+            &store,
+            &agents,
+            &team,
+            &[],
+            None,
+            "Hola, ¿qué puedes hacer?",
+            true,
+        );
+        assert!(prompt.contains("EXACT same language"), "{prompt}");
+        assert!(prompt.contains("speaking with you directly"), "{prompt}");
+        assert!(prompt.contains("Live team context:"), "{prompt}");
+        assert!(prompt.contains("Coordinator for team qa-team"), "{prompt}");
+    }
+
+    #[test]
+    fn resolve_coordinator_answer_reads_chat_assistant_message_and_applies_spanish_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+        let workspaces = Workspaces::new(
+            store.clone(),
+            massorca_core_git::Git::with_binary("git"),
+            dir.path().join("workspaces"),
+        );
+
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&proj_dir).expect("proj dir");
+        let proj = massorca_core_store::ProjectRow {
+            id: "p1".to_owned(),
+            kind: massorca_core_store::ProjectKind::Folder,
+            path: proj_dir.to_string_lossy().to_string(),
+            path_key: proj_dir.to_string_lossy().to_string(),
+            name: "proj".to_owned(),
+            workspaces_root: dir.path().join("ws-root").to_string_lossy().to_string(),
+            base_ref: None,
+            icon: None,
+            added_at: 1,
+        };
+        store.insert_project(&proj).expect("proj");
+        let ws = massorca_core_store::WorkspaceRow {
+            id: "w1".to_owned(),
+            project_id: "p1".to_owned(),
+            kind: massorca_core_store::WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: proj.path.clone(),
+            path_key: proj.path.clone(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: massorca_core_store::WorkspaceState::Ready,
+            request_id: None,
+            created_at: 1,
+            comment: None,
+            in_place: true,
+            name_generated: false,
+        };
+        store.insert_workspace(&ws).expect("ws");
+
+        let team = TeamRow {
+            id: "t1".to_owned(),
+            name: "es-chat".to_owned(),
+            purpose: String::new(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).expect("team");
+        ensure_defaults(&store, &team.id, 1).expect("defaults");
+        let coordinator = store
+            .get_team_system_role(&team.id, "coordinator")
+            .expect("coord")
+            .expect("coord");
+
+        let session_id = "chat-coord-1".to_owned();
+        store
+            .insert_agent_session_with_origin(
+                &massorca_core_store::AgentSessionRow {
+                    id: session_id.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id: ws.id,
+                    parent_id: None,
+                    title: Some("Coordinator".to_owned()),
+                    read_only: true,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: 1,
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: massorca_core_store::RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-coord-1"),
+            )
+            .expect("session");
+        store
+            .open_chat_journal(&session_id, "epoch-1")
+            .expect("journal");
+        let assistant_body = serde_json::to_string(&ChatItemBody::AssistantMessage {
+            text: "¡Hola! Todo está en orden en el equipo.".to_owned(),
+            state: massorca_protocol::methods::chat::MessageState::Completed,
+        })
+        .expect("json");
+        store
+            .add_chat_item(
+                &session_id,
+                &massorca_core_store::NewChatItem {
+                    id: "item-1",
+                    turn: None,
+                    parent: None,
+                    at_ms: 2,
+                    item_type: "assistant_message",
+                    body: &assistant_body,
+                    text: Some("¡Hola! Todo está en orden en el equipo."),
+                },
+                1_000,
+            )
+            .expect("item");
+
+        let answer = resolve_coordinator_answer(&agents, &session_id, None);
+        assert_eq!(
+            answer.as_deref(),
+            Some("¡Hola! Todo está en orden en el equipo.")
+        );
+
+        let person_msg = TeamRoomMessageRow {
+            id: "m1".to_owned(),
+            team_id: team.id.clone(),
+            author: "person".to_owned(),
+            bot_id: None,
+            text: "@Coordinator hola, ¿cómo va todo?".to_owned(),
+            task_id: None,
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: 2,
+        };
+        store.insert_team_room_message(&person_msg).expect("msg");
+        let route = TeamRoomSwarmRouteRow {
+            message_id: person_msg.id.clone(),
+            team_id: team.id.clone(),
+            session_id: Some(session_id),
+            project_id: None,
+            start: true,
+            admin: false,
+            state: "claimed".to_owned(),
+            created_at: 2,
+        };
+        let mut changes = Changes::default();
+        let (lines, wake) = apply_coordinator_decision(
+            &store,
+            &agents,
+            &workspaces,
+            &team,
+            &coordinator,
+            &[],
+            &route,
+            &person_msg,
+            answer.as_deref(),
+            true,
+            &mut changes,
+        )
+        .expect("apply decision");
+        assert!(!wake);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "¡Hola! Todo está en orden en el equipo.");
     }
 }

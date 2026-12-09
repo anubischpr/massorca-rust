@@ -71,14 +71,7 @@ pub(super) fn typing(
         .get_team_system_role(&team.id, "monitor")
         .map_err(store_error)?;
     let monitor_enabled = monitor_role.as_ref().is_none_or(|r| r.enabled);
-    let monitor_active = monitor_enabled
-        && active_missions.iter().any(|mission| {
-            mission.monitor_state == "awake"
-                && store
-                    .list_team_mission_tasks(&mission.id)
-                    .ok()
-                    .is_some_and(|mts| mts.iter().any(|mt| mt.queue_state == "running"))
-        });
+    let monitor_active = monitor_enabled && super::swarm_monitor::is_typing(&team.id);
     if monitor_active {
         let monitor_id = monitor_role.map_or_else(|| format!("{}:monitor", team.id), |r| r.id);
         push_unique(monitor_id, "Monitor".to_owned());
@@ -312,7 +305,7 @@ mod tests {
             }]
         );
 
-        // Once a mission task is running and Monitor is awake, Monitor is reported in typing.
+        // Running mission task + awake Monitor must NOT stay permanently typing when idle.
         store
             .insert_team_mission_task(&TeamMissionTaskRow {
                 id: new_id(),
@@ -335,9 +328,20 @@ mod tests {
                 updated_at: now,
             })
             .expect("insert running mission task");
-        let with_monitor = typing(&store, &agents, &team, &bots).unwrap();
+        let idle_with_awake_monitor = typing(&store, &agents, &team, &bots).unwrap();
         assert_eq!(
-            with_monitor,
+            idle_with_awake_monitor,
+            vec![RoomTyping {
+                bot_id: format!("{}:coordinator", team.id),
+                bot_name: "Coordinator".to_owned(),
+            }]
+        );
+
+        // Monitor is reported only while actively checking, and clears once check_active_missions finishes.
+        crate::features::teams::swarm_monitor::set_typing(&team.id, true);
+        let while_checking = typing(&store, &agents, &team, &bots).unwrap();
+        assert_eq!(
+            while_checking,
             vec![
                 RoomTyping {
                     bot_id: format!("{}:coordinator", team.id),
@@ -348,6 +352,21 @@ mod tests {
                     bot_name: "Monitor".to_owned(),
                 },
             ]
+        );
+        crate::features::teams::swarm_monitor::check_active_missions(
+            &store,
+            &agents,
+            now + 400_000,
+            crate::features::teams::swarm_monitor::DEFAULT_STALL_THRESHOLD_MS,
+        )
+        .expect("check clears monitor typing");
+        let after_notice = typing(&store, &agents, &team, &bots).unwrap();
+        assert_eq!(
+            after_notice,
+            vec![RoomTyping {
+                bot_id: format!("{}:coordinator", team.id),
+                bot_name: "Coordinator".to_owned(),
+            }]
         );
 
         // Link a running task with an unverifiable/active session? Let's test completed vs active task guard:

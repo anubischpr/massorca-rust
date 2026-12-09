@@ -14,7 +14,7 @@ use super::routine_history::{RoutineHistory, RunsState};
 use super::team_edit::TeamChange;
 use super::types::{
     AddressId, BoardOwner, Bot, BotId, Column, HostChoice, MemoryId, MemoryTab, Pick, Project,
-    ProjectId, RoutineId, RunOutcome, Task, Team, TeamId,
+    ProjectId, RoutineId, RunOutcome, Task, TaskId, Team, TeamId,
 };
 
 /// Names hold at most this many characters (screens 4.5, 4.7).
@@ -92,6 +92,8 @@ pub struct TeamsState {
     selected: Option<TeamId>,
     /// A Board card picked up with the keyboard and not yet dropped.
     pick: Option<Pick>,
+    /// The Board card whose task/session detail panel is open.
+    selected_board_task: Option<(BoardOwner, TaskId)>,
     /// The memory tab the Memory page shows.
     memory_tab: MemoryTab,
     /// Why the last card move was refused, shown on the Board until the next pick.
@@ -128,6 +130,7 @@ impl TeamsState {
             teams,
             selected: None,
             pick: None,
+            selected_board_task: None,
             memory_tab: MemoryTab::default(),
             notice: None,
             access_notice: None,
@@ -185,8 +188,14 @@ impl TeamsState {
                 .tasks(pick.board)
                 .is_some_and(|tasks| tasks.iter().any(|task| task.id == pick.task))
         });
+        let selected_board_task = self.selected_board_task.filter(|(board, task_id)| {
+            fresh
+                .tasks(*board)
+                .is_some_and(|tasks| tasks.iter().any(|task| task.id == *task_id))
+        });
         fresh.selected = selected;
         fresh.pick = pick;
+        fresh.selected_board_task = selected_board_task;
         fresh.memory_tab = self.memory_tab;
         fresh.notice = self.notice.clone();
         fresh.access_notice = self.access_notice.clone();
@@ -234,6 +243,29 @@ impl TeamsState {
 
     pub fn pick(&self) -> Option<&Pick> {
         self.pick.as_ref()
+    }
+
+    /// The task currently opened in the Board's detail panel for `board`, if one is selected.
+    pub fn selected_board_task(&self, board: BoardOwner) -> Option<TaskId> {
+        self.selected_board_task
+            .filter(|(owner, _)| *owner == board)
+            .map(|(_, task)| task)
+    }
+
+    /// Opens `task` in the Board's detail panel when it exists on `board`.
+    pub fn select_board_task(&mut self, board: BoardOwner, task: TaskId) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let tasks = self.tasks(board).ok_or(TeamError::Missing)?;
+        if !tasks.iter().any(|item| item.id == task) {
+            return Err(TeamError::Missing);
+        }
+        self.selected_board_task = Some((board, task));
+        Ok(())
+    }
+
+    /// Closes the Board's task/session detail panel.
+    pub fn clear_board_task(&mut self) {
+        self.selected_board_task = None;
     }
 
     pub fn memory_tab(&self) -> MemoryTab {

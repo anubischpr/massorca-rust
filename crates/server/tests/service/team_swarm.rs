@@ -2,13 +2,14 @@
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::events::TOPIC_TEAM_SWARM_CHANGED;
+use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
 use massorca_protocol::methods::tasks::{Column, TaskListParams};
 use massorca_protocol::methods::team_room::{TeamRoomListParams, TeamRoomPostParams};
 use massorca_protocol::methods::teams::{
     BotAddParams, BotRemoveParams, MissionStatus, MissionTaskQueueState, MonitorState,
     SwarmCharacter, SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamCreateParams,
-    TeamMissionListParams, TeamMissionRef, TeamRef, TeamSwarmConfigUpdateParams,
-    TeamSwarmWorkerListParams, TeamSystemRoleUpdateParams,
+    TeamMissionListParams, TeamMissionRef, TeamProjectAddParams, TeamRef,
+    TeamSwarmConfigUpdateParams, TeamSwarmWorkerListParams, TeamSystemRoleUpdateParams,
 };
 
 use super::common::{connect, remote_code, start, stop, temp_home};
@@ -435,6 +436,118 @@ async fn mention_fast_path_skips_swarm_and_concurrency_cap_queues_overflow() {
         .await
         .expect("mission show");
     assert_eq!(shown.id, m.id);
+
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn spanish_coordinator_replies_and_project_mention_readonly_mission() {
+    let home = temp_home();
+    let repo_dir = home.path().join("duwest-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let init = massorca_process::command("git")
+        .args(["init"])
+        .current_dir(&repo_dir)
+        .output()
+        .expect("git init");
+    assert!(init.status.success(), "git init failed");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let project = client
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().to_string(),
+            name: Some("duwest".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("project.add");
+
+    client
+        .team_create(&TeamCreateParams {
+            name: "es-team".to_owned(),
+            purpose: Some("Pruebas en español".to_owned()),
+            character: None,
+            access: None,
+            workspaces: Some(true),
+        })
+        .await
+        .expect("team.create");
+    let team_proj = client
+        .team_project_add(&TeamProjectAddParams {
+            team: "es-team".to_owned(),
+            name: "duwest".to_owned(),
+            goal: Some("Mantener duwest".to_owned()),
+            brief: None,
+            source_project: Some(project.id),
+            code_source: None,
+        })
+        .await
+        .expect("team.project_add");
+
+    // 1. Spanish conversational question gets Spanish reply and creates 0 tasks.
+    let mut ask_post = room_post("es-team", "Hola Coordinator, ¿cómo está el equipo?", None);
+    ask_post.ask = Some(true);
+    let ask_res = client.team_room_post(&ask_post).await.expect("spanish ask");
+    let reply = ask_res.messages.last().expect("coordinator reply");
+    assert!(
+        reply.text.contains("equipo") && !reply.text.contains("Coordinator here for team"),
+        "expected Spanish reply, got: {}",
+        reply.text
+    );
+    assert!(
+        client
+            .task_list(&TaskListParams {
+                team: Some("es-team".to_owned()),
+                project: None,
+                bot: None,
+                column: None,
+            })
+            .await
+            .expect("tasks")
+            .tasks
+            .is_empty()
+    );
+
+    // 2. Spanish work request referencing @project:duwest launches Spanish mission and targets duwest.
+    let work_res = client
+        .team_room_post(&room_post(
+            "es-team",
+            "Revisá @project:duwest y explicá la arquitectura",
+            Some(false),
+        ))
+        .await
+        .expect("spanish mission");
+    let mission_msg = work_res.messages.last().expect("mission notice");
+    assert!(
+        mission_msg.text.contains("Misión Swarm iniciada"),
+        "expected Spanish mission announcement, got: {}",
+        mission_msg.text
+    );
+
+    let swarm = client
+        .team_swarm_show(&TeamRef {
+            team: "es-team".to_owned(),
+        })
+        .await
+        .expect("swarm show");
+    assert_eq!(swarm.missions.len(), 1);
+    assert_eq!(swarm.missions[0].tasks.len(), 2);
+    assert!(swarm.missions[0].tasks.iter().all(|t| t.read_only));
+
+    let tasks = client
+        .task_list(&TaskListParams {
+            team: Some("es-team".to_owned()),
+            project: Some(team_proj.id),
+            bot: None,
+            column: Some(Column::Open),
+        })
+        .await
+        .expect("project tasks");
+    assert_eq!(tasks.tasks.len(), 2);
 
     stop(running).await;
 }

@@ -4,7 +4,7 @@
 //! - On stall or blocker, posts an `@mention` in Conference Room calling the responsible bot/worker or `@Coordinator`.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use massorca_core_agents::Agents;
@@ -21,8 +21,31 @@ use crate::context::AppState;
 use crate::shutdown::ShutdownSignal;
 
 use super::swarm::{ensure_defaults, insert_swarm_room_line};
+use super::swarm_route::RoomLanguage;
 use super::task_state;
 use super::{blocking_state, selectors, store_error};
+
+/// Teams for which Monitor is currently composing/checking an alert (`room.typing` source).
+static ACTIVE_MONITOR_TYPING: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(super) fn set_typing(team_id: &str, active: bool) {
+    let mut guard = ACTIVE_MONITOR_TYPING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if active {
+        guard.insert(team_id.to_owned());
+    } else {
+        guard.remove(team_id);
+    }
+}
+
+pub(super) fn is_typing(team_id: &str) -> bool {
+    ACTIVE_MONITOR_TYPING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(team_id)
+}
 
 /// How often the monitor checks active missions when awake.
 const MONITOR_INTERVAL: Duration = Duration::from_secs(20);
@@ -98,87 +121,124 @@ pub(super) fn check_active_missions(
 ) -> Result<Vec<String>, ErrorBody> {
     let active = store.list_active_missions().map_err(store_error)?;
     let mut alerted_teams = Vec::new();
-
-    for mission in active {
-        ensure_defaults(store, &mission.team_id, now)?;
-        let monitor_role = store
-            .get_team_system_role(&mission.team_id, "monitor")
-            .map_err(store_error)?;
-        let Some(monitor) = monitor_role else {
-            continue;
-        };
-        if !monitor.enabled {
-            if mission.monitor_state != "sleeping" {
-                let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
-            }
-            continue;
-        }
-
-        let tasks = store
-            .list_team_mission_tasks(&mission.id)
-            .map_err(store_error)?;
-        let has_open = tasks
-            .iter()
-            .any(|mt| matches!(mt.queue_state.as_str(), "queued" | "running"));
-        if !has_open {
-            let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
-            continue;
-        }
-
-        let _ = store.set_team_mission_monitor_check(&mission.id, "awake", now);
-
-        let team = selectors::team(store, &mission.team_id)?;
-        let bots = store.list_bots(&team.id).map_err(store_error)?;
-        let workers = store
-            .list_team_swarm_workers(&team.id, Some(&mission.id), true)
-            .map_err(store_error)?;
-        let recent_room = store
-            .list_team_room(&team.id, Some(30))
-            .map_err(store_error)?;
-        let monitor_message_ids: HashSet<String> = store
-            .list_team_room_swarm_senders(&team.id)
-            .map_err(store_error)?
-            .into_iter()
-            .filter(|s| s.sender_kind == "monitor")
-            .map(|s| s.message_id)
-            .collect();
-
-        for mt in &tasks {
-            let Some(reason) = detect_stall(store, agents, mt, now, stall_threshold_ms)? else {
-                continue;
-            };
-            if already_alerted_recently(
-                &recent_room,
-                &monitor_message_ids,
-                mt.task_id.as_deref(),
-                now,
-            ) {
-                continue;
-            }
-            let target = responsible_mention(&bots, &workers, mt);
-            let model_note = monitor
-                .model
-                .as_deref()
-                .map(|m| format!(" [monitor:{m}]"))
-                .unwrap_or_default();
-            let text = format!("{target} {reason}{model_note}");
-            insert_swarm_room_line(
-                store,
-                &team,
-                SwarmSenderKind::Monitor,
-                Some(monitor.id.clone()),
-                "Monitor",
-                &monitor.character,
-                text,
-                mt.task_id.clone(),
-            )?;
-            if !alerted_teams.contains(&team.id) {
-                alerted_teams.push(team.id.clone());
-            }
-        }
+    let inspected_teams: Vec<String> = active.iter().map(|m| m.team_id.clone()).collect();
+    for team_id in &inspected_teams {
+        set_typing(team_id, true);
     }
 
+    let result: Result<(), ErrorBody> = (|| {
+        for mission in active {
+            ensure_defaults(store, &mission.team_id, now)?;
+            let monitor_role = store
+                .get_team_system_role(&mission.team_id, "monitor")
+                .map_err(store_error)?;
+            let Some(monitor) = monitor_role else {
+                continue;
+            };
+            if !monitor.enabled {
+                if mission.monitor_state != "sleeping" {
+                    let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
+                }
+                continue;
+            }
+
+            let tasks = store
+                .list_team_mission_tasks(&mission.id)
+                .map_err(store_error)?;
+            let has_open = tasks
+                .iter()
+                .any(|mt| matches!(mt.queue_state.as_str(), "queued" | "running"));
+            if !has_open {
+                let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
+                continue;
+            }
+
+            let _ = store.set_team_mission_monitor_check(&mission.id, "awake", now);
+
+            let team = selectors::team(store, &mission.team_id)?;
+            let lang = mission_room_language(
+                store,
+                &team.id,
+                mission.room_message_id.as_deref(),
+                &mission.goal,
+            );
+            let bots = store.list_bots(&team.id).map_err(store_error)?;
+            let workers = store
+                .list_team_swarm_workers(&team.id, Some(&mission.id), true)
+                .map_err(store_error)?;
+            let recent_room = store
+                .list_team_room(&team.id, Some(30))
+                .map_err(store_error)?;
+            let monitor_message_ids: HashSet<String> = store
+                .list_team_room_swarm_senders(&team.id)
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|s| s.sender_kind == "monitor")
+                .map(|s| s.message_id)
+                .collect();
+
+            for mt in &tasks {
+                let Some(reason) = detect_stall(store, agents, mt, now, stall_threshold_ms, lang)?
+                else {
+                    continue;
+                };
+                if already_alerted_recently(
+                    &recent_room,
+                    &monitor_message_ids,
+                    mt.task_id.as_deref(),
+                    now,
+                ) {
+                    continue;
+                }
+                let target = responsible_mention(&bots, &workers, mt);
+                let model_note = monitor
+                    .model
+                    .as_deref()
+                    .map(|m| format!(" [monitor:{m}]"))
+                    .unwrap_or_default();
+                let text = format!("{target} {reason}{model_note}");
+                insert_swarm_room_line(
+                    store,
+                    &team,
+                    SwarmSenderKind::Monitor,
+                    Some(monitor.id.clone()),
+                    "Monitor",
+                    &monitor.character,
+                    text,
+                    mt.task_id.clone(),
+                )?;
+                if !alerted_teams.contains(&team.id) {
+                    alerted_teams.push(team.id.clone());
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    for team_id in &inspected_teams {
+        set_typing(team_id, false);
+    }
+    result?;
+
     Ok(alerted_teams)
+}
+
+fn mission_room_language(
+    store: &Store,
+    team_id: &str,
+    room_message_id: Option<&str>,
+    goal: &str,
+) -> RoomLanguage {
+    if let Some(msg_id) = room_message_id
+        && let Ok(Some(msg)) = store.get_team_room_message(msg_id)
+    {
+        return RoomLanguage::from_text(&msg.text);
+    }
+    let goal_lang = RoomLanguage::from_text(goal);
+    if goal_lang != RoomLanguage::English {
+        return goal_lang;
+    }
+    RoomLanguage::from_team_room(store, team_id, None)
 }
 
 fn detect_stall(
@@ -187,12 +247,18 @@ fn detect_stall(
     mt: &TeamMissionTaskRow,
     now: i64,
     stall_threshold_ms: i64,
+    lang: RoomLanguage,
 ) -> Result<Option<String>, ErrorBody> {
     if mt.bring_back_status.as_deref() == Some("conflict") {
-        return Ok(Some(format!(
-            "Bring-back merge conflict on `{}` needs resolution.",
-            mt.branch.as_deref().unwrap_or(&mt.role)
-        )));
+        let target = mt.branch.as_deref().unwrap_or(&mt.role);
+        return Ok(Some(match lang {
+            RoomLanguage::English => {
+                format!("Bring-back merge conflict on `{target}` needs resolution.")
+            }
+            RoomLanguage::Spanish => {
+                format!("El conflicto de merge en bring-back sobre `{target}` necesita resolución.")
+            }
+        }));
     }
     if mt.queue_state != "running" {
         return Ok(None);
@@ -206,26 +272,64 @@ fn detect_stall(
     let session = task_state::load(agents, &task)?;
     let standing = task_state::standing(&task, &session);
     let age_ms = now.saturating_sub(task.updated_at);
+    let reason_detail = task
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail_suffix = reason_detail
+        .map(|detail| format!(" ({detail})"))
+        .unwrap_or_default();
     match standing.state {
-        CardState::Stuck => Ok(Some(format!(
-            "Subtask \"{}\" is stuck; please inspect and unblock.",
-            task.title
-        ))),
-        CardState::Stopped => Ok(Some(format!(
-            "Subtask \"{}\" stopped without completing; please review.",
-            task.title
-        ))),
-        CardState::Waiting if age_ms >= stall_threshold_ms => Ok(Some(format!(
-            "Subtask \"{}\" has been waiting without progress for {}s.",
-            task.title,
-            age_ms / 1000
-        ))),
+        CardState::Stuck => Ok(Some(match lang {
+            RoomLanguage::English => format!(
+                "Subtask \"{}\" is stuck{detail_suffix}; please inspect and unblock.",
+                task.title
+            ),
+            RoomLanguage::Spanish => format!(
+                "La subtarea \"{}\" está trabada{detail_suffix}; revisala para desbloquearla.",
+                task.title
+            ),
+        })),
+        CardState::Stopped => Ok(Some(match lang {
+            RoomLanguage::English => format!(
+                "Subtask \"{}\" stopped without completing{detail_suffix}; please review.",
+                task.title
+            ),
+            RoomLanguage::Spanish => format!(
+                "La subtarea \"{}\" se detuvo sin completarse{detail_suffix}; por favor revisala.",
+                task.title
+            ),
+        })),
+        CardState::Waiting if age_ms >= stall_threshold_ms => {
+            let secs = age_ms / 1000;
+            Ok(Some(match lang {
+                RoomLanguage::English => {
+                    format!(
+                        "Subtask \"{}\" has been waiting without progress for {secs}s.",
+                        task.title
+                    )
+                }
+                RoomLanguage::Spanish => {
+                    format!(
+                        "La subtarea \"{}\" lleva {secs}s esperando sin avanzar.",
+                        task.title
+                    )
+                }
+            }))
+        }
         CardState::Working | CardState::NotStarted if age_ms >= stall_threshold_ms * 3 => {
-            Ok(Some(format!(
-                "Subtask \"{}\" has had no activity update for {}s; checking in.",
-                task.title,
-                age_ms / 1000
-            )))
+            let secs = age_ms / 1000;
+            Ok(Some(match lang {
+                RoomLanguage::English => format!(
+                    "Subtask \"{}\" has had no activity update for {secs}s; checking in.",
+                    task.title
+                ),
+                RoomLanguage::Spanish => format!(
+                    "La subtarea \"{}\" lleva {secs}s sin novedades de actividad; paso a revisar.",
+                    task.title
+                ),
+            }))
         }
         _ => Ok(None),
     }
@@ -428,5 +532,148 @@ mod tests {
             .expect("get mission")
             .expect("mission");
         assert_eq!(after.monitor_state, "sleeping");
+    }
+
+    #[test]
+    fn monitor_alerts_in_spanish_include_error_and_clear_typing_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "alpha-es".to_owned(),
+            purpose: String::new(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1_000,
+        };
+        store.insert_team(&team).expect("insert team");
+
+        let person_msg = massorca_core_store::TeamRoomMessageRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            author: "person".to_owned(),
+            bot_id: None,
+            text: "Revisá el proyecto @project:duwest por favor".to_owned(),
+            task_id: None,
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: 1_000,
+        };
+        store.insert_team_room_message(&person_msg).expect("person");
+
+        let mission = TeamMissionRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            room_message_id: Some(person_msg.id),
+            title: "Revisar duwest".to_owned(),
+            goal: "Revisá el proyecto @project:duwest por favor".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).expect("mission");
+
+        let task = TaskRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "Revisar duwest".to_owned(),
+            body: "Revisá el proyecto".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some("missing-session".to_owned()),
+            outcome: None,
+            error: Some("Claude CLI exited with permission error".to_owned()),
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.insert_task(&task).expect("task");
+
+        let worker = TeamSwarmWorkerRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            mission_id: mission.id.clone(),
+            name: "Javier".to_owned(),
+            role: "Reviewer".to_owned(),
+            brief: "Revisar".to_owned(),
+            character: "square".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read_only: true,
+            status: "running".to_owned(),
+            task_id: Some(task.id.clone()),
+            session_id: Some("missing-session".to_owned()),
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store.insert_team_swarm_worker(&worker).expect("worker");
+
+        let mt = TeamMissionTaskRow {
+            id: new_id(),
+            mission_id: mission.id,
+            team_id: team.id.clone(),
+            task_id: Some(task.id),
+            bot_id: None,
+            worker_id: Some(worker.id),
+            role: "Reviewer".to_owned(),
+            brief: "Revisar".to_owned(),
+            read_only: true,
+            queue_state: "running".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.insert_team_mission_task(&mt).expect("mt");
+
+        let alerted = check_active_missions(&store, &agents, 5_000, DEFAULT_STALL_THRESHOLD_MS)
+            .expect("check");
+        assert_eq!(alerted, vec![team.id.clone()]);
+        assert!(
+            !is_typing(&team.id),
+            "Monitor typing must clear once notice posts"
+        );
+
+        let room = store.list_team_room(&team.id, Some(10)).expect("room");
+        let monitor_line = room.last().expect("monitor notice");
+        assert!(monitor_line.text.starts_with("@Javier "));
+        assert!(
+            monitor_line.text.contains("se detuvo sin completarse"),
+            "{}",
+            monitor_line.text
+        );
+        assert!(
+            monitor_line
+                .text
+                .contains("Claude CLI exited with permission error"),
+            "{}",
+            monitor_line.text
+        );
     }
 }

@@ -626,3 +626,183 @@ async fn live_coordinator_turn_reports_typing_and_emits_room_changed_on_start_an
 
     stop(running).await;
 }
+
+#[tokio::test]
+async fn live_coordinator_delegates_spanish_ask_conversation_to_model_and_clears_typing() {
+    let home = temp_home();
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate_file = gate_dir.path().join("release_es.txt");
+
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    let kinds_dir = profile_dir.join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("coord_es.cmd");
+        let gate_str = gate_file.to_string_lossy().replace('/', "\\");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\n:wait\r\nif exist \"{gate_str}\" goto done\r\nping -n 1 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho SWARM_DECISION:{{\"intent\":\"conversation\",\"reply\":\"Hola, todo listo en espanol.\"}}\r\n"
+            ),
+        )
+        .expect("coord_es.cmd");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("coord_es.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.05; done\necho 'SWARM_DECISION:{{\"intent\":\"conversation\",\"reply\":\"Hola, todo listo en espanol.\"}}'\n",
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("coord_es.sh");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    let kind = serde_json::json!({
+        "id": "coord-es-fake",
+        "name": "Coord ES Fake",
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "permission_modes": [
+            { "id": "plan", "label": "Plan", "args": [] }
+        ],
+        "default_permission_mode": "plan"
+    });
+    std::fs::write(kinds_dir.join("coord-es-fake.json"), kind.to_string()).expect("kind json");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    assert!(
+        kinds
+            .kinds
+            .iter()
+            .any(|k| k.id == "coord-es-fake" && k.installed)
+    );
+    let team = client
+        .team_create(&TeamCreateParams {
+            name: "es-live-coord".to_owned(),
+            purpose: None,
+            character: None,
+            access: None,
+            workspaces: None,
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: "es-live-coord".to_owned(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("coord-es-fake".to_owned()),
+            model: None,
+            effort: None,
+            enabled: Some(true),
+        })
+        .await
+        .expect("set coordinator kind");
+
+    let mut events = client.subscribe_events().await.expect("events");
+    let posted = client
+        .team_room_post(&TeamRoomPostParams {
+            team: "es-live-coord".to_owned(),
+            text: "@Coordinator hola, ¿cómo estás?".to_owned(),
+            bot: None,
+            to: None,
+            session: None,
+            agent_token: None,
+            start: Some(true),
+            reply_to: None,
+            ask: Some(true),
+            route: None,
+        })
+        .await
+        .expect("non-blocking spanish ask post");
+    assert_eq!(posted.messages.len(), 1);
+
+    // Forced conversation (`ask: true`) still delegates to the Coordinator model (`typing` includes Coordinator).
+    let mut saw_start_typing = false;
+    while let Ok(Some(Ok(ev))) = tokio::time::timeout(
+        super::common::REPLY_WAIT,
+        events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+    )
+    .await
+    {
+        if ev.topic == TOPIC_TEAM_ROOM_CHANGED && ev.id == team.id {
+            saw_start_typing = true;
+            break;
+        }
+    }
+    assert!(saw_start_typing, "expected team.room_changed on turn start");
+
+    let while_running = client
+        .team_room_list(&TeamRoomListParams {
+            team: "es-live-coord".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("room_list while running");
+    assert_eq!(
+        while_running.typing,
+        vec![RoomTyping {
+            bot_id: format!("{}:coordinator", team.id),
+            bot_name: "Coordinator".to_owned(),
+        }]
+    );
+
+    std::fs::write(&gate_file, "go").expect("release gate");
+    let mut got_spanish_reply = false;
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(ev))) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+        )
+        .await
+            && ev.topic == TOPIC_TEAM_ROOM_CHANGED
+            && ev.id == team.id
+        {
+            let room = client
+                .team_room_list(&TeamRoomListParams {
+                    team: "es-live-coord".to_owned(),
+                    limit: None,
+                })
+                .await
+                .expect("room_list");
+            if room.messages.len() >= 2 {
+                assert!(room.typing.is_empty(), "typing cleared: {:?}", room.typing);
+                assert_eq!(room.messages[1].bot_name.as_deref(), Some("Coordinator"));
+                assert!(
+                    !room.messages[1].text.contains("Coordinator here for team")
+                        && (room.messages[1].text.contains("equipo")
+                            || room.messages[1].text.contains("espanol")),
+                    "expected Spanish reply, got: {}",
+                    room.messages[1].text
+                );
+                got_spanish_reply = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_spanish_reply,
+        "expected Spanish reply for forced ask conversation"
+    );
+
+    stop(running).await;
+}

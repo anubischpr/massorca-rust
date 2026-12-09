@@ -31,7 +31,7 @@ use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task::{removed, view_of};
-use super::task_outcome::latch_at_link;
+use super::task_outcome::latch_at_link_with;
 use super::task_state;
 use super::team::ACCESS_FULL;
 use super::{blocking, selectors, store_error};
@@ -317,6 +317,7 @@ fn start_task_inner(
         &row,
         project.as_ref(),
         place.branch().map(String::as_str),
+        Some(place.workspace.path.as_str()),
         force_read_only,
     );
     let session = match spawn_actor(
@@ -342,7 +343,8 @@ fn start_task_inner(
     let mut current = selectors::task(store, &row.id)?;
     let shown = task_state::load(agents, &current)?;
     // The agent may have finished before the link, when the listener could not find the task yet.
-    let (latched, room) = latch_at_link(store, &current, &shown).map_err(store_error)?;
+    let (latched, room) =
+        latch_at_link_with(store, Some(agents), &current, &shown).map_err(store_error)?;
     let latched_outcome = if latched {
         changes.room = room;
         current = selectors::task(store, &current.id)?;
@@ -423,13 +425,9 @@ fn prepare_read_only(
                 });
             }
             ProjectKind::Git => {
-                if let Some(existing) = workspaces
-                    .list_workspaces(Some(&project.id))?
-                    .into_iter()
-                    .find(|ws| ws.in_place)
-                {
+                if let Some(workspace) = linked_git_read_only(workspaces, &project, changes)? {
                     return Ok(Place {
-                        workspace: existing,
+                        workspace,
                         own_worktree: false,
                     });
                 }
@@ -441,6 +439,45 @@ fn prepare_read_only(
         workspace: team_folder(store, workspaces, team, changes)?,
         own_worktree: false,
     })
+}
+
+/// Finds or registers the project's in-place checkout workspace for read-only inspection (without creating a worktree).
+fn linked_git_read_only(
+    workspaces: &Workspaces,
+    project: &massorca_protocol::methods::projects::Project,
+    changes: &mut Changes,
+) -> Result<Option<Workspace>, ErrorBody> {
+    if let Some(existing) = workspaces
+        .list_workspaces(Some(&project.id))?
+        .into_iter()
+        .find(|ws| ws.in_place && !ws.missing)
+    {
+        return Ok(Some(existing));
+    }
+    let make_params = |name: String| WorkspaceCreateParams {
+        startup_agent: None,
+        in_place: true,
+        project: project.id.clone(),
+        name,
+        branch: None,
+        base: None,
+        existing_branch: false,
+        refresh_base: false,
+        path: None,
+        request_id: None,
+        no_setup: false,
+        unique_name: false,
+        name_generated: false,
+    };
+    let created = match workspaces.create_workspace(make_params(String::new())) {
+        Ok(workspace) => workspace,
+        Err(err) if err.code() == codes::WORKSPACE_NAME_TAKEN => {
+            workspaces.create_workspace(make_params(format!("{}-checkout", project.name)))?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    changes.workspace = Some(created.id.clone());
+    Ok(Some(created))
 }
 
 /// The workspace the task runs in: its own worktree of a linked git project, a linked folder, or the team's folder when
@@ -684,6 +721,20 @@ fn offered_options(
 }
 
 /// Starts the actor's agent. A failure here is a start that spawned nothing.
+fn start_agent_session(
+    agents: &Agents,
+    params: AgentStartParams,
+    grant: SecretGrant,
+) -> Result<String, ErrorBody> {
+    match agents.start_chat_session(params.clone(), grant) {
+        Ok(session) => Ok(session.id),
+        Err(err) if err.code == codes::AGENT_CHAT_UNSUPPORTED => {
+            Ok(agents.start(params, grant)?.id)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "passes task metadata, actor, prompt, and secret grant to agent start"
@@ -700,7 +751,8 @@ fn spawn_actor(
     grant: SecretGrant,
 ) -> Result<String, ErrorBody> {
     let (model, effort) = bot_options(agents, actor.kind(), actor.model(), actor.effort());
-    let session = agents.start(
+    start_agent_session(
+        agents,
         AgentStartParams {
             account: None,
             workspace: Some(place.workspace.id.clone()),
@@ -721,8 +773,7 @@ fn spawn_actor(
             trust_vendor_home: None,
         },
         grant,
-    )?;
-    Ok(session.id)
+    )
 }
 
 /// Starts `bot`'s one-turn reply run in the team's folder, in the mode its tasks run in (decision 0122). No task is
@@ -757,7 +808,7 @@ pub(super) fn start_reply_run(
         bot.effort.as_deref(),
     );
     start_room_session(
-        store, agents, workspaces, team, run, options, grant, changes,
+        store, agents, workspaces, team, run, options, grant, changes, false,
     )
 }
 
@@ -790,6 +841,7 @@ pub(super) fn start_room_run(
         (None, None),
         grant,
         changes,
+        true,
     )
 }
 
@@ -807,33 +859,35 @@ fn start_room_session(
     options: (Option<String>, Option<String>),
     grant: SecretGrant,
     changes: &mut Changes,
+    prefer_chat: bool,
 ) -> Result<String, ErrorBody> {
     // The team folder is made under the gate, as a task start makes it.
     let _gate = start_gate();
     let workspace = team_folder(store, workspaces, team, changes)?;
     let (model, effort) = options;
-    let session = agents.start(
-        AgentStartParams {
-            account: None,
-            workspace: Some(workspace.id),
-            kind: run.kind,
-            prompt: Some(run.prompt),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            read_only: run.read_only,
-            title: Some(run.title),
-            cols: None,
-            rows: None,
-            request_id: Some(run.request),
-            permission_mode: run.permission_mode,
-            model,
-            fast: None,
-            effort,
-            trust_vendor_home: None,
-        },
-        grant,
-    )?;
-    Ok(session.id)
+    let params = AgentStartParams {
+        account: None,
+        workspace: Some(workspace.id),
+        kind: run.kind,
+        prompt: Some(run.prompt),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        read_only: run.read_only,
+        title: Some(run.title),
+        cols: None,
+        rows: None,
+        request_id: Some(run.request),
+        permission_mode: run.permission_mode,
+        model,
+        fast: None,
+        effort,
+        trust_vendor_home: None,
+    };
+    if prefer_chat {
+        start_agent_session(agents, params, grant)
+    } else {
+        Ok(agents.start(params, grant)?.id)
+    }
 }
 
 /// The mode a team's bot runs in (decision 0072, amendment "team access"; decision 0083): a full-access team names the
@@ -1062,7 +1116,15 @@ pub(crate) fn prompt(
     project: Option<&TeamProjectRow>,
     branch: Option<&str>,
 ) -> String {
-    actor_prompt(team, TaskActor::Bot(bot), task, project, branch, false)
+    actor_prompt(
+        team,
+        TaskActor::Bot(bot),
+        task,
+        project,
+        branch,
+        None,
+        false,
+    )
 }
 
 fn actor_prompt(
@@ -1071,6 +1133,7 @@ fn actor_prompt(
     task: &TaskRow,
     project: Option<&TeamProjectRow>,
     branch: Option<&str>,
+    workspace_path: Option<&str>,
     read_only: bool,
 ) -> String {
     let role_label = match actor {
@@ -1084,7 +1147,16 @@ fn actor_prompt(
         actor.job()
     );
     if read_only {
-        text.push_str("You are running in read-only mode. Do not modify files.\n");
+        text.push_str(
+            "You are running in read-only mode. Do not modify files. \
+             Inspect directly and return your concrete findings in your final answer without calling ExitPlanMode or waiting for plan approval unless the request explicitly asks for a plan.\n",
+        );
+    }
+    text.push_str(
+        "Respond in the exact same language as the user's request above or below (for example, Spanish if the request is in Spanish, English if in English).\n",
+    );
+    if let Some(dir) = workspace_path {
+        text.push_str(&format!("Working directory: {dir}\n"));
     }
     if !team.purpose.is_empty() {
         text.push_str(&format!("The team's purpose: {}\n", team.purpose));
@@ -1861,5 +1933,46 @@ pub(super) mod run_scope_tests {
             workspaces.list_workspaces(Some(&app)).unwrap().len(),
             workspaces_before + 1
         );
+    }
+
+    #[test]
+    fn prepare_read_only_registers_in_place_git_workspace_and_prompt_includes_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, workspaces, _agents, app, app_dir) = host(root.path());
+        assert!(
+            workspaces
+                .list_workspaces(Some(&app))
+                .unwrap()
+                .iter()
+                .all(|w| !w.in_place),
+            "host fixture starts without an in-place workspace"
+        );
+        let team = store.get_team("a").unwrap().unwrap();
+        let linked_task = task(&store, "a", Some("linked"), Some("bot"), None);
+        let mut changes = Changes::default();
+        let place = prepare_read_only(&store, &workspaces, &team, &linked_task, &mut changes)
+            .expect("prepare_read_only registers in-place checkout");
+        assert!(!place.own_worktree);
+        assert!(place.workspace.in_place);
+        assert_eq!(place.workspace.project_id, app);
+        assert_eq!(
+            std::fs::canonicalize(&place.workspace.path).unwrap(),
+            std::fs::canonicalize(&app_dir).unwrap()
+        );
+        assert!(changes.workspace.is_some());
+
+        let bot = store.get_bot("bot").unwrap().unwrap();
+        let ro_prompt = actor_prompt(
+            &team,
+            TaskActor::Bot(&bot),
+            &linked_task,
+            None,
+            None,
+            Some(&place.workspace.path),
+            true,
+        );
+        assert!(ro_prompt.contains("Working directory:"));
+        assert!(ro_prompt.contains("ExitPlanMode"));
+        assert!(ro_prompt.contains("Respond in the exact same language"));
     }
 }

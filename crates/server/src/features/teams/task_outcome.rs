@@ -2,27 +2,39 @@
 //! Only a Done the host can see latches; loss of contact never does. A Conference room reply run's end posts its answer
 //! (decision 0122).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use massorca_core_agents::Change;
+use massorca_core_agents::{Agents, Change};
 use massorca_core_store::{
     Store, StoreError, TaskOrigin, TaskOutcome, TaskRow, TeamRoomMessageRow, new_id, now_ms,
 };
 use massorca_protocol::ErrorBody;
+use massorca_protocol::methods::agents::{ActivityState, AgentSession};
+use massorca_protocol::methods::chat::{
+    ApprovalState, ChatHistoryParams, ChatItemBody, NoticeLevel, RunType,
+};
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
 };
+use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 use crate::context::AppState;
 use crate::shutdown::ShutdownSignal;
 
+use super::room_quote::cut;
 use super::room_reply_end::{ReplyEnd, reply_end, settle_reply};
 use super::room_route;
 use super::swarm_dispatch;
-use super::swarm_route;
+use super::swarm_route::{self, RoomLanguage};
 use super::task_state::{Session, observed_outcome};
 use super::{blocking_state, store_error};
+
+const MAX_ROOM_OUTCOME_DETAIL_CHARS: usize = 1200;
+
+static POSTED_WAITING_APPROVALS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Follows the agents domain until shutdown. It reads the sessions once at start, because a Done recorded while no
 /// listener was attached never arrived, and again after a lag, because the events it missed are gone.
@@ -47,15 +59,16 @@ pub(crate) async fn follow_task_outcomes(
 
 /// Latches what one change shows, then tells the Board about the task its session is linked to.
 async fn react(state: &Arc<AppState>, change: Change) {
-    let (session_id, outcome, end, route_end) = match change {
-        Change::Updated(session) => (
-            session.id.clone(),
-            observed_outcome(&session),
-            reply_end(&session),
-            reply_end(&session),
-        ),
+    let (session_id, session_snapshot, outcome, end, route_end) = match change {
+        Change::Updated(session) => {
+            let outcome = session_outcome(&session);
+            let end = reply_end(&session);
+            let id = session.id.clone();
+            (id, Some(*session), outcome, end.clone(), end)
+        }
         Change::Forgotten(id) => (
             id,
+            None,
             None,
             Some(ReplyEnd::Forgotten),
             Some(ReplyEnd::Forgotten),
@@ -68,7 +81,35 @@ async fn react(state: &Arc<AppState>, change: Change) {
             Some(end) => settle_reply(store, agents, &session_id, end)?,
             None => None,
         };
-        let linked = latch_linked(store, &session_id, outcome).map_err(store_error)?;
+        let mut linked = latch_linked_with(
+            store,
+            Some(agents),
+            &session_id,
+            session_snapshot.as_ref(),
+            outcome,
+        )
+        .map_err(store_error)?;
+        if let Some(session) = session_snapshot.as_ref()
+            && outcome.is_none()
+            && let Some(team) = maybe_tell_waiting_approval(store, agents, session)?
+        {
+            match linked.as_mut() {
+                Some(entry) if entry.room_team.is_none() => entry.room_team = Some(team),
+                None => {
+                    if let Some(task) = store
+                        .find_task_by_session(&session_id)
+                        .map_err(store_error)?
+                    {
+                        linked = Some(Linked {
+                            task_id: task.id,
+                            room_team: Some(team),
+                            latched_outcome: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok((linked, replied))
     })
     .await;
@@ -106,7 +147,14 @@ async fn resync(state: &Arc<AppState>) {
                 replied.extend(settle_reply(store, agents, &session.id, &end)?);
             }
             linked.extend(
-                latch_linked(store, &session.id, observed_outcome(session)).map_err(store_error)?,
+                latch_linked_with(
+                    store,
+                    Some(agents),
+                    &session.id,
+                    Some(session),
+                    session_outcome(session),
+                )
+                .map_err(store_error)?,
             );
         }
         Ok((linked, replied, routed, stale))
@@ -142,9 +190,20 @@ struct Linked {
 
 /// Latches `outcome` into the task linked to `session_id`, if there is one, and returns that task. A latched outcome
 /// is kept, so a later change of the same session changes nothing. A room task's latch is told in its room by its bot.
+#[cfg_attr(not(test), allow(dead_code))]
 fn latch_linked(
     store: &Store,
     session_id: &str,
+    outcome: Option<TaskOutcome>,
+) -> Result<Option<Linked>, StoreError> {
+    latch_linked_with(store, None, session_id, None, outcome)
+}
+
+fn latch_linked_with(
+    store: &Store,
+    agents: Option<&Agents>,
+    session_id: &str,
+    session: Option<&AgentSession>,
     outcome: Option<TaskOutcome>,
 ) -> Result<Option<Linked>, StoreError> {
     let Some(task) = store.find_task_by_session(session_id)? else {
@@ -155,7 +214,7 @@ fn latch_linked(
     if let Some(outcome) = outcome
         && store.latch_task_outcome(&task.id, session_id, outcome, now_ms())?
     {
-        room_team = tell_room(store, &task, outcome)?;
+        room_team = tell_room_with(store, agents, &task, session, outcome)?;
         latched_outcome = Some(outcome);
     }
     Ok(Some(Linked {
@@ -165,24 +224,53 @@ fn latch_linked(
     }))
 }
 
-/// A room task's bot posts the outcome that just latched, once per run: only the latch that sets the outcome calls
-/// this. Returns the team whose room changed.
-fn tell_room(
+fn session_outcome(session: &AgentSession) -> Option<TaskOutcome> {
+    if let Some(outcome) = observed_outcome(session) {
+        return Some(outcome);
+    }
+    if session.execution.state != TerminalState::Exited {
+        return None;
+    }
+    Some(match session.execution.exit.as_ref() {
+        Some(exit) if matches!(exit.reason, ExitReason::Killed | ExitReason::ServiceStopped) => {
+            TaskOutcome::Cancelled
+        }
+        Some(exit)
+            if exit.reason == ExitReason::HostLost
+                || exit.code.is_some_and(|code| code != 0)
+                || exit.signal.is_some() =>
+        {
+            TaskOutcome::Failure
+        }
+        _ => TaskOutcome::Interrupted,
+    })
+}
+
+fn tell_room_with(
     store: &Store,
+    agents: Option<&Agents>,
     task: &TaskRow,
+    session: Option<&AgentSession>,
     outcome: TaskOutcome,
 ) -> Result<Option<String>, StoreError> {
     // A delegated child reports to its room as a room task does (decision 0128).
     if task.origin != TaskOrigin::Room && store.task_delegation_parent(&task.id)?.is_none() {
         return Ok(None);
     }
+    let lang = task_room_language(store, task);
+    let header = format!("{}: {}", outcome_word_for(outcome, lang), task.title);
+    let detail = extract_task_outcome_detail(agents, task, session, outcome, lang);
+    let text = match detail {
+        Some(body) if !body.trim().is_empty() => format!("{header}\n\n{}", body.trim()),
+        _ => header,
+    };
     let msg_id = new_id();
     store.insert_team_room_message(&TeamRoomMessageRow {
         id: msg_id.clone(),
         team_id: task.team_id.clone(),
         author: "bot".to_owned(),
         bot_id: task.bot_id.clone(),
-        text: format!("{}: {}", outcome_word(outcome), task.title),
+        text,
         task_id: Some(task.id.clone()),
         routine_id: None,
         card: None,
@@ -193,6 +281,11 @@ fn tell_room(
         reply_state: None,
         created_at: now_ms(),
     })?;
+    attach_worker_sender(store, task, msg_id)?;
+    Ok(Some(task.team_id.clone()))
+}
+
+fn attach_worker_sender(store: &Store, task: &TaskRow, msg_id: String) -> Result<(), StoreError> {
     if task.bot_id.is_none()
         && let Some(mt) = store.find_team_mission_task_by_task(&task.id)?
         && let Some(worker_id) = mt.worker_id
@@ -206,7 +299,263 @@ fn tell_room(
             character: worker.character,
         })?;
     }
-    Ok(Some(task.team_id.clone()))
+    Ok(())
+}
+
+fn task_room_language(store: &Store, task: &TaskRow) -> RoomLanguage {
+    if let Ok(Some(mt)) = store.find_team_mission_task_by_task(&task.id)
+        && let Ok(Some(mission)) = store.get_team_mission(&mt.mission_id)
+    {
+        if let Some(msg_id) = mission.room_message_id.as_deref()
+            && let Ok(Some(msg)) = store.get_team_room_message(msg_id)
+        {
+            return RoomLanguage::from_text(&msg.text);
+        }
+        let goal_lang = RoomLanguage::from_text(&mission.goal);
+        if goal_lang != RoomLanguage::English {
+            return goal_lang;
+        }
+    }
+    let body_lang = RoomLanguage::from_text(&format!("{} {}", task.title, task.body));
+    if body_lang != RoomLanguage::English {
+        return body_lang;
+    }
+    RoomLanguage::from_team_room(store, &task.team_id, None)
+}
+
+fn outcome_word_for(outcome: TaskOutcome, lang: RoomLanguage) -> &'static str {
+    match lang {
+        RoomLanguage::English => outcome_word(outcome),
+        RoomLanguage::Spanish => match outcome {
+            TaskOutcome::Success => "Completada",
+            TaskOutcome::Failure => "Bloqueada",
+            TaskOutcome::Cancelled => "Detenida",
+            TaskOutcome::Interrupted => "Interrumpida",
+        },
+    }
+}
+
+fn extract_task_outcome_detail(
+    agents: Option<&Agents>,
+    task: &TaskRow,
+    session: Option<&AgentSession>,
+    outcome: TaskOutcome,
+    lang: RoomLanguage,
+) -> Option<String> {
+    let loaded_session = session
+        .cloned()
+        .or_else(|| agents.and_then(|a| task.session_id.as_deref().and_then(|id| a.show(id).ok())));
+    if let Some(result) = loaded_session
+        .as_ref()
+        .and_then(|s| s.result.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cut(result, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+    }
+
+    if let Some(agents) = agents
+        && let Some(session_id) = task
+            .session_id
+            .as_deref()
+            .or_else(|| loaded_session.as_ref().map(|s| s.id.as_str()))
+        && let Ok(page) = agents.chat_history(&ChatHistoryParams {
+            session: session_id.to_owned(),
+            before: None,
+            limit: Some(50),
+        })
+    {
+        let assistant_text = page.items.iter().rev().find_map(|item| match &item.body {
+            ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                Some(text.trim().to_owned())
+            }
+            _ => None,
+        });
+        if outcome == TaskOutcome::Success {
+            if let Some(text) = assistant_text {
+                return Some(cut(&text, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+            }
+        } else {
+            let notice_text = page.items.iter().rev().find_map(|item| match &item.body {
+                ChatItemBody::Notice { level, text }
+                    if matches!(level, NoticeLevel::Error | NoticeLevel::Warning)
+                        && !text.trim().is_empty() =>
+                {
+                    Some(text.trim().to_owned())
+                }
+                _ => None,
+            });
+            if let Some(reason) = notice_text.or(assistant_text) {
+                return Some(cut(&reason, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+            }
+        }
+    }
+
+    if outcome == TaskOutcome::Success {
+        return None;
+    }
+
+    if let Some(err) = task
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cut(err, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+    }
+
+    if let Some(exit) = loaded_session
+        .as_ref()
+        .and_then(|s| s.execution.exit.as_ref())
+    {
+        let mut msg = match (lang, exit.code, exit.signal.as_deref()) {
+            (RoomLanguage::English, Some(code), _) => {
+                format!("Worker exited before completing the task (exit code {code}).")
+            }
+            (RoomLanguage::Spanish, Some(code), _) => {
+                format!("El worker terminó antes de completar la tarea (código de salida {code}).")
+            }
+            (RoomLanguage::English, None, Some(signal)) => {
+                format!("Worker stopped on signal {signal} before completing the task.")
+            }
+            (RoomLanguage::Spanish, None, Some(signal)) => {
+                format!("El worker se detuvo por señal {signal} antes de completar la tarea.")
+            }
+            (RoomLanguage::English, None, None) => {
+                "Worker stopped before reporting a final answer.".to_owned()
+            }
+            (RoomLanguage::Spanish, None, None) => {
+                "El worker se detuvo antes de reportar una respuesta final.".to_owned()
+            }
+        };
+        if let Some(agents) = agents
+            && let Some(session_id) = task.session_id.as_deref()
+            && let Ok((_, Some(archive))) = agents.archived_output(session_id)
+        {
+            let tail = clean_archive_tail(&archive.text);
+            if !tail.is_empty() {
+                msg.push('\n');
+                msg.push_str(&cut(&tail, 400));
+            }
+        }
+        return Some(msg);
+    }
+
+    None
+}
+
+fn clean_archive_tail(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_escape = false;
+    for ch in raw.chars() {
+        if ch == '\x1b' {
+            in_escape = true;
+            continue;
+        }
+        if in_escape {
+            if ch.is_ascii_alphabetic() || ch == '\x07' {
+                in_escape = false;
+            }
+            continue;
+        }
+        if ch == '\r' || ch == '\n' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(4);
+    lines[start..].join("\n")
+}
+
+fn maybe_tell_waiting_approval(
+    store: &Store,
+    agents: &Agents,
+    session: &AgentSession,
+) -> Result<Option<String>, ErrorBody> {
+    if session.run != RunType::Chat
+        || !matches!(
+            session.activity.as_ref().map(|a| a.state),
+            Some(ActivityState::Waiting)
+        )
+    {
+        return Ok(None);
+    }
+    let Some(task) = store
+        .find_task_by_session(&session.id)
+        .map_err(store_error)?
+    else {
+        return Ok(None);
+    };
+    if task.outcome.is_some()
+        || (task.origin != TaskOrigin::Room
+            && store
+                .task_delegation_parent(&task.id)
+                .map_err(store_error)?
+                .is_none())
+    {
+        return Ok(None);
+    }
+    let Ok(page) = agents.chat_history(&ChatHistoryParams {
+        session: session.id.clone(),
+        before: None,
+        limit: Some(25),
+    }) else {
+        return Ok(None);
+    };
+    let Some(approval) = page.items.iter().rev().find_map(|item| match &item.body {
+        ChatItemBody::Approval(approval) if approval.state == ApprovalState::Pending => {
+            Some(approval)
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let key = format!("{}:{}", session.id, approval.request_id);
+    {
+        let mut posted = POSTED_WAITING_APPROVALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !posted.insert(key) {
+            return Ok(None);
+        }
+    }
+    let lang = task_room_language(store, &task);
+    let summary = cut(approval.input_summary.trim(), 240);
+    let text = match lang {
+        RoomLanguage::English => format!(
+            "Waiting for you: \"{}\" needs approval for `{}` ({}). Open the Board card to approve, deny, or reply.",
+            task.title, approval.tool, summary
+        ),
+        RoomLanguage::Spanish => format!(
+            "Esperando tu respuesta: \"{}\" necesita aprobación para `{}` ({}). Abrí la tarjeta en el Board para aprobar, denegar o responder.",
+            task.title, approval.tool, summary
+        ),
+    };
+    let msg_id = new_id();
+    store
+        .insert_team_room_message(&TeamRoomMessageRow {
+            id: msg_id.clone(),
+            team_id: task.team_id.clone(),
+            author: "bot".to_owned(),
+            bot_id: task.bot_id.clone(),
+            text,
+            task_id: Some(task.id.clone()),
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: now_ms(),
+        })
+        .map_err(store_error)?;
+    attach_worker_sender(store, &task, msg_id).map_err(store_error)?;
+    Ok(Some(task.team_id))
 }
 
 /// The word a room line opens with for a latched outcome, as the Board's card states read.
@@ -236,21 +585,34 @@ fn publish_room(state: &AppState, team: String) {
 /// Latches the outcome a loaded session already shows into `task`, which was just linked to it. The listener finds a
 /// task by its session, so a Done that landed before the link would never latch otherwise. Returns whether it latched,
 /// and the team whose room heard about it.
-pub(crate) fn latch_at_link(
+pub(crate) fn latch_at_link_with(
     store: &Store,
+    agents: Option<&Agents>,
     task: &TaskRow,
     session: &Session,
 ) -> Result<(bool, Option<String>), StoreError> {
     let Session::Known(session) = session else {
         return Ok((false, None));
     };
-    let Some(outcome) = observed_outcome(session) else {
+    let Some(outcome) = session_outcome(session) else {
         return Ok((false, None));
     };
     if !store.latch_task_outcome(&task.id, &session.id, outcome, now_ms())? {
         return Ok((false, None));
     }
-    Ok((true, tell_room(store, task, outcome)?))
+    Ok((
+        true,
+        tell_room_with(store, agents, task, Some(session), outcome)?,
+    ))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn latch_at_link(
+    store: &Store,
+    task: &TaskRow,
+    session: &Session,
+) -> Result<(bool, Option<String>), StoreError> {
+    latch_at_link_with(store, None, task, session)
 }
 
 fn publish_task(state: &AppState, task_id: &str) {
@@ -270,11 +632,13 @@ fn report(error: &ErrorBody) {
 
 #[cfg(test)]
 mod tests {
-    use massorca_core_store::{Store, TaskOrigin, TaskOutcome, TaskRow, TeamRow, new_id, now_ms};
+    use massorca_core_store::{
+        Store, TaskOrigin, TaskOutcome, TaskRow, TeamRoomMessageRow, TeamRow, new_id, now_ms,
+    };
     use massorca_protocol::methods::agents::{
         Activity, ActivitySource, ActivityState, AgentSession, Execution, Outcome,
     };
-    use massorca_protocol::methods::terminals::TerminalState;
+    use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
 
     use super::{Session, latch_at_link, latch_linked};
 
@@ -453,5 +817,130 @@ mod tests {
         let texts: Vec<&str> = room.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, ["Done: parse"]);
         assert_eq!(room[0].task_id.as_deref(), Some(task.id.as_str()));
+    }
+
+    #[test]
+    fn premature_exit_latches_failure_and_posts_exit_reason_in_room() {
+        let (store, task) = store_with_origin("session-exit", TaskOrigin::Room);
+        let exited = AgentSession {
+            id: "session-exit".to_owned(),
+            kind: "claude".to_owned(),
+            workspace_id: "w1".to_owned(),
+            created_at_ms: 1,
+            execution: Execution {
+                state: TerminalState::Exited,
+                exit: Some(massorca_protocol::methods::terminals::TerminalExit {
+                    code: Some(1),
+                    signal: None,
+                    reason: ExitReason::Exited,
+                    at_ms: 2,
+                }),
+            },
+            activity: None,
+            ..Default::default()
+        };
+        assert_eq!(super::session_outcome(&exited), Some(TaskOutcome::Failure));
+
+        let (did_latch, room) =
+            super::latch_at_link_with(&store, None, &task, &Session::Known(Box::new(exited)))
+                .unwrap();
+        assert!(did_latch);
+        assert_eq!(room.as_deref(), Some(task.team_id.as_str()));
+        assert_eq!(latched(&store, &task), Some(TaskOutcome::Failure));
+
+        let messages = store.list_team_room(&task.team_id, None).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].text.contains("Stuck: parse") && messages[0].text.contains("exit code 1"),
+            "{}",
+            messages[0].text
+        );
+    }
+
+    #[test]
+    fn spanish_room_outcome_posts_session_result_text() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let team = TeamRow {
+            id: new_id(),
+            name: "alpha-es".to_owned(),
+            purpose: String::new(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: now_ms(),
+        };
+        store.insert_team(&team).expect("team");
+        store
+            .insert_team_room_message(&TeamRoomMessageRow {
+                id: new_id(),
+                team_id: team.id.clone(),
+                author: "person".to_owned(),
+                bot_id: None,
+                text: "Revisá los archivos de duwest".to_owned(),
+                task_id: None,
+                routine_id: None,
+                card: None,
+                card_answer: None,
+                reply_to: None,
+                reply_bot_id: None,
+                reply_session: None,
+                reply_state: None,
+                created_at: now_ms(),
+            })
+            .expect("person message");
+        let task = TaskRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "Revisar duwest".to_owned(),
+            body: "Revisá el código".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some("session-ok".to_owned()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.insert_task(&task).expect("task");
+
+        let finished = Session::Known(Box::new(AgentSession {
+            id: "session-ok".to_owned(),
+            kind: "claude".to_owned(),
+            workspace_id: "w1".to_owned(),
+            created_at_ms: 1,
+            execution: Execution {
+                state: TerminalState::Exited,
+                exit: None,
+            },
+            activity: Some(Activity {
+                state: ActivityState::Done,
+                outcome: Some(Outcome::Success),
+                source: ActivitySource::Hook,
+                at_ms: 2,
+                seen_at_ms: None,
+            }),
+            result: Some("Encontré 2 rutas principales en src/.".to_owned()),
+            ..Default::default()
+        }));
+
+        let (did_latch, _) = super::latch_at_link_with(&store, None, &task, &finished).unwrap();
+        assert!(did_latch);
+
+        let messages = store.list_team_room(&team.id, None).unwrap();
+        let last = messages.last().expect("bot outcome message");
+        assert!(
+            last.text.contains("Completada: Revisar duwest"),
+            "{}",
+            last.text
+        );
+        assert!(
+            last.text.contains("Encontré 2 rutas principales en src/."),
+            "{}",
+            last.text
+        );
     }
 }
