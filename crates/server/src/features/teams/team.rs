@@ -103,7 +103,10 @@ async fn show(ctx: RequestCtx, params: TeamRef) -> Result<Team, ErrorBody> {
 /// `team.list` for the caller of `agents`: an agent run sees the teams with a place in its scope (decision 0191, G-d).
 pub(super) fn list_teams(store: &Store, agents: &Agents) -> Result<TeamList, ErrorBody> {
     let rows = store.list_teams().map_err(store_error)?;
-    let rows = run_lists::teams_in_scope(store, agents, rows)?;
+    let mut rows = run_lists::teams_in_scope(store, agents, rows)?;
+    for row in &mut rows {
+        resolve_team_character(store, row)?;
+    }
     Ok(TeamList {
         teams: rows.iter().map(team_view).collect(),
     })
@@ -116,7 +119,8 @@ pub(super) fn show_team(
     agents: &Agents,
     params: &TeamRef,
 ) -> Result<Team, ErrorBody> {
-    let row = run_lists::visible_team(store, agents, teams::SHOW, &params.team)?;
+    let mut row = run_lists::visible_team(store, agents, teams::SHOW, &params.team)?;
+    resolve_team_character(store, &mut row)?;
     Ok(team_view(&row))
 }
 
@@ -208,6 +212,8 @@ pub(super) fn update_team(
     let sync_character = params.character.map(character_name).transpose()?;
     if let Some(character) = sync_character {
         row.character = character.to_owned();
+    } else {
+        resolve_team_character(store, &mut row)?;
     }
     if let Some(access) = params.access {
         row.access = access_name(access)?.to_owned();
@@ -352,6 +358,21 @@ fn access_of(name: &str) -> TeamAccess {
         "default" => TeamAccess::Default,
         _ => TeamAccess::Unknown,
     }
+}
+
+/// Resolves a team's character from its Coordinator role when present, syncing a diverged
+/// `teams.character` row in SQLite so reads and updates always return the Coordinator's character.
+fn resolve_team_character(store: &Store, row: &mut TeamRow) -> Result<(), ErrorBody> {
+    if let Some(coord) = store
+        .get_team_system_role(&row.id, "coordinator")
+        .map_err(store_error)?
+        && let Ok(canonical) = character_name(character_of(&coord.character))
+        && row.character != canonical
+    {
+        row.character = canonical.to_owned();
+        store.update_team(row).map_err(store_error)?;
+    }
+    Ok(())
 }
 
 fn team_view(row: &TeamRow) -> Team {

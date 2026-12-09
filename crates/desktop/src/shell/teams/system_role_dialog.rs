@@ -325,3 +325,233 @@ pub(super) fn role_model_summary(role: &TeamSystemRole) -> String {
         (None, _) => format!("{} · Default model", role.kind),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::fixtures::{agent_kind, base_kind_model_choice, team};
+    use crate::service::{Command, StoreUpdate, SwarmCommand, TeamSwarmRead, TeamsRead};
+    use crate::shell::service_tests::{click, draw, rig};
+    use gpui::TestAppContext;
+    use massorca_protocol::methods::agents::{
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, PackageState,
+    };
+    use massorca_protocol::methods::teams::{
+        MonitorState, SwarmCharacter, TeamLaneQueue, TeamSwarmConfig, TeamSwarmState,
+    };
+
+    fn level(id: &str, label: &str) -> KindEffortLevel {
+        KindEffortLevel {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    fn model_choice(
+        id: &str,
+        label: &str,
+        efforts: Option<Vec<&str>>,
+        default_effort: Option<&str>,
+    ) -> KindModelChoice {
+        KindModelChoice {
+            default_effort: default_effort.map(str::to_owned),
+            id: id.into(),
+            label: label.into(),
+            efforts: efforts.map(|ids| ids.into_iter().map(str::to_owned).collect()),
+            ..base_kind_model_choice()
+        }
+    }
+
+    fn claude_with_sonnet_default() -> AgentKind {
+        AgentKind {
+            model: Some(KindModel {
+                listing: None,
+                choices: vec![
+                    model_choice(
+                        "opus",
+                        "Opus",
+                        Some(vec!["low", "medium", "high", "max"]),
+                        Some("medium"),
+                    ),
+                    model_choice(
+                        "sonnet-5-5",
+                        "Sonnet 5.5",
+                        Some(vec!["low", "medium", "high"]),
+                        Some("high"),
+                    ),
+                ],
+            }),
+            effort: Some(KindEffort {
+                levels: vec![
+                    level("low", "Low"),
+                    level("medium", "Medium"),
+                    level("high", "High"),
+                    level("max", "Max"),
+                ],
+                default: Some("medium".into()),
+            }),
+            ..agent_kind("claude", "Claude", PackageState::Enabled)
+        }
+    }
+
+    #[gpui::test]
+    fn edit_system_role_syncs_default_effort_and_persists_without_slider_click(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.updates
+            .send(StoreUpdate::AgentKindsResync(vec![
+                claude_with_sonnet_default(),
+            ]))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![team("t1", "Platform")]),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Hexagon,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        // 1. From unset model/effort, picking Sonnet 5.5 shows High in trigger and persists it on Save.
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_system_role_edit(TeamId(1), SystemRoleKind::Coordinator, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-row-1");
+        draw(cx);
+        let picker = rig
+            .shell
+            .read_with(cx, |shell, _| match &shell.team_dialog {
+                Some(TeamDialog::SystemRole(dialog)) => dialog.picker.clone(),
+                other => panic!("expected SystemRole dialog, found {other:?}"),
+            });
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().chip_labels()),
+            ("Sonnet 5.5".into(), Some("High".into()))
+        );
+        assert!(cx.debug_bounds("model-picker-note").is_some());
+        click(cx, "dialog-action");
+        cx.run_until_parked();
+        let Some(Command::Swarm(SwarmCommand::UpdateSystemRole { params, reply })) =
+            rig.script.next()
+        else {
+            panic!("expected UpdateSystemRole");
+        };
+        assert_eq!(params.model.as_deref(), Some("sonnet-5-5"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        let _ = reply.send(Ok(TeamSystemRole {
+            id: "t1:coordinator".into(),
+            team_id: "t1".into(),
+            role: SystemRoleKind::Coordinator,
+            character: SwarmCharacter::Hexagon,
+            kind: "claude".into(),
+            model: Some("sonnet-5-5".into()),
+            effort: Some("high".into()),
+            enabled: true,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        }));
+        cx.run_until_parked();
+
+        // 2. From Opus at Max (unsupported by Sonnet 5.5), switching to Sonnet 5.5 applies High.
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 2,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 2,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Hexagon,
+                        kind: "claude".into(),
+                        model: Some("opus".into()),
+                        effort: Some("max".into()),
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_system_role_edit(TeamId(1), SystemRoleKind::Coordinator, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-row-1");
+        draw(cx);
+        click(cx, "dialog-action");
+        cx.run_until_parked();
+        let Some(Command::Swarm(SwarmCommand::UpdateSystemRole { params, .. })) = rig.script.next()
+        else {
+            panic!("expected UpdateSystemRole");
+        };
+        assert_eq!(params.model.as_deref(), Some("sonnet-5-5"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+    }
+}

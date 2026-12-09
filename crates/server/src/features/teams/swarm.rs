@@ -290,14 +290,14 @@ async fn system_role_update_handler(
     ctx: RequestCtx,
     params: TeamSystemRoleUpdateParams,
 ) -> Result<TeamSystemRole, ErrorBody> {
-    let sync_team = params.role == SystemRoleKind::Coordinator && params.character.is_some();
+    let is_coordinator = params.role == SystemRoleKind::Coordinator;
     let principal = ctx.principal.clone();
-    let role = blocking(&ctx, move |store, _agents| {
-        update_system_role(store, &principal, params)
+    let (role, team_synced) = blocking(&ctx, move |store, _agents| {
+        update_system_role_with_sync(store, &principal, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_SWARM_CHANGED, &role.team_id);
-    if sync_team {
+    if is_coordinator && team_synced {
         publish(&ctx, TOPIC_TEAM_CHANGED, &role.team_id);
     }
     Ok(role)
@@ -466,11 +466,20 @@ pub(super) fn list_system_roles(
     Ok(TeamSystemRoleList { roles })
 }
 
+#[cfg(test)]
 pub(super) fn update_system_role(
     store: &Store,
     principal: &Principal,
     params: TeamSystemRoleUpdateParams,
 ) -> Result<TeamSystemRole, ErrorBody> {
+    update_system_role_with_sync(store, principal, params).map(|(role, _)| role)
+}
+
+fn update_system_role_with_sync(
+    store: &Store,
+    principal: &Principal,
+    params: TeamSystemRoleUpdateParams,
+) -> Result<(TeamSystemRole, bool), ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     super::require_team_in_scope(store, principal, teams::SYSTEM_ROLE_UPDATE, &team)?;
     let role_key = match params.role {
@@ -500,14 +509,19 @@ pub(super) fn update_system_role(
     }
     row.updated_at = now_ms();
     store.update_team_system_role(&row).map_err(store_error)?;
-    if params.role == SystemRoleKind::Coordinator && params.character.is_some() {
+    let team_synced = if params.role == SystemRoleKind::Coordinator {
         let mut team_row = team;
         if team_row.character != row.character {
             team_row.character = row.character.clone();
             store.update_team(&team_row).map_err(store_error)?;
+            true
+        } else {
+            false
         }
-    }
-    Ok(system_role_view(row))
+    } else {
+        false
+    };
+    Ok((system_role_view(row), team_synced))
 }
 
 fn list_missions(
@@ -942,5 +956,109 @@ mod character_sync_tests {
             .find(|r| r.role == SystemRoleKind::Coordinator)
             .expect("coordinator");
         assert_eq!(coord_after_team.character, SwarmCharacter::Diamond);
+    }
+
+    #[test]
+    fn diverged_sqlite_team_character_resolves_and_syncs_to_coordinator_on_reads_and_updates() {
+        use crate::features::teams::team::{create_team, list_teams, show_team, update_team};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        let created = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "DivergedTeam".into(),
+                purpose: None,
+                character: Some(TeamCharacter::Circle),
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("create team");
+
+        // Simulate legacy/diverged SQLite state: teams.character = 'blob' while Coordinator is 'circle'.
+        let mut raw_team = store.get_team(&created.id).expect("read").expect("team");
+        raw_team.character = "blob".into();
+        assert!(store.update_team(&raw_team).expect("force diverged row"));
+
+        // 1. team.list returns Coordinator's character ('circle') and heals SQLite row.
+        let listed = list_teams(&store, &agents).expect("list_teams");
+        assert_eq!(listed.teams[0].character, TeamCharacter::Circle);
+        assert_eq!(
+            store
+                .get_team(&created.id)
+                .expect("read")
+                .expect("team")
+                .character,
+            "circle"
+        );
+
+        // Diverge again and verify team.show heals and returns 'circle'.
+        raw_team.character = "blob".into();
+        assert!(store.update_team(&raw_team).expect("force diverged row"));
+        let shown = show_team(
+            &store,
+            &agents,
+            &TeamRef {
+                team: created.id.clone(),
+            },
+        )
+        .expect("show_team");
+        assert_eq!(shown.character, TeamCharacter::Circle);
+        assert_eq!(
+            store
+                .get_team(&created.id)
+                .expect("read")
+                .expect("team")
+                .character,
+            "circle"
+        );
+
+        // Diverge again and verify team.update (without character param) syncs to 'circle'.
+        raw_team.character = "blob".into();
+        assert!(store.update_team(&raw_team).expect("force diverged row"));
+        let updated = update_team(
+            &store,
+            &Principal::Owner,
+            TeamUpdateParams {
+                team: created.id.clone(),
+                name: Some("DivergedTeamRenamed".into()),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("update_team");
+        assert_eq!(updated.character, TeamCharacter::Circle);
+
+        // Diverge again and verify Coordinator update (even without character param) heals teams.character.
+        raw_team.character = "blob".into();
+        assert!(store.update_team(&raw_team).expect("force diverged row"));
+        update_system_role(
+            &store,
+            &Principal::Owner,
+            TeamSystemRoleUpdateParams {
+                team: created.id.clone(),
+                role: SystemRoleKind::Coordinator,
+                character: None,
+                kind: None,
+                model: Some("sonnet".into()),
+                effort: None,
+                enabled: None,
+            },
+        )
+        .expect("update_system_role");
+        assert_eq!(
+            store
+                .get_team(&created.id)
+                .expect("read")
+                .expect("team")
+                .character,
+            "circle"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! 288 px tree, with the editor beside it. The editor is not built yet, so the pane says so.
 
 use super::super::Shell;
+use super::home::team_character;
 use super::{team_character_state, team_pill};
 use crate::model::teams::{Team, TeamFile, TeamPage};
 use gpui::{
@@ -45,7 +46,7 @@ pub(in crate::shell) fn files_page(
         .child(team_pill(
             TeamPage::Files(team.id),
             &team.name,
-            team.character,
+            team_character(team),
             team_character_state(team),
             shell,
             window,

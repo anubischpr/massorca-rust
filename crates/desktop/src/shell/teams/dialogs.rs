@@ -3172,6 +3172,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn add_bot_and_edit_bot_sync_default_effort_and_persist_without_slider_click(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut sonnet = model_choice(
+            "sonnet-5-5",
+            "Sonnet 5.5",
+            Some(vec!["low", "medium", "high"]),
+        );
+        sonnet.default_effort = Some("high".into());
+        let mut opus = model_choice("opus", "Opus", Some(vec!["low", "medium", "high", "max"]));
+        opus.default_effort = Some("medium".into());
+        let claude = AgentKind {
+            model: Some(KindModel {
+                listing: None,
+                choices: vec![opus, sonnet],
+            }),
+            effort: Some(KindEffort {
+                levels: vec![
+                    level("low", "Low"),
+                    level("medium", "Medium"),
+                    level("high", "High"),
+                    level("max", "Max"),
+                ],
+                default: Some("medium".into()),
+            }),
+            ..agent_kind("claude", "Claude", PackageState::Enabled)
+        };
+
+        // 1. Add bot: pick Sonnet 5.5 from unset without clicking the effort slider.
+        connect(&rig, vec![claude], team_with_nora_on("opus", "max"), cx);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_add_bot(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let name = bot_form(&rig.shell, cx, |form| form.name.clone());
+        name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-row-1");
+        draw(cx);
+        let picker = bot_form(&rig.shell, cx, |form| form.picker.clone());
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().chip_labels()),
+            ("Sonnet 5.5".into(), Some("High".into()))
+        );
+        assert!(cx.debug_bounds("model-picker-note").is_some());
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::AddBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the new bot goes to the service");
+        };
+        assert_eq!(params.model.as_deref(), Some("sonnet-5-5"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+
+        // 2. Edit bot: Nora starts on Opus (Max). Switching to Sonnet 5.5 drops unsupported Max
+        // and applies Sonnet 5.5's default (High), saving it without clicking the effort slider.
+        open_first_bot_edit(&rig.shell, cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-row-1");
+        draw(cx);
+        let picker = bot_form(&rig.shell, cx, |form| form.picker.clone());
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().chip_labels()),
+            ("Sonnet 5.5".into(), Some("High".into()))
+        );
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the bot edit goes to the service");
+        };
+        assert_eq!(params.model.as_deref(), Some("sonnet-5-5"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+    }
+
+    #[gpui::test]
     fn child_dialogs_preserve_and_restore_edit_team_draft_on_cancel_and_save(
         cx: &mut TestAppContext,
     ) {

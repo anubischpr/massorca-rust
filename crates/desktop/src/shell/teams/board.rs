@@ -6,6 +6,7 @@ use super::super::Shell;
 use super::super::sidebar::row_focus;
 use super::access::access_control;
 use super::filters::board_filter_button;
+use super::home::team_character;
 use super::{swarm_worker_character_state, team_character_state, team_pill, team_shape};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
@@ -70,7 +71,7 @@ pub(in crate::shell) fn board_page(
     };
     let team_data = state.team(team);
     let team_name = team_data.map_or("", |team| team.name.as_str());
-    let character = team_data.map_or(TeamCharacter::Unknown, |team| team.character);
+    let character = team_data.map_or(TeamCharacter::Unknown, team_character);
     let character_state = team_data.map_or(CharacterState::Idle, team_character_state);
     // One row holds the title, the team pill and the note, with the Filter button at the end and a
     // rule under them (bt-board `.head`).

@@ -3,6 +3,7 @@
 //! form and the run history are their own pages.
 
 use super::super::Shell;
+use super::home::team_character;
 use super::routine_service::ROUTINE_GONE;
 use super::{team_character_state, team_pill};
 use crate::model::shell::HostReach;
@@ -55,7 +56,7 @@ pub(in crate::shell) fn routines_page(
                 .child(team_pill(
                     TeamPage::Routines(team),
                     &team_data.name,
-                    team_data.character,
+                    team_character(team_data),
                     team_character_state(team_data),
                     shell,
                     window,

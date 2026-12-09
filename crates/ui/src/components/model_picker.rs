@@ -1638,6 +1638,47 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn picking_a_model_from_unset_syncs_default_effort_and_updates_trigger_immediately(
+        cx: &mut TestAppContext,
+    ) {
+        let (picker, cx) = field_in(cx);
+        picker.update(cx, |picker, _| {
+            picker.state.choose_unset(0);
+        });
+        let choices = record_choices(&picker, cx);
+        open_and_draw(&picker, cx);
+
+        // Pick Opus 4.1 (row 3 in sample, default_effort = 2 = "High").
+        click(cx, "model-row-3");
+        draw(cx);
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().chip_labels()),
+            ("Opus 4.1".into(), Some("High".into()))
+        );
+        assert_eq!(
+            choices.borrow().last().and_then(|c| c.effort),
+            Some(2),
+            "default_effort is emitted immediately without clicking the effort slider"
+        );
+        assert!(
+            cx.debug_bounds("model-picker-note").is_some(),
+            "effective effort note is immediately shown on the trigger"
+        );
+
+        // Raise to Max (index 3), then switch to Sonnet 5 (levels: Low/Medium/High, default 0).
+        // Max is not offered by Sonnet 5, so Sonnet 5's default_effort (0 = Low) applies.
+        click(cx, "reasoning-level-3");
+        draw(cx);
+        click(cx, "model-row-1");
+        draw(cx);
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().chip_labels()),
+            ("Sonnet 5".into(), Some("Low".into()))
+        );
+        assert_eq!(choices.borrow().last().and_then(|c| c.effort), Some(0));
+    }
+
     #[test]
     fn model_picker_reexports_brand_colours_and_name_colour() {
         let light = crate::tokens::Color::rgba8(244, 244, 247, 1.0);

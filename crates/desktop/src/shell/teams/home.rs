@@ -142,6 +142,14 @@ fn grid(state: &TeamsState, shell: &WeakEntity<Shell>, theme: &Theme) -> impl In
         }))
 }
 
+/// Resolves a team's display character from its Coordinator role when present, falling back to `team.character`.
+pub(super) fn team_character(team: &Team) -> massorca_protocol::methods::teams::TeamCharacter {
+    team.system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != massorca_protocol::methods::teams::TeamCharacter::Unknown)
+        .unwrap_or(team.character)
+}
+
 /// Minimalist team card:
 /// - Entire card clickable -> opens Team (Conference Room)
 /// - Top row: large Team Coordinator character (reacts to card hover) + Edit team pencil button
@@ -173,11 +181,7 @@ fn team_card(
             let _ = edit_shell.update(cx, |shell, cx| shell.open_team_edit(id, window, cx));
         });
 
-    let team_character = team
-        .system_role(SystemRoleKind::Coordinator)
-        .map_or(team.character, |role| {
-            swarm_to_team_character(role.character)
-        });
+    let team_character = team_character(team);
     let top_row = div()
         .flex()
         .items_start()
@@ -599,6 +603,11 @@ mod tests {
         rig.shell.update(cx, |shell, cx| {
             shell.model.press_mode_switch();
             cx.notify();
+        });
+        rig.shell.read_with(cx, |shell, _| {
+            let team = shell.model.teams().team(TeamId(1)).unwrap();
+            assert_eq!(team.character, TeamCharacter::Square);
+            assert_eq!(team_character(team), TeamCharacter::Blob);
         });
         draw(cx);
         assert!(cx.debug_bounds("home-team-char-1").is_some());

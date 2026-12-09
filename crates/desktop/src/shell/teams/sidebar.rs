@@ -220,3 +220,81 @@ fn note(text: &'static str, theme: &massorca_ui::Theme) -> impl IntoElement {
         .text_color(theme.palette.text.tertiary)
         .child(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::model::navigation::Mode;
+    use crate::service::fixtures::team as wire_team;
+    use crate::service::{StoreUpdate, TeamSwarmRead, TeamsRead};
+    use crate::shell::service_tests::{draw, rig};
+    use gpui::TestAppContext;
+    use massorca_protocol::methods::teams::{
+        MonitorState, SwarmCharacter, SystemRoleKind, TeamCharacter, TeamLaneQueue,
+        TeamSwarmConfig, TeamSwarmState, TeamSystemRole,
+    };
+
+    #[gpui::test]
+    fn sidebar_draws_coordinator_character_when_team_row_diverges(cx: &mut TestAppContext) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = wire_team("t1", "Platform");
+        record.team.character = TeamCharacter::Blob;
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Circle,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            assert_eq!(shell.model.navigation().mode, Mode::BotTeams);
+            cx.notify();
+        });
+        draw(cx);
+
+        rig.shell.read_with(cx, |shell, _| {
+            let sidebar = shell.model.bot_teams_sidebar();
+            assert_eq!(sidebar.teams.len(), 1);
+            assert_eq!(sidebar.teams[0].character, TeamCharacter::Circle);
+        });
+        assert!(cx.debug_bounds("team-character").is_some());
+    }
+}

@@ -3,6 +3,7 @@
 
 use super::super::Shell;
 use super::dialogs::TeamConfirm;
+use super::home::team_character;
 use super::{board_columns, team_character_state, team_pill};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
@@ -98,7 +99,7 @@ pub(in crate::shell) fn project_page(
         .child(team_pill(
             TeamPage::Project(team, project),
             &team_data.name,
-            team_data.character,
+            team_character(team_data),
             team_character_state(team_data),
             shell,
             window,

@@ -172,8 +172,9 @@ impl PickerState {
         }
     }
 
-    /// Offers a choice that leaves model and effort unset, shown on the trigger as `label`. A model chosen
-    /// afterwards leaves its level unset too, unless the previous level carries over.
+    /// Offers a choice that leaves model and effort unset, shown on the trigger as `label`. Choosing a
+    /// model or variant afterwards sets its effective effort (keeping the current level if valid for
+    /// the new model, otherwise applying the model's default).
     pub fn with_unset(mut self, label: SharedString) -> Self {
         self.unset = Some(label);
         self
@@ -551,6 +552,21 @@ impl PickerState {
         self.highlight = self.highlight.min(shown.saturating_sub(1));
     }
 
+    /// Resolves the effective effort index when picking a model or variant with `levels` and `default`.
+    /// Keeps the current effort level name if valid in `levels`, otherwise applies `default`.
+    fn resolve_effort(&self, levels: &[SharedString], default: usize) -> Option<usize> {
+        if levels.is_empty() {
+            return None;
+        }
+        let kept = self
+            .choice
+            .effort
+            .and_then(|index| self.levels_of_choice().get(index).cloned());
+        let carried = kept.and_then(|name| levels.iter().position(|level| *level == name));
+        let default = default.min(levels.len() - 1);
+        Some(carried.unwrap_or(default))
+    }
+
     /// Chooses a model. The reasoning level carries over when the model offers a level with
     /// the same name; otherwise the model's default. Fast stays only when the model offers it.
     pub fn select_model(&mut self, row: RowRef) -> bool {
@@ -564,17 +580,7 @@ impl PickerState {
         };
         let (levels, default) = model.levels_for(&id);
         let (levels, default) = (levels.to_vec(), default);
-        let kept = self
-            .choice
-            .effort
-            .and_then(|index| self.levels_of_choice().get(index).cloned());
-        let effort = if levels.is_empty() {
-            None
-        } else {
-            let carried = kept.and_then(|name| levels.iter().position(|level| *level == name));
-            let default = default.min(levels.len() - 1);
-            carried.or((self.unset.is_none()).then_some(default))
-        };
+        let effort = self.resolve_effort(&levels, default);
         self.choice = Choice {
             model: id,
             effort,
@@ -587,8 +593,9 @@ impl PickerState {
         true
     }
 
-    /// Chooses a variant of the grouped row `row` from its sub-menu, taking the variant's preselected level; `false`
-    /// when the row names no such variant.
+    /// Chooses a variant of the grouped row `row` from its sub-menu, keeping the current level if
+    /// valid for the variant, otherwise taking the variant's preselected level; `false` when the
+    /// row names no such variant.
     pub fn select_variant(&mut self, row: RowRef, index: usize) -> bool {
         let Some(model) = self.model(row).cloned() else {
             return false;
@@ -596,10 +603,10 @@ impl PickerState {
         let Some(variant) = model.variants.get(index).cloned() else {
             return false;
         };
-        let last = variant.efforts.len().saturating_sub(1);
+        let effort = self.resolve_effort(&variant.efforts, variant.default_effort);
         self.choice = Choice {
             model: variant.id.clone(),
-            effort: (!variant.efforts.is_empty()).then_some(variant.default_effort.min(last)),
+            effort,
             fast: self.choice.fast && model.fast,
         };
         if self.unset.is_some() {
@@ -1101,14 +1108,57 @@ mod tests {
     }
 
     #[test]
-    fn with_unset_a_new_model_leaves_its_level_to_the_job_unless_one_carries_over() {
+    fn with_unset_picking_a_model_applies_default_effort_or_carries_valid_level() {
         let mut state = unset_on(0);
-        state.select_model(state.locate("sonnet").unwrap());
-        assert_eq!(state.choice().effort, None);
-        state.select_effort(2);
-        state.select_model(state.locate("opus").unwrap());
+        // Picking a model from unset applies its default_effort (opus-old defaults to 2 = High).
+        state.select_model(state.locate("opus-old").unwrap());
         assert_eq!(state.choice().effort, Some(2));
+        assert_eq!(
+            state.chip_labels(),
+            ("Opus 4.1".into(), Some("High".into()))
+        );
+        // Switching to a model that supports High carries it over (even when sonnet's default is 0).
+        state.select_model(state.locate("sonnet").unwrap());
+        assert_eq!(state.choice().effort, Some(2));
+        assert_eq!(
+            state.chip_labels(),
+            ("Sonnet 5".into(), Some("High".into()))
+        );
+        // Switching from Max (unsupported on sonnet) falls back to sonnet's default_effort (Low).
+        state.select_model(state.locate("opus").unwrap());
+        state.select_effort(3);
+        state.select_model(state.locate("sonnet").unwrap());
+        assert_eq!(state.choice().effort, Some(0));
+        assert_eq!(state.chip_labels(), ("Sonnet 5".into(), Some("Low".into())));
         assert_eq!(state.current_agent(), Some(0));
+    }
+
+    #[test]
+    fn select_variant_keeps_valid_effort_and_falls_back_to_variant_default_otherwise() {
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Claude, vec![orchestrator_row()])],
+            Choice {
+                model: "gemini-pro-orchestrator".into(),
+                effort: Some(1), // Medium on Carbon
+                fast: false,
+            },
+        );
+        let row = RowRef { agent: 0, model: 0 };
+        // Neon has ["Low", "High"] (default 1 = High): Medium is invalid, so Neon's default applies.
+        assert!(state.select_variant(row, 0));
+        assert_eq!(state.choice().effort, Some(1));
+        assert_eq!(
+            state.chip_labels(),
+            ("Orchestrator Gemini 4 Neon".into(), Some("High".into()))
+        );
+        // Pick Low (0) on Neon, then switch to Carbon (["Low", "Medium", "High"]): Low carries over.
+        assert!(state.select_effort(0));
+        assert!(state.select_variant(row, 1));
+        assert_eq!(state.choice().effort, Some(0));
+        assert_eq!(
+            state.chip_labels(),
+            ("Orchestrator Gemini 4 Carbon".into(), Some("Low".into()))
+        );
     }
 
     #[test]

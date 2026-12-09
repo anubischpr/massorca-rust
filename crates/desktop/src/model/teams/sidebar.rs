@@ -4,10 +4,10 @@
 use super::filters::is_finished_project;
 use super::page::TeamPage;
 use super::state::TeamsState;
-use super::types::{Column, ProjectId, Team, TeamId};
+use super::types::{Column, ProjectId, Team, TeamId, swarm_to_team_character};
 use crate::model::navigation::Page;
 use crate::model::shell::HostReach;
-use massorca_protocol::methods::teams::TeamCharacter;
+use massorca_protocol::methods::teams::{SystemRoleKind, TeamCharacter};
 
 /// The Bot Teams Sidebar, ready to draw.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,10 +114,15 @@ fn team_row(team: &Team, current: Option<TeamPage>) -> TeamRow {
             "Nothing open".into()
         }
     };
+    let character = team
+        .system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(team.character);
     TeamRow {
         id: team.id,
         name: team.name.clone(),
-        character: team.character,
+        character,
         working,
         waiting,
         reach: team.reach,
@@ -270,5 +275,50 @@ mod tests {
         state.set_hide_finished_projects(true);
         assert_eq!(project_rows(&teams_sidebar(&state, memory)), 0);
         assert_eq!(project_rows(&teams_sidebar(&state, open_project)), 1);
+    }
+
+    #[test]
+    fn sidebar_team_row_resolves_character_from_coordinator_when_team_character_diverges() {
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, TeamLaneQueue, TeamSwarmConfig, TeamSwarmState,
+            TeamSystemRole,
+        };
+
+        let mut team = SampleTeamsSource.teams().teams()[0].clone();
+        team.character = TeamCharacter::Blob;
+        team.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: vec![TeamSystemRole {
+                id: "t1:coordinator".into(),
+                team_id: "t1".into(),
+                role: SystemRoleKind::Coordinator,
+                character: SwarmCharacter::Circle,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                enabled: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+            monitor_state: MonitorState::Sleeping,
+            missions: Vec::new(),
+            active_workers: Vec::new(),
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: Vec::new(),
+        });
+        let state = TeamsState::connected(Vec::new(), vec![team]);
+        let sidebar = teams_sidebar(&state, Page::Home);
+        assert_eq!(sidebar.teams[0].character, TeamCharacter::Circle);
     }
 }

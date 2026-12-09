@@ -276,4 +276,37 @@ mod tests {
             (picked("gone", None), Some("low".to_owned()))
         );
     }
+
+    #[test]
+    fn picking_a_model_from_unset_syncs_default_effort_for_sent_values() {
+        let mut kind = claude();
+        if let Some(effort) = kind.effort.as_mut() {
+            effort.default = Some("high".into());
+        }
+        let catalogue = vec![kind];
+        let offered = vec![KindChoice {
+            id: "claude".into(),
+            name: "Claude".into(),
+            unavailable: None,
+        }];
+        let (mut state, opened) = bot_picker(
+            &BotPickerCatalog {
+                catalogue: &catalogue,
+                offered: &offered,
+                brands: &BTreeMap::new(),
+                fast_offered: false,
+                reasons: &BTreeMap::new(),
+                reading: &BTreeSet::new(),
+                featured: &BTreeMap::new(),
+            },
+            None,
+        );
+        let opus = state.locate("opus").unwrap();
+        assert!(state.select_model(opus));
+        assert_eq!(state.chip_labels(), ("opus".into(), Some("high".into())));
+        assert_eq!(
+            sent_values(&state, &catalogue, &opened),
+            (Some("opus".into()), Some("high".into()))
+        );
+    }
 }

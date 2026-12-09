@@ -2,6 +2,7 @@
 //! memory entry is deleted after a confirm, and the page says who can read it.
 
 use super::super::Shell;
+use super::home::team_character;
 use super::{team_character_state, team_pill};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{MemoryEntry, MemoryTab, Team, TeamId, TeamPage};
@@ -41,7 +42,7 @@ pub(in crate::shell) fn memory_page(
         .child(team_pill(
             TeamPage::Memory(team),
             &team_data.name,
-            team_data.character,
+            team_character(team_data),
             team_character_state(team_data),
             shell,
             window,
