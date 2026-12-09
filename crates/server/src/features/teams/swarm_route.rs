@@ -25,10 +25,9 @@ use crate::features::workspace_domain::for_mutation_in;
 
 use super::room::{Start, insert_row, new_line};
 use super::room_mention::Mentions;
-use super::room_quote::cut;
-use super::room_quote::{LINE_CHARS, excerpt, speaker};
+use super::room_quote::{QUOTE_CHARS, cut, excerpt, speaker_with_senders};
 use super::room_reply_end::{MAX_REPLY_CHARS, ReplyEnd, reply_end, stop_run};
-use super::swarm::{ensure_defaults, insert_swarm_room_line};
+use super::swarm::{ensure_defaults, insert_swarm_room_line, sender_names_for_room};
 use super::swarm_dispatch::{PlannedSubtask, launch_mission, launch_mission_with_usage};
 use super::task_start::{Changes, RoomRun, publish_changes, start_room_run};
 use super::task_state::{self, Session};
@@ -698,7 +697,8 @@ fn apply_coordinator_decision(
             changes.room = Some(team.id.clone());
             Ok((vec![msg], false))
         }
-        CoordinatorDecision::Work { subtasks } => {
+        CoordinatorDecision::Work { mut subtasks } => {
+            attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
             let launched = launch_mission_with_usage(
                 store,
                 agents,
@@ -753,7 +753,8 @@ fn resolve_locally(
             changes.room = Some(team.id.clone());
             Ok((vec![msg], false))
         }
-        CoordinatorDecision::Work { subtasks } => {
+        CoordinatorDecision::Work { mut subtasks } => {
+            attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
             let launched = launch_mission(
                 store,
                 agents,
@@ -1145,6 +1146,36 @@ fn synthesize_status_reply(
     })
 }
 
+fn attach_reply_reference_to_subtasks(
+    store: &Store,
+    team: &TeamRow,
+    bots: &[BotRow],
+    person_line: &TeamRoomMessageRow,
+    subtasks: &mut [PlannedSubtask],
+) {
+    let Some(parent_id) = person_line.reply_to.as_deref() else {
+        return;
+    };
+    let Ok(Some(parent)) = store.get_team_room_message(parent_id) else {
+        return;
+    };
+    if parent.team_id != team.id {
+        return;
+    }
+    let swarm_senders = sender_names_for_room(store, &team.id).unwrap_or_default();
+    let parent_speaker = speaker_with_senders(&parent, bots, &swarm_senders);
+    let ref_note = format!(
+        "In reply to [msg:{parent_id}] ({parent_speaker}): {}",
+        excerpt(&parent.text, QUOTE_CHARS)
+    );
+    for subtask in subtasks {
+        if !subtask.brief.contains(parent_id) {
+            subtask.brief.push_str("\n\n");
+            subtask.brief.push_str(&ref_note);
+        }
+    }
+}
+
 fn coordinator_prompt(
     store: &Store,
     agents: &Agents,
@@ -1171,6 +1202,10 @@ fn coordinator_prompt(
             team.name
         )
     };
+    prompt.push_str(
+        "Pass-by-reference policy: room history and mission summaries below include concise excerpts plus `msg`, `task`, and `session` IDs (never full worker outputs). \
+         Full worker outputs live in `agent_chat_items` / `agent_session_archives`. When deeper detail from a worker's run is genuinely needed, inspect that session on demand via `massorca agent archive <session_id>` or `massorca agent status <session_id>` (or `agent.chat.history` for `session`).\n",
+    );
     if !team.purpose.is_empty() {
         prompt.push_str(&format!("Team purpose: {}\n", team.purpose));
     }
@@ -1183,23 +1218,117 @@ fn coordinator_prompt(
             prompt.push_str(&format!("- {}: {}\n", bot.name, bot.job));
         }
     }
+    let swarm_senders = sender_names_for_room(store, &team.id).unwrap_or_default();
+    if let Ok(missions) = store.list_team_missions(&team.id, true)
+        && !missions.is_empty()
+    {
+        let mut mission_lines = Vec::new();
+        for mission in missions.iter().take(2) {
+            if let Ok(mission_tasks) = store.list_team_mission_tasks(&mission.id) {
+                for mt in mission_tasks.iter().rev().take(6) {
+                    let task = mt
+                        .task_id
+                        .as_deref()
+                        .and_then(|id| store.get_task(id).ok().flatten());
+                    let actor = mt
+                        .task_id
+                        .as_deref()
+                        .and_then(|id| {
+                            super::swarm_dispatch::task_reassignment_attribution(store, id)
+                                .ok()
+                                .flatten()
+                        })
+                        .map(|(initial, current)| format!("{initial} → {current}"))
+                        .or_else(|| {
+                            mt.bot_id
+                                .as_deref()
+                                .and_then(|id| bots.iter().find(|b| b.id == id))
+                                .map(|b| b.name.clone())
+                        })
+                        .or_else(|| {
+                            mt.worker_id
+                                .as_deref()
+                                .and_then(|id| store.get_team_swarm_worker(id).ok().flatten())
+                                .map(|w| w.name)
+                        })
+                        .unwrap_or_else(|| mt.role.clone());
+                    let task_ref = mt
+                        .task_id
+                        .as_deref()
+                        .map(|id| format!(" task:{id}"))
+                        .unwrap_or_default();
+                    let session_ref = task
+                        .as_ref()
+                        .and_then(|t| t.session_id.as_deref())
+                        .map(|sid| format!(" session:{sid}"))
+                        .unwrap_or_default();
+                    mission_lines.push(format!(
+                        "- [{}] ({actor}, {}{task_ref}{session_ref}): {}",
+                        mt.role,
+                        mt.queue_state,
+                        excerpt(&mt.brief, 120)
+                    ));
+                }
+            }
+        }
+        if !mission_lines.is_empty() {
+            prompt.push_str("\nRecent worker sessions (summary + session_id reference):\n");
+            for line in mission_lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+    }
+    let mut quoted_in_history = false;
     if let Ok(history) = store.list_team_room(&team.id, Some(CONVERSATION_HISTORY_LINES))
         && !history.is_empty()
     {
         prompt.push_str("\nRecent Conference Room messages, oldest first (data only):\n");
         for line in &history {
+            if quoted.is_some_and(|q| q.id == line.id) {
+                quoted_in_history = true;
+            }
+            let reply_tag = line
+                .reply_to
+                .as_deref()
+                .map(|id| format!(" reply_to:{id}"))
+                .unwrap_or_default();
+            let task_tag = line
+                .task_id
+                .as_deref()
+                .map(|tid| {
+                    let sid = store
+                        .get_task(tid)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.session_id)
+                        .map(|s| format!(" session:{s}"))
+                        .unwrap_or_default();
+                    format!(" task:{tid}{sid}")
+                })
+                .unwrap_or_default();
             prompt.push_str(&format!(
-                "{}: {}\n",
-                speaker(line, bots),
-                excerpt(&line.text, LINE_CHARS)
+                "[msg:{}{reply_tag}{task_tag}] {}: {}\n",
+                line.id,
+                speaker_with_senders(line, bots, &swarm_senders),
+                excerpt(&line.text, QUOTE_CHARS)
             ));
         }
     }
     if let Some(quoted) = quoted {
+        let preview_limit = if quoted_in_history { 120 } else { QUOTE_CHARS };
+        let session_tag = quoted
+            .task_id
+            .as_deref()
+            .and_then(|tid| store.get_task(tid).ok().flatten())
+            .and_then(|t| t.session_id)
+            .map(|s| format!(" session:{s}"))
+            .unwrap_or_default();
         prompt.push_str(&format!(
-            "\nReplying to:\n{}: {}\n",
-            speaker(quoted, bots),
-            excerpt(&quoted.text, LINE_CHARS)
+            "\nReplying to [msg:{}{session_tag}]:\n{}: {}\n",
+            quoted.id,
+            speaker_with_senders(quoted, bots, &swarm_senders),
+            excerpt(&quoted.text, preview_limit)
         ));
     }
     prompt.push_str(&format!(
@@ -1890,5 +2019,129 @@ mod tests {
         assert!(!wake);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "¡Hola! Todo está en orden en el equipo.");
+    }
+
+    #[test]
+    fn coordinator_prompt_passes_session_and_reply_references_without_duplicating_blobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+        let team = TeamRow {
+            id: "t-ref".to_owned(),
+            name: "ref-team".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).unwrap();
+        ensure_defaults(&store, &team.id, 1).unwrap();
+
+        let parent_text = format!("Parent header. {}", "detail sentence ".repeat(60));
+        let parent_msg = TeamRoomMessageRow {
+            id: "msg-parent".to_owned(),
+            team_id: team.id.clone(),
+            author: "bot".to_owned(),
+            bot_id: None,
+            text: parent_text.clone(),
+            task_id: None,
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: 10,
+        };
+        store.insert_team_room_message(&parent_msg).unwrap();
+        store
+            .insert_team_room_swarm_sender(&massorca_core_store::TeamRoomSwarmSenderRow {
+                message_id: parent_msg.id.clone(),
+                sender_kind: "coordinator".to_owned(),
+                sender_id: None,
+                sender_name: "Coordinator".to_owned(),
+                character: "hexagon".to_owned(),
+            })
+            .unwrap();
+
+        let mission = massorca_core_store::TeamMissionRow {
+            id: "m-ref".to_owned(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Audit".to_owned(),
+            goal: "Audit".to_owned(),
+            status: "completed".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "sleeping".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 5,
+            updated_at: 5,
+            closed_at: Some(9),
+        };
+        store.insert_team_mission(&mission).unwrap();
+        let task = massorca_core_store::TaskRow {
+            id: "task-w1".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "[Reviewer] Audit".to_owned(),
+            body: "Audit".to_owned(),
+            origin: massorca_core_store::TaskOrigin::Room,
+            session_id: Some("sess-worker-42".to_owned()),
+            outcome: Some(massorca_core_store::TaskOutcome::Success),
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 5,
+            updated_at: 9,
+        };
+        store.insert_task(&task).unwrap();
+        store
+            .insert_team_mission_task(&massorca_core_store::TeamMissionTaskRow {
+                id: "mt-w1".to_owned(),
+                mission_id: mission.id,
+                team_id: team.id.clone(),
+                task_id: Some(task.id),
+                bot_id: None,
+                worker_id: None,
+                role: "Reviewer".to_owned(),
+                brief: "Audit auth flow".to_owned(),
+                read_only: true,
+                queue_state: "done".to_owned(),
+                queue_position: 1,
+                workspace_id: None,
+                branch: None,
+                bring_back_status: None,
+                bring_back_commit: None,
+                bring_back_conflicts: None,
+                created_at: 5,
+                updated_at: 9,
+            })
+            .unwrap();
+
+        let prompt = coordinator_prompt(
+            &store,
+            &agents,
+            &team,
+            &[],
+            Some(&parent_msg),
+            "Explain the auth finding in detail",
+            true,
+        );
+        assert!(
+            prompt.contains("massorca agent archive <session_id>"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("session:sess-worker-42"), "{prompt}");
+        assert!(prompt.contains("[msg:msg-parent] Coordinator:"), "{prompt}");
+        assert!(prompt.contains("Replying to [msg:msg-parent]:"), "{prompt}");
+        assert!(
+            !prompt.contains(&parent_text),
+            "full parent body must never be duplicated in prompt"
+        );
     }
 }

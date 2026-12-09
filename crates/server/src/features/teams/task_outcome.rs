@@ -31,7 +31,8 @@ use super::swarm_route::{self, RoomLanguage};
 use super::task_state::{Session, observed_outcome};
 use super::{blocking_state, store_error};
 
-const MAX_ROOM_OUTCOME_DETAIL_CHARS: usize = 1200;
+const MAX_ROOM_OUTCOME_DETAIL_CHARS: usize = 360;
+const MAX_FAILURE_ARCHIVE_TAIL_CHARS: usize = 240;
 
 static POSTED_WAITING_APPROVALS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -280,8 +281,17 @@ fn tell_room_with(
         return Ok(None);
     }
     let lang = task_room_language(store, task);
-    let header = format!("{}: {}", outcome_word_for(outcome, lang), task.title);
-    let detail = extract_task_outcome_detail(agents, task, session, outcome, lang);
+    let attribution = swarm_dispatch::task_reassignment_attribution(store, &task.id)?;
+    let base_header = format!("{}: {}", outcome_word_for(outcome, lang), task.title);
+    let header = match &attribution {
+        Some((initial, actor)) => format!("{base_header} ({initial} → {actor})"),
+        None => base_header,
+    };
+    let detail = extract_task_outcome_summary(agents, task, session, outcome, lang);
+    let session_id = task
+        .session_id
+        .as_deref()
+        .or_else(|| session.map(|s| s.id.as_str()));
     let is_swarm_worker_failure =
         task.bot_id.is_none() && matches!(outcome, TaskOutcome::Failure | TaskOutcome::Interrupted);
     let prefix = if is_swarm_worker_failure {
@@ -290,7 +300,21 @@ fn tell_room_with(
         ""
     };
     let text = match detail {
-        Some(body) if !body.trim().is_empty() => format!("{prefix}{header}\n\n{}", body.trim()),
+        Some((body, truncated)) if !body.trim().is_empty() => {
+            let mut out = format!("{prefix}{header}\n\n{}", body.trim());
+            if truncated && let Some(sid) = session_id {
+                let ref_line = match lang {
+                    RoomLanguage::English => {
+                        format!("\n\nFull output: session `{sid}` · task `{}`", task.id)
+                    }
+                    RoomLanguage::Spanish => {
+                        format!("\n\nSalida completa: sesión `{sid}` · tarea `{}`", task.id)
+                    }
+                };
+                out.push_str(&ref_line);
+            }
+            out
+        }
         _ => format!("{prefix}{header}"),
     };
     let msg_id = new_id();
@@ -371,6 +395,16 @@ pub(super) fn extract_task_outcome_detail(
     outcome: TaskOutcome,
     lang: RoomLanguage,
 ) -> Option<String> {
+    extract_task_outcome_summary(agents, task, session, outcome, lang).map(|(text, _)| text)
+}
+
+fn extract_task_outcome_summary(
+    agents: Option<&Agents>,
+    task: &TaskRow,
+    session: Option<&AgentSession>,
+    outcome: TaskOutcome,
+    lang: RoomLanguage,
+) -> Option<(String, bool)> {
     let loaded_session = session
         .cloned()
         .or_else(|| agents.and_then(|a| task.session_id.as_deref().and_then(|id| a.show(id).ok())));
@@ -380,7 +414,10 @@ pub(super) fn extract_task_outcome_detail(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(cut(result, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+        return Some(summarize_outcome_detail(
+            result,
+            MAX_ROOM_OUTCOME_DETAIL_CHARS,
+        ));
     }
 
     if let Some(agents) = agents
@@ -402,7 +439,10 @@ pub(super) fn extract_task_outcome_detail(
         });
         if outcome == TaskOutcome::Success {
             if let Some(text) = assistant_text {
-                return Some(cut(&text, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+                return Some(summarize_outcome_detail(
+                    &text,
+                    MAX_ROOM_OUTCOME_DETAIL_CHARS,
+                ));
             }
         } else {
             let notice_text = page.items.iter().rev().find_map(|item| match &item.body {
@@ -415,7 +455,10 @@ pub(super) fn extract_task_outcome_detail(
                 _ => None,
             });
             if let Some(reason) = notice_text.or(assistant_text) {
-                return Some(cut(&reason, MAX_ROOM_OUTCOME_DETAIL_CHARS));
+                return Some(summarize_outcome_detail(
+                    &reason,
+                    MAX_ROOM_OUTCOME_DETAIL_CHARS,
+                ));
             }
         }
     }
@@ -433,13 +476,16 @@ pub(super) fn extract_task_outcome_detail(
             .filter(|tail| !tail.is_empty())
     });
 
+    let mut truncated = false;
     let mut msg = if let Some(err) = task
         .error
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        cut(err, MAX_ROOM_OUTCOME_DETAIL_CHARS)
+        let (summary, cut_err) = summarize_outcome_detail(err, MAX_ROOM_OUTCOME_DETAIL_CHARS);
+        truncated |= cut_err;
+        summary
     } else if let Some(exit) = loaded_session
         .as_ref()
         .and_then(|s| s.execution.exit.as_ref())
@@ -477,7 +523,10 @@ pub(super) fn extract_task_outcome_detail(
         && !msg.contains(&tail)
     {
         msg.push('\n');
-        msg.push_str(&cut(&tail, 400));
+        let (tail_summary, cut_tail) =
+            summarize_outcome_detail(&tail, MAX_FAILURE_ARCHIVE_TAIL_CHARS);
+        truncated |= cut_tail;
+        msg.push_str(&tail_summary);
     }
     if task.error.is_some()
         && let Some(code) = loaded_session
@@ -491,7 +540,57 @@ pub(super) fn extract_task_outcome_detail(
             RoomLanguage::Spanish => format!(" (código de salida {code})"),
         });
     }
-    Some(msg)
+    Some((msg, truncated))
+}
+
+/// Condenses `text` into a clean concise summary bounded to `max_chars` without blind mid-word cuts.
+/// Returns `(summary, was_truncated)`.
+fn summarize_outcome_detail(text: &str, max_chars: usize) -> (String, bool) {
+    let normalized = text.replace("\r\n", "\n");
+    let mut collapsed = String::with_capacity(normalized.len());
+    let mut blank_run = 0usize;
+    for line in normalized.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+        } else {
+            if !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+            collapsed.push_str(trimmed);
+            blank_run = 0;
+        }
+    }
+    let clean = collapsed.trim();
+    if clean.chars().count() <= max_chars {
+        return (clean.to_owned(), false);
+    }
+    let limit = max_chars.saturating_sub(1);
+    let prefix: String = clean.chars().take(limit).collect();
+    let min_keep = limit / 2;
+    let boundary = prefix
+        .rfind("\n\n")
+        .or_else(|| prefix.rfind('\n'))
+        .or_else(|| {
+            [". ", "! ", "? "]
+                .iter()
+                .filter_map(|pat| prefix.rfind(pat).map(|idx| idx + 1))
+                .max()
+        })
+        .filter(|&idx| prefix[..idx].chars().count() >= min_keep)
+        .or_else(|| {
+            prefix
+                .rfind(char::is_whitespace)
+                .filter(|&idx| prefix[..idx].chars().count() >= min_keep / 2)
+        });
+    let kept = match boundary {
+        Some(idx) => prefix[..idx].trim_end(),
+        None => prefix.trim_end(),
+    };
+    (format!("{kept}…"), true)
 }
 
 fn clean_archive_tail(raw: &str) -> String {
@@ -996,6 +1095,279 @@ mod tests {
             last.text.contains("Encontré 2 rutas principales en src/."),
             "{}",
             last.text
+        );
+    }
+
+    #[test]
+    fn long_room_outcome_is_concisely_summarized_with_session_reference() {
+        let (store, task) = store_with_origin("session-long", TaskOrigin::Room);
+        let long_result = format!(
+            "First sentence summarizes the root cause cleanly. Second sentence notes the three files updated in core. {}",
+            "Detailed log line about module behavior and edge cases. ".repeat(20)
+        );
+        assert!(long_result.chars().count() > 800);
+
+        let finished = Session::Known(Box::new(AgentSession {
+            id: "session-long".to_owned(),
+            kind: "claude".to_owned(),
+            workspace_id: "w1".to_owned(),
+            created_at_ms: 1,
+            execution: Execution {
+                state: TerminalState::Exited,
+                exit: None,
+            },
+            activity: Some(Activity {
+                state: ActivityState::Done,
+                outcome: Some(Outcome::Success),
+                source: ActivitySource::Hook,
+                at_ms: 2,
+                seen_at_ms: None,
+            }),
+            result: Some(long_result),
+            ..Default::default()
+        }));
+
+        let (did_latch, _) = super::latch_at_link_with(&store, None, &task, &finished).unwrap();
+        assert!(did_latch);
+
+        let messages = store.list_team_room(&task.team_id, None).unwrap();
+        let posted = &messages[0];
+        assert_eq!(posted.task_id.as_deref(), Some(task.id.as_str()));
+        assert!(
+            posted.text.chars().count() < 550,
+            "room post must stay concise instead of dumping 1200+ chars: {}",
+            posted.text.chars().count()
+        );
+        assert!(
+            posted
+                .text
+                .contains("First sentence summarizes the root cause cleanly."),
+            "{}",
+            posted.text
+        );
+        assert!(
+            posted.text.contains("Full output: session `session-long`"),
+            "{}",
+            posted.text
+        );
+    }
+
+    #[test]
+    fn reassigned_task_completion_surfaces_initial_and_completing_bot_without_duplication() {
+        use massorca_core_store::{BotRow, TeamMissionRow, TeamMissionTaskRow};
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        let team = TeamRow {
+            id: new_id(),
+            name: "alpha".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).unwrap();
+        let javier = BotRow {
+            id: "bot-javier".to_owned(),
+            team_id: team.id.clone(),
+            name: "Javier".to_owned(),
+            job: "Reviewer".to_owned(),
+            kind: "codex".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 1,
+        };
+        let estrellita = BotRow {
+            id: "bot-estrellita".to_owned(),
+            team_id: team.id.clone(),
+            name: "Estrellita".to_owned(),
+            job: "Reviewer".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 2,
+        };
+        store.insert_bot(&javier).unwrap();
+        store.insert_bot(&estrellita).unwrap();
+
+        let mission = TeamMissionRow {
+            id: "m-1".to_owned(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Audit".to_owned(),
+            goal: "Audit repo".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1,
+            updated_at: 1,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let task1 = TaskRow {
+            id: "task-1".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: Some(javier.id.clone()),
+            title: "[Reviewer] Audit repo".to_owned(),
+            body: "Audit repo".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some("sess-j".to_owned()),
+            outcome: Some(TaskOutcome::Failure),
+            error: Some("codex failed".to_owned()),
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let task2 = TaskRow {
+            id: "task-2".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: Some(estrellita.id.clone()),
+            title: "[Reviewer] Audit repo".to_owned(),
+            body: "Audit repo".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some("sess-e".to_owned()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 2,
+            updated_at: 2,
+        };
+        store.insert_task(&task1).unwrap();
+        store.insert_task(&task2).unwrap();
+
+        store
+            .insert_team_mission_task(&TeamMissionTaskRow {
+                id: "mt-1".to_owned(),
+                mission_id: mission.id.clone(),
+                team_id: team.id.clone(),
+                task_id: Some(task1.id.clone()),
+                bot_id: Some(javier.id.clone()),
+                worker_id: None,
+                role: "Reviewer".to_owned(),
+                brief: "Audit repo".to_owned(),
+                read_only: true,
+                queue_state: "failed".to_owned(),
+                queue_position: 1,
+                workspace_id: None,
+                branch: None,
+                bring_back_status: None,
+                bring_back_commit: None,
+                bring_back_conflicts: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .insert_team_mission_task(&TeamMissionTaskRow {
+                id: "mt-2".to_owned(),
+                mission_id: mission.id.clone(),
+                team_id: team.id.clone(),
+                task_id: Some(task2.id.clone()),
+                bot_id: Some(estrellita.id),
+                worker_id: None,
+                role: "Reviewer".to_owned(),
+                brief: "Audit repo".to_owned(),
+                read_only: true,
+                queue_state: "running".to_owned(),
+                queue_position: 2,
+                workspace_id: None,
+                branch: None,
+                bring_back_status: None,
+                bring_back_commit: None,
+                bring_back_conflicts: None,
+                created_at: 2,
+                updated_at: 2,
+            })
+            .unwrap();
+
+        let finished = session(
+            "sess-e",
+            TerminalState::Exited,
+            ActivityState::Done,
+            Some(Outcome::Success),
+        );
+        let (did_latch, _) = super::latch_at_link_with(&store, None, &task2, &finished).unwrap();
+        assert!(did_latch);
+
+        let messages = store.list_team_room(&team.id, None).unwrap();
+        assert!(
+            messages[0].text.contains("Javier → Estrellita"),
+            "expected reassignment attribution in room post: {}",
+            messages[0].text
+        );
+
+        // Same-bot retry must never duplicate `Javier → Javier`.
+        let task3 = TaskRow {
+            id: "task-3".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: Some(javier.id.clone()),
+            title: "[Writer] Docs".to_owned(),
+            body: "Docs".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some("sess-j2".to_owned()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 3,
+            updated_at: 3,
+        };
+        store.insert_task(&task3).unwrap();
+        for (idx, (mt_id, tid, state)) in [
+            ("mt-3a", None, "failed"),
+            ("mt-3b", Some(task3.id.clone()), "running"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .insert_team_mission_task(&TeamMissionTaskRow {
+                    id: mt_id.to_owned(),
+                    mission_id: mission.id.clone(),
+                    team_id: team.id.clone(),
+                    task_id: tid,
+                    bot_id: Some(javier.id.clone()),
+                    worker_id: None,
+                    role: "Writer".to_owned(),
+                    brief: "Docs".to_owned(),
+                    read_only: false,
+                    queue_state: state.to_owned(),
+                    queue_position: 3 + idx as i64,
+                    workspace_id: None,
+                    branch: None,
+                    bring_back_status: None,
+                    bring_back_commit: None,
+                    bring_back_conflicts: None,
+                    created_at: 3 + idx as i64,
+                    updated_at: 3 + idx as i64,
+                })
+                .unwrap();
+        }
+        let finished_same = session(
+            "sess-j2",
+            TerminalState::Exited,
+            ActivityState::Done,
+            Some(Outcome::Success),
+        );
+        super::latch_at_link_with(&store, None, &task3, &finished_same).unwrap();
+        let messages = store.list_team_room(&team.id, None).unwrap();
+        let same_msg = messages.last().unwrap();
+        assert!(
+            !same_msg.text.contains("Javier → Javier"),
+            "{}",
+            same_msg.text
         );
     }
 }

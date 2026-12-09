@@ -1096,22 +1096,14 @@ fn maybe_close_mission(
         .map_err(store_error)?;
 
     if let Some(mission) = store.get_team_mission(mission_id).map_err(store_error)? {
-        let done_count = tasks.iter().filter(|mt| mt.queue_state == "done").count();
         let lang = mission_language(
             store,
             &team.id,
             mission.room_message_id.as_deref(),
             Some(&mission.goal),
         );
-        let summary = synthesize_mission_closure(
-            store,
-            agents,
-            lang,
-            status,
-            &mission.title,
-            &tasks,
-            done_count,
-        );
+        let summary =
+            synthesize_mission_closure(store, agents, lang, status, &mission.title, &tasks);
         let coordinator = store
             .get_team_system_role(&team.id, "coordinator")
             .map_err(store_error)?;
@@ -1347,6 +1339,81 @@ fn cut_brief(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Resolves the display name for a mission task attempt's assigned bot or ephemeral worker.
+fn resolve_actor_name(
+    store: &Store,
+    bot_id: Option<&str>,
+    worker_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = bot_id
+        && let Ok(Some(bot)) = store.get_bot(id)
+    {
+        return Some(bot.name);
+    }
+    if let Some(id) = worker_id
+        && let Ok(Some(worker)) = store.get_team_swarm_worker(id)
+    {
+        return Some(worker.name);
+    }
+    None
+}
+
+/// Returns the deduplicated chronological actor chain for attempts matching `(role, brief)` up to `until_mt_id`
+/// (or across all matching attempts when `until_mt_id` is `None`).
+fn subtask_actor_chain(
+    store: &Store,
+    mission_tasks: &[TeamMissionTaskRow],
+    role: &str,
+    brief: &str,
+    until_mt_id: Option<&str>,
+) -> Vec<String> {
+    let mut actors: Vec<String> = Vec::new();
+    for mt in mission_tasks {
+        if mt.role != role || mt.brief != brief {
+            continue;
+        }
+        if let Some(name) = resolve_actor_name(store, mt.bot_id.as_deref(), mt.worker_id.as_deref())
+            && actors.last() != Some(&name)
+        {
+            actors.push(name);
+        }
+        if until_mt_id.is_some_and(|id| mt.id == id) {
+            break;
+        }
+    }
+    actors
+}
+
+/// Returns `Some((initial_actor, current_actor))` when a Board task belongs to a Swarm mission subtask that was
+/// reassigned from a different initial bot/worker to the current actor. Returns `None` when single-actor or same-bot.
+pub(super) fn task_reassignment_attribution(
+    store: &Store,
+    task_id: &str,
+) -> Result<Option<(String, String)>, massorca_core_store::StoreError> {
+    let Some(mt) = store.find_team_mission_task_by_task(task_id)? else {
+        return Ok(None);
+    };
+    let mission_tasks = store.list_team_mission_tasks(&mt.mission_id)?;
+    let actors = subtask_actor_chain(store, &mission_tasks, &mt.role, &mt.brief, Some(&mt.id));
+    if actors.len() < 2 {
+        return Ok(None);
+    }
+    let initial = actors[0].clone();
+    let current = actors.last().cloned().unwrap_or_else(|| initial.clone());
+    if initial == current {
+        return Ok(None);
+    }
+    Ok(Some((initial, current)))
+}
+
+fn format_actor_chain(actors: &[String]) -> Option<String> {
+    match actors {
+        [] => None,
+        [single] => Some(single.clone()),
+        many => Some(many.join(" → ")),
+    }
+}
+
 fn synthesize_mission_closure(
     store: &Store,
     agents: &Agents,
@@ -1354,22 +1421,47 @@ fn synthesize_mission_closure(
     status: &str,
     title: &str,
     tasks: &[TeamMissionTaskRow],
-    done_count: usize,
 ) -> String {
+    // Group retries of the same logical `(role, brief)` subtask in chronological order so Coordinator reports
+    // one concise entry per subtask with `initial → completing` attribution and its `session_id` reference.
+    let mut groups: Vec<Vec<&TeamMissionTaskRow>> = Vec::new();
+    for mt in tasks {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|g| g[0].role == mt.role && g[0].brief == mt.brief)
+        {
+            group.push(mt);
+        } else {
+            groups.push(vec![mt]);
+        }
+    }
+
+    let done_count = groups
+        .iter()
+        .filter(|group| group.last().is_some_and(|mt| mt.queue_state == "done"))
+        .count();
     let mut lines = vec![format_mission_closed(
         lang,
         status,
         title,
         done_count,
-        tasks.len(),
+        groups.len(),
     )];
-    for mt in tasks {
+
+    for group in groups {
+        let Some(&mt) = group.last() else {
+            continue;
+        };
         let Some(task_id) = mt.task_id.as_deref() else {
             continue;
         };
         let Ok(Some(task)) = store.get_task(task_id) else {
             continue;
         };
+        let actors = subtask_actor_chain(store, tasks, &mt.role, &mt.brief, Some(&mt.id));
+        let actor_part = format_actor_chain(&actors)
+            .map(|a| format!("{a}, "))
+            .unwrap_or_default();
         let outcome = task.outcome.unwrap_or(if mt.queue_state == "done" {
             TaskOutcome::Success
         } else {
@@ -1383,15 +1475,24 @@ fn synthesize_mission_closure(
             (RoomLanguage::Spanish, "cancelled") => "cancelada",
             (_, state) => state,
         };
+        let session_ref = match (lang, task.session_id.as_deref()) {
+            (RoomLanguage::Spanish, Some(sid)) => format!(", sesión `{sid}`"),
+            (RoomLanguage::English, Some(sid)) => format!(", session `{sid}`"),
+            (RoomLanguage::Spanish, None) => format!(", tarea `{}`", task.id),
+            (RoomLanguage::English, None) => format!(", task `{}`", task.id),
+        };
         match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(excerpt) => {
                 lines.push(format!(
-                    "- [{}] ({status_label}): {}",
+                    "- [{}] ({actor_part}{status_label}{session_ref}): {}",
                     mt.role,
-                    cut_brief(excerpt, 240)
+                    cut_brief(excerpt, 180)
                 ));
             }
-            None => lines.push(format!("- [{}] ({status_label})", mt.role)),
+            None => lines.push(format!(
+                "- [{}] ({actor_part}{status_label}{session_ref})",
+                mt.role
+            )),
         }
     }
     lines.join("\n")
@@ -1531,19 +1632,6 @@ fn maybe_retry_or_reassign_task(
         used_worker_names.insert(w.name.to_ascii_lowercase());
     }
 
-    let retry_body = match lang {
-        RoomLanguage::English => format!(
-            "{}\n\nPrevious attempt by {failed_actor_label} failed: {}",
-            failed_mt.brief,
-            cut_brief(failure_detail, 300)
-        ),
-        RoomLanguage::Spanish => format!(
-            "{}\n\nEl intento anterior de {failed_actor_label} falló: {}",
-            failed_mt.brief,
-            cut_brief(failure_detail, 300)
-        ),
-    };
-
     let (assigned_bot_id, worker_row, replacement_mention) = match free_alt_bot {
         Some(bot) => (Some(bot.id.clone()), None, format!("@{}", bot.name)),
         None => {
@@ -1600,6 +1688,48 @@ fn maybe_retry_or_reassign_task(
             };
             (None, Some(worker), mention)
         }
+    };
+
+    let prior_actors = subtask_actor_chain(
+        store,
+        &mission_tasks,
+        &failed_mt.role,
+        &failed_mt.brief,
+        Some(&failed_mt.id),
+    );
+    let initial_actor = prior_actors
+        .first()
+        .map(String::as_str)
+        .unwrap_or_else(|| failed_actor_label.trim_start_matches('@'));
+    let replacement_name = replacement_mention.trim_start_matches('@');
+    let failed_ref = failed_task
+        .session_id
+        .as_deref()
+        .map(|sid| format!("session `{sid}`"))
+        .unwrap_or_else(|| format!("task `{}`", failed_task.id));
+    let attribution_line = if initial_actor == replacement_name {
+        String::new()
+    } else {
+        match lang {
+            RoomLanguage::English => {
+                format!("\nAssigned: {initial_actor} · Reassigned to: {replacement_name}")
+            }
+            RoomLanguage::Spanish => {
+                format!("\nAsignado: {initial_actor} · Reasignado a: {replacement_name}")
+            }
+        }
+    };
+    let retry_body = match lang {
+        RoomLanguage::English => format!(
+            "{}\n\nPrevious attempt by {failed_actor_label} ({failed_ref}) failed: {}{attribution_line}",
+            failed_mt.brief,
+            cut_brief(failure_detail, 220)
+        ),
+        RoomLanguage::Spanish => format!(
+            "{}\n\nEl intento anterior de {failed_actor_label} ({failed_ref}) falló: {}{attribution_line}",
+            failed_mt.brief,
+            cut_brief(failure_detail, 220)
+        ),
     };
 
     let task_row = new_task_row(
@@ -1751,7 +1881,8 @@ pub(super) fn dispatch_peer_handoff(
             if !mentions_target(&posted_line.text, &bot.name) {
                 continue;
             }
-            let handoff_prompt = format!("Peer handoff from {sender_label}: {}", posted_line.text);
+            let handoff_prompt =
+                format_peer_handoff_prompt(&sender_label, sender_session, posted_line);
             if deliver_to_running_bot(store, agents, &team.id, &bot.id, &handoff_prompt)? {
                 continue;
             }
@@ -1821,7 +1952,8 @@ pub(super) fn dispatch_peer_handoff(
             if !mentions_target(&posted_line.text, &worker.name) {
                 continue;
             }
-            let handoff_prompt = format!("Peer handoff from {sender_label}: {}", posted_line.text);
+            let handoff_prompt =
+                format_peer_handoff_prompt(&sender_label, sender_session, posted_line);
             if let Some(ws_session) = worker.session_id.as_deref()
                 && agents.show(ws_session).ok().is_some_and(|s| {
                     s.execution.state
@@ -1915,6 +2047,22 @@ pub(super) fn dispatch_peer_handoff(
     }
 
     Ok(wake_monitor)
+}
+
+fn format_peer_handoff_prompt(
+    sender_label: &str,
+    sender_session: &str,
+    posted_line: &massorca_core_store::TeamRoomMessageRow,
+) -> String {
+    let summary = cut_brief(&posted_line.text, 400);
+    if posted_line.text.chars().count() <= 400 {
+        format!("Peer handoff from {sender_label} (session `{sender_session}`): {summary}")
+    } else {
+        format!(
+            "Peer handoff from {sender_label} (session `{sender_session}`, msg `{}`): {summary} [Full output in session `{sender_session}`]",
+            posted_line.id
+        )
+    }
 }
 
 fn deliver_to_running_bot(
@@ -2759,5 +2907,185 @@ mod tests {
         );
         assert_eq!(helper.model.as_deref(), Some("haiku-fast"));
         assert_eq!(helper.effort, None);
+    }
+
+    #[test]
+    fn mission_closure_summary_preserves_session_ref_and_reassignment_attribution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "attr-team".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).unwrap();
+        let javier = BotRow {
+            id: "b-javier".to_owned(),
+            team_id: team.id.clone(),
+            name: "Javier".to_owned(),
+            job: "Reviewer".to_owned(),
+            kind: "codex".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 1,
+        };
+        let estrellita = BotRow {
+            id: "b-estrellita".to_owned(),
+            team_id: team.id.clone(),
+            name: "Estrellita".to_owned(),
+            job: "Reviewer".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 2,
+        };
+        store.insert_bot(&javier).unwrap();
+        store.insert_bot(&estrellita).unwrap();
+
+        let mission = TeamMissionRow {
+            id: "m-attr".to_owned(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Review PR".to_owned(),
+            goal: "Review PR".to_owned(),
+            status: "completed".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "sleeping".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1,
+            updated_at: 1,
+            closed_at: Some(2),
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let t1 = TaskRow {
+            id: "t-j".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: Some(javier.id.clone()),
+            title: "[Reviewer] Review PR".to_owned(),
+            body: "Review PR".to_owned(),
+            origin: massorca_core_store::TaskOrigin::Room,
+            session_id: Some("sess-javier".to_owned()),
+            outcome: Some(TaskOutcome::Failure),
+            error: Some("failed".to_owned()),
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let t2 = TaskRow {
+            id: "t-e".to_owned(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: Some(estrellita.id.clone()),
+            title: "[Reviewer] Review PR".to_owned(),
+            body: "Review PR".to_owned(),
+            origin: massorca_core_store::TaskOrigin::Room,
+            session_id: Some("sess-estrellita".to_owned()),
+            outcome: Some(TaskOutcome::Success),
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 2,
+            updated_at: 2,
+        };
+        store.insert_task(&t1).unwrap();
+        store.insert_task(&t2).unwrap();
+
+        let mt1 = TeamMissionTaskRow {
+            id: "mt-1".to_owned(),
+            mission_id: mission.id.clone(),
+            team_id: team.id.clone(),
+            task_id: Some(t1.id),
+            bot_id: Some(javier.id),
+            worker_id: None,
+            role: "Reviewer".to_owned(),
+            brief: "Review PR".to_owned(),
+            read_only: true,
+            queue_state: "failed".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mt2 = TeamMissionTaskRow {
+            id: "mt-2".to_owned(),
+            mission_id: mission.id,
+            team_id: team.id,
+            task_id: Some(t2.id),
+            bot_id: Some(estrellita.id),
+            worker_id: None,
+            role: "Reviewer".to_owned(),
+            brief: "Review PR".to_owned(),
+            read_only: true,
+            queue_state: "done".to_owned(),
+            queue_position: 2,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 2,
+            updated_at: 2,
+        };
+        store.insert_team_mission_task(&mt1).unwrap();
+        store.insert_team_mission_task(&mt2).unwrap();
+
+        let summary = synthesize_mission_closure(
+            &store,
+            &agents,
+            RoomLanguage::English,
+            "completed",
+            "Review PR",
+            &[mt1, mt2],
+        );
+        assert!(summary.contains("1/1 subtasks completed"), "{summary}");
+        assert!(summary.contains("Javier → Estrellita"), "{summary}");
+        assert!(summary.contains("session `sess-estrellita`"), "{summary}");
+        assert!(!summary.contains("sess-javier"), "{summary}");
+    }
+
+    #[test]
+    fn peer_handoff_prompt_passes_session_reference_and_bounds_long_blobs() {
+        let long_msg = massorca_core_store::TeamRoomMessageRow {
+            id: "msg-99".to_owned(),
+            team_id: "t1".to_owned(),
+            author: "bot".to_owned(),
+            bot_id: None,
+            text: format!("@worker-b {}", "output chunk ".repeat(60)),
+            task_id: None,
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: 1,
+        };
+        let prompt = format_peer_handoff_prompt("@worker-a", "sess-a", &long_msg);
+        assert!(prompt.contains("session `sess-a`"), "{prompt}");
+        assert!(prompt.contains("msg `msg-99`"), "{prompt}");
+        assert!(
+            prompt.chars().count() < 560,
+            "prompt too long: {}",
+            prompt.len()
+        );
     }
 }

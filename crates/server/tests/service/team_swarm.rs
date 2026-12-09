@@ -908,3 +908,203 @@ async fn fast_exiting_worker_archives_stderr_and_surfaces_exit_code_in_room() {
 
     stop(running).await;
 }
+
+#[tokio::test]
+async fn failed_bot_reassignment_preserves_attribution_and_session_ref_over_wire() {
+    let home = temp_home();
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    std::fs::create_dir_all(&profile_dir).expect("profile dir");
+
+    let (fail_prog, fail_args) = if cfg!(windows) {
+        let script = profile_dir.join("javier_fail_wire.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho javier-wire-failure 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("fail script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("javier_fail_wire.sh");
+        std::fs::write(&script, "#!/bin/sh\necho javier-wire-failure >&2\nexit 1\n")
+            .expect("fail script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    write_fake_kind(
+        &profile_dir,
+        "javier-wire-fail",
+        fail_prog,
+        fail_args,
+        serde_json::json!([{ "id": "fast-model", "label": "Fast", "efforts": ["low"] }]),
+        serde_json::json!([{ "id": "low", "label": "Low" }]),
+    );
+
+    let (ok_prog, ok_args) = if cfg!(windows) {
+        let script = profile_dir.join("estrellita_hold.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n",
+        )
+        .expect("ok script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("estrellita_hold.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("ok script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    write_fake_kind(
+        &profile_dir,
+        "estrellita-wire-ok",
+        ok_prog,
+        ok_args,
+        serde_json::json!([{ "id": "fast-model", "label": "Fast", "efforts": ["low"] }]),
+        serde_json::json!([{ "id": "low", "label": "Low" }]),
+    );
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    assert!(
+        kinds
+            .kinds
+            .iter()
+            .any(|k| k.id == "javier-wire-fail" && k.installed)
+    );
+    assert!(
+        kinds
+            .kinds
+            .iter()
+            .any(|k| k.id == "estrellita-wire-ok" && k.installed)
+    );
+
+    client
+        .team_create(&TeamCreateParams {
+            name: "reassign-wire".to_owned(),
+            purpose: None,
+            character: None,
+            access: Some(massorca_protocol::methods::teams::TeamAccess::Full),
+            workspaces: None,
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_bot_add(&BotAddParams {
+            team: "reassign-wire".to_owned(),
+            name: "Estrellita".to_owned(),
+            job: "Reviews logs".to_owned(),
+            kind: "estrellita-wire-ok".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            skills: vec!["logs".to_owned()],
+            character: None,
+        })
+        .await
+        .expect("add Estrellita");
+    client
+        .team_bot_add(&BotAddParams {
+            team: "reassign-wire".to_owned(),
+            name: "Javier".to_owned(),
+            job: "Reviews logs and builds audit reports".to_owned(),
+            kind: "javier-wire-fail".to_owned(),
+            model: None,
+            effort: None,
+            lead: true,
+            skills: vec![
+                "review".to_owned(),
+                "logs".to_owned(),
+                "builds".to_owned(),
+                "audit".to_owned(),
+            ],
+            character: None,
+        })
+        .await
+        .expect("add Javier");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: "reassign-wire".to_owned(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("javier-wire-fail".to_owned()),
+            model: None,
+            effort: None,
+            enabled: Some(false),
+        })
+        .await
+        .expect("disable live coordinator turn");
+
+    client
+        .team_room_post(&room_post(
+            "reassign-wire",
+            "Review logs and builds audit",
+            Some(true),
+        ))
+        .await
+        .expect("launch mission");
+
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    let mut last_tasks = Vec::new();
+    let mut reassigned_found = false;
+    while tokio::time::Instant::now() < deadline {
+        let tasks = client
+            .task_list(&TaskListParams {
+                team: Some("reassign-wire".to_owned()),
+                project: None,
+                bot: None,
+                column: None,
+            })
+            .await
+            .expect("tasks");
+        if tasks.tasks.len() >= 2
+            && tasks.tasks.iter().any(|t| {
+                t.body
+                    .contains("Assigned: Javier · Reassigned to: Estrellita")
+                    && t.body.contains("session `")
+            })
+        {
+            reassigned_found = true;
+            break;
+        }
+        last_tasks = tasks.tasks;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        reassigned_found,
+        "expected reassigned task preserving initial/target attribution and session reference; tasks={last_tasks:?}"
+    );
+
+    let room = client
+        .team_room_list(&TeamRoomListParams {
+            team: "reassign-wire".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("room list");
+    assert!(
+        room.messages
+            .iter()
+            .any(|m| m.text.contains("@Estrellita") && m.text.contains("@Javier")),
+        "expected Coordinator reassignment notice naming both bots: {:?}",
+        room.messages
+    );
+
+    stop(running).await;
+}

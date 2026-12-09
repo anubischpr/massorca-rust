@@ -1001,3 +1001,83 @@ async fn direct_project_mention_bot_fast_exit_captures_stderr_and_cwd() {
 
     stop(running).await;
 }
+
+#[tokio::test]
+async fn reply_to_coordinator_and_long_messages_preserves_id_and_bounds_quote() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    team_with_bots(&client).await;
+
+    // 1. Reply to a Coordinator message resolves `RoomQuote.bot_name` to "Coordinator".
+    let coord_ask = client
+        .team_room_post(&TeamRoomPostParams {
+            team: "alpha".to_owned(),
+            text: "@Coordinator status?".to_owned(),
+            bot: None,
+            to: Some("Coordinator".to_owned()),
+            session: None,
+            agent_token: None,
+            start: Some(false),
+            reply_to: None,
+            ask: Some(true),
+            route: None,
+        })
+        .await
+        .expect("coordinator ask");
+    let coord_msg_id = coord_ask.messages[1].id.clone();
+
+    let mut reply_to_coord = held("@Coordinator tell me more");
+    reply_to_coord.reply_to = Some(coord_msg_id.clone());
+    reply_to_coord.ask = Some(true);
+    let replied_coord = client
+        .team_room_post(&reply_to_coord)
+        .await
+        .expect("reply to coordinator");
+    let coord_quote = replied_coord.messages[0]
+        .quoted
+        .as_ref()
+        .expect("quoted coordinator message");
+    assert_eq!(coord_quote.id, coord_msg_id);
+    assert_eq!(coord_quote.bot_name.as_deref(), Some("Coordinator"));
+
+    // 2. Reply to a very long person message keeps `reply_to` ID and bounds `RoomQuote.text` <= 200 chars.
+    let long_parent = format!("Parent header: {}", "long context word ".repeat(40));
+    let long_post = client
+        .team_room_post(&held(&long_parent))
+        .await
+        .expect("long post");
+    let long_id = long_post.messages[0].id.clone();
+
+    let mut reply_to_long = held("@Mara handle this");
+    reply_to_long.reply_to = Some(long_id.clone());
+    let posted = client
+        .team_room_post(&reply_to_long)
+        .await
+        .expect("reply to long post");
+    let person_reply = &posted.messages[0];
+    assert_eq!(person_reply.reply_to.as_deref(), Some(long_id.as_str()));
+    let quote = person_reply.quoted.as_ref().expect("bounded quote");
+    assert_eq!(quote.id, long_id);
+    assert!(
+        quote.text.chars().count() <= 200,
+        "RoomQuote.text must stay bounded <= 200 chars: {}",
+        quote.text.chars().count()
+    );
+    assert!(quote.text.ends_with('…'));
+
+    let room = client
+        .team_room_list(&TeamRoomListParams {
+            team: "alpha".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("team.room_list");
+    assert!(
+        room.messages
+            .iter()
+            .any(|m| m.id == person_reply.id && m.reply_to.as_deref() == Some(long_id.as_str()))
+    );
+
+    stop(running).await;
+}

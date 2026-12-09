@@ -49,6 +49,8 @@ use super::{room_quote, room_reply_end, room_typing};
 
 /// The longest room line, in Unicode scalar values.
 const MAX_TEXT_CHARS: usize = 4000;
+/// Maximum concise length for an agent's direct room post before condensing with a session reference.
+const MAX_AGENT_ROOM_POST_CHARS: usize = 480;
 /// The longest task title a line makes, in Unicode scalar values.
 const MAX_TITLE_CHARS: usize = 80;
 /// Lines `team.room_list` returns without a limit: the newest that many.
@@ -281,6 +283,15 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
     Ok(TeamRoomPosted { messages })
 }
 
+fn condense_agent_room_text(text: String, session: &str) -> String {
+    if text.chars().count() <= MAX_AGENT_ROOM_POST_CHARS {
+        return text;
+    }
+    let suffix = format!(" (session `{session}`)");
+    let budget = MAX_AGENT_ROOM_POST_CHARS.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", room_quote::cut(text.trim(), budget))
+}
+
 /// A line from the agent run of `session`: it posts as the bot of the team's task that run works on, or as the bot of
 /// the conversation it answers (once), and naming any other bot is refused.
 fn agent_line(
@@ -290,6 +301,7 @@ fn agent_line(
     named: Option<&str>,
     text: String,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
+    let text = condense_agent_room_text(text, session);
     let not_a_bot = || {
         ErrorBody::new(
             codes::PERMISSION_DENIED,
@@ -418,6 +430,11 @@ fn person_line(
                 false,
             ));
         }
+        let swarm_senders = if quoted.is_some() {
+            sender_names_for_room(store, &team.id)?
+        } else {
+            std::collections::HashMap::new()
+        };
         let room = Room {
             store,
             agents,
@@ -431,7 +448,9 @@ fn person_line(
                 start,
                 bot,
                 Request {
-                    context: quoted.as_ref().map(|line| room_quote::context(line, &bots)),
+                    context: quoted
+                        .as_ref()
+                        .map(|line| room_quote::context_with_senders(line, &bots, &swarm_senders)),
                     reply_to: quoted.map(|line| line.id),
                     text,
                     posted: false,
@@ -841,7 +860,37 @@ pub(super) fn views(
             };
             let task = match row.task_id.as_deref() {
                 Some(id) => match store.get_task(id).map_err(store_error)? {
-                    Some(task) => Some(view_of(&task, &task_state::load(agents, &task)?)),
+                    Some(task) => {
+                        let mut view = view_of(&task, &task_state::load(agents, &task)?);
+                        if let Some((initial, current)) =
+                            super::swarm_dispatch::task_reassignment_attribution(store, &task.id)
+                                .map_err(store_error)?
+                        {
+                            let chain = format!("{initial} → {current}");
+                            if !view.title.contains(&chain) {
+                                view.title = format!("{} ({chain})", view.title);
+                            }
+                            if !view.body.contains(&chain)
+                                && !view.body.contains("Assigned:")
+                                && !view.body.contains("Asignado:")
+                            {
+                                let label = if task.outcome
+                                    == Some(massorca_core_store::TaskOutcome::Success)
+                                {
+                                    format!("Assigned: {initial} · Completed by: {current}")
+                                } else {
+                                    format!("Assigned: {initial} · Reassigned to: {current}")
+                                };
+                                if view.body.is_empty() {
+                                    view.body = label;
+                                } else {
+                                    view.body.push_str("\n\n");
+                                    view.body.push_str(&label);
+                                }
+                            }
+                        }
+                        Some(view)
+                    }
                     None => None,
                 },
                 None => None,
@@ -850,7 +899,7 @@ pub(super) fn views(
                 Some(id) => store
                     .get_team_room_message(id)
                     .map_err(store_error)?
-                    .map(|line| room_quote::quote(&line, &bots)),
+                    .map(|line| room_quote::quote_with_senders(&line, &bots, &swarm_senders)),
                 None => None,
             };
             let bot_name = row

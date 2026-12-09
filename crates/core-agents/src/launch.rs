@@ -551,11 +551,12 @@ fn wire_mcp_args(
         return;
     }
     if decl.id == "codex" {
+        let mut used_keys = BTreeSet::new();
         for server in servers {
             let Some((program, server_args)) = server.command.split_first() else {
                 continue;
             };
-            let key = toml_key(&server.id);
+            let key = sanitize_codex_mcp_key(&server.id, &mut used_keys);
             args.push("-c".to_owned());
             args.push(format!(
                 "mcp_servers.{key}.command={}",
@@ -579,6 +580,33 @@ fn wire_mcp_args(
             }
         }
     }
+}
+
+/// Sanitizes an extension MCP server identifier into a single bare TOML key segment (`[A-Za-z0-9_-]`)
+/// so Codex `-c` overrides never split on `.` inside quoted keys, and disambiguates collisions.
+fn sanitize_codex_mcp_key(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = if sanitized.is_empty() {
+        "mcp_server".to_owned()
+    } else {
+        sanitized
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 fn toml_key(raw: &str) -> String {
@@ -1807,12 +1835,107 @@ mod tests {
         let plan = fixture.first(Some("go"));
         assert!(
             plan.args
-                .contains(&"mcp_servers.acme.fs/fs-srv.command=\"fs-mcp\"".to_owned())
-                || plan
-                    .args
-                    .iter()
-                    .any(|arg| arg.contains("mcp_servers.") && arg.contains(".command=\"fs-mcp\""))
+                .contains(&"mcp_servers.acme_fs_fs-srv.command=\"fs-mcp\"".to_owned()),
+            "expected sanitized bare TOML MCP key in args: {:?}",
+            plan.args
         );
-        assert!(plan.args.iter().any(|arg| arg.contains(".args=[\"--ro\"]")));
+        assert!(
+            plan.args
+                .contains(&"mcp_servers.acme_fs_fs-srv.args=[\"--ro\"]".to_owned()),
+            "expected sanitized bare TOML MCP args key: {:?}",
+            plan.args
+        );
+    }
+
+    #[test]
+    fn codex_sanitizes_codegraph_mcp_keys_without_dots_quotes_or_collisions() {
+        use crate::extensions::ExtensionMcpServer;
+
+        let mut fixture = Fixture::new(built_in("codex"));
+        fixture.extensions = Some(AgentLaunchExtensions {
+            mcp_servers: vec![
+                ExtensionMcpServer {
+                    id: "codegraph.codegraph/codegraph-mcp".to_owned(),
+                    server_id: "codegraph-mcp".to_owned(),
+                    package_id: "codegraph.codegraph".to_owned(),
+                    command: vec!["codegraph-mcp".to_owned(), "--stdio".to_owned()],
+                    env: BTreeMap::from([(
+                        "MASSORCA_EXT_SETTING_INDEX".to_owned(),
+                        "enabled".to_owned(),
+                    )]),
+                },
+                ExtensionMcpServer {
+                    id: "codegraph/codegraph.codegraph-mcp".to_owned(),
+                    server_id: "codegraph-mcp".to_owned(),
+                    package_id: "codegraph".to_owned(),
+                    command: vec!["codegraph-alt".to_owned()],
+                    env: BTreeMap::new(),
+                },
+                ExtensionMcpServer {
+                    id: "codegraph".to_owned(),
+                    server_id: "codegraph".to_owned(),
+                    package_id: "other".to_owned(),
+                    command: vec!["cg-short".to_owned()],
+                    env: BTreeMap::new(),
+                },
+            ],
+            ..AgentLaunchExtensions::default()
+        });
+        let plan = fixture.first(Some("go"));
+
+        let mcp_overrides: Vec<&str> = plan
+            .args
+            .windows(2)
+            .filter_map(|pair| {
+                (pair[0] == "-c" && pair[1].starts_with("mcp_servers.")).then_some(pair[1].as_str())
+            })
+            .collect();
+        assert!(!mcp_overrides.is_empty());
+
+        for override_arg in &mcp_overrides {
+            let after_prefix = override_arg
+                .strip_prefix("mcp_servers.")
+                .expect("mcp_servers prefix");
+            let (key_seg, _) = after_prefix
+                .split_once('.')
+                .expect("field separator after single server key segment");
+            assert!(
+                !key_seg.is_empty()
+                    && !key_seg.contains('.')
+                    && !key_seg.contains('"')
+                    && !key_seg.contains('\'')
+                    && !key_seg.contains('/')
+                    && key_seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "invalid codex MCP key segment '{key_seg}' in '{override_arg}'"
+            );
+        }
+
+        assert!(
+            mcp_overrides.contains(
+                &"mcp_servers.codegraph_codegraph_codegraph-mcp.command=\"codegraph-mcp\""
+            ),
+            "{mcp_overrides:?}"
+        );
+        assert!(
+            mcp_overrides
+                .contains(&"mcp_servers.codegraph_codegraph_codegraph-mcp.args=[\"--stdio\"]"),
+            "{mcp_overrides:?}"
+        );
+        assert!(
+            mcp_overrides.contains(&"mcp_servers.codegraph_codegraph_codegraph-mcp.env.MASSORCA_EXT_SETTING_INDEX=\"enabled\""),
+            "{mcp_overrides:?}"
+        );
+        assert!(
+            mcp_overrides.contains(
+                &"mcp_servers.codegraph_codegraph_codegraph-mcp_2.command=\"codegraph-alt\""
+            ),
+            "{mcp_overrides:?}"
+        );
+        assert!(
+            mcp_overrides.contains(&"mcp_servers.codegraph.command=\"cg-short\""),
+            "{mcp_overrides:?}"
+        );
     }
 }
