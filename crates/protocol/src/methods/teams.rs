@@ -490,6 +490,9 @@ pub struct BoardCard {
     /// The protocol code of `error`, such as `agent.not_installed` or `bot.busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    /// The agent session id of the task's current or last run, when one has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// The workspace the last start ran in: the task's own worktree, a linked folder, or the team folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
@@ -1091,6 +1094,8 @@ pub struct MissionTask {
     pub worker_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_character: Option<SwarmCharacter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub role: String,
     pub brief: String,
     pub read_only: bool,

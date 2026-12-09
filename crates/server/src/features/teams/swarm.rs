@@ -429,11 +429,12 @@ pub(super) fn swarm_show(
     let workers_all = store
         .list_team_swarm_workers(&team.id, None, true)
         .map_err(store_error)?;
+    let task_sessions = task_session_map(store, &team.id)?;
     let queue_rows = store.list_team_queue_tasks(&team.id).map_err(store_error)?;
     let mut running = Vec::new();
     let mut queued = Vec::new();
     for row in queue_rows {
-        let view = mission_task_view(&bots, &workers_all, row);
+        let view = mission_task_view(&bots, &workers_all, &task_sessions, row);
         match view.queue_state {
             MissionTaskQueueState::Running => running.push(view),
             MissionTaskQueueState::Queued => queued.push(view),
@@ -677,9 +678,10 @@ pub(super) fn build_mission_view(
     let task_rows = store
         .list_team_mission_tasks(&row.id)
         .map_err(store_error)?;
+    let task_sessions = task_session_map(store, &row.team_id)?;
     let tasks = task_rows
         .into_iter()
-        .map(|task| mission_task_view(bots, &workers_rows, task))
+        .map(|task| mission_task_view(bots, &workers_rows, &task_sessions, task))
         .collect();
     let workers = workers_rows.into_iter().map(worker_view).collect();
     Ok(TeamMission {
@@ -757,9 +759,21 @@ pub(super) fn worker_view(row: TeamSwarmWorkerRow) -> SwarmWorker {
     }
 }
 
+pub(super) fn task_session_map(
+    store: &Store,
+    team_id: &str,
+) -> Result<HashMap<String, String>, ErrorBody> {
+    let tasks = store.list_tasks(Some(team_id)).map_err(store_error)?;
+    Ok(tasks
+        .into_iter()
+        .filter_map(|task| task.session_id.map(|sid| (task.id, sid)))
+        .collect())
+}
+
 pub(super) fn mission_task_view(
     bots: &[BotRow],
     workers: &[TeamSwarmWorkerRow],
+    task_sessions: &HashMap<String, String>,
     row: TeamMissionTaskRow,
 ) -> MissionTask {
     let bot_name = row
@@ -771,6 +785,11 @@ pub(super) fn mission_task_view(
         .worker_id
         .as_deref()
         .and_then(|id| workers.iter().find(|worker| worker.id == id));
+    let session_id = row
+        .task_id
+        .as_deref()
+        .and_then(|id| task_sessions.get(id).cloned())
+        .or_else(|| worker.and_then(|w| w.session_id.clone()));
     let bring_back = bring_back_report(
         row.bring_back_status.as_deref(),
         row.bring_back_commit,
@@ -786,6 +805,7 @@ pub(super) fn mission_task_view(
         worker_id: row.worker_id,
         worker_name: worker.map(|w| w.name.clone()),
         worker_character: worker.map(|w| character_of(&w.character)),
+        session_id,
         role: row.role,
         brief: row.brief,
         read_only: row.read_only,
@@ -1096,5 +1116,67 @@ mod character_sync_tests {
                 .character,
             "circle"
         );
+    }
+
+    #[test]
+    fn mission_task_view_prefers_task_session_map_and_falls_back_to_worker_session() {
+        let worker = TeamSwarmWorkerRow {
+            id: "w1".into(),
+            team_id: "t1".into(),
+            mission_id: "m1".into(),
+            name: "implementer".into(),
+            role: "Implementer".into(),
+            brief: "Fix".into(),
+            character: "circle".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: "running".into(),
+            task_id: Some("task-1".into()),
+            session_id: Some("sess-worker".into()),
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1,
+            updated_at: 1,
+            closed_at: None,
+        };
+        let row = TeamMissionTaskRow {
+            id: "mt1".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("task-1".into()),
+            bot_id: None,
+            worker_id: Some("w1".into()),
+            role: "Implementer".into(),
+            brief: "Fix".into(),
+            read_only: false,
+            queue_state: "running".into(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mut task_sessions = HashMap::new();
+        task_sessions.insert("task-1".to_owned(), "sess-task".to_owned());
+
+        let from_task = mission_task_view(
+            &[],
+            std::slice::from_ref(&worker),
+            &task_sessions,
+            row.clone(),
+        );
+        assert_eq!(from_task.session_id.as_deref(), Some("sess-task"));
+
+        let empty_sessions = HashMap::new();
+        let fallback_worker = mission_task_view(&[], &[worker], &empty_sessions, row);
+        assert_eq!(fallback_worker.session_id.as_deref(), Some("sess-worker"));
     }
 }

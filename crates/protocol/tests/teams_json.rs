@@ -5,9 +5,9 @@ use massorca_protocol::methods::projects::ProjectKind;
 use massorca_protocol::methods::tasks::{CardState, Column};
 use massorca_protocol::methods::teams::{
     Board, BoardCard, BoardColumn, BoardParams, Bot, BotUpdateParams, CodeSource, MemorySource,
-    Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamDelegateParams, TeamMemoryAddParams,
-    TeamMemoryLine, TeamProject, TeamProjectAddParams, TeamProjectShowParams,
-    TeamProjectUpdateParams, TeamSwarmEscalateParams,
+    MissionTask, MissionTaskQueueState, Team, TeamAccess, TeamCharacter, TeamCreateParams,
+    TeamDelegateParams, TeamMemoryAddParams, TeamMemoryLine, TeamProject, TeamProjectAddParams,
+    TeamProjectShowParams, TeamProjectUpdateParams, TeamSwarmEscalateParams,
 };
 use serde_json::{Value, json};
 
@@ -124,6 +124,7 @@ fn a_board_lists_four_columns_in_order_and_each_card_names_its_bot_and_time() {
         last_known: false,
         error: None,
         error_code: None,
+        session_id: None,
         workspace_id: None,
         branch: None,
         at_ms: 9,
@@ -533,4 +534,73 @@ fn team_project_linked_teams_and_archived_roundtrip_with_legacy_defaults() {
     }))
     .unwrap();
     assert!(arch.archived);
+}
+
+#[test]
+fn board_card_and_mission_task_roundtrip_optional_session_id() {
+    let card = BoardCard {
+        id: "k1".to_owned(),
+        title: "parse".to_owned(),
+        bot_id: None,
+        bot: None,
+        state: CardState::Working,
+        last_known: false,
+        error: None,
+        error_code: None,
+        session_id: Some("sess-card-1".to_owned()),
+        workspace_id: None,
+        branch: None,
+        at_ms: 9,
+    };
+    let encoded_card = serde_json::to_value(&card).unwrap();
+    assert_eq!(encoded_card["session_id"], json!("sess-card-1"));
+    let decoded_card: BoardCard = serde_json::from_value(encoded_card).unwrap();
+    assert_eq!(decoded_card.session_id.as_deref(), Some("sess-card-1"));
+
+    let legacy_card: BoardCard = serde_json::from_value(json!({
+        "id": "k1",
+        "title": "parse",
+        "state": "working",
+        "at_ms": 9
+    }))
+    .unwrap();
+    assert_eq!(legacy_card.session_id, None);
+
+    let mt = MissionTask {
+        id: "mt1".to_owned(),
+        mission_id: "m1".to_owned(),
+        team_id: "t1".to_owned(),
+        task_id: Some("k1".to_owned()),
+        bot_id: None,
+        bot_name: None,
+        worker_id: None,
+        worker_name: None,
+        worker_character: None,
+        session_id: Some("sess-mt-1".to_owned()),
+        role: "Implementer".to_owned(),
+        brief: "Fix bug".to_owned(),
+        read_only: false,
+        queue_state: MissionTaskQueueState::Running,
+        queue_position: 1,
+        workspace_id: None,
+        branch: None,
+        bring_back: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let encoded_mt = serde_json::to_value(&mt).unwrap();
+    assert_eq!(encoded_mt["session_id"], json!("sess-mt-1"));
+    let decoded_mt: MissionTask = serde_json::from_value(encoded_mt).unwrap();
+    assert_eq!(decoded_mt.session_id.as_deref(), Some("sess-mt-1"));
+
+    let mt_none = MissionTask {
+        session_id: None,
+        ..mt
+    };
+    assert!(
+        serde_json::to_value(&mt_none)
+            .unwrap()
+            .get("session_id")
+            .is_none()
+    );
 }

@@ -149,7 +149,11 @@ async fn bring_back_handler(
         let workers = store
             .list_team_swarm_workers(&team.id, Some(&mt.mission_id), true)
             .map_err(store_error)?;
-        Ok((mission_task_view(&bots, &workers, updated), changes))
+        let task_sessions = super::swarm::task_session_map(store, &team.id)?;
+        Ok((
+            mission_task_view(&bots, &workers, &task_sessions, updated),
+            changes,
+        ))
     })
     .await?;
     publish_changes(&ctx.state, &changes);

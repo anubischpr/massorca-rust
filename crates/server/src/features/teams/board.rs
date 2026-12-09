@@ -72,6 +72,7 @@ pub(super) fn board_of(
             last_known: standing.last_known,
             error: row.error.clone(),
             error_code: row.error_code.clone(),
+            session_id: row.session_id.clone(),
             workspace_id: row.workspace_id.clone(),
             branch: row.branch.clone(),
             at_ms: row.updated_at,
@@ -137,5 +138,35 @@ mod tests {
                 .iter()
                 .all(|column| column.cards.iter().all(|card| card.id != row.id))
         );
+    }
+
+    #[test]
+    fn board_of_populates_card_session_id_from_task_row() {
+        let store = scope_tests::board();
+        let root = tempfile::tempdir().unwrap();
+        let agents = agents_over(&store, root.path());
+        let row = scope_tests::task(&store, "a", None, None);
+        assert!(
+            store
+                .link_task_session(&row.id, "sess-board-1", 10)
+                .unwrap()
+        );
+
+        let shown = board_of(
+            &store,
+            &agents,
+            BoardParams {
+                team: "a".to_owned(),
+                project: None,
+            },
+        )
+        .unwrap();
+        let card = shown
+            .columns
+            .iter()
+            .flat_map(|col| col.cards.iter())
+            .find(|card| card.id == row.id)
+            .expect("task card present on board");
+        assert_eq!(card.session_id.as_deref(), Some("sess-board-1"));
     }
 }
