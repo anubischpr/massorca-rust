@@ -319,8 +319,20 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks every place the team uses and the project it links",
     ),
     (
+        "team.project_archive",
+        "the handler checks where the project runs, as team.project_update (D3)",
+    ),
+    (
+        "team.project_link_team",
+        "the handler checks every place the teams use and the project it links",
+    ),
+    (
         "team.project_rm",
         "the handler checks where the project runs, as team.project_update (D3)",
+    ),
+    (
+        "team.project_unlink_team",
+        "the handler checks every place the teams use and the project it links",
     ),
     (
         "team.project_update",
@@ -389,6 +401,10 @@ const HOST_WIDE: &[&str] = &[
     "agent.settings.set",
     "config.reset",
     "config.set",
+    "extensions.git_cancel",
+    "extensions.git_inspect",
+    "extensions.git_install_extension",
+    "extensions.git_install_skills",
     "extensions.install",
     "extensions.program_reinstall",
     "extensions.program_update",
@@ -410,6 +426,8 @@ const HOST_WIDE: &[&str] = &[
     "host.update_rollback",
     "marketplace.service.connect",
     "marketplace.service.disconnect",
+    "marketplace.service.gh_accounts",
+    "marketplace.service.gh_switch",
     "project.add",
     "project.clone",
     "project.trust_script",

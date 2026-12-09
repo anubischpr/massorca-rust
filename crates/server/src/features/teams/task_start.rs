@@ -15,7 +15,7 @@ use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::AgentStartParams;
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_PROJECT_ADDED, TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_WORKSPACE_CREATED,
+    TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED,
 };
 use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
 use massorca_protocol::methods::tasks::{self, Task, TaskRef};
@@ -69,6 +69,29 @@ pub(super) struct Changes {
     pub(super) task: Option<String>,
     /// The team whose Conference room heard a task's outcome.
     pub(super) room: Option<String>,
+    /// Additional teams whose rooms changed (e.g. cross-team delegation return).
+    pub(super) extra_rooms: Vec<String>,
+    /// Additional teams whose Swarm state changed (e.g. target team of cross-team delegation).
+    pub(super) extra_swarms: Vec<String>,
+}
+
+impl Changes {
+    pub(super) fn add_room(&mut self, team_id: String) {
+        if self.room.as_deref() == Some(team_id.as_str()) {
+            return;
+        }
+        if self.room.is_none() {
+            self.room = Some(team_id);
+        } else if !self.extra_rooms.contains(&team_id) {
+            self.extra_rooms.push(team_id);
+        }
+    }
+
+    pub(super) fn add_swarm(&mut self, team_id: String) {
+        if !self.extra_swarms.contains(&team_id) {
+            self.extra_swarms.push(team_id);
+        }
+    }
 }
 
 /// Publishes what a start or a routine run changed. Called only after the change is committed.
@@ -86,6 +109,18 @@ pub(super) fn publish_changes(state: &AppState, changes: &Changes) {
                 id: id.clone(),
             });
         }
+    }
+    for id in &changes.extra_rooms {
+        state.events.publish(ChangeEvent {
+            topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+            id: id.clone(),
+        });
+    }
+    for id in &changes.extra_swarms {
+        state.events.publish(ChangeEvent {
+            topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
+            id: id.clone(),
+        });
     }
 }
 
@@ -1740,6 +1775,7 @@ mod tests {
             created_at: 1,
             source_project_id: None,
             code_source: None,
+            archived_at: None,
         };
 
         let text = prompt(&team, &bot, &task, Some(&project), None);
@@ -1885,6 +1921,7 @@ pub(super) mod run_scope_tests {
                 created_at: now_ms(),
                 source_project_id: Some(app.id.clone()),
                 code_source: None,
+                archived_at: None,
             })
             .unwrap();
         store

@@ -30,6 +30,7 @@ fn project_row(team_id: &str, name: &str) -> TeamProjectRow {
         created_at: now_ms(),
         source_project_id: None,
         code_source: None,
+        archived_at: None,
     }
 }
 
@@ -241,4 +242,44 @@ fn removing_the_source_project_clears_the_link_and_keeps_the_team_project() {
         .expect("the team project stays");
     assert_eq!(kept.name, "parser");
     assert_eq!(kept.source_project_id, None);
+}
+
+#[test]
+fn linked_teams_and_archive_round_trip_in_team_projects() {
+    let store = store();
+    let alpha = team_row("alpha");
+    let beta = team_row("beta");
+    store.insert_team(&alpha).unwrap();
+    store.insert_team(&beta).unwrap();
+    let mut row = project_row(&alpha.id, "shared");
+    store.insert_team_project(&row).unwrap();
+
+    store.link_team_to_project(&row.id, &beta.id, 10).unwrap();
+    assert_eq!(
+        store.list_project_linked_team_ids(&row.id).unwrap(),
+        vec![beta.id.clone()]
+    );
+    assert_eq!(
+        store.list_team_projects(&beta.id).unwrap(),
+        vec![row.clone()]
+    );
+    assert_eq!(
+        store.find_team_project_by_name(&beta.id, "shared").unwrap(),
+        Some(row.clone())
+    );
+
+    row.archived_at = Some(25);
+    assert!(store.update_team_project(&row).unwrap());
+    assert_eq!(
+        store
+            .get_team_project(&row.id)
+            .unwrap()
+            .unwrap()
+            .archived_at,
+        Some(25)
+    );
+
+    assert!(store.unlink_team_from_project(&row.id, &beta.id).unwrap());
+    assert!(store.list_team_projects(&beta.id).unwrap().is_empty());
+    assert_eq!(store.list_team_projects(&alpha.id).unwrap(), vec![row]);
 }

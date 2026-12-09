@@ -34,10 +34,10 @@ use crate::registry::RegistrationHandle;
 
 use super::room_reply_end::stop_run;
 use super::swarm::{
-    build_mission_view, ensure_defaults, insert_swarm_room_line, mission_task_view,
-    next_worker_character,
+    build_mission_view, ensure_defaults, insert_swarm_room_line,
+    insert_swarm_room_line_with_origin, mission_task_view, next_worker_character,
 };
-use super::swarm_route::RoomLanguage;
+use super::swarm_route::{RoomLanguage, infer_subtask_role};
 use super::task::new_task_row;
 use super::task_outcome::extract_task_outcome_detail;
 use super::task_start::{Changes, TaskActor, publish_changes, start_reply_run, start_swarm_task};
@@ -271,6 +271,45 @@ pub(super) fn launch_mission_with_usage(
     now: i64,
     changes: &mut Changes,
 ) -> Result<LaunchedMission, ErrorBody> {
+    launch_mission_with_origin(
+        store,
+        agents,
+        workspaces,
+        team,
+        room_message_id,
+        project_id,
+        goal,
+        subtasks,
+        at_once,
+        grant,
+        snapshots,
+        now,
+        None,
+        changes,
+    )
+}
+
+/// Launches a Swarm mission with optional cross-team origin traceability (`(origin_team_id, origin_room_message_id)`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates mission creation across store, agents, workspaces, team, usage, cross-team origin, and event deltas"
+)]
+pub(super) fn launch_mission_with_origin(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    room_message_id: Option<String>,
+    project_id: Option<&str>,
+    goal: &str,
+    subtasks: Vec<PlannedSubtask>,
+    at_once: bool,
+    grant: SecretGrant,
+    snapshots: &[AccountUsage],
+    now: i64,
+    origin: Option<(String, String)>,
+    changes: &mut Changes,
+) -> Result<LaunchedMission, ErrorBody> {
     ensure_defaults(store, &team.id, now)?;
     let coordinator = store
         .get_team_system_role(&team.id, "coordinator")
@@ -280,6 +319,10 @@ pub(super) fn launch_mission_with_usage(
         .get_team_system_role(&team.id, "monitor")
         .map_err(store_error)?;
     let wake_monitor = monitor.as_ref().is_none_or(|role| role.enabled);
+    let (origin_team_id, origin_room_message_id) = match origin {
+        Some((origin_team, origin_msg)) => (Some(origin_team), Some(origin_msg)),
+        None => (None, None),
+    };
 
     let title = mission_title(goal);
     let mission = TeamMissionRow {
@@ -292,6 +335,8 @@ pub(super) fn launch_mission_with_usage(
         coordinator_session_id: None,
         monitor_state: if wake_monitor { "awake" } else { "sleeping" }.to_owned(),
         monitor_last_check_at: None,
+        origin_team_id,
+        origin_room_message_id,
         created_at: now,
         updated_at: now,
         closed_at: None,
@@ -346,10 +391,18 @@ pub(super) fn launch_mission_with_usage(
 
     let mut batch_loads: HashMap<String, usize> = agents.live_kind_counts();
 
-    for subtask in subtasks {
+    for mut subtask in subtasks {
         let subtask_project = project_id_for_brief(&subtask.brief, &team_projects)
             .or_else(|| project_selector.clone());
         let matched_bot = pick_free_matching_bot(&bot_profiles, &busy_bots, &subtask);
+        let assigned_bot_ref = matched_bot.map(|bot| bot.id.as_str());
+        subtask.role = sanitize_subtask_role(
+            &subtask.role,
+            &subtask.brief,
+            subtask.read_only,
+            &bots,
+            assigned_bot_ref,
+        );
         let (assigned_bot_id, worker_row) = match matched_bot {
             Some(bot) => {
                 busy_bots.insert(bot.id.clone());
@@ -496,7 +549,8 @@ pub(super) fn launch_mission_with_usage(
         summary,
         None,
     )?;
-    changes.room = Some(team.id.clone());
+    changes.add_room(team.id.clone());
+    changes.add_swarm(team.id.clone());
 
     if at_once {
         dispatch_team_lanes(
@@ -1062,7 +1116,7 @@ fn post_bring_back_note(
         text,
         task_id,
     )?;
-    changes.room = Some(team.id.clone());
+    changes.add_room(team.id.clone());
     Ok(())
 }
 
@@ -1114,13 +1168,42 @@ fn maybe_close_mission(
             store,
             team,
             SwarmSenderKind::Coordinator,
-            id,
+            id.clone(),
             "Coordinator",
             &character,
             summary,
             None,
         )?;
-        changes.room = Some(team.id.clone());
+        changes.add_room(team.id.clone());
+
+        if let Some(origin_team_id) = mission.origin_team_id.as_deref()
+            && let Some(origin_team) = store.get_team(origin_team_id).map_err(store_error)?
+        {
+            let return_text = format_cross_team_return_summary(
+                store,
+                agents,
+                lang,
+                team,
+                status,
+                &mission.title,
+                &tasks,
+            );
+            insert_swarm_room_line_with_origin(
+                store,
+                &origin_team,
+                SwarmSenderKind::Coordinator,
+                id,
+                "Coordinator",
+                &character,
+                return_text,
+                None,
+                mission.origin_room_message_id.clone(),
+                Some(team.id.clone()),
+                Some(team.name.clone()),
+            )?;
+            changes.add_room(origin_team.id.clone());
+            changes.add_swarm(origin_team.id);
+        }
     }
     Ok(())
 }
@@ -1384,8 +1467,8 @@ fn subtask_actor_chain(
     actors
 }
 
-/// Returns `Some((initial_actor, current_actor))` when a Board task belongs to a Swarm mission subtask that was
-/// reassigned from a different initial bot/worker to the current actor. Returns `None` when single-actor or same-bot.
+/// Returns `Some((initial_actor, current_actor))` ONLY when a Board task belongs to a Swarm mission subtask
+/// that was genuinely reassigned after a failed/cancelled attempt by a different initial bot/worker.
 pub(super) fn task_reassignment_attribution(
     store: &Store,
     task_id: &str,
@@ -1394,6 +1477,15 @@ pub(super) fn task_reassignment_attribution(
         return Ok(None);
     };
     let mission_tasks = store.list_team_mission_tasks(&mt.mission_id)?;
+    let has_prior_failure = mission_tasks.iter().any(|earlier| {
+        earlier.id != mt.id
+            && earlier.role == mt.role
+            && earlier.brief == mt.brief
+            && matches!(earlier.queue_state.as_str(), "failed" | "cancelled")
+    });
+    if !has_prior_failure {
+        return Ok(None);
+    }
     let actors = subtask_actor_chain(store, &mission_tasks, &mt.role, &mt.brief, Some(&mt.id));
     if actors.len() < 2 {
         return Ok(None);
@@ -1404,6 +1496,133 @@ pub(super) fn task_reassignment_attribution(
         return Ok(None);
     }
     Ok(Some((initial, current)))
+}
+
+/// Ensures `subtask.role` is always a functional role (such as `Researcher`, `Implementer`, `Reviewer`) and never
+/// leaks another bot's name or system role name onto the assigned bot or Board task title.
+pub(super) fn sanitize_subtask_role(
+    role: &str,
+    brief: &str,
+    read_only: bool,
+    bots: &[BotRow],
+    assigned_bot_id: Option<&str>,
+) -> String {
+    let mut stripped = role
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_start_matches('@')
+        .trim();
+    if let Some(after_bracket) = role
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(prefix, rest)| (prefix.trim(), rest.trim()))
+        && !after_bracket.1.is_empty()
+        && (after_bracket.0.eq_ignore_ascii_case("coordinator")
+            || after_bracket.0.eq_ignore_ascii_case("monitor")
+            || bots
+                .iter()
+                .any(|bot| bot.name.eq_ignore_ascii_case(after_bracket.0)))
+    {
+        stripped = after_bracket.1.trim_start_matches('@').trim();
+    }
+    if stripped.is_empty()
+        || stripped.eq_ignore_ascii_case("coordinator")
+        || stripped.eq_ignore_ascii_case("monitor")
+    {
+        return infer_subtask_role(brief, read_only);
+    }
+    let matched_bot = bots
+        .iter()
+        .find(|bot| bot.name.eq_ignore_ascii_case(stripped));
+    if let Some(bot) = matched_bot
+        && (Some(bot.id.as_str()) != assigned_bot_id || !is_canonical_functional_role(stripped))
+    {
+        return infer_subtask_role(brief, read_only);
+    }
+    stripped.to_owned()
+}
+
+fn is_canonical_functional_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "researcher"
+            | "implementer"
+            | "reviewer"
+            | "tester"
+            | "investigator"
+            | "writer"
+            | "frontend"
+            | "backend"
+            | "architect"
+            | "analyst"
+            | "planner"
+            | "verifier"
+            | "investigador"
+            | "implementador"
+            | "revisor"
+            | "arquitecto"
+            | "analista"
+    )
+}
+
+/// Builds a concise pass-by-reference final summary to post back into Team A's Conference Room when a delegated
+/// mission completes inside Team B (never duplicating subtask walls).
+fn format_cross_team_return_summary(
+    store: &Store,
+    agents: &Agents,
+    lang: RoomLanguage,
+    team_b: &TeamRow,
+    status: &str,
+    title: &str,
+    tasks: &[TeamMissionTaskRow],
+) -> String {
+    let representative = tasks
+        .iter()
+        .rev()
+        .find(|mt| mt.queue_state == "done")
+        .or_else(|| tasks.last())
+        .and_then(|mt| mt.task_id.as_deref())
+        .and_then(|tid| store.get_task(tid).ok().flatten());
+
+    let detail = representative.as_ref().and_then(|task| {
+        let outcome = task.outcome.unwrap_or(if status == "completed" {
+            TaskOutcome::Success
+        } else {
+            TaskOutcome::Failure
+        });
+        extract_task_outcome_detail(Some(agents), task, None, outcome, lang)
+            .or_else(|| task.error.clone())
+    });
+
+    let link_ref = representative
+        .as_ref()
+        .and_then(|task| {
+            task.session_id
+                .as_deref()
+                .map(|sid| format!(" (session `{sid}`)"))
+        })
+        .unwrap_or_default();
+
+    let header = match (lang, status) {
+        (RoomLanguage::Spanish, "completed") => {
+            format!("Completado por {}: {title}{link_ref}", team_b.name)
+        }
+        (RoomLanguage::Spanish, _) => {
+            format!("Falló en {}: {title}{link_ref}", team_b.name)
+        }
+        (RoomLanguage::English, "completed") => {
+            format!("Completed by {}: {title}{link_ref}", team_b.name)
+        }
+        (RoomLanguage::English, _) => {
+            format!("Failed in {}: {title}{link_ref}", team_b.name)
+        }
+    };
+
+    match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(excerpt) => format!("{header}\n\n{}", cut_brief(excerpt, 360)),
+        None => header,
+    }
 }
 
 fn format_actor_chain(actors: &[String]) -> Option<String> {
@@ -1475,11 +1694,12 @@ fn synthesize_mission_closure(
             (RoomLanguage::Spanish, "cancelled") => "cancelada",
             (_, state) => state,
         };
-        let session_ref = match (lang, task.session_id.as_deref()) {
-            (RoomLanguage::Spanish, Some(sid)) => format!(", sesión `{sid}`"),
-            (RoomLanguage::English, Some(sid)) => format!(", session `{sid}`"),
-            (RoomLanguage::Spanish, None) => format!(", tarea `{}`", task.id),
-            (RoomLanguage::English, None) => format!(", task `{}`", task.id),
+        let session_ref = match task.session_id.as_deref() {
+            Some(sid) => format!(", session `{sid}`"),
+            None => match lang {
+                RoomLanguage::Spanish => format!(", tarea `{}`", task.id),
+                RoomLanguage::English => format!(", task `{}`", task.id),
+            },
         };
         match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(excerpt) => {
@@ -1805,7 +2025,7 @@ fn maybe_retry_or_reassign_task(
         notice,
         None,
     )?;
-    changes.room = Some(team.id.clone());
+    changes.add_room(team.id.clone());
 
     let _ = workspaces;
     let _ = grant;
@@ -2182,6 +2402,7 @@ mod tests {
                 brief: String::new(),
                 source_project_id: Some("p-du".to_owned()),
                 code_source: None,
+                archived_at: None,
                 created_at: 1,
             },
             TeamProjectRow {
@@ -2192,6 +2413,7 @@ mod tests {
                 brief: String::new(),
                 source_project_id: Some("p-duwest".to_owned()),
                 code_source: None,
+                archived_at: None,
                 created_at: 2,
             },
         ];
@@ -2427,6 +2649,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "awake".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 1_000,
             updated_at: 1_000,
             closed_at: None,
@@ -2515,6 +2739,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 2_000,
         };
         store.insert_team_room_message(&posted_line).unwrap();
@@ -2648,6 +2874,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "awake".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 1_000,
             updated_at: 1_000,
             closed_at: None,
@@ -2961,6 +3189,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "sleeping".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 1,
             updated_at: 1,
             closed_at: Some(2),
@@ -3077,6 +3307,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 1,
         };
         let prompt = format_peer_handoff_prompt("@worker-a", "sess-a", &long_msg);
@@ -3087,5 +3319,231 @@ mod tests {
             "prompt too long: {}",
             prompt.len()
         );
+    }
+
+    #[test]
+    fn sanitize_subtask_role_prevents_cross_bot_name_bleed() {
+        let javier = BotRow {
+            id: "b-jav".to_owned(),
+            team_id: "t1".to_owned(),
+            name: "Javier".to_owned(),
+            job: "Research".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 1,
+        };
+        let estrellita = BotRow {
+            id: "b-est".to_owned(),
+            team_id: "t1".to_owned(),
+            name: "Estrellita".to_owned(),
+            job: "Implementation".to_owned(),
+            kind: "codex".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 2,
+        };
+        let bots = vec![javier.clone(), estrellita.clone()];
+
+        // Cross-bot name bleed onto another assigned bot falls back to a functional role.
+        assert_eq!(
+            sanitize_subtask_role(
+                "Javier",
+                "Write API tests",
+                false,
+                &bots,
+                Some(&estrellita.id)
+            ),
+            "Tester"
+        );
+        assert_eq!(
+            sanitize_subtask_role(
+                "[Javier]",
+                "Review the PR",
+                true,
+                &bots,
+                Some(&estrellita.id)
+            ),
+            "Reviewer"
+        );
+        assert_eq!(
+            sanitize_subtask_role(
+                "[Javier] Reviewer",
+                "Review the PR",
+                true,
+                &bots,
+                Some(&estrellita.id)
+            ),
+            "Reviewer"
+        );
+        // Same-bot name as role is also normalized to a functional role rather than repeating the bot name.
+        assert_eq!(
+            sanitize_subtask_role("Javier", "Explore logs", true, &bots, Some(&javier.id)),
+            "Investigator"
+        );
+        // Valid functional role stays untouched.
+        assert_eq!(
+            sanitize_subtask_role(
+                "Security Auditor",
+                "Check auth guards",
+                true,
+                &bots,
+                Some(&estrellita.id)
+            ),
+            "Security Auditor"
+        );
+    }
+
+    #[test]
+    fn cross_team_mission_keeps_coordinator_in_target_and_returns_with_source_team_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let agents = super::super::task_start::run_scope_tests::agents_over(&store, dir.path());
+
+        let team_a = TeamRow {
+            id: "t-a".to_owned(),
+            name: "Product".to_owned(),
+            purpose: "Frontend".to_owned(),
+            character: "circle".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        let team_b = TeamRow {
+            id: "t-b".to_owned(),
+            name: "Platform".to_owned(),
+            purpose: "Infrastructure".to_owned(),
+            character: "diamond".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 2,
+        };
+        store.insert_team(&team_a).unwrap();
+        store.insert_team(&team_b).unwrap();
+        super::super::swarm::ensure_defaults(&store, &team_a.id, 1).unwrap();
+        super::super::swarm::ensure_defaults(&store, &team_b.id, 2).unwrap();
+        let mut coord_b = store
+            .get_team_system_role(&team_b.id, "coordinator")
+            .unwrap()
+            .unwrap();
+        coord_b.character = "blob".to_owned();
+        coord_b.updated_at = 3;
+        store.update_team_system_role(&coord_b).unwrap();
+
+        let origin_msg = massorca_core_store::TeamRoomMessageRow {
+            id: "msg-origin-a".to_owned(),
+            team_id: team_a.id.clone(),
+            author: "person".to_owned(),
+            bot_id: None,
+            text: "Please check Kubernetes ingress".to_owned(),
+            task_id: None,
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
+            created_at: 10,
+        };
+        store.insert_team_room_message(&origin_msg).unwrap();
+
+        let mission = TeamMissionRow {
+            id: "m-cross".to_owned(),
+            team_id: team_b.id.clone(),
+            room_message_id: None,
+            title: "Check ingress".to_owned(),
+            goal: "Check ingress".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "sleeping".to_owned(),
+            monitor_last_check_at: None,
+            origin_team_id: Some(team_a.id.clone()),
+            origin_room_message_id: Some(origin_msg.id.clone()),
+            created_at: 20,
+            updated_at: 20,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let task = TaskRow {
+            id: "task-b1".to_owned(),
+            team_id: team_b.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "[Researcher] Check ingress".to_owned(),
+            body: "Check ingress".to_owned(),
+            origin: massorca_core_store::TaskOrigin::Room,
+            session_id: Some("sess-b1".to_owned()),
+            outcome: Some(TaskOutcome::Success),
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 21,
+            updated_at: 25,
+        };
+        store.insert_task(&task).unwrap();
+        let mt = TeamMissionTaskRow {
+            id: "mt-b1".to_owned(),
+            mission_id: mission.id.clone(),
+            team_id: team_b.id.clone(),
+            task_id: Some(task.id.clone()),
+            bot_id: None,
+            worker_id: None,
+            role: "Researcher".to_owned(),
+            brief: "Check ingress".to_owned(),
+            read_only: true,
+            queue_state: "done".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 21,
+            updated_at: 25,
+        };
+        store.insert_team_mission_task(&mt).unwrap();
+
+        let mut changes = Changes::default();
+        maybe_close_mission(&store, &agents, &team_b, &mission.id, &mut changes).unwrap();
+
+        assert!(
+            changes.extra_rooms.contains(&team_a.id),
+            "{:?}",
+            changes.extra_rooms
+        );
+
+        let room_b = store.list_team_room(&team_b.id, Some(20)).unwrap();
+        assert_eq!(room_b.len(), 1);
+        assert_eq!(room_b[0].source_team_name, None);
+        assert_eq!(room_b[0].origin_team_id, None);
+        let senders_b = store.list_team_room_swarm_senders(&team_b.id).unwrap();
+        let sender_b = senders_b
+            .iter()
+            .find(|s| s.message_id == room_b[0].id)
+            .expect("sender row in Team B");
+        assert_eq!(sender_b.sender_name, "Coordinator");
+
+        let room_a = store.list_team_room(&team_a.id, Some(20)).unwrap();
+        let ret = room_a
+            .iter()
+            .find(|m| m.source_team_name.as_deref() == Some("Platform"))
+            .expect("return message posted in Team A with source_team_name");
+        assert_eq!(ret.origin_team_id.as_deref(), Some(team_b.id.as_str()));
+        assert_eq!(ret.reply_to.as_deref(), Some(origin_msg.id.as_str()));
+        assert!(ret.text.contains("session `sess-b1`"), "{}", ret.text);
+        let senders_a = store.list_team_room_swarm_senders(&team_a.id).unwrap();
+        let sender_a = senders_a
+            .iter()
+            .find(|s| s.message_id == ret.id)
+            .expect("sender row in Team A");
+        assert_eq!(sender_a.sender_name, "Coordinator");
+        assert_eq!(sender_a.character, "blob");
     }
 }

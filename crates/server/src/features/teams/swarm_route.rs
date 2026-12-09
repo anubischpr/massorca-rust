@@ -27,8 +27,11 @@ use super::room::{Start, insert_row, new_line};
 use super::room_mention::Mentions;
 use super::room_quote::{QUOTE_CHARS, cut, excerpt, speaker_with_senders};
 use super::room_reply_end::{MAX_REPLY_CHARS, ReplyEnd, reply_end, stop_run};
-use super::swarm::{ensure_defaults, insert_swarm_room_line, sender_names_for_room};
-use super::swarm_dispatch::{PlannedSubtask, launch_mission, launch_mission_with_usage};
+use super::swarm::{
+    ensure_defaults, insert_swarm_room_line, insert_swarm_room_line_with_origin,
+    sender_names_for_room,
+};
+use super::swarm_dispatch::{PlannedSubtask, launch_mission, launch_mission_with_origin};
 use super::task_start::{Changes, RoomRun, publish_changes, start_room_run};
 use super::task_state::{self, Session};
 use super::team_delegate::read_only_mode_of;
@@ -300,8 +303,17 @@ pub(super) enum Intent {
 
 #[derive(Debug, Clone)]
 enum CoordinatorDecision {
-    Conversation { reply: String },
-    Work { subtasks: Vec<PlannedSubtask> },
+    Conversation {
+        reply: String,
+    },
+    Work {
+        subtasks: Vec<PlannedSubtask>,
+    },
+    DelegateTeam {
+        target_team: String,
+        request: String,
+        subtasks: Vec<PlannedSubtask>,
+    },
 }
 
 /// True when `text` explicitly mentions `@Coordinator` (or `@Monitor`) at the start of a word.
@@ -408,6 +420,8 @@ pub(super) fn route_to_coordinator(
             start: start.at_once,
             admin: start.admin(),
             state: "open".to_owned(),
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: now,
         };
         if store.insert_team_room_swarm_route(&route_row).is_ok() {
@@ -419,6 +433,7 @@ pub(super) fn route_to_coordinator(
                 quoted,
                 &text,
                 forced_conversation,
+                !forced_conversation,
             );
             let run = RoomRun {
                 kind: coordinator.kind.clone(),
@@ -622,16 +637,20 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
     match settled {
         Ok(Some((team_id, changes, wake))) => {
             publish_changes(state, &changes);
-            if changes.room.as_deref() != Some(team_id.as_str()) {
+            if changes.room.as_deref() != Some(team_id.as_str())
+                && !changes.extra_rooms.iter().any(|id| id == &team_id)
+            {
                 state.events.publish(ChangeEvent {
                     topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
                     id: team_id.clone(),
                 });
             }
-            state.events.publish(ChangeEvent {
-                topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
-                id: team_id,
-            });
+            if !changes.extra_swarms.iter().any(|id| id == &team_id) {
+                state.events.publish(ChangeEvent {
+                    topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
+                    id: team_id,
+                });
+            }
             if wake {
                 state.swarm_wakeup.notify_one();
             }
@@ -670,15 +689,34 @@ fn apply_coordinator_decision(
     } else {
         SecretGrant::Withhold("non-admin room post")
     };
+    let allow_delegation = !forced_conversation && route.origin_team_id.is_none();
     let parsed = answer.and_then(|raw| parse_coordinator_output(raw, &person_line.text));
-    let decision = match (parsed, forced_conversation) {
-        (Some(CoordinatorDecision::Work { .. }), true) => {
-            deterministic_decision(store, agents, team, bots, &person_line.text, Some(true))
+    let decision = match (parsed, forced_conversation, route.origin_team_id.is_some()) {
+        (Some(CoordinatorDecision::Work { .. }), true, _) => deterministic_decision(
+            store,
+            agents,
+            team,
+            bots,
+            &person_line.text,
+            Some(true),
+            false,
+        ),
+        (Some(CoordinatorDecision::DelegateTeam { .. }), true, _)
+        | (Some(CoordinatorDecision::DelegateTeam { .. }), _, true) => {
+            deterministic_decision(store, agents, team, bots, &person_line.text, None, false)
         }
-        (Some(decision), _) => decision,
-        (None, _) => {
+        (Some(decision), _, _) => decision,
+        (None, _, _) => {
             let ask = forced_conversation.then_some(true);
-            deterministic_decision(store, agents, team, bots, &person_line.text, ask)
+            deterministic_decision(
+                store,
+                agents,
+                team,
+                bots,
+                &person_line.text,
+                ask,
+                allow_delegation,
+            )
         }
     };
 
@@ -691,15 +729,64 @@ fn apply_coordinator_decision(
                 Some(coordinator.id.clone()),
                 "Coordinator",
                 &coordinator.character,
-                reply,
+                reply.clone(),
                 None,
             )?;
-            changes.room = Some(team.id.clone());
+            changes.add_room(team.id.clone());
+            if let Some(origin_team_id) = route.origin_team_id.as_deref()
+                && let Some(origin_team) = store.get_team(origin_team_id).map_err(store_error)?
+            {
+                insert_swarm_room_line_with_origin(
+                    store,
+                    &origin_team,
+                    SwarmSenderKind::Coordinator,
+                    Some(coordinator.id.clone()),
+                    "Coordinator",
+                    &coordinator.character,
+                    reply,
+                    None,
+                    route.origin_room_message_id.clone(),
+                    Some(team.id.clone()),
+                    Some(team.name.clone()),
+                )?;
+                changes.add_room(origin_team.id);
+            }
             Ok((vec![msg], false))
         }
-        CoordinatorDecision::Work { mut subtasks } => {
+        CoordinatorDecision::DelegateTeam {
+            target_team,
+            request,
+            subtasks,
+        } => {
+            if let Some(sibling) = resolve_sibling_team(store, team, &target_team)? {
+                return execute_cross_team_delegation(
+                    store,
+                    agents,
+                    workspaces,
+                    team,
+                    coordinator,
+                    &sibling,
+                    person_line,
+                    request,
+                    subtasks,
+                    route.start,
+                    grant,
+                    usage_snapshots,
+                    changes,
+                );
+            }
+            let fallback_subtasks = if subtasks.is_empty() {
+                decompose_work_request(&request)
+            } else {
+                subtasks
+            };
+            let mut subtasks = fallback_subtasks;
             attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
-            let launched = launch_mission_with_usage(
+            let origin = route
+                .origin_team_id
+                .clone()
+                .zip(route.origin_room_message_id.clone());
+            let launched = launch_mission_with_origin(
                 store,
                 agents,
                 workspaces,
@@ -712,6 +799,31 @@ fn apply_coordinator_decision(
                 grant,
                 usage_snapshots,
                 now_ms(),
+                origin,
+                changes,
+            )?;
+            Ok((launched.room_messages, launched.wake_monitor))
+        }
+        CoordinatorDecision::Work { mut subtasks } => {
+            attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
+            let origin = route
+                .origin_team_id
+                .clone()
+                .zip(route.origin_room_message_id.clone());
+            let launched = launch_mission_with_origin(
+                store,
+                agents,
+                workspaces,
+                team,
+                Some(person_line.id.clone()),
+                route.project_id.as_deref(),
+                &person_line.text,
+                subtasks,
+                route.start,
+                grant,
+                usage_snapshots,
+                now_ms(),
+                origin,
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
@@ -738,7 +850,16 @@ fn resolve_locally(
     usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
-    match deterministic_decision(store, agents, team, bots, &person_line.text, ask) {
+    let allow_delegation = ask != Some(true) && person_line.reply_to.is_none();
+    match deterministic_decision(
+        store,
+        agents,
+        team,
+        bots,
+        &person_line.text,
+        ask,
+        allow_delegation,
+    ) {
         CoordinatorDecision::Conversation { reply } => {
             let msg = insert_swarm_room_line(
                 store,
@@ -750,8 +871,52 @@ fn resolve_locally(
                 reply,
                 None,
             )?;
-            changes.room = Some(team.id.clone());
+            changes.add_room(team.id.clone());
             Ok((vec![msg], false))
+        }
+        CoordinatorDecision::DelegateTeam {
+            target_team,
+            request,
+            subtasks,
+        } => {
+            if let Some(sibling) = resolve_sibling_team(store, team, &target_team)? {
+                return execute_cross_team_delegation(
+                    store,
+                    agents,
+                    workspaces,
+                    team,
+                    coordinator,
+                    &sibling,
+                    person_line,
+                    request,
+                    subtasks,
+                    at_once,
+                    grant,
+                    usage_snapshots,
+                    changes,
+                );
+            }
+            let mut subtasks = if subtasks.is_empty() {
+                decompose_work_request(&request)
+            } else {
+                subtasks
+            };
+            attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
+            let launched = launch_mission(
+                store,
+                agents,
+                workspaces,
+                team,
+                Some(person_line.id.clone()),
+                project_id,
+                &person_line.text,
+                subtasks,
+                at_once,
+                grant,
+                usage_snapshots,
+                changes,
+            )?;
+            Ok((launched.room_messages, launched.wake_monitor))
         }
         CoordinatorDecision::Work { mut subtasks } => {
             attach_reply_reference_to_subtasks(store, team, bots, person_line, &mut subtasks);
@@ -770,6 +935,239 @@ fn resolve_locally(
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
+        }
+    }
+}
+
+/// Resolves a sibling team on the host by id or case-insensitive name, never returning `current`.
+fn resolve_sibling_team(
+    store: &Store,
+    current: &TeamRow,
+    selector: &str,
+) -> Result<Option<TeamRow>, ErrorBody> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let teams = store.list_teams().map_err(store_error)?;
+    Ok(teams.into_iter().find(|other| {
+        other.id != current.id && (other.id == trimmed || other.name.eq_ignore_ascii_case(trimmed))
+    }))
+}
+
+/// Routes a request from `team_a` into sibling `team_b`, keeping execution completely inside `team_b` (with
+/// `Coordinator` tag in `team_b`'s room) and returning the final answer back to `team_a` upon completion with
+/// `origin_team_id` traceability and `source_team_name = Some(team_b.name)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates cross-team delegation across origin team, sibling team, agents, workspaces, and room updates"
+)]
+fn execute_cross_team_delegation(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team_a: &TeamRow,
+    coord_a: &TeamSystemRoleRow,
+    team_b: &TeamRow,
+    origin_line: &TeamRoomMessageRow,
+    request_text: String,
+    planned_subtasks: Vec<PlannedSubtask>,
+    at_once: bool,
+    grant: SecretGrant,
+    usage_snapshots: &[AccountUsage],
+    changes: &mut Changes,
+) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
+    let lang = RoomLanguage::from_text(&origin_line.text);
+    let ack_text = match lang {
+        RoomLanguage::Spanish => format!(
+            "Delegando al equipo {}: {}",
+            team_b.name,
+            cut(&request_text, 160)
+        ),
+        RoomLanguage::English => format!(
+            "Delegating to team {}: {}",
+            team_b.name,
+            cut(&request_text, 160)
+        ),
+    };
+    let ack_msg = insert_swarm_room_line(
+        store,
+        team_a,
+        SwarmSenderKind::Coordinator,
+        Some(coord_a.id.clone()),
+        "Coordinator",
+        &coord_a.character,
+        ack_text,
+        None,
+    )?;
+    changes.add_room(team_a.id.clone());
+
+    let now = now_ms();
+    ensure_defaults(store, &team_b.id, now)?;
+    let coord_b = store
+        .get_team_system_role(&team_b.id, "coordinator")
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            ErrorBody::new(
+                massorca_protocol::codes::INTERNAL,
+                "sibling coordinator missing",
+            )
+        })?;
+    let bots_b = store.list_bots(&team_b.id).map_err(store_error)?;
+
+    let mut sibling_line = new_line(team_b, None, request_text.clone(), None);
+    sibling_line.origin_team_id = Some(team_a.id.clone());
+    insert_row(store, &sibling_line)?;
+    changes.add_room(team_b.id.clone());
+    changes.add_swarm(team_b.id.clone());
+
+    if at_once
+        && planned_subtasks.is_empty()
+        && coord_b.enabled
+        && let Some(mode) = read_only_mode_of(agents, &coord_b.kind)
+    {
+        let route_row = TeamRoomSwarmRouteRow {
+            message_id: sibling_line.id.clone(),
+            team_id: team_b.id.clone(),
+            session_id: None,
+            project_id: None,
+            start: at_once,
+            admin: matches!(grant, SecretGrant::Provide),
+            state: "open".to_owned(),
+            origin_team_id: Some(team_a.id.clone()),
+            origin_room_message_id: Some(origin_line.id.clone()),
+            created_at: now,
+        };
+        if store.insert_team_room_swarm_route(&route_row).is_ok() {
+            let prompt = coordinator_prompt(
+                store,
+                agents,
+                team_b,
+                &bots_b,
+                None,
+                &request_text,
+                false,
+                false,
+            );
+            let run = RoomRun {
+                kind: coord_b.kind.clone(),
+                prompt,
+                title: format!(
+                    "Coordinator handling delegated request from {}",
+                    team_a.name
+                ),
+                request: format!("team.swarm_route:{}", sibling_line.id),
+                read_only: true,
+                permission_mode: Some(mode),
+            };
+            match start_room_run(
+                store,
+                agents,
+                workspaces,
+                team_b,
+                run,
+                SecretGrant::Withhold(NO_SECRETS),
+                changes,
+            ) {
+                Ok(session) => {
+                    store
+                        .set_team_room_swarm_route_session(&sibling_line.id, &session)
+                        .map_err(store_error)?;
+                    if let Ok(Session::Known(shown)) = task_state::load_id(agents, &session)
+                        && let Some(end) = reply_end(&shown)
+                        && let Some(claimed) = store
+                            .claim_team_room_swarm_route(&sibling_line.id)
+                            .map_err(store_error)?
+                    {
+                        let resolved_answer = resolve_coordinator_answer(
+                            agents,
+                            &session,
+                            answer_of(&end).map(str::to_owned),
+                        );
+                        stop_run(agents, Some(&session));
+                        let (_b_lines, wake) = apply_coordinator_decision(
+                            store,
+                            agents,
+                            workspaces,
+                            team_b,
+                            &coord_b,
+                            &bots_b,
+                            &claimed,
+                            &sibling_line,
+                            resolved_answer.as_deref(),
+                            false,
+                            usage_snapshots,
+                            changes,
+                        )?;
+                        return Ok((vec![ack_msg], wake));
+                    }
+                    return Ok((vec![ack_msg], false));
+                }
+                Err(_) => {
+                    let _ = store.claim_team_room_swarm_route(&sibling_line.id);
+                }
+            }
+        }
+    }
+
+    let decision = if planned_subtasks.is_empty() {
+        deterministic_decision(store, agents, team_b, &bots_b, &request_text, None, false)
+    } else {
+        CoordinatorDecision::Work {
+            subtasks: planned_subtasks,
+        }
+    };
+    match decision {
+        CoordinatorDecision::Conversation { reply } => {
+            insert_swarm_room_line(
+                store,
+                team_b,
+                SwarmSenderKind::Coordinator,
+                Some(coord_b.id.clone()),
+                "Coordinator",
+                &coord_b.character,
+                reply.clone(),
+                None,
+            )?;
+            insert_swarm_room_line_with_origin(
+                store,
+                team_a,
+                SwarmSenderKind::Coordinator,
+                Some(coord_b.id),
+                "Coordinator",
+                &coord_b.character,
+                reply,
+                None,
+                Some(origin_line.id.clone()),
+                Some(team_b.id.clone()),
+                Some(team_b.name.clone()),
+            )?;
+            Ok((vec![ack_msg], false))
+        }
+        CoordinatorDecision::Work { subtasks }
+        | CoordinatorDecision::DelegateTeam { subtasks, .. } => {
+            let subtasks = if subtasks.is_empty() {
+                decompose_work_request(&request_text)
+            } else {
+                subtasks
+            };
+            let launched = launch_mission_with_origin(
+                store,
+                agents,
+                workspaces,
+                team_b,
+                Some(sibling_line.id),
+                None,
+                &request_text,
+                subtasks,
+                at_once,
+                grant,
+                usage_snapshots,
+                now_ms(),
+                Some((team_a.id.clone(), origin_line.id.clone())),
+                changes,
+            )?;
+            Ok((vec![ack_msg], launched.wake_monitor))
         }
     }
 }
@@ -1025,6 +1423,7 @@ fn deterministic_decision(
     bots: &[BotRow],
     text: &str,
     ask: Option<bool>,
+    allow_team_delegation: bool,
 ) -> CoordinatorDecision {
     match classify_intent(text, ask) {
         Intent::Conversation => {
@@ -1042,10 +1441,163 @@ fn deterministic_decision(
                     .unwrap_or_else(|_| fallback.to_owned()),
             }
         }
-        Intent::Work => CoordinatorDecision::Work {
-            subtasks: decompose_work_request(text),
-        },
+        Intent::Work => {
+            if allow_team_delegation && let Some(sibling) = match_sibling_team(store, team, text) {
+                return CoordinatorDecision::DelegateTeam {
+                    target_team: sibling.name,
+                    request: strip_role_mentions(text),
+                    subtasks: Vec::new(),
+                };
+            }
+            CoordinatorDecision::Work {
+                subtasks: decompose_work_request(text),
+            }
+        }
     }
+}
+
+/// Evaluates sibling teams on the same host by `name` and `purpose`, returning `Some(sibling)` only when `text`
+/// clearly belongs to that sibling rather than `current`.
+fn match_sibling_team(store: &Store, current: &TeamRow, text: &str) -> Option<TeamRow> {
+    let lower = strip_all_mentions(text).to_lowercase();
+    let raw_lower = text.to_lowercase();
+    if raw_lower.contains("@project:") || raw_lower.contains("@file:") {
+        return None;
+    }
+    let teams = store.list_teams().ok()?;
+    let siblings: Vec<TeamRow> = teams.into_iter().filter(|t| t.id != current.id).collect();
+    if siblings.is_empty() {
+        return None;
+    }
+
+    let request_words = domain_tokens(&lower);
+    if request_words.is_empty() {
+        return None;
+    }
+    let current_score = team_domain_score(current, &lower, &request_words);
+    let mut ranked: Vec<(usize, TeamRow)> = siblings
+        .into_iter()
+        .map(|sib| (team_domain_score(&sib, &lower, &request_words), sib))
+        .filter(|(score, _)| *score >= 4)
+        .collect();
+    ranked.sort_by(|(a, ta), (b, tb)| b.cmp(a).then_with(|| ta.name.cmp(&tb.name)));
+
+    let (best_score, best_team) = ranked.first()?;
+    if *best_score <= current_score + 1 {
+        return None;
+    }
+    if let Some((second_score, _)) = ranked.get(1)
+        && second_score == best_score
+    {
+        return None;
+    }
+    Some(best_team.clone())
+}
+
+fn team_domain_score(team: &TeamRow, lower_text: &str, request_words: &[String]) -> usize {
+    let mut score = 0usize;
+    let name_lower = team.name.trim().to_lowercase();
+    if name_lower.chars().count() >= 3
+        && !is_domain_stop_word(&name_lower)
+        && contains_phrase_boundary(lower_text, &name_lower)
+    {
+        score += 10;
+    }
+    for token in domain_tokens(&name_lower) {
+        if request_words.contains(&token) {
+            score += 4;
+        }
+    }
+    for token in domain_tokens(&team.purpose.to_lowercase()) {
+        if request_words.contains(&token) {
+            score += 3;
+        }
+    }
+    score
+}
+
+fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + needle.len()..].chars().next();
+        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+    })
+}
+
+fn domain_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric()) {
+        let word = raw.trim();
+        if word.chars().count() < 3 || is_domain_stop_word(word) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == word) {
+            out.push(word.to_owned());
+        }
+    }
+    out
+}
+
+fn is_domain_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "this"
+            | "that"
+            | "into"
+            | "about"
+            | "team"
+            | "teams"
+            | "bot"
+            | "bots"
+            | "task"
+            | "tasks"
+            | "work"
+            | "please"
+            | "help"
+            | "check"
+            | "fix"
+            | "add"
+            | "build"
+            | "create"
+            | "update"
+            | "review"
+            | "implement"
+            | "code"
+            | "app"
+            | "para"
+            | "con"
+            | "por"
+            | "favor"
+            | "equipo"
+            | "equipos"
+            | "tarea"
+            | "tareas"
+            | "sobre"
+            | "como"
+            | "esta"
+            | "esto"
+            | "eso"
+            | "una"
+            | "uno"
+            | "las"
+            | "los"
+            | "del"
+            | "que"
+            | "revisa"
+            | "revisar"
+            | "arregla"
+            | "arreglar"
+            | "implementa"
+            | "implementar"
+            | "crea"
+            | "crear"
+            | "ayuda"
+    )
 }
 
 fn synthesize_status_reply(
@@ -1176,6 +1728,10 @@ fn attach_reply_reference_to_subtasks(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds coordinator prompt with live team context, sibling teams, and reference-bounded history"
+)]
 fn coordinator_prompt(
     store: &Store,
     agents: &Agents,
@@ -1184,6 +1740,7 @@ fn coordinator_prompt(
     quoted: Option<&TeamRoomMessageRow>,
     text: &str,
     forced_conversation: bool,
+    allow_team_delegation: bool,
 ) -> String {
     let mut prompt = if forced_conversation {
         format!(
@@ -1198,10 +1755,27 @@ fn coordinator_prompt(
              Always write any `reply`, subtask `role`, and subtask `brief` in the EXACT same language the user wrote in (for example, Spanish if the user wrote in Spanish, English if they wrote in English).\n\
              Workers collaborate peer-to-peer via `@<peer>` and report final `[done]` / `[blocked]` to `@Coordinator`.\n\
              For greetings, status questions, or conversational messages (no work to execute): {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<natural concise answer in the user's language>\"}}\n\
-             For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<role>\",\"brief\":\"<clear actionable brief in user language>\",\"read_only\":false}}]}}\n",
+             For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<functional_role>\",\"brief\":\"<clear actionable brief in user language>\",\"read_only\":false}}]}}\n\
+             Role rule: `role` MUST ALWAYS be a functional role (`Researcher`, `Implementer`, `Reviewer`, `Tester`, `Architect`, `Analyst`, or localized equivalents like `Investigador`, `Implementador`, `Revisor`) — NEVER another bot's name or a user bot name.\n",
             team.name
         )
     };
+    let sibling_teams: Vec<TeamRow> = if allow_team_delegation {
+        store
+            .list_teams()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|other| other.id != team.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !sibling_teams.is_empty() {
+        prompt.push_str(&format!(
+            "For requests that clearly belong to a sibling team listed below (based on its `name` and `purpose`) rather than this team: \
+             {SWARM_DECISION_PREFIX}{{\"intent\":\"delegate_team\",\"team\":\"<exact sibling team name>\",\"request\":\"<concise request in user language>\",\"subtasks\":[]}}\n"
+        ));
+    }
     prompt.push_str(
         "Pass-by-reference policy: room history and mission summaries below include concise excerpts plus `msg`, `task`, and `session` IDs (never full worker outputs). \
          Full worker outputs live in `agent_chat_items` / `agent_session_archives`. When deeper detail from a worker's run is genuinely needed, inspect that session on demand via `massorca agent archive <session_id>` or `massorca agent status <session_id>` (or `agent.chat.history` for `session`).\n",
@@ -1216,6 +1790,17 @@ fn coordinator_prompt(
         prompt.push_str("\nAvailable user bots:\n");
         for bot in bots {
             prompt.push_str(&format!("- {}: {}\n", bot.name, bot.job));
+        }
+    }
+    if !sibling_teams.is_empty() {
+        prompt.push_str("\nSibling teams on this host (delegate when the request clearly belongs to one of them by name or purpose):\n");
+        for other in &sibling_teams {
+            let purpose = if other.purpose.trim().is_empty() {
+                "no purpose set"
+            } else {
+                other.purpose.trim()
+            };
+            prompt.push_str(&format!("- {}: {purpose}\n", other.name));
         }
     }
     let swarm_senders = sender_names_for_room(store, &team.id).unwrap_or_default();
@@ -1395,35 +1980,29 @@ fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<Coordinato
                     .to_owned();
                 return Some(CoordinatorDecision::Conversation { reply });
             }
+            Some("delegate_team") => {
+                let target_team = value
+                    .get("team")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_owned();
+                let request = value
+                    .get("request")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| original_text.trim())
+                    .to_owned();
+                let subtasks = parse_subtasks_array(value.get("subtasks"));
+                return Some(CoordinatorDecision::DelegateTeam {
+                    target_team,
+                    request,
+                    subtasks,
+                });
+            }
             Some("work") => {
-                let mut subtasks = Vec::new();
-                if let Some(items) = value.get("subtasks").and_then(|v| v.as_array()) {
-                    for item in items {
-                        let brief = item
-                            .get("brief")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if let Some(brief) = brief {
-                            let role = item
-                                .get("role")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("Implementer")
-                                .to_owned();
-                            let read_only = item
-                                .get("read_only")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or_else(|| is_read_only_subtask(brief));
-                            subtasks.push(PlannedSubtask {
-                                role,
-                                brief: brief.to_owned(),
-                                read_only,
-                            });
-                        }
-                    }
-                }
+                let mut subtasks = parse_subtasks_array(value.get("subtasks"));
                 if subtasks.is_empty() {
                     subtasks = decompose_work_request(original_text);
                 }
@@ -1439,6 +2018,38 @@ fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<Coordinato
         });
     }
     None
+}
+
+fn parse_subtasks_array(raw: Option<&serde_json::Value>) -> Vec<PlannedSubtask> {
+    let mut subtasks = Vec::new();
+    if let Some(items) = raw.and_then(|v| v.as_array()) {
+        for item in items {
+            let brief = item
+                .get("brief")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(brief) = brief {
+                let role = item
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Implementer")
+                    .to_owned();
+                let read_only = item
+                    .get("read_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| is_read_only_subtask(brief));
+                subtasks.push(PlannedSubtask {
+                    role,
+                    brief: brief.to_owned(),
+                    read_only,
+                });
+            }
+        }
+    }
+    subtasks
 }
 
 fn is_coordinator_line(line: &TeamRoomMessageRow) -> bool {
@@ -1678,7 +2289,7 @@ fn is_read_only_subtask(brief: &str) -> bool {
     read_verbs.contains(&first) && !words.iter().any(|w| write_verbs.contains(w))
 }
 
-fn infer_subtask_role(brief: &str, read_only: bool) -> String {
+pub(super) fn infer_subtask_role(brief: &str, read_only: bool) -> String {
     let lower = brief.to_lowercase();
     if read_only {
         if lower.contains("review")
@@ -1847,6 +2458,7 @@ mod tests {
             None,
             "Hola, ¿qué puedes hacer?",
             true,
+            false,
         );
         assert!(prompt.contains("EXACT same language"), "{prompt}");
         assert!(prompt.contains("speaking with you directly"), "{prompt}");
@@ -1987,6 +2599,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 2,
         };
         store.insert_team_room_message(&person_msg).expect("msg");
@@ -1998,6 +2612,8 @@ mod tests {
             start: true,
             admin: false,
             state: "claimed".to_owned(),
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 2,
         };
         let mut changes = Changes::default();
@@ -2054,6 +2670,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 10,
         };
         store.insert_team_room_message(&parent_msg).unwrap();
@@ -2077,6 +2695,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "sleeping".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 5,
             updated_at: 5,
             closed_at: Some(9),
@@ -2131,6 +2751,7 @@ mod tests {
             Some(&parent_msg),
             "Explain the auth finding in detail",
             true,
+            false,
         );
         assert!(
             prompt.contains("massorca agent archive <session_id>"),
@@ -2143,5 +2764,85 @@ mod tests {
             !prompt.contains(&parent_text),
             "full parent body must never be duplicated in prompt"
         );
+    }
+
+    #[test]
+    fn coordinator_prompt_enforces_functional_roles_and_sibling_delegation_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let agents = super::super::task_start::run_scope_tests::agents_over(&store, dir.path());
+
+        let team_a = TeamRow {
+            id: "t-a".to_owned(),
+            name: "Frontend".to_owned(),
+            purpose: "UI and design systems".to_owned(),
+            character: "circle".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        let team_b = TeamRow {
+            id: "t-b".to_owned(),
+            name: "Backend".to_owned(),
+            purpose: "APIs, SQL migrations, and server security".to_owned(),
+            character: "diamond".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 2,
+        };
+        store.insert_team(&team_a).unwrap();
+        store.insert_team(&team_b).unwrap();
+
+        let prompt = coordinator_prompt(
+            &store,
+            &agents,
+            &team_a,
+            &[],
+            None,
+            "Audit database migrations",
+            false,
+            true,
+        );
+        assert!(prompt.contains("functional role"), "{prompt}");
+        assert!(
+            prompt.contains("NEVER another bot's name or a user bot name"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("delegate_team"), "{prompt}");
+        assert!(
+            prompt.contains("Backend: APIs, SQL migrations, and server security"),
+            "{prompt}"
+        );
+
+        let suppressed = coordinator_prompt(
+            &store,
+            &agents,
+            &team_a,
+            &[],
+            None,
+            "Audit database migrations",
+            false,
+            false,
+        );
+        assert!(!suppressed.contains("delegate_team"), "{suppressed}");
+    }
+
+    #[test]
+    fn parse_coordinator_output_decodes_delegate_team_decision() {
+        let raw = r#"SWARM_DECISION:{"intent":"delegate_team","team":"Backend","request":"Audit SQLite migrations","subtasks":[{"role":"Researcher","brief":"Check migration 0245","read_only":true}]}"#;
+        let parsed = parse_coordinator_output(raw, "fallback").expect("valid decision");
+        match parsed {
+            CoordinatorDecision::DelegateTeam {
+                target_team,
+                request,
+                subtasks,
+            } => {
+                assert_eq!(target_team, "Backend");
+                assert_eq!(request, "Audit SQLite migrations");
+                assert_eq!(subtasks.len(), 1);
+                assert_eq!(subtasks[0].role, "Researcher");
+            }
+            other => panic!("expected DelegateTeam, got {other:?}"),
+        }
     }
 }

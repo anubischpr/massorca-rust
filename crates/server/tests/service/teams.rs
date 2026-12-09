@@ -14,8 +14,9 @@ use massorca_protocol::methods::teams::{
     self, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams, CodeSource, MemorySource,
     Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamList, TeamMemoryAddParams,
     TeamMemoryLine, TeamMemoryList, TeamMemoryListParams, TeamMemoryRemoveParams, TeamProject,
-    TeamProjectAddParams, TeamProjectList, TeamProjectRemoveParams, TeamProjectUpdateParams,
-    TeamRef, TeamRemoveParams, TeamUpdateParams,
+    TeamProjectAddParams, TeamProjectArchiveParams, TeamProjectLinkParams, TeamProjectList,
+    TeamProjectRemoveParams, TeamProjectShowParams, TeamProjectUpdateParams, TeamRef,
+    TeamRemoveParams, TeamUpdateParams,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -1515,5 +1516,124 @@ async fn bots_receive_deterministic_default_characters_and_update_cleanly() {
     assert_eq!(listed.bots[0].character, TeamCharacter::Hexagon);
     assert_eq!(listed.bots[1].character, TeamCharacter::Circle);
     assert_eq!(listed.bots[2].character, TeamCharacter::Diamond);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn team_projects_link_sibling_teams_and_archive_cleanly() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let alpha: Team = client
+        .call(teams::CREATE, &create_params("alpha"))
+        .await
+        .expect("alpha");
+    let beta: Team = client
+        .call(teams::CREATE, &create_params("beta"))
+        .await
+        .expect("beta");
+
+    let created: TeamProject = client
+        .call(
+            teams::PROJECT_ADD,
+            &TeamProjectAddParams {
+                team: "alpha".to_owned(),
+                name: "billing".to_owned(),
+                goal: Some("Shared billing".to_owned()),
+                brief: None,
+                source_project: None,
+                code_source: None,
+            },
+        )
+        .await
+        .expect("project add");
+    assert_eq!(created.owner_team_id, alpha.id);
+    assert!(created.linked_team_ids.is_empty());
+    assert!(!created.archived);
+
+    let linked: TeamProject = client
+        .team_project_link_team(&TeamProjectLinkParams {
+            team: "alpha".to_owned(),
+            project: "billing".to_owned(),
+            target_team: "beta".to_owned(),
+        })
+        .await
+        .expect("link beta");
+    assert_eq!(linked.owner_team_id, alpha.id);
+    assert_eq!(linked.linked_team_ids, vec![beta.id.clone()]);
+
+    let beta_projects: TeamProjectList = client
+        .call(
+            teams::PROJECT_LIST,
+            &TeamRef {
+                team: "beta".to_owned(),
+            },
+        )
+        .await
+        .expect("beta project list");
+    assert_eq!(beta_projects.projects.len(), 1);
+    assert_eq!(beta_projects.projects[0].id, created.id);
+    assert_eq!(beta_projects.projects[0].owner_team_id, alpha.id);
+
+    let shown_in_beta = client
+        .team_project_show(&TeamProjectShowParams {
+            team: "beta".to_owned(),
+            project: "billing".to_owned(),
+        })
+        .await
+        .expect("beta project show");
+    assert_eq!(shown_in_beta.id, created.id);
+
+    let refuse_owner = client
+        .team_project_unlink_team(&TeamProjectLinkParams {
+            team: "alpha".to_owned(),
+            project: "billing".to_owned(),
+            target_team: "alpha".to_owned(),
+        })
+        .await
+        .expect_err("cannot unlink owner");
+    assert_eq!(remote_code(&refuse_owner), codes::REQUEST_INVALID_PARAMS);
+
+    let archived = client
+        .team_project_archive(&TeamProjectArchiveParams {
+            team: "alpha".to_owned(),
+            project: "billing".to_owned(),
+            archived: true,
+        })
+        .await
+        .expect("archive");
+    assert!(archived.archived);
+
+    let unarchived = client
+        .team_project_archive(&TeamProjectArchiveParams {
+            team: "alpha".to_owned(),
+            project: "billing".to_owned(),
+            archived: false,
+        })
+        .await
+        .expect("unarchive");
+    assert!(!unarchived.archived);
+
+    let unlinked = client
+        .team_project_unlink_team(&TeamProjectLinkParams {
+            team: "alpha".to_owned(),
+            project: "billing".to_owned(),
+            target_team: "beta".to_owned(),
+        })
+        .await
+        .expect("unlink beta");
+    assert!(unlinked.linked_team_ids.is_empty());
+
+    let beta_after: TeamProjectList = client
+        .call(
+            teams::PROJECT_LIST,
+            &TeamRef {
+                team: "beta".to_owned(),
+            },
+        )
+        .await
+        .expect("beta list after unlink");
+    assert!(beta_after.projects.is_empty());
     stop(running).await;
 }

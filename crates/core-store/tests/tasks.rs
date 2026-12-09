@@ -39,6 +39,7 @@ fn project_row(team_id: &str, name: &str) -> TeamProjectRow {
     TeamProjectRow {
         source_project_id: None,
         code_source: None,
+        archived_at: None,
         id: new_id(),
         team_id: team_id.to_owned(),
         name: name.to_owned(),

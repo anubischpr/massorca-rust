@@ -14,7 +14,8 @@ use massorca_protocol::methods::team_room::{TeamRoomPostParams, TeamRoomPosted};
 use massorca_protocol::methods::teams::{
     Board, BoardParams, Bot, BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, Routine,
     RoutineList, Team, TeamAccess, TeamCreateParams, TeamProject, TeamProjectAddParams,
-    TeamProjectRemoveParams, TeamProjectUpdateParams, TeamRef, TeamRemoveParams, TeamUpdateParams,
+    TeamProjectArchiveParams, TeamProjectLinkParams, TeamProjectRemoveParams,
+    TeamProjectUpdateParams, TeamRef, TeamRemoveParams, TeamUpdateParams,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -176,6 +177,24 @@ pub(crate) enum TeamCommand {
         source_project: String,
         reply: oneshot::Sender<Result<TeamProject, Refusal>>,
     },
+    LinkProjectTeam {
+        team: String,
+        project: String,
+        target_team: String,
+        reply: oneshot::Sender<Result<TeamProject, Refusal>>,
+    },
+    UnlinkProjectTeam {
+        team: String,
+        project: String,
+        target_team: String,
+        reply: oneshot::Sender<Result<TeamProject, Refusal>>,
+    },
+    SetProjectArchived {
+        team: String,
+        project: String,
+        archived: bool,
+        reply: oneshot::Sender<Result<TeamProject, Refusal>>,
+    },
     SetAccess {
         team: String,
         access: TeamAccess,
@@ -306,6 +325,54 @@ pub(super) fn spawn_call(
                     .await
             });
         }
+        TeamCommand::LinkProjectTeam {
+            team,
+            project,
+            target_team,
+            reply,
+        } => {
+            spawn_write(client, updates, sequence, reply, move |client| async move {
+                client
+                    .team_project_link_team(&TeamProjectLinkParams {
+                        team,
+                        project,
+                        target_team,
+                    })
+                    .await
+            });
+        }
+        TeamCommand::UnlinkProjectTeam {
+            team,
+            project,
+            target_team,
+            reply,
+        } => {
+            spawn_write(client, updates, sequence, reply, move |client| async move {
+                client
+                    .team_project_unlink_team(&TeamProjectLinkParams {
+                        team,
+                        project,
+                        target_team,
+                    })
+                    .await
+            });
+        }
+        TeamCommand::SetProjectArchived {
+            team,
+            project,
+            archived,
+            reply,
+        } => {
+            spawn_write(client, updates, sequence, reply, move |client| async move {
+                client
+                    .team_project_archive(&TeamProjectArchiveParams {
+                        team,
+                        project,
+                        archived,
+                    })
+                    .await
+            });
+        }
         TeamCommand::SetAccess {
             team,
             access,
@@ -392,7 +459,10 @@ pub(super) fn refuse(command: TeamCommand, refusal: Refusal) {
         TeamCommand::SaveBrief { reply, .. }
         | TeamCommand::DeleteProject { reply, .. }
         | TeamCommand::SetCodeSource { reply, .. }
-        | TeamCommand::SetSourceProject { reply, .. } => {
+        | TeamCommand::SetSourceProject { reply, .. }
+        | TeamCommand::LinkProjectTeam { reply, .. }
+        | TeamCommand::UnlinkProjectTeam { reply, .. }
+        | TeamCommand::SetProjectArchived { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         TeamCommand::AddProject { reply, .. } => {
@@ -541,6 +611,60 @@ impl ServiceHandle {
                 team,
                 project,
                 source_project: source_project.unwrap_or_default(),
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// `team.project_link_team`. Links a sibling team to a project.
+    pub async fn link_project_team(
+        &self,
+        team: String,
+        project: String,
+        target_team: String,
+    ) -> Result<TeamProject, Refusal> {
+        self.ask(|reply| {
+            Command::Team(TeamCommand::LinkProjectTeam {
+                team,
+                project,
+                target_team,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// `team.project_unlink_team`. Unlinks a sibling team from a project (refuses owner).
+    pub async fn unlink_project_team(
+        &self,
+        team: String,
+        project: String,
+        target_team: String,
+    ) -> Result<TeamProject, Refusal> {
+        self.ask(|reply| {
+            Command::Team(TeamCommand::UnlinkProjectTeam {
+                team,
+                project,
+                target_team,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// `team.project_archive`. Archives or unarchives a team project.
+    pub async fn set_project_archived(
+        &self,
+        team: String,
+        project: String,
+        archived: bool,
+    ) -> Result<TeamProject, Refusal> {
+        self.ask(|reply| {
+            Command::Team(TeamCommand::SetProjectArchived {
+                team,
+                project,
+                archived,
                 reply,
             })
         })

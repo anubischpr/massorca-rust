@@ -218,6 +218,9 @@ fn project(source: Option<(&str, &str, ProjectKind)>) -> TeamProject {
     TeamProject {
         id: "p1".to_owned(),
         team_id: "t1".to_owned(),
+        owner_team_id: String::new(),
+        linked_team_ids: Vec::new(),
+        archived: false,
         name: "parser".to_owned(),
         goal: String::new(),
         brief: String::new(),
@@ -478,4 +481,56 @@ fn swarm_escalate_debug_redacts_text_and_token() {
     assert!(!shown.contains("Sensitive escalation prompt"));
     assert!(!shown.contains("secret-tok"));
     assert!(shown.contains("sess-1"));
+}
+
+#[test]
+fn team_project_linked_teams_and_archived_roundtrip_with_legacy_defaults() {
+    use massorca_protocol::methods::teams::{
+        PROJECT_ARCHIVE, PROJECT_LINK_TEAM, PROJECT_UNLINK_TEAM, TeamProjectArchiveParams,
+        TeamProjectLinkParams,
+    };
+
+    assert_eq!(PROJECT_LINK_TEAM, "team.project_link_team");
+    assert_eq!(PROJECT_UNLINK_TEAM, "team.project_unlink_team");
+    assert_eq!(PROJECT_ARCHIVE, "team.project_archive");
+
+    let legacy: TeamProject = serde_json::from_value(json!({
+        "id": "p1",
+        "team_id": "t1",
+        "name": "parser",
+        "goal": "",
+        "brief": "",
+        "created_at_ms": 3
+    }))
+    .unwrap();
+    assert_eq!(legacy.owner_team_id, "");
+    assert!(legacy.linked_team_ids.is_empty());
+    assert!(!legacy.archived);
+
+    let full = TeamProject {
+        owner_team_id: "t1".to_owned(),
+        linked_team_ids: vec!["t2".to_owned()],
+        archived: true,
+        ..project(None)
+    };
+    let encoded = serde_json::to_value(&full).unwrap();
+    assert_eq!(encoded["owner_team_id"], "t1");
+    assert_eq!(encoded["linked_team_ids"], json!(["t2"]));
+    assert_eq!(encoded["archived"], true);
+
+    let link: TeamProjectLinkParams = serde_json::from_value(json!({
+        "team": "t1",
+        "project": "p1",
+        "target_team": "t2"
+    }))
+    .unwrap();
+    assert_eq!(link.target_team, "t2");
+
+    let arch: TeamProjectArchiveParams = serde_json::from_value(json!({
+        "team": "t1",
+        "project": "p1",
+        "archived": true
+    }))
+    .unwrap();
+    assert!(arch.archived);
 }

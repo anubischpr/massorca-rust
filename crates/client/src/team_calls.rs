@@ -17,11 +17,11 @@ use massorca_protocol::methods::teams::{
     TeamCreateParams, TeamDelegateParams, TeamDelegated, TeamList, TeamMemoryAddParams,
     TeamMemoryLine, TeamMemoryList, TeamMemoryListParams, TeamMemoryRemoveParams, TeamMission,
     TeamMissionList, TeamMissionListParams, TeamMissionRef, TeamProject, TeamProjectAddParams,
-    TeamProjectList, TeamProjectRemoveParams, TeamProjectShowParams, TeamProjectUpdateParams,
-    TeamRef, TeamRemoveParams, TeamSwarmBringBackParams, TeamSwarmConfig,
-    TeamSwarmConfigUpdateParams, TeamSwarmEscalateParams, TeamSwarmState, TeamSwarmWorkerList,
-    TeamSwarmWorkerListParams, TeamSystemRole, TeamSystemRoleList, TeamSystemRoleUpdateParams,
-    TeamUpdateParams,
+    TeamProjectArchiveParams, TeamProjectLinkParams, TeamProjectList, TeamProjectRemoveParams,
+    TeamProjectShowParams, TeamProjectUpdateParams, TeamRef, TeamRemoveParams,
+    TeamSwarmBringBackParams, TeamSwarmConfig, TeamSwarmConfigUpdateParams,
+    TeamSwarmEscalateParams, TeamSwarmState, TeamSwarmWorkerList, TeamSwarmWorkerListParams,
+    TeamSystemRole, TeamSystemRoleList, TeamSystemRoleUpdateParams, TeamUpdateParams,
 };
 
 use crate::client::Client;
@@ -111,6 +111,30 @@ impl Client {
         params: &TeamProjectShowParams,
     ) -> Result<TeamProject, ClientError> {
         self.call(teams::PROJECT_SHOW, params).await
+    }
+
+    /// `team.project_link_team`: links a sibling team to a project.
+    pub async fn team_project_link_team(
+        &self,
+        params: &TeamProjectLinkParams,
+    ) -> Result<TeamProject, ClientError> {
+        self.call(teams::PROJECT_LINK_TEAM, params).await
+    }
+
+    /// `team.project_unlink_team`: unlinks a sibling team from a project (refuses the owner team).
+    pub async fn team_project_unlink_team(
+        &self,
+        params: &TeamProjectLinkParams,
+    ) -> Result<TeamProject, ClientError> {
+        self.call(teams::PROJECT_UNLINK_TEAM, params).await
+    }
+
+    /// `team.project_archive`: archives or unarchives a team project.
+    pub async fn team_project_archive(
+        &self,
+        params: &TeamProjectArchiveParams,
+    ) -> Result<TeamProject, ClientError> {
+        self.call(teams::PROJECT_ARCHIVE, params).await
     }
 
     /// `team.board`: a team's Board, or one project's, in four columns.

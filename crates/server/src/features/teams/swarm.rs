@@ -213,6 +213,40 @@ pub(super) fn insert_swarm_room_line(
     text: String,
     task_id: Option<String>,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
+    insert_swarm_room_line_with_origin(
+        store,
+        team,
+        kind,
+        sender_id,
+        sender_name,
+        character,
+        text,
+        task_id,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Inserts a Conference Room message attributed to a Swarm sender, optionally carrying cross-team delegation
+/// traceability (`origin_team_id`, `source_team_name`, `reply_to`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records a complete swarm room message row across sender, character, task links, and cross-team origin"
+)]
+pub(super) fn insert_swarm_room_line_with_origin(
+    store: &Store,
+    team: &TeamRow,
+    kind: SwarmSenderKind,
+    sender_id: Option<String>,
+    sender_name: &str,
+    character: &str,
+    text: String,
+    task_id: Option<String>,
+    reply_to: Option<String>,
+    origin_team_id: Option<String>,
+    source_team_name: Option<String>,
+) -> Result<TeamRoomMessageRow, ErrorBody> {
     let row = TeamRoomMessageRow {
         id: new_id(),
         team_id: team.id.clone(),
@@ -223,10 +257,12 @@ pub(super) fn insert_swarm_room_line(
         routine_id: None,
         card: None,
         card_answer: None,
-        reply_to: None,
+        reply_to,
         reply_bot_id: None,
         reply_session: None,
         reply_state: None,
+        origin_team_id,
+        source_team_name,
         created_at: now_ms(),
     };
     store.insert_team_room_message(&row).map_err(store_error)?;

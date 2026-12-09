@@ -98,6 +98,7 @@ fn team_project(store: &Store, id: &str, team: &str, source: Option<&str>) {
             created_at: now_ms(),
             source_project_id: source.map(str::to_owned),
             code_source: None,
+            archived_at: None,
         })
         .unwrap();
 }

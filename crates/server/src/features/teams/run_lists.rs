@@ -151,7 +151,12 @@ pub(super) fn team_projects_in_scope(
     };
     let own = own_team(store, run)?;
     retain(projects, |project| {
-        if own.as_deref() == Some(project.team_id.as_str()) {
+        if let Some(own_id) = own.as_deref()
+            && (own_id == project.team_id
+                || store
+                    .is_team_linked_to_project(&project.id, own_id)
+                    .map_err(store_error)?)
+        {
             return Ok(true);
         }
         let place = board_place(store, &project.team_id, Some(&project.id)).map_err(store_error)?;

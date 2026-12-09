@@ -70,6 +70,8 @@ fn missions_workers_queue_and_senders_round_trip_and_cascade_on_team_delete() {
         reply_bot_id: None,
         reply_session: None,
         reply_state: None,
+        origin_team_id: None,
+        source_team_name: None,
         created_at: now,
     };
     store.insert_team_room_message(&msg).unwrap();
@@ -84,6 +86,8 @@ fn missions_workers_queue_and_senders_round_trip_and_cascade_on_team_delete() {
         coordinator_session_id: None,
         monitor_state: "awake".to_owned(),
         monitor_last_check_at: None,
+        origin_team_id: None,
+        origin_room_message_id: None,
         created_at: now,
         updated_at: now,
         closed_at: None,
@@ -168,6 +172,8 @@ fn missions_workers_queue_and_senders_round_trip_and_cascade_on_team_delete() {
             start: true,
             admin: false,
             state: "open".to_owned(),
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: now,
         })
         .unwrap();

@@ -177,6 +177,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 1,
         }
     }

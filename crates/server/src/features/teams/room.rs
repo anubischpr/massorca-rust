@@ -283,13 +283,18 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
     Ok(TeamRoomPosted { messages })
 }
 
-fn condense_agent_room_text(text: String, session: &str) -> String {
+fn condense_agent_room_text(text: String, session_ref: Option<&str>) -> String {
     if text.chars().count() <= MAX_AGENT_ROOM_POST_CHARS {
         return text;
     }
-    let suffix = format!(" (session `{session}`)");
-    let budget = MAX_AGENT_ROOM_POST_CHARS.saturating_sub(suffix.chars().count());
-    format!("{}{suffix}", room_quote::cut(text.trim(), budget))
+    match session_ref {
+        Some(session) => {
+            let suffix = format!(" (session:{session})");
+            let budget = MAX_AGENT_ROOM_POST_CHARS.saturating_sub(suffix.chars().count());
+            format!("{}{suffix}", room_quote::cut(text.trim(), budget))
+        }
+        None => room_quote::cut(text.trim(), MAX_AGENT_ROOM_POST_CHARS),
+    }
 }
 
 /// A line from the agent run of `session`: it posts as the bot of the team's task that run works on, or as the bot of
@@ -301,7 +306,6 @@ fn agent_line(
     named: Option<&str>,
     text: String,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
-    let text = condense_agent_room_text(text, session);
     let not_a_bot = || {
         ErrorBody::new(
             codes::PERMISSION_DENIED,
@@ -313,9 +317,11 @@ fn agent_line(
         .map_err(store_error)?
         .filter(|task| task.team_id == team.id)
     else {
-        return room_reply_end::bot_answer(store, team, session, named, &text)?
+        let condensed = condense_agent_room_text(text, Some(session));
+        return room_reply_end::bot_answer(store, team, session, named, &condensed)?
             .ok_or_else(not_a_bot);
     };
+    let text = condense_agent_room_text(text, None);
     let Some(bot_id) = task.bot_id.as_deref() else {
         if let Some(worker) = store
             .find_team_swarm_worker_by_session(session)
@@ -835,6 +841,8 @@ pub(super) fn new_line(
         reply_bot_id: None,
         reply_session: None,
         reply_state: None,
+        origin_team_id: None,
+        source_team_name: None,
         created_at: now_ms(),
     }
 }
@@ -927,6 +935,7 @@ pub(super) fn views(
                 card: card_view(row),
                 reply_to: row.reply_to.clone(),
                 quoted,
+                source_team_name: row.source_team_name.clone(),
                 created_at_ms: row.created_at,
             })
         })

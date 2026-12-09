@@ -76,6 +76,7 @@ fn board() -> Store {
                 created_at: now_ms(),
                 source_project_id: source.map(str::to_owned),
                 code_source: None,
+                archived_at: None,
             })
             .unwrap();
     }
@@ -235,6 +236,7 @@ fn a_coordinator_reads_its_own_teams_board_wherever_it_runs_and_no_other_teams()
             created_at: now_ms(),
             source_project_id: Some("proj-1".to_owned()),
             code_source: None,
+            archived_at: None,
         })
         .unwrap();
     let own = TaskRow {

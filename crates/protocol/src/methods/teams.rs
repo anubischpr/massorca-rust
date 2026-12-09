@@ -39,6 +39,12 @@ pub const PROJECT_UPDATE: &str = "team.project_update";
 pub const PROJECT_REMOVE: &str = "team.project_rm";
 /// Params: [`TeamProjectShowParams`]. Result: [`TeamProject`], the project named by id or exact name.
 pub const PROJECT_SHOW: &str = "team.project_show";
+/// Params: [`TeamProjectLinkParams`]. Result: [`TeamProject`], with the sibling team linked.
+pub const PROJECT_LINK_TEAM: &str = "team.project_link_team";
+/// Params: [`TeamProjectLinkParams`]. Result: [`TeamProject`], with the sibling team unlinked.
+pub const PROJECT_UNLINK_TEAM: &str = "team.project_unlink_team";
+/// Params: [`TeamProjectArchiveParams`]. Result: [`TeamProject`], archived or unarchived.
+pub const PROJECT_ARCHIVE: &str = "team.project_archive";
 /// Params: [`BoardParams`]. Result: [`Board`].
 pub const BOARD: &str = "team.board";
 /// Params: [`TeamDelegateParams`]. Result: [`TeamDelegated`]. Called by a bot's agent run (capability `team-delegate/1`).
@@ -318,6 +324,15 @@ pub struct BotRemoveParams {
 pub struct TeamProject {
     pub id: String,
     pub team_id: String,
+    /// Owning team id (same as `team_id`). Absent from older hosts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_team_id: String,
+    /// Additional teams linked to this project (excluding the owner). Absent from older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_team_ids: Vec<String>,
+    /// Whether the project is archived. Absent/false from older hosts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
     pub name: String,
     pub goal: String,
     pub brief: String,
@@ -399,6 +414,22 @@ pub struct TeamProjectUpdateParams {
     /// Where the code is, recorded only; the team must have Workspaces on (`team.workspaces_off`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_source: Option<CodeSource>,
+}
+
+/// Params of `team.project_link_team` and `team.project_unlink_team`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamProjectLinkParams {
+    pub team: String,
+    pub project: String,
+    pub target_team: String,
+}
+
+/// Params of `team.project_archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamProjectArchiveParams {
+    pub team: String,
+    pub project: String,
+    pub archived: bool,
 }
 
 /// Params of `team.project_rm`. The project's tasks stay on the team's Board without a project.

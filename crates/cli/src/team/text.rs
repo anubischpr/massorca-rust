@@ -132,6 +132,19 @@ pub fn project_details(project: &TeamProject) -> Vec<String> {
         "workspaces project: {}",
         project.source_project_name.as_deref().unwrap_or("-")
     ));
+    let owner = if project.owner_team_id.is_empty() {
+        project.team_id.as_str()
+    } else {
+        project.owner_team_id.as_str()
+    };
+    lines.push(format!("owner team: {owner}"));
+    if !project.linked_team_ids.is_empty() {
+        lines.push(format!(
+            "linked teams: {}",
+            project.linked_team_ids.join(", ")
+        ));
+    }
+    lines.push(format!("archived: {}", project.archived));
     lines.push(format!("id: {}", project.id));
     lines
 }

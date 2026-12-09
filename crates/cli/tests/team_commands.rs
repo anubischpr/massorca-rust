@@ -977,3 +977,82 @@ fn a_team_with_workspaces_off_is_refused_a_project_link_with_the_reason() {
     let plain = sandbox.json_ok("default", &["team", "project", "add", "alpha", "parser"]);
     assert!(plain["source_project"].is_null());
 }
+
+#[test]
+fn a_team_project_can_be_linked_to_another_team_and_archived() {
+    let sandbox = Sandbox::new();
+    let alpha = sandbox.json_ok("default", &["team", "create", "alpha"]);
+    let beta = sandbox.json_ok("default", &["team", "create", "beta"]);
+    let alpha_id = alpha["id"].as_str().expect("alpha id");
+    let beta_id = beta["id"].as_str().expect("beta id");
+
+    sandbox.json_ok("default", &["team", "project", "add", "alpha", "billing"]);
+
+    let linked = sandbox.json_ok(
+        "default",
+        &["team", "project", "link-team", "alpha", "billing", "beta"],
+    );
+    assert_eq!(linked["owner_team_id"], alpha_id);
+    assert_eq!(linked["linked_team_ids"], serde_json::json!([beta_id]));
+
+    let beta_list = sandbox.json_ok("default", &["team", "project", "list", "beta"]);
+    assert_eq!(beta_list["projects"].as_array().map(Vec::len), Some(1));
+
+    let shown = stdout_text(
+        &sandbox
+            .run("default", &["team", "project", "show", "beta", "billing"])
+            .success(),
+    );
+    assert!(
+        shown.contains(&format!("owner team: {alpha_id}")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("linked teams: {beta_id}")),
+        "{shown}"
+    );
+    assert!(shown.contains("archived: false"), "{shown}");
+
+    let archived = sandbox.json_ok(
+        "default",
+        &["team", "project", "archive", "alpha", "billing"],
+    );
+    assert_eq!(archived["archived"], true);
+
+    let unarchived = sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "project",
+            "archive",
+            "alpha",
+            "billing",
+            "--unarchive",
+        ],
+    );
+    assert!(unarchived.get("archived").is_none() || unarchived["archived"] == false);
+
+    sandbox
+        .run(
+            "default",
+            &[
+                "team",
+                "project",
+                "unlink-team",
+                "alpha",
+                "billing",
+                "alpha",
+            ],
+        )
+        .failure()
+        .code(1);
+
+    let unlinked = sandbox.json_ok(
+        "default",
+        &["team", "project", "unlink-team", "alpha", "billing", "beta"],
+    );
+    assert!(
+        unlinked.get("linked_team_ids").is_none()
+            || unlinked["linked_team_ids"] == serde_json::json!([])
+    );
+}

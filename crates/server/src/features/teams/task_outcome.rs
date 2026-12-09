@@ -288,10 +288,6 @@ fn tell_room_with(
         None => base_header,
     };
     let detail = extract_task_outcome_summary(agents, task, session, outcome, lang);
-    let session_id = task
-        .session_id
-        .as_deref()
-        .or_else(|| session.map(|s| s.id.as_str()));
     let is_swarm_worker_failure =
         task.bot_id.is_none() && matches!(outcome, TaskOutcome::Failure | TaskOutcome::Interrupted);
     let prefix = if is_swarm_worker_failure {
@@ -300,20 +296,8 @@ fn tell_room_with(
         ""
     };
     let text = match detail {
-        Some((body, truncated)) if !body.trim().is_empty() => {
-            let mut out = format!("{prefix}{header}\n\n{}", body.trim());
-            if truncated && let Some(sid) = session_id {
-                let ref_line = match lang {
-                    RoomLanguage::English => {
-                        format!("\n\nFull output: session `{sid}` · task `{}`", task.id)
-                    }
-                    RoomLanguage::Spanish => {
-                        format!("\n\nSalida completa: sesión `{sid}` · tarea `{}`", task.id)
-                    }
-                };
-                out.push_str(&ref_line);
-            }
-            out
+        Some((body, _truncated)) if !body.trim().is_empty() => {
+            format!("{prefix}{header}\n\n{}", body.trim())
         }
         _ => format!("{prefix}{header}"),
     };
@@ -332,6 +316,8 @@ fn tell_room_with(
         reply_bot_id: None,
         reply_session: None,
         reply_state: None,
+        origin_team_id: None,
+        source_team_name: None,
         created_at: now_ms(),
     })?;
     attach_worker_sender(store, task, msg_id)?;
@@ -705,6 +691,8 @@ fn maybe_tell_waiting_approval(
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: now_ms(),
         })
         .map_err(store_error)?;
@@ -1039,6 +1027,8 @@ mod tests {
                 reply_bot_id: None,
                 reply_session: None,
                 reply_state: None,
+                origin_team_id: None,
+                source_team_name: None,
                 created_at: now_ms(),
             })
             .expect("person message");
@@ -1146,8 +1136,8 @@ mod tests {
             posted.text
         );
         assert!(
-            posted.text.contains("Full output: session `session-long`"),
-            "{}",
+            !posted.text.contains("session-long") && !posted.text.contains(&task.id),
+            "task-linked room messages must avoid raw UUID noise when task/session links cover detail: {}",
             posted.text
         );
     }
@@ -1202,6 +1192,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "awake".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: 1,
             updated_at: 1,
             closed_at: None,

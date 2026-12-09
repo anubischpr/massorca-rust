@@ -73,7 +73,10 @@ pub(crate) fn team_project(
     selector: &str,
 ) -> Result<TeamProjectRow, ErrorBody> {
     if let Some(row) = store.get_team_project(selector).map_err(store_error)?
-        && row.team_id == team.id
+        && (row.team_id == team.id
+            || store
+                .is_team_linked_to_project(&row.id, &team.id)
+                .map_err(store_error)?)
     {
         return Ok(row);
     }

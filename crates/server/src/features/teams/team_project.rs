@@ -6,8 +6,9 @@ use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED};
 use massorca_protocol::methods::projects::Project as WorkspaceProject;
 use massorca_protocol::methods::teams::{
-    self, CodeSource, TeamProject, TeamProjectAddParams, TeamProjectList, TeamProjectRemoveParams,
-    TeamProjectShowParams, TeamProjectUpdateParams, TeamRef,
+    self, CodeSource, TeamProject, TeamProjectAddParams, TeamProjectArchiveParams,
+    TeamProjectLinkParams, TeamProjectList, TeamProjectRemoveParams, TeamProjectShowParams,
+    TeamProjectUpdateParams, TeamRef,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -58,6 +59,27 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Read,
             show,
         )?,
+        methods.register(
+            Owner::Core,
+            teams::PROJECT_LINK_TEAM,
+            capabilities::TEAMS,
+            Permission::Workspace,
+            link_team,
+        )?,
+        methods.register(
+            Owner::Core,
+            teams::PROJECT_UNLINK_TEAM,
+            capabilities::TEAMS,
+            Permission::Workspace,
+            unlink_team,
+        )?,
+        methods.register(
+            Owner::Core,
+            teams::PROJECT_ARCHIVE,
+            capabilities::TEAMS,
+            Permission::Workspace,
+            archive,
+        )?,
     ])
 }
 
@@ -81,12 +103,11 @@ pub(super) fn list_projects(
     let rows = store.list_team_projects(&team.id).map_err(store_error)?;
     let rows = super::run_lists::team_projects_in_scope(store, agents, rows)?;
     let linked = workspace_projects(workspaces)?;
-    Ok(TeamProjectList {
-        projects: rows
-            .iter()
-            .map(|row| project_for_caller(agents, row, &linked))
-            .collect(),
-    })
+    let projects = rows
+        .iter()
+        .map(|row| project_for_caller(store, agents, row, &linked))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TeamProjectList { projects })
 }
 
 /// `team.project_show`: one project of a team, by id or exact name. Reads need no Workspaces.
@@ -107,11 +128,7 @@ pub(super) fn show_project(
 ) -> Result<TeamProject, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     let row = selectors::team_project(store, &team, &params.project)?;
-    Ok(project_for_caller(
-        agents,
-        &row,
-        &workspace_projects(workspaces)?,
-    ))
+    project_for_caller(store, agents, &row, &workspace_projects(workspaces)?)
 }
 
 async fn add(ctx: RequestCtx, params: TeamProjectAddParams) -> Result<TeamProject, ErrorBody> {
@@ -136,6 +153,9 @@ async fn update(
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
+    for linked in &project.linked_team_ids {
+        publish(&ctx, TOPIC_TEAM_CHANGED, linked);
+    }
     Ok(project)
 }
 
@@ -151,8 +171,58 @@ async fn remove(
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
+    for linked in &project.linked_team_ids {
+        publish(&ctx, TOPIC_TEAM_CHANGED, linked);
+    }
     for id in &tasks {
         publish(&ctx, TOPIC_TASK_CHANGED, id);
+    }
+    Ok(project)
+}
+
+async fn link_team(
+    ctx: RequestCtx,
+    params: TeamProjectLinkParams,
+) -> Result<TeamProject, ErrorBody> {
+    let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
+    let (project, target_id) = blocking(&ctx, move |store, _agents| {
+        link_project_team(store, &workspaces, &principal, params)
+    })
+    .await?;
+    publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
+    publish(&ctx, TOPIC_TEAM_CHANGED, &target_id);
+    Ok(project)
+}
+
+async fn unlink_team(
+    ctx: RequestCtx,
+    params: TeamProjectLinkParams,
+) -> Result<TeamProject, ErrorBody> {
+    let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
+    let (project, target_id) = blocking(&ctx, move |store, _agents| {
+        unlink_project_team(store, &workspaces, &principal, params)
+    })
+    .await?;
+    publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
+    publish(&ctx, TOPIC_TEAM_CHANGED, &target_id);
+    Ok(project)
+}
+
+async fn archive(
+    ctx: RequestCtx,
+    params: TeamProjectArchiveParams,
+) -> Result<TeamProject, ErrorBody> {
+    let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
+    let project = blocking(&ctx, move |store, _agents| {
+        archive_project(store, &workspaces, &principal, params)
+    })
+    .await?;
+    publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
+    for linked in &project.linked_team_ids {
+        publish(&ctx, TOPIC_TEAM_CHANGED, linked);
     }
     Ok(project)
 }
@@ -185,9 +255,10 @@ pub(super) fn add_project(
         created_at: now_ms(),
         source_project_id,
         code_source,
+        archived_at: None,
     };
     store.insert_team_project(&row).map_err(store_error)?;
-    Ok(project_view(&row, &workspace_projects(workspaces)?))
+    project_view(store, &row, &workspace_projects(workspaces)?)
 }
 
 /// Changes a team's project, under the rule of [`add_project`] where it runs both before and after the change: a run
@@ -204,7 +275,7 @@ pub(super) fn update_project(
         store,
         principal,
         teams::PROJECT_UPDATE,
-        &team.id,
+        &row.team_id,
         row.source_project_id.clone(),
     )?;
     if let Some(name) = params.name {
@@ -223,7 +294,7 @@ pub(super) fn update_project(
             store,
             principal,
             teams::PROJECT_UPDATE,
-            &team.id,
+            &row.team_id,
             row.source_project_id.clone(),
         )?;
     }
@@ -239,7 +310,7 @@ pub(super) fn update_project(
             "the project was removed by another call",
         ));
     }
-    Ok(project_view(&row, &workspace_projects(workspaces)?))
+    project_view(store, &row, &workspace_projects(workspaces)?)
 }
 
 /// `team.project_rm` for the caller of `agents`; the view it returns is the one `team.project_show` gives that caller. A
@@ -257,11 +328,12 @@ pub(super) fn remove_project(
         store,
         principal,
         teams::PROJECT_REMOVE,
-        &team.id,
+        &row.team_id,
         row.source_project_id.clone(),
     )?;
     let linked_projects = workspace_projects(workspaces)?;
     let linked = store.list_tasks_of_project(&row.id).map_err(store_error)?;
+    let view = project_for_caller(store, agents, &row, &linked_projects)?;
     if !store.delete_team_project(&row.id).map_err(store_error)? {
         return Err(ErrorBody::new(
             codes::INTERNAL,
@@ -269,7 +341,95 @@ pub(super) fn remove_project(
         ));
     }
     let tasks = linked.into_iter().map(|task| task.id).collect();
-    Ok((project_for_caller(agents, &row, &linked_projects), tasks))
+    Ok((view, tasks))
+}
+
+/// Links another team (`target_team`) to an existing project without transferring ownership.
+pub(super) fn link_project_team(
+    store: &Store,
+    workspaces: &Workspaces,
+    principal: &Principal,
+    params: TeamProjectLinkParams,
+) -> Result<(TeamProject, String), ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let row = selectors::team_project(store, &team, &params.project)?;
+    let target = selectors::team(store, &params.target_team)?;
+    if target.id == row.team_id {
+        return Err(invalid("the owner team already owns this project"));
+    }
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_LINK_TEAM,
+        &row.team_id,
+        row.source_project_id.clone(),
+    )?;
+    runs_in_scope(store, principal, teams::PROJECT_LINK_TEAM, &target.id, None)?;
+    store
+        .link_team_to_project(&row.id, &target.id, now_ms())
+        .map_err(store_error)?;
+    let view = project_view(store, &row, &workspace_projects(workspaces)?)?;
+    Ok((view, target.id))
+}
+
+/// Unlinks a linked team (`target_team`) from a project; the owning team cannot be unlinked.
+pub(super) fn unlink_project_team(
+    store: &Store,
+    workspaces: &Workspaces,
+    principal: &Principal,
+    params: TeamProjectLinkParams,
+) -> Result<(TeamProject, String), ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let row = selectors::team_project(store, &team, &params.project)?;
+    let target = selectors::team(store, &params.target_team)?;
+    if target.id == row.team_id {
+        return Err(invalid("cannot unlink the owner team from its project"));
+    }
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_UNLINK_TEAM,
+        &row.team_id,
+        row.source_project_id.clone(),
+    )?;
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_UNLINK_TEAM,
+        &target.id,
+        None,
+    )?;
+    store
+        .unlink_team_from_project(&row.id, &target.id)
+        .map_err(store_error)?;
+    let view = project_view(store, &row, &workspace_projects(workspaces)?)?;
+    Ok((view, target.id))
+}
+
+/// Archives or unarchives a team project.
+pub(super) fn archive_project(
+    store: &Store,
+    workspaces: &Workspaces,
+    principal: &Principal,
+    params: TeamProjectArchiveParams,
+) -> Result<TeamProject, ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let mut row = selectors::team_project(store, &team, &params.project)?;
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_ARCHIVE,
+        &row.team_id,
+        row.source_project_id.clone(),
+    )?;
+    row.archived_at = params.archived.then(now_ms);
+    if !store.update_team_project(&row).map_err(store_error)? {
+        return Err(ErrorBody::new(
+            codes::INTERNAL,
+            "the project was removed by another call",
+        ));
+    }
+    project_view(store, &row, &workspace_projects(workspaces)?)
 }
 
 /// The stored name of a recorded code source. Only a team with Workspaces on records one; clearing needs none.
@@ -362,29 +522,43 @@ fn workspace_projects(workspaces: &Workspaces) -> Result<Vec<WorkspaceProject>, 
 /// projects wherever they are linked, so for a linked project outside its scope that project's name and kind are left
 /// empty. Its id stays, as on the team project row, and so does the team project's own code source.
 fn project_for_caller(
+    store: &Store,
     agents: &Agents,
     row: &TeamProjectRow,
     linked: &[WorkspaceProject],
-) -> TeamProject {
-    let mut view = project_view(row, linked);
+) -> Result<TeamProject, ErrorBody> {
+    let mut view = project_view(store, row, linked)?;
     if let Some(source) = row.source_project_id.as_deref()
         && !super::run_lists::linked_project_readable(agents, source)
     {
         view.source_project_name = None;
         view.source_kind = None;
     }
-    view
+    Ok(view)
 }
 
 /// The wire view of a project. Its linked project's name and kind come from `linked` while that project exists.
-fn project_view(row: &TeamProjectRow, linked: &[WorkspaceProject]) -> TeamProject {
+fn project_view(
+    store: &Store,
+    row: &TeamProjectRow,
+    linked: &[WorkspaceProject],
+) -> Result<TeamProject, ErrorBody> {
     let source = row
         .source_project_id
         .as_deref()
         .and_then(|id| linked.iter().find(|project| project.id == id));
-    TeamProject {
+    let linked_team_ids = store
+        .list_project_linked_team_ids(&row.id)
+        .map_err(store_error)?
+        .into_iter()
+        .filter(|id| id != &row.team_id)
+        .collect();
+    Ok(TeamProject {
         id: row.id.clone(),
         team_id: row.team_id.clone(),
+        owner_team_id: row.team_id.clone(),
+        linked_team_ids,
+        archived: row.archived_at.is_some(),
         name: row.name.clone(),
         goal: row.goal.clone(),
         brief: row.brief.clone(),
@@ -393,7 +567,7 @@ fn project_view(row: &TeamProjectRow, linked: &[WorkspaceProject]) -> TeamProjec
         source_project_name: source.map(|project| project.name.clone()),
         source_kind: source.map(|project| project.kind),
         code_source: row.code_source.as_deref().map(code_source_of),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -522,5 +696,181 @@ mod tests {
         .expect("unlink source_project");
         assert_eq!(unlinked.source_project, None);
         assert_eq!(unlinked.source_project_name, None);
+    }
+
+    #[test]
+    fn linked_teams_list_unlink_and_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_root = dir.path().join("workspaces");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        let workspaces = Workspaces::new(store.clone(), Git::from_env(), ws_root);
+        let agents = agents_over(&store, dir.path());
+
+        let owner_team = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "Core".into(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: Some(false),
+            },
+        )
+        .expect("owner team");
+        let linked_team = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "Mobile".into(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: Some(false),
+            },
+        )
+        .expect("linked team");
+
+        let created = add_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectAddParams {
+                team: owner_team.id.clone(),
+                name: "Auth".into(),
+                goal: Some("Shared auth".into()),
+                brief: None,
+                source_project: None,
+                code_source: None,
+            },
+        )
+        .expect("add project");
+        assert_eq!(created.owner_team_id, owner_team.id);
+        assert!(created.linked_team_ids.is_empty());
+        assert!(!created.archived);
+
+        let (after_link, target_id) = link_project_team(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectLinkParams {
+                team: owner_team.id.clone(),
+                project: created.id.clone(),
+                target_team: linked_team.id.clone(),
+            },
+        )
+        .expect("link team");
+        assert_eq!(target_id, linked_team.id);
+        assert_eq!(after_link.owner_team_id, owner_team.id);
+        assert_eq!(after_link.linked_team_ids, vec![linked_team.id.clone()]);
+
+        // Linked team sees the project in its own project list and can show it by name.
+        let linked_list = list_projects(
+            &store,
+            &agents,
+            &workspaces,
+            &TeamRef {
+                team: linked_team.id.clone(),
+            },
+        )
+        .expect("list projects for linked team");
+        assert_eq!(linked_list.projects.len(), 1);
+        assert_eq!(linked_list.projects[0].id, created.id);
+        assert_eq!(linked_list.projects[0].owner_team_id, owner_team.id);
+        assert_eq!(
+            linked_list.projects[0].linked_team_ids,
+            vec![linked_team.id.clone()]
+        );
+
+        let shown_from_linked = show_project(
+            &store,
+            &agents,
+            &workspaces,
+            &TeamProjectShowParams {
+                team: linked_team.id.clone(),
+                project: "Auth".into(),
+            },
+        )
+        .expect("show linked project by name");
+        assert_eq!(shown_from_linked.id, created.id);
+
+        // Unlinking the owner team is refused.
+        let owner_unlink_err = unlink_project_team(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectLinkParams {
+                team: owner_team.id.clone(),
+                project: created.id.clone(),
+                target_team: owner_team.id.clone(),
+            },
+        )
+        .expect_err("owner cannot be unlinked");
+        assert_eq!(owner_unlink_err.code, codes::REQUEST_INVALID_PARAMS);
+
+        // Archiving and unarchiving updates `archived` cleanly.
+        let archived = archive_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectArchiveParams {
+                team: owner_team.id.clone(),
+                project: created.id.clone(),
+                archived: true,
+            },
+        )
+        .expect("archive");
+        assert!(archived.archived);
+
+        let unarchived = archive_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectArchiveParams {
+                team: owner_team.id.clone(),
+                project: created.id.clone(),
+                archived: false,
+            },
+        )
+        .expect("unarchive");
+        assert!(!unarchived.archived);
+
+        // Unlinking the linked team removes only the link; the owner still keeps the project.
+        let (after_unlink, _) = unlink_project_team(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectLinkParams {
+                team: owner_team.id.clone(),
+                project: created.id.clone(),
+                target_team: linked_team.id.clone(),
+            },
+        )
+        .expect("unlink linked team");
+        assert!(after_unlink.linked_team_ids.is_empty());
+
+        let linked_after = list_projects(
+            &store,
+            &agents,
+            &workspaces,
+            &TeamRef {
+                team: linked_team.id,
+            },
+        )
+        .expect("linked team list after unlink");
+        assert!(linked_after.projects.is_empty());
+
+        let owner_after = list_projects(
+            &store,
+            &agents,
+            &workspaces,
+            &TeamRef {
+                team: owner_team.id,
+            },
+        )
+        .expect("owner team list after unlink");
+        assert_eq!(owner_after.projects.len(), 1);
     }
 }

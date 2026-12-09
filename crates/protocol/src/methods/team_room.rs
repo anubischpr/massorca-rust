@@ -61,6 +61,9 @@ pub struct TeamRoomMessage {
     /// The line it replies to, as the room shows it; absent once that line was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted: Option<RoomQuote>,
+    /// Name of the sibling team that answered a cross-team Coordinator delegation in this room; absent on local lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_team_name: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -514,6 +517,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(line.card, None);
+        assert_eq!(line.source_team_name, None);
         assert_eq!((line.reply_to, line.quoted), (None, None));
         let list: TeamRoomList =
             serde_json::from_value(serde_json::json!({"messages": []})).unwrap();

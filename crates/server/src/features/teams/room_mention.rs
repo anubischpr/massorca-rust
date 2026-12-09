@@ -605,4 +605,61 @@ mod tests {
         );
         assert_eq!(written("see @file:src/lib.rs, then", 4), "@file:src/lib.rs");
     }
+
+    #[test]
+    fn resolve_finds_linked_project_by_at_project_mention() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let workspaces = Workspaces::new(
+            store.clone(),
+            massorca_core_git::Git::from_env(),
+            dir.path().join("ws"),
+        );
+
+        let owner = TeamRow {
+            id: "team-owner".to_owned(),
+            name: "Core".to_owned(),
+            purpose: String::new(),
+            character: "circle".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        let linked = TeamRow {
+            id: "team-linked".to_owned(),
+            name: "Product".to_owned(),
+            purpose: String::new(),
+            character: "square".to_owned(),
+            access: "default".to_owned(),
+            workspaces: false,
+            created_at: 2,
+        };
+        store.insert_team(&owner).unwrap();
+        store.insert_team(&linked).unwrap();
+        store
+            .insert_team_project(&TeamProjectRow {
+                id: "proj-billing".to_owned(),
+                team_id: owner.id.clone(),
+                name: "billing".to_owned(),
+                goal: String::new(),
+                brief: String::new(),
+                created_at: 3,
+                source_project_id: None,
+                code_source: None,
+                archived_at: None,
+            })
+            .unwrap();
+        store
+            .link_team_to_project("proj-billing", &linked.id, 4)
+            .unwrap();
+
+        let projects = Projects::of(&store, &workspaces, &linked).unwrap();
+        let mentions = resolve(&store, &linked, &[], &projects, "Audit @project:billing").unwrap();
+        assert_eq!(
+            mentions.project.as_ref().map(|p| p.id.as_str()),
+            Some("proj-billing")
+        );
+        assert_eq!(mentions.list.len(), 1);
+        assert_eq!(mentions.list[0].kind, RoomMentionKind::Project);
+    }
 }

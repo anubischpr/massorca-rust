@@ -425,6 +425,7 @@ mod scope_tests {
                 created_at: now_ms(),
                 source_project_id: Some("app".to_owned()),
                 code_source: None,
+                archived_at: None,
             })
             .unwrap();
         store

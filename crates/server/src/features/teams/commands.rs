@@ -177,6 +177,48 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             }),
         ),
         command(
+            "team.project.link-team",
+            "Link another team to a project",
+            "team.project_link_team",
+            json!({
+                "type": "object",
+                "required": ["team", "project", "target_team"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "project": { "type": "string" },
+                    "target_team": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "team.project.unlink-team",
+            "Unlink another team from a project",
+            "team.project_unlink_team",
+            json!({
+                "type": "object",
+                "required": ["team", "project", "target_team"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "project": { "type": "string" },
+                    "target_team": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "team.project.archive",
+            "Archive or unarchive a team's project",
+            "team.project_archive",
+            json!({
+                "type": "object",
+                "required": ["team", "project", "archived"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "project": { "type": "string" },
+                    "archived": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
             "team.room.list",
             "List a team's Conference room, oldest first",
             "team.room_list",

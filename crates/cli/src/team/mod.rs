@@ -30,7 +30,8 @@ use crate::error::{CliError, exit};
 use crate::output::Output;
 use massorca_protocol::methods::teams::{
     BotUpdateParams, TeamMemoryAddParams, TeamMemoryListParams, TeamMemoryRemoveParams,
-    TeamProjectRemoveParams, TeamProjectShowParams, TeamProjectUpdateParams, TeamUpdateParams,
+    TeamProjectArchiveParams, TeamProjectLinkParams, TeamProjectRemoveParams,
+    TeamProjectShowParams, TeamProjectUpdateParams, TeamUpdateParams,
 };
 use massorca_protocol::{capabilities, codes};
 
@@ -237,6 +238,34 @@ pub enum TeamProjectCommand {
     },
     /// Adds a project to a team. Its name is unique within the team.
     Add(TeamProjectAddArgs),
+    /// Links another team to a project so that team also sees it.
+    LinkTeam {
+        /// Team id or name (owner or linked).
+        team: String,
+        /// Project id or name within the team.
+        project: String,
+        /// Target team id or name to link.
+        target_team: String,
+    },
+    /// Unlinks a linked team from a project (the owner team cannot be unlinked).
+    UnlinkTeam {
+        /// Team id or name (owner or linked).
+        team: String,
+        /// Project id or name within the team.
+        project: String,
+        /// Linked team id or name to unlink.
+        target_team: String,
+    },
+    /// Archives or unarchives a team's project.
+    Archive {
+        /// Team id or name.
+        team: String,
+        /// Project id or name within the team.
+        project: String,
+        /// Pass `--unarchive` to restore an archived project.
+        #[arg(long)]
+        unarchive: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -721,6 +750,50 @@ async fn run_project(
                 })
                 .await?;
             output.success(&project, &[text::project_line(&project, "added")]);
+        }
+        TeamProjectCommand::LinkTeam {
+            team,
+            project,
+            target_team,
+        } => {
+            let linked = client
+                .team_project_link_team(&TeamProjectLinkParams {
+                    team,
+                    project,
+                    target_team,
+                })
+                .await?;
+            output.success(&linked, &[text::project_line(&linked, "linked")]);
+        }
+        TeamProjectCommand::UnlinkTeam {
+            team,
+            project,
+            target_team,
+        } => {
+            let unlinked = client
+                .team_project_unlink_team(&TeamProjectLinkParams {
+                    team,
+                    project,
+                    target_team,
+                })
+                .await?;
+            output.success(&unlinked, &[text::project_line(&unlinked, "unlinked")]);
+        }
+        TeamProjectCommand::Archive {
+            team,
+            project,
+            unarchive,
+        } => {
+            let archived = !unarchive;
+            let updated = client
+                .team_project_archive(&TeamProjectArchiveParams {
+                    team,
+                    project,
+                    archived,
+                })
+                .await?;
+            let verb = if archived { "archived" } else { "unarchived" };
+            output.success(&updated, &[text::project_line(&updated, verb)]);
         }
     }
     Ok(())

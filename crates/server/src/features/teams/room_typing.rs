@@ -217,6 +217,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: now,
         };
         store
@@ -231,6 +233,8 @@ mod tests {
                 start: true,
                 admin: false,
                 state: "open".to_owned(),
+                origin_team_id: None,
+                origin_room_message_id: None,
                 created_at: now,
             })
             .expect("insert open route");
@@ -261,6 +265,8 @@ mod tests {
             coordinator_session_id: None,
             monitor_state: "awake".to_owned(),
             monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
             created_at: now,
             updated_at: now,
             closed_at: None,

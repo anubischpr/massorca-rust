@@ -43,6 +43,8 @@ pub struct TeamMissionRow {
     pub coordinator_session_id: Option<String>,
     pub monitor_state: String,
     pub monitor_last_check_at: Option<i64>,
+    pub origin_team_id: Option<String>,
+    pub origin_room_message_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub closed_at: Option<i64>,
@@ -118,17 +120,19 @@ pub struct TeamRoomSwarmRouteRow {
     pub start: bool,
     pub admin: bool,
     pub state: String,
+    pub origin_team_id: Option<String>,
+    pub origin_room_message_id: Option<String>,
     pub created_at: i64,
 }
 
 const SELECT_CONFIG: &str =
     "SELECT team_id, max_concurrent_workers, updated_at FROM team_swarm_configs";
 const SELECT_ROLES: &str = "SELECT id, team_id, role, character, kind, model, effort, enabled, created_at, updated_at FROM team_system_roles";
-const SELECT_MISSIONS: &str = "SELECT id, team_id, room_message_id, title, goal, status, coordinator_session_id, monitor_state, monitor_last_check_at, created_at, updated_at, closed_at FROM team_missions";
+const SELECT_MISSIONS: &str = "SELECT id, team_id, room_message_id, title, goal, status, coordinator_session_id, monitor_state, monitor_last_check_at, origin_team_id, origin_room_message_id, created_at, updated_at, closed_at FROM team_missions";
 const SELECT_WORKERS: &str = "SELECT id, team_id, mission_id, name, role, brief, character, kind, model, effort, read_only, status, task_id, session_id, workspace_id, branch, bring_back_status, bring_back_commit, bring_back_conflicts, created_at, updated_at, closed_at FROM team_swarm_workers";
 const SELECT_MISSION_TASKS: &str = "SELECT id, mission_id, team_id, task_id, bot_id, worker_id, role, brief, read_only, queue_state, queue_position, workspace_id, branch, bring_back_status, bring_back_commit, bring_back_conflicts, created_at, updated_at FROM team_mission_tasks";
 const SELECT_SENDERS: &str = "SELECT message_id, sender_kind, sender_id, sender_name, character FROM team_room_swarm_senders";
-const SELECT_SWARM_ROUTES: &str = "SELECT message_id, team_id, session_id, project_id, start, admin, state, created_at FROM team_room_swarm_routes";
+const SELECT_SWARM_ROUTES: &str = "SELECT message_id, team_id, session_id, project_id, start, admin, state, origin_team_id, origin_room_message_id, created_at FROM team_room_swarm_routes";
 
 fn config_from_row(row: &Row<'_>) -> rusqlite::Result<TeamSwarmConfigRow> {
     let cap: i64 = row.get("max_concurrent_workers")?;
@@ -165,6 +169,8 @@ fn mission_from_row(row: &Row<'_>) -> rusqlite::Result<TeamMissionRow> {
         coordinator_session_id: row.get("coordinator_session_id")?,
         monitor_state: row.get("monitor_state")?,
         monitor_last_check_at: row.get("monitor_last_check_at")?,
+        origin_team_id: row.get("origin_team_id")?,
+        origin_room_message_id: row.get("origin_room_message_id")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         closed_at: row.get("closed_at")?,
@@ -240,6 +246,8 @@ fn swarm_route_from_row(row: &Row<'_>) -> rusqlite::Result<TeamRoomSwarmRouteRow
         start: row.get::<_, i64>("start")? != 0,
         admin: row.get::<_, i64>("admin")? != 0,
         state: row.get("state")?,
+        origin_team_id: row.get("origin_team_id")?,
+        origin_room_message_id: row.get("origin_room_message_id")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -345,8 +353,8 @@ impl Store {
 
     pub fn insert_team_mission(&self, row: &TeamMissionRow) -> Result<(), StoreError> {
         self.lock().execute(
-            "INSERT INTO team_missions (id, team_id, room_message_id, title, goal, status, coordinator_session_id, monitor_state, monitor_last_check_at, created_at, updated_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO team_missions (id, team_id, room_message_id, title, goal, status, coordinator_session_id, monitor_state, monitor_last_check_at, origin_team_id, origin_room_message_id, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 row.id,
                 row.team_id,
@@ -357,6 +365,8 @@ impl Store {
                 row.coordinator_session_id,
                 row.monitor_state,
                 row.monitor_last_check_at,
+                row.origin_team_id,
+                row.origin_room_message_id,
                 row.created_at,
                 row.updated_at,
                 row.closed_at,
@@ -712,8 +722,8 @@ impl Store {
         row: &TeamRoomSwarmRouteRow,
     ) -> Result<(), StoreError> {
         self.lock().execute(
-            "INSERT INTO team_room_swarm_routes (message_id, team_id, session_id, project_id, start, admin, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO team_room_swarm_routes (message_id, team_id, session_id, project_id, start, admin, state, origin_team_id, origin_room_message_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 row.message_id,
                 row.team_id,
@@ -722,6 +732,8 @@ impl Store {
                 i64::from(row.start),
                 i64::from(row.admin),
                 row.state,
+                row.origin_team_id,
+                row.origin_room_message_id,
                 row.created_at,
             ],
         )?;

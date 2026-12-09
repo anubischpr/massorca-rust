@@ -575,6 +575,8 @@ mod tests {
             reply_bot_id: None,
             reply_session: None,
             reply_state: None,
+            origin_team_id: None,
+            source_team_name: None,
             created_at: 1,
         };
         let (gone, fresh, old, live) = (new_id(), new_id(), new_id(), new_id());
