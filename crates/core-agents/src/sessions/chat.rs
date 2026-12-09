@@ -1073,6 +1073,7 @@ impl Agents {
         let pipe = pipe::spawn(&spec, on_line, on_exit).expect("test chat pipe spawns");
         let run = Arc::new(ChatRun {
             run_id,
+            token: "test-token".to_owned(),
             pipe,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
