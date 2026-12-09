@@ -81,7 +81,7 @@ pub(super) fn parse_room_inline_mentions(text: &str, team: &Team) -> Vec<ParsedR
         let after_at = &text[at + 1..];
         let raw_len = after_at.find(char::is_whitespace).unwrap_or(after_at.len());
         let trimmed = after_at[..raw_len]
-            .trim_end_matches([',', ';', ':', ')', ']', '"', '\'', '!', '?', '.']);
+            .trim_end_matches([',', ';', ':', ')', ']', '"', '\'', '!', '?', '.', '*']);
         if trimmed.is_empty() {
             cursor = at + 1;
             continue;
@@ -201,7 +201,7 @@ fn match_multiword_participant(
                 ch.is_whitespace()
                     || matches!(
                         ch,
-                        ',' | ';' | ':' | ')' | ']' | '"' | '\'' | '!' | '?' | '.'
+                        ',' | ';' | ':' | ')' | ']' | '"' | '\'' | '!' | '?' | '.' | '*'
                     )
             })
     };
@@ -543,16 +543,19 @@ fn resolve_bot_character(
     ))
 }
 
-/// Converts parsed Conference Room inline mentions into shared [`InlinePillSpec`] pills.
-pub(in crate::shell) fn room_inline_pill_specs(
+/// Converts parsed Conference Room inline mentions into shared [`InlinePillSpec`] pills,
+/// numbering pill selectors sequentially starting from `start_index`.
+pub(in crate::shell) fn room_inline_pill_specs_from(
     line_id: &str,
+    start_index: usize,
     mentions: &[ParsedRoomMention],
     team: &Team,
 ) -> Vec<InlinePillSpec> {
     mentions
         .iter()
         .enumerate()
-        .map(|(idx, mention)| {
+        .map(|(offset, mention)| {
+            let idx = start_index + offset;
             let id = SharedString::from(format!("room-{line_id}-{idx}"));
             let pill_selector = Some(SharedString::from(format!(
                 "room-inline-mention-{line_id}-{idx}"

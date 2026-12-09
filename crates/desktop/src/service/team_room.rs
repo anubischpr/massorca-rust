@@ -312,6 +312,27 @@ mod tests {
     }
 
     #[test]
+    fn for_host_forwards_reply_to_reference_intact() {
+        let params = TeamRoomPostParams {
+            team: "t1".to_owned(),
+            text: "Confirming".to_owned(),
+            bot: None,
+            to: Some("b2".to_owned()),
+            session: None,
+            agent_token: None,
+            start: None,
+            reply_to: Some("msg-parent-42".to_owned()),
+            ask: None,
+            route: Some(true),
+        };
+        let routed = for_host(params.clone(), true);
+        assert_eq!(routed.reply_to.as_deref(), Some("msg-parent-42"));
+        assert_eq!(routed.text, "Confirming");
+        let legacy = for_host(params, false);
+        assert_eq!(legacy.reply_to.as_deref(), Some("msg-parent-42"));
+    }
+
+    #[test]
     fn a_stale_room_read_never_replaces_a_newer_one_of_the_same_team() {
         let mut rooms = TeamRooms::new();
         keep_newest(&mut rooms, read_of("t1", 2, "newer"));

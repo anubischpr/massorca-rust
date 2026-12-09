@@ -44,8 +44,16 @@ pub struct RoomLine {
     pub routine: Option<RoomRoutine>,
     /// The choice card the line is (decision 0121).
     pub card: Option<RoomCard>,
+    /// The id of the line this message replies to, if any (decision 0122).
+    pub reply_to: Option<String>,
+    /// The display author of the quoted parent line, when present.
+    pub quote_author: Option<String>,
+    /// The bounded preview text of the quoted parent line, when present.
+    pub quote_text: Option<String>,
     /// The line it replies to, "Mara: Parsed the headers" (decision 0122).
     pub quote: Option<String>,
+    /// Associated agent session id for on-demand full response and `View session`, when available.
+    pub session_id: Option<String>,
 }
 
 /// The routine a line scheduled, as its "Routine created" card shows it.
@@ -86,6 +94,7 @@ pub struct RoomTask {
     pub id: String,
     pub title: String,
     pub column: &'static str,
+    pub session_id: Option<String>,
     /// The children the task delegated, oldest first (decision 0128).
     pub children: Vec<RoomChild>,
 }
@@ -169,6 +178,16 @@ fn room_line(
         },
         RoomAuthor::Unknown => Speaker::Gone,
     };
+    let session_id = resolve_line_session_id(message, &speaker, team);
+    let reply_to = message
+        .reply_to
+        .clone()
+        .or_else(|| message.quoted.as_ref().map(|quote| quote.id.clone()));
+    let quote_author = message
+        .quoted
+        .as_ref()
+        .map(|quote| quote_speaker(quote).to_owned());
+    let quote_text_body = message.quoted.as_ref().map(|quote| quote.text.clone());
     RoomLine {
         id: message.id.clone(),
         speaker,
@@ -178,6 +197,7 @@ fn room_line(
             id: task.id.clone(),
             title: task.title.clone(),
             column: column_word(task.column),
+            session_id: task.session_id.clone(),
             children: children_of(&task.id, links),
         }),
         routine: message.routine.as_ref().map(|routine| RoomRoutine {
@@ -185,7 +205,11 @@ fn room_line(
             when: routine_when(routine),
         }),
         card: message.card.clone(),
+        reply_to,
+        quote_author,
+        quote_text: quote_text_body,
         quote: message.quoted.as_ref().map(quote_text),
+        session_id,
     }
 }
 
@@ -258,14 +282,114 @@ fn effective_team_character(team: &Team) -> TeamCharacter {
         .unwrap_or(team.character)
 }
 
-/// A quoted line as a reply shows it: who wrote it, then its text.
-fn quote_text(quote: &RoomQuote) -> String {
-    let who = match (quote.author, quote.bot_name.as_deref()) {
+/// Resolves the author label for a quoted room line.
+fn quote_speaker(quote: &RoomQuote) -> &str {
+    match (quote.author, quote.bot_name.as_deref()) {
         (RoomAuthor::Person, _) => "You",
         (RoomAuthor::Bot, Some(name)) => name,
         _ => "A removed bot",
-    };
-    format!("{who}: {}", quote.text)
+    }
+}
+
+/// A quoted line as a reply shows it: who wrote it, then its text.
+fn quote_text(quote: &RoomQuote) -> String {
+    format!("{}: {}", quote_speaker(quote), quote.text)
+}
+
+/// Resolves an associated agent session ID from the message's task, Swarm worker/Coordinator
+/// metadata, or an explicit `session:<id>` / `session_id:<id>` reference token on bot lines.
+fn resolve_line_session_id(
+    message: &TeamRoomMessage,
+    speaker: &Speaker,
+    team: &Team,
+) -> Option<String> {
+    if let Some(sid) = message
+        .task
+        .as_ref()
+        .and_then(|task| task.session_id.as_ref())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_owned());
+    }
+    if let Speaker::Swarm {
+        kind,
+        sender_id,
+        name,
+        ..
+    } = speaker
+        && let Some(swarm) = &team.swarm
+    {
+        match kind {
+            SwarmSenderKind::Worker => {
+                let worker = swarm
+                    .active_workers
+                    .iter()
+                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                    .find(|w| {
+                        sender_id.as_deref().is_some_and(|sid| w.id == sid)
+                            || w.name.eq_ignore_ascii_case(name)
+                    });
+                if let Some(sid) = worker
+                    .and_then(|w| w.session_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(sid.to_owned());
+                }
+            }
+            SwarmSenderKind::Coordinator => {
+                if let Some(sid) = swarm
+                    .missions
+                    .iter()
+                    .find(|m| m.room_message_id.as_deref() == Some(message.id.as_str()))
+                    .and_then(|m| m.coordinator_session_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(sid.to_owned());
+                }
+            }
+            SwarmSenderKind::Monitor | SwarmSenderKind::Unknown => {}
+        }
+    }
+    if !matches!(speaker, Speaker::Person) {
+        return extract_session_ref(&message.text);
+    }
+    None
+}
+
+/// Extracts an explicit structured session reference like `session:<id>`, `[session: <id>]`,
+/// or `session_id:<id>` when present in a bot message summary.
+fn extract_session_ref(text: &str) -> Option<String> {
+    for prefix in ["session_id:", "session_id=", "session:", "session: "] {
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(prefix) {
+            let start = cursor + rel;
+            let boundary_ok = start == 0
+                || text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+            let value_start = start + prefix.len();
+            if boundary_ok {
+                let rest = &text[value_start..];
+                let token_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                    .unwrap_or(rest.len());
+                let candidate = &rest[..token_end];
+                if candidate.len() >= 2
+                    && (candidate.chars().any(|c| c.is_ascii_digit())
+                        || candidate.contains('-')
+                        || candidate.contains('_'))
+                {
+                    return Some(candidate.to_owned());
+                }
+            }
+            cursor = value_start;
+        }
+    }
+    None
 }
 
 /// When a routine runs, in words, with its zone; the room schedules only one-time routines.
@@ -520,6 +644,7 @@ mod tests {
                 id: "task-1".to_owned(),
                 title: "Sign-in".to_owned(),
                 column: "Running",
+                session_id: None,
                 children: Vec::new(),
             })
         );
@@ -828,5 +953,137 @@ mod tests {
                 character: TeamCharacter::Diamond,
             }
         );
+    }
+
+    #[test]
+    fn room_line_resolves_reply_metadata_and_session_ids_from_task_swarm_or_reference() {
+        use massorca_protocol::methods::teams::{
+            MissionStatus, MonitorState, SwarmCharacter, SwarmWorker, SwarmWorkerStatus,
+            TeamLaneQueue, TeamMission, TeamRoomSwarmSender, TeamSwarmConfig, TeamSwarmState,
+        };
+
+        let mut team = team();
+        team.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: Vec::new(),
+            monitor_state: MonitorState::Awake,
+            missions: vec![TeamMission {
+                id: "m1".into(),
+                team_id: "t1".into(),
+                room_message_id: Some("coord-msg".into()),
+                title: "Audit".into(),
+                goal: "Audit room".into(),
+                status: MissionStatus::Active,
+                coordinator_session_id: Some("sess-coord-1".into()),
+                monitor_state: MonitorState::Awake,
+                monitor_last_check_at_ms: None,
+                tasks: Vec::new(),
+                workers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            active_workers: vec![SwarmWorker {
+                id: "w1".into(),
+                team_id: "t1".into(),
+                mission_id: "m1".into(),
+                name: "parser-worker".into(),
+                role: "Parser".into(),
+                brief: "Parse".into(),
+                character: SwarmCharacter::Hexagon,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                read_only: false,
+                status: SwarmWorkerStatus::Completed,
+                task_id: None,
+                session_id: Some("sess-worker-1".into()),
+                workspace_id: None,
+                branch: None,
+                bring_back: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: vec![
+                TeamRoomSwarmSender {
+                    message_id: "coord-msg".into(),
+                    kind: SwarmSenderKind::Coordinator,
+                    sender_id: Some("t1:coordinator".into()),
+                    name: "Coordinator".into(),
+                    character: SwarmCharacter::Triangle,
+                },
+                TeamRoomSwarmSender {
+                    message_id: "worker-msg".into(),
+                    kind: SwarmSenderKind::Worker,
+                    sender_id: Some("w1".into()),
+                    name: "parser-worker".into(),
+                    character: SwarmCharacter::Hexagon,
+                },
+            ],
+        });
+
+        let mut task_msg = message(RoomAuthor::Bot, Some(("b1", "Mara")), "Done: Sign-in");
+        task_msg.id = "task-msg".into();
+        let mut t = wire_task("task-1", "Sign-in", WireColumn::Done);
+        t.session_id = Some("sess-task-1".into());
+        task_msg.task = Some(t);
+        task_msg.reply_to = Some("parent-1".into());
+        task_msg.quoted = Some(RoomQuote {
+            id: "parent-1".into(),
+            author: RoomAuthor::Person,
+            bot_name: None,
+            text: "Please check login".into(),
+        });
+
+        let mut coord_msg = message(RoomAuthor::Bot, None, "Mission started");
+        coord_msg.id = "coord-msg".into();
+
+        let mut worker_msg = message(RoomAuthor::Bot, None, "Parsed logs");
+        worker_msg.id = "worker-msg".into();
+
+        let ref_msg = message(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Completed analysis [session: sess-ref-99]",
+        );
+
+        let read = TeamRoomRead {
+            team: "t".to_owned(),
+            number: 1,
+            answers_cards: true,
+            answers_replies: true,
+            typing: Vec::new(),
+            delegations: Vec::new(),
+            room: Ok(vec![task_msg, coord_msg, worker_msg, ref_msg]),
+        };
+        let RoomView::Lines(lines) =
+            room_view(Some(&read), &team, &TeamIds::default(), &TimeZone::UTC)
+        else {
+            panic!("the room has lines");
+        };
+        assert_eq!(lines[0].reply_to.as_deref(), Some("parent-1"));
+        assert_eq!(lines[0].quote_author.as_deref(), Some("You"));
+        assert_eq!(lines[0].quote_text.as_deref(), Some("Please check login"));
+        assert_eq!(lines[0].session_id.as_deref(), Some("sess-task-1"));
+        assert_eq!(
+            lines[0].task.as_ref().and_then(|t| t.session_id.as_deref()),
+            Some("sess-task-1")
+        );
+        assert_eq!(lines[1].session_id.as_deref(), Some("sess-coord-1"));
+        assert_eq!(lines[2].session_id.as_deref(), Some("sess-worker-1"));
+        assert_eq!(lines[3].session_id.as_deref(), Some("sess-ref-99"));
     }
 }

@@ -3,16 +3,17 @@
 //! bot a line naming none goes to.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::super::Shell;
 use super::room_mentions::{
-    MentionSuggestions, effective_team_character, parse_room_inline_mentions,
-    room_inline_pill_specs,
+    MentionSuggestions, ParsedRoomMention, effective_team_character, parse_room_inline_mentions,
+    room_inline_pill_specs_from,
 };
 use super::swarm_panel::active_work_groups_panel;
 use super::{bot_character_state, swarm_shape, team_character_state, team_pill, team_shape};
@@ -26,12 +27,14 @@ use crate::service::NO_CARDS;
 use crate::shell::start_page::agent_brands;
 use gpui::{
     AnyElement, App, AppContext, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle,
-    DispatchPhase, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hsla,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, SharedString, Size, Style, Styled, Subscription,
-    WeakEntity, Window, div, point, prelude::*, px, size,
+    DispatchPhase, Element, ElementId, Entity, FocusHandle, Focusable, Font, FontStyle, FontWeight,
+    GlobalElementId, Hsla, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollHandle,
+    ShapedLine, SharedString, Size, Style, Styled, Subscription, Task, TextAlign, TextRun,
+    UnderlineStyle, WeakEntity, Window, div, fill, font, point, prelude::*, px, size,
 };
 use jiff::tz::TimeZone;
+use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
 use massorca_protocol::methods::team_room::{
     RoomAuthor, RoomCard, TeamRoomAnswerParams, TeamRoomPostParams,
 };
@@ -47,16 +50,15 @@ use massorca_ui::components::menu::MenuView;
 use massorca_ui::components::model_picker::{AgentBrand, Choice, PickerState};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
-use massorca_ui::components::text_editing::layout::{
-    InlineLayout, InlinePaint, InlinePillSpec, InlineShapeRequest, inline_mention_pill,
-};
+use massorca_ui::components::text_editing::layout::{InlinePillSpec, inline_mention_pill};
 use massorca_ui::components::text_editing::{TextBuffer, normalize_line_breaks};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::style::Surface;
+use massorca_ui::text_preferences::{interface_family, monospace_family};
 use massorca_ui::tokens::{
-    Color, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2,
-    SPACE_3, SPACE_4, SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
-    TYPE_TITLE_SM,
+    Color, FontFamily, LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TYPE_BODY,
+    TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_MONO, TYPE_TITLE_SM, TextStyleToken,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -64,9 +66,22 @@ use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 const NO_SERVICE: &str = "The Conference room needs a connected MassOrca service.";
 /// The name a choice card is posted under.
 const ROOM_SPEAKER: &str = "Conference room";
+/// Distance in pixels from the bottom edge considered "near bottom" for auto-scroll.
+const NEAR_BOTTOM_THRESHOLD_PX: f32 = 72.0;
+/// Maximum lines and characters shown in compact reply previews.
+const REPLY_PREVIEW_MAX_LINES: usize = 3;
+const REPLY_PREVIEW_MAX_CHARS: usize = 180;
+/// Maximum lines and characters shown in inline quote cards inside bubbles.
+const BUBBLE_QUOTE_MAX_LINES: usize = 2;
+const BUBBLE_QUOTE_MAX_CHARS: usize = 140;
+/// Duration the jumped-to target bubble stays highlighted.
+const JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
+/// Character / line thresholds for collapsing very long plain bot responses without a session.
+const LONG_MESSAGE_COLLAPSE_CHARS: usize = 900;
+const LONG_MESSAGE_COLLAPSE_LINES: usize = 14;
 
 /// The room's state the shell keeps: the composer of the team on screen, active message text
-/// selection, and any non-send refusal notice.
+/// selection, scroll state, reply reference, expanded responses, and any non-send refusal notice.
 #[derive(Default)]
 pub(in crate::shell) struct RoomPage {
     composer: Option<RoomComposer>,
@@ -74,8 +89,20 @@ pub(in crate::shell) struct RoomPage {
     notice: Option<(TeamId, String)>,
     /// The choice card whose answer is on its way.
     answering: Option<String>,
-    /// The bot line the next line replies to: its team, its id and its quote (decision 0122).
-    reply: Option<(TeamId, String, String)>,
+    /// The message the next line replies to, kept as a lightweight `reply_to` reference (decision 0122).
+    reply: Option<PendingReply>,
+    /// Currently open `TeamPage::Conference(team)` to detect returning to the room.
+    active_team: Option<TeamId>,
+    /// Scroll state and handle for `"room-thread"`.
+    scroll: Option<RoomScroll>,
+    /// Message briefly highlighted after clicking a reply/quote preview: `(team, message_id, gen)`.
+    highlighted_message: Option<(TeamId, String, u64)>,
+    highlight_gen: u64,
+    highlight_clear_task: Option<Task<()>>,
+    /// Bot message IDs currently expanded to show full response inline.
+    expanded_responses: BTreeSet<String>,
+    /// On-demand full session output fetched via `agent.chat.history` keyed by `session_id`.
+    session_outputs: HashMap<String, SessionOutputState>,
     /// The room reads asked for, by the service's team id, so each team is read once per open page.
     requested: Option<String>,
     /// The Swarm reads asked for, by the service's team id, when Swarm Mode is offered.
@@ -94,6 +121,53 @@ pub(in crate::shell) struct RoomPage {
     pub(in crate::shell) receiver_menu: Option<OpenReceiverMenu>,
     /// What the composer's last `@` word can name (AUTO-13).
     pub(in crate::shell) mentions: MentionSuggestions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) struct PendingReply {
+    pub(in crate::shell) team: TeamId,
+    pub(in crate::shell) line: String,
+    pub(in crate::shell) author: String,
+    pub(in crate::shell) preview: String,
+    pub(in crate::shell) is_excerpt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SessionOutputState {
+    Loading,
+    Loaded(Option<String>),
+    Failed(String),
+}
+
+struct RoomScroll {
+    team: TeamId,
+    handle: ScrollHandle,
+    pending_bottom: bool,
+    just_jumped: bool,
+    last_line_count: usize,
+    last_tail_id: Option<String>,
+    last_typing_count: usize,
+}
+
+impl RoomScroll {
+    fn new(team: TeamId) -> Self {
+        Self {
+            team,
+            handle: ScrollHandle::new(),
+            pending_bottom: true,
+            just_jumped: false,
+            last_line_count: 0,
+            last_tail_id: None,
+            last_typing_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplyBanner {
+    line_id: String,
+    author: String,
+    preview: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +209,7 @@ pub(in crate::shell) struct RoomFrame {
     pub(super) team: Team,
     view: RoomView,
     composer: Entity<Composer>,
+    scroll_handle: ScrollHandle,
     notice: Option<String>,
     /// The choice card whose answer is on its way.
     answering: Option<String>,
@@ -144,8 +219,14 @@ pub(in crate::shell) struct RoomFrame {
     answers_replies: bool,
     /// Active Coordinator / Monitor / worker / bot typing indicators in the thread.
     typing: Vec<TypingEntry>,
-    /// The quote of the bot line the next line replies to.
-    replying: Option<String>,
+    /// Compact WhatsApp-style reply banner for the pending `reply_to` reference.
+    replying: Option<ReplyBanner>,
+    /// Message ID briefly highlighted after jumping to a referenced parent message.
+    highlighted_message: Option<String>,
+    /// Bot message IDs currently expanded to show full output inline.
+    expanded_responses: BTreeSet<String>,
+    /// On-demand full session output states keyed by `session_id`.
+    session_outputs: HashMap<String, SessionOutputState>,
     /// Brand colours keyed by agent kind id for coloring bot/role names.
     brands: BTreeMap<String, AgentBrand>,
     /// Shared tracker so only one room message keeps an active text selection.
@@ -161,6 +242,53 @@ pub(in crate::shell) struct RoomFrame {
     pub(super) shell: WeakEntity<Shell>,
 }
 
+/// Returns whether the thread viewport is currently near the bottom (or has no overflow).
+fn is_near_bottom(handle: &ScrollHandle) -> bool {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 0.0 {
+        return true;
+    }
+    let scrolled = -f32::from(handle.offset().y);
+    (max_y - scrolled).max(0.0) <= NEAR_BOTTOM_THRESHOLD_PX
+}
+
+fn line_speaker_label(line: &RoomLine) -> String {
+    match &line.speaker {
+        Speaker::Person => "You".to_owned(),
+        Speaker::Bot { name, .. } | Speaker::Swarm { name, .. } => name.clone(),
+        Speaker::Room => ROOM_SPEAKER.to_owned(),
+        Speaker::Gone => "A removed bot".to_owned(),
+    }
+}
+
+/// Clamps `text` to at most `max_lines` and `max_chars`, appending `…` when truncated.
+fn clamp_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let normalized = text.trim();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = normalized.lines().map(str::trim).collect();
+    let mut kept_lines = Vec::with_capacity(lines.len().min(max_lines));
+    let mut line_truncated = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if idx >= max_lines {
+            line_truncated = true;
+            break;
+        }
+        kept_lines.push(*line);
+    }
+    let joined = kept_lines.join("\n");
+    let count = joined.chars().count();
+    if count > max_chars {
+        let head: String = joined.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", head.trim_end())
+    } else if line_truncated {
+        format!("{}…", joined.trim_end())
+    } else {
+        joined
+    }
+}
+
 impl Shell {
     /// The Conference page's frame, while the Canvas shows a Conference room. Opening a team's room reads it once; the
     /// service's `team.room_changed` keeps it fresh.
@@ -172,8 +300,11 @@ impl Shell {
         let Canvas::Team(TeamPage::Conference(team_id)) = self.model.canvas() else {
             self.room_page.requested = None;
             self.room_page.swarm_requested = None;
+            self.room_page.active_team = None;
             return None;
         };
+        let opened_or_returned = self.room_page.active_team != Some(team_id);
+        self.room_page.active_team = Some(team_id);
         let team = self.model.teams().team(team_id)?.clone();
         let swarm_offered = self.model.teams().is_swarm_offered() || team.swarm.is_some();
         let key = self.team_key(team_id, cx);
@@ -260,21 +391,107 @@ impl Shell {
             .as_ref()
             .filter(|(team, _)| *team == team_id)
             .map(|(_, text)| text.clone());
+
+        let scroll = self
+            .room_page
+            .scroll
+            .get_or_insert_with(|| RoomScroll::new(team_id));
+        if scroll.team != team_id {
+            *scroll = RoomScroll::new(team_id);
+        } else if opened_or_returned {
+            scroll.pending_bottom = true;
+            scroll.just_jumped = false;
+        }
+        if let RoomView::Lines(lines) = &view {
+            let tail_id = lines.last().map(|line| line.id.clone());
+            let changed = lines.len() != scroll.last_line_count
+                || tail_id != scroll.last_tail_id
+                || typing.len() != scroll.last_typing_count;
+            if scroll.pending_bottom {
+                if !lines.is_empty() || !typing.is_empty() {
+                    scroll.handle.scroll_to_bottom();
+                    scroll.pending_bottom = false;
+                    scroll.just_jumped = false;
+                }
+            } else if changed && !scroll.just_jumped && is_near_bottom(&scroll.handle) {
+                scroll.handle.scroll_to_bottom();
+            } else if !changed && scroll.just_jumped && is_near_bottom(&scroll.handle) {
+                // Only clear `just_jumped` if the user scrolled all the way down manually.
+                let max_y = f32::from(scroll.handle.max_offset().y);
+                let scrolled = -f32::from(scroll.handle.offset().y);
+                if max_y > 0.0 && (max_y - scrolled).abs() <= 2.0 {
+                    scroll.just_jumped = false;
+                }
+            }
+            scroll.last_line_count = lines.len();
+            scroll.last_tail_id = tail_id;
+            scroll.last_typing_count = typing.len();
+        }
+        let scroll_handle = scroll.handle.clone();
+
+        let replying = self
+            .room_page
+            .reply
+            .as_ref()
+            .filter(|pending| pending.team == team_id && answers_replies)
+            .map(|pending| {
+                let referenced = match &view {
+                    RoomView::Lines(lines) => lines.iter().find(|line| line.id == pending.line),
+                    _ => None,
+                };
+                let author = referenced
+                    .map(line_speaker_label)
+                    .unwrap_or_else(|| pending.author.clone());
+                let preview = if pending.is_excerpt {
+                    clamp_preview(
+                        &pending.preview,
+                        REPLY_PREVIEW_MAX_LINES,
+                        REPLY_PREVIEW_MAX_CHARS,
+                    )
+                } else {
+                    referenced
+                        .map(|line| {
+                            clamp_preview(
+                                &line.text,
+                                REPLY_PREVIEW_MAX_LINES,
+                                REPLY_PREVIEW_MAX_CHARS,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            clamp_preview(
+                                &pending.preview,
+                                REPLY_PREVIEW_MAX_LINES,
+                                REPLY_PREVIEW_MAX_CHARS,
+                            )
+                        })
+                };
+                ReplyBanner {
+                    line_id: pending.line.clone(),
+                    author,
+                    preview,
+                }
+            });
+        let highlighted_message = self
+            .room_page
+            .highlighted_message
+            .as_ref()
+            .filter(|(team, _, _)| *team == team_id)
+            .map(|(_, id, _)| id.clone());
+
         Some(RoomFrame {
             team,
             view,
             composer,
+            scroll_handle,
             notice,
             answering: self.room_page.answering.clone(),
             answers_cards,
             answers_replies,
             typing,
-            replying: self
-                .room_page
-                .reply
-                .as_ref()
-                .filter(|(team, _, _)| *team == team_id && answers_replies)
-                .map(|(_, _, quote)| quote.clone()),
+            replying,
+            highlighted_message,
+            expanded_responses: self.room_page.expanded_responses.clone(),
+            session_outputs: self.room_page.session_outputs.clone(),
             brands,
             active_selection: self.room_page.active_selection.clone(),
             swarm_offered,
@@ -355,16 +572,182 @@ impl Shell {
         .detach();
     }
 
-    /// Makes the next line of `team`'s room a reply to the line `line`, quoted as `quote`.
+    /// Makes the next line of `team`'s room a reply to the line `line`, keeping only a bounded
+    /// preview (or explicit excerpt) and storing the `reply_to` reference ID.
     pub(in crate::shell) fn reply_to_room_line(
         &mut self,
         team: TeamId,
         line: String,
-        quote: String,
+        author: String,
+        preview: String,
+        is_excerpt: bool,
         cx: &mut Context<Self>,
     ) {
-        self.room_page.reply = Some((team, line, quote));
+        self.room_page.reply = Some(PendingReply {
+            team,
+            line,
+            author,
+            preview: clamp_preview(&preview, REPLY_PREVIEW_MAX_LINES, REPLY_PREVIEW_MAX_CHARS),
+            is_excerpt,
+        });
         cx.notify();
+    }
+
+    /// Scrolls `"room-thread"` to the referenced message `message_id` and highlights it briefly.
+    pub(in crate::shell) fn jump_to_room_message(
+        &mut self,
+        team: TeamId,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.team_key(team, cx) else {
+            return;
+        };
+        let target_index = {
+            let state = self.store.read(cx).state();
+            let team_data = self.model.teams().team(team);
+            team_data.and_then(|team_data| {
+                match room_view(
+                    state.team_rooms.get(&key),
+                    team_data,
+                    &state.team_ids,
+                    &TimeZone::system(),
+                ) {
+                    RoomView::Lines(lines) => lines.iter().position(|line| line.id == message_id),
+                    _ => None,
+                }
+            })
+        };
+        let Some(index) = target_index else {
+            return;
+        };
+        let scroll = self
+            .room_page
+            .scroll
+            .get_or_insert_with(|| RoomScroll::new(team));
+        if scroll.team == team {
+            // Child 0 in ScrollArea is the top spacing element; message `index` sits at `1 + index`.
+            scroll.handle.scroll_to_item(1 + index);
+            scroll.pending_bottom = false;
+            scroll.just_jumped = true;
+        }
+        self.room_page.highlight_gen = self.room_page.highlight_gen.wrapping_add(1);
+        let gen_id = self.room_page.highlight_gen;
+        self.room_page.highlighted_message = Some((team, message_id.clone(), gen_id));
+        self.room_page.highlight_clear_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(JUMP_HIGHLIGHT_DURATION)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .room_page
+                    .highlighted_message
+                    .as_ref()
+                    .is_some_and(|(t, id, g)| *t == team && id == &message_id && *g == gen_id)
+                {
+                    shell.room_page.highlighted_message = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Toggles inline full-response expansion for a bot message and loads its full session output
+    /// on demand when `session_id` is available.
+    fn toggle_full_response(
+        &mut self,
+        line_id: String,
+        session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.room_page.expanded_responses.remove(&line_id) {
+            cx.notify();
+            return;
+        }
+        self.room_page.expanded_responses.insert(line_id);
+        if let Some(sid) = session_id {
+            self.load_session_full_response(&sid, cx);
+        }
+        cx.notify();
+    }
+
+    /// Fetches the full assistant output for `session_id` on demand from held chat transcripts,
+    /// `agent.chat.history`, or `AgentSession.result`.
+    fn load_session_full_response(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if matches!(
+            self.room_page.session_outputs.get(session_id),
+            Some(SessionOutputState::Loading | SessionOutputState::Loaded(_))
+        ) {
+            return;
+        }
+        if let Some(full) = self.cached_session_output(session_id, cx) {
+            self.room_page.session_outputs.insert(
+                session_id.to_owned(),
+                SessionOutputState::Loaded(Some(full)),
+            );
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            self.room_page.session_outputs.insert(
+                session_id.to_owned(),
+                SessionOutputState::Failed("Session history is unavailable offline.".to_owned()),
+            );
+            return;
+        };
+        let sid = session_id.to_owned();
+        self.room_page
+            .session_outputs
+            .insert(sid.clone(), SessionOutputState::Loading);
+        let params = ChatHistoryParams {
+            session: sid.clone(),
+            before: None,
+            limit: Some(50),
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = service.agent_chat_history(params).await;
+            let _ = this.update(cx, |shell, cx| {
+                let next_state = match answer {
+                    Ok(page) => {
+                        let extracted = extract_assistant_output_from_items(&page.items)
+                            .or_else(|| shell.session_result_fallback(&sid, cx));
+                        SessionOutputState::Loaded(extracted)
+                    }
+                    Err(refusal) => match shell.session_result_fallback(&sid, cx) {
+                        Some(result) => SessionOutputState::Loaded(Some(result)),
+                        None => SessionOutputState::Failed(refusal.sentence()),
+                    },
+                };
+                shell.room_page.session_outputs.insert(sid, next_state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cached_session_output(&self, session_id: &str, cx: &App) -> Option<String> {
+        let state = self.store.read(cx).state();
+        if let Some(transcript) = self
+            .chat_transcripts
+            .get(session_id)
+            .or_else(|| state.chat.get(session_id))
+            && let Some(text) = extract_assistant_output_from_items(transcript.items())
+        {
+            return Some(text);
+        }
+        None
+    }
+
+    fn session_result_fallback(&self, session_id: &str, cx: &App) -> Option<String> {
+        let state = self.store.read(cx).state();
+        state
+            .agents
+            .iter()
+            .find(|session| session.id == session_id)
+            .and_then(|session| session.result.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     }
 
     /// Quotes an excerpt from a room line into the composer, preserving `reply_to` and the quote
@@ -380,10 +763,21 @@ impl Shell {
         if trimmed.is_empty() {
             return;
         }
-        let quote = format!("{}: {trimmed}", target.speaker);
         if target.answers_replies {
-            self.reply_to_room_line(team, target.line, quote, cx);
+            self.reply_to_room_line(
+                team,
+                target.line,
+                target.speaker,
+                trimmed.to_owned(),
+                target.is_excerpt,
+                cx,
+            );
         } else {
+            let quote = format!(
+                "{}: {}",
+                target.speaker,
+                clamp_preview(trimmed, REPLY_PREVIEW_MAX_LINES, REPLY_PREVIEW_MAX_CHARS)
+            );
             let composer = self.room_composer(team, cx);
             composer.update(cx, |composer, cx| {
                 let existing = composer.draft(cx);
@@ -535,6 +929,13 @@ impl Shell {
                     read_number_at_send,
                 }
             });
+        if let Some(scroll) = &mut self.room_page.scroll
+            && scroll.team == team
+            && is_near_bottom(&scroll.handle)
+        {
+            scroll.just_jumped = false;
+            scroll.handle.scroll_to_bottom();
+        }
         cx.notify();
         // Only a host with `team-room/3` answers a reply or a question; an older one would make them tasks.
         let replies = self
@@ -548,8 +949,8 @@ impl Shell {
             .room_page
             .reply
             .take()
-            .filter(|(reply_team, _, _)| *reply_team == team && replies)
-            .map(|(_, line, _)| line);
+            .filter(|pending| pending.team == team && replies)
+            .map(|pending| pending.line);
         let params = TeamRoomPostParams {
             team: key,
             text,
@@ -676,7 +1077,47 @@ struct RoomQuoteTarget {
     line: String,
     speaker: String,
     excerpt: String,
+    is_excerpt: bool,
     answers_replies: bool,
+}
+
+#[cfg(test)]
+impl Shell {
+    pub(in crate::shell) fn room_scroll_handle(&self, team: TeamId) -> Option<ScrollHandle> {
+        self.room_page
+            .scroll
+            .as_ref()
+            .filter(|scroll| scroll.team == team)
+            .map(|scroll| scroll.handle.clone())
+    }
+}
+
+fn extract_assistant_output_from_items(
+    items: &[massorca_protocol::methods::chat::ChatItem],
+) -> Option<String> {
+    let latest_turn = items.iter().rev().find_map(|item| item.turn.as_deref());
+    let mut parts: Vec<&str> = items
+        .iter()
+        .filter(|item| latest_turn.is_none_or(|turn| item.turn.as_deref() == Some(turn)))
+        .filter_map(|item| match &item.body {
+            ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                Some(text.trim())
+            }
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        parts = items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(text.trim())
+                }
+                _ => None,
+            })
+            .collect();
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn quoted_markdown_block(text: &str) -> String {
@@ -892,30 +1333,57 @@ pub(in crate::shell) fn conference_page(
         ))
         .child(div().flex_1())
         .child(bots_row(&frame.team, &theme));
-    let thread = match &frame.view {
-        RoomView::Loading => note("Reading the room…", &theme).into_any_element(),
-        RoomView::Unavailable(sentence) => note(sentence, &theme).into_any_element(),
-        RoomView::Lines(lines) if lines.is_empty() && frame.typing.is_empty() => {
-            note(EMPTY_ROOM, &theme)
-                .debug_selector(|| "room-empty".to_owned())
-                .into_any_element()
-        }
-        RoomView::Lines(lines) => div()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_4))
-            .children(
-                lines
-                    .iter()
-                    .enumerate()
-                    .map(|(index, line)| line_view(index, line, &frame, &theme, window, cx)),
-            )
-            .when(!frame.typing.is_empty(), |thread| {
-                thread.child(typing_rows(&frame.typing, &theme, window, cx))
-            })
-            .into_any_element(),
-    };
     let show_work_groups = frame.swarm_offered || frame.team.swarm.is_some();
+    let mut scroll_area = ScrollArea::new("room-thread")
+        .axis(ScrollAxis::Vertical)
+        .handle(frame.scroll_handle.clone());
+    match &frame.view {
+        RoomView::Loading => {
+            scroll_area = scroll_area.child(
+                div()
+                    .px(px(SPACE_5))
+                    .py(px(SPACE_4))
+                    .child(note("Reading the room…", &theme)),
+            );
+        }
+        RoomView::Unavailable(sentence) => {
+            scroll_area = scroll_area.child(
+                div()
+                    .px(px(SPACE_5))
+                    .py(px(SPACE_4))
+                    .child(note(sentence, &theme)),
+            );
+        }
+        RoomView::Lines(lines) if lines.is_empty() && frame.typing.is_empty() => {
+            scroll_area = scroll_area.child(
+                div()
+                    .px(px(SPACE_5))
+                    .py(px(SPACE_4))
+                    .child(note(EMPTY_ROOM, &theme).debug_selector(|| "room-empty".to_owned())),
+            );
+        }
+        RoomView::Lines(lines) => {
+            // Child 0 is the top spacing element; message `index` sits at `1 + index` for `scroll_to_item`.
+            scroll_area = scroll_area.child(div().h(px(SPACE_4)));
+            for (index, line) in lines.iter().enumerate() {
+                scroll_area = scroll_area.child(
+                    div()
+                        .px(px(SPACE_5))
+                        .pb(px(SPACE_4))
+                        .child(line_view(index, line, &frame, &theme, window, cx)),
+                );
+            }
+            if !frame.typing.is_empty() {
+                scroll_area =
+                    scroll_area.child(div().px(px(SPACE_5)).pb(px(SPACE_4)).child(typing_rows(
+                        &frame.typing,
+                        &theme,
+                        window,
+                        cx,
+                    )));
+            }
+        }
+    }
     div()
         .size_full()
         .flex()
@@ -924,13 +1392,7 @@ pub(in crate::shell) fn conference_page(
         .when(show_work_groups, |page| {
             page.child(active_work_groups_panel(&frame, &theme))
         })
-        .child(
-            div().flex_1().min_h_0().child(
-                ScrollArea::new("room-thread")
-                    .axis(ScrollAxis::Vertical)
-                    .child(div().px(px(SPACE_5)).py(px(SPACE_4)).child(thread)),
-            ),
-        )
+        .child(div().flex_1().min_h_0().child(scroll_area))
         .child(composer_dock(&frame, &theme))
         .into_any_element()
 }
@@ -969,17 +1431,1701 @@ fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
         })
 }
 
+/// Bubble color tone determining text, link, code, and quote contrast colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageBubbleTone {
+    Person,
+    Bot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BubbleColors {
+    text: Color,
+    muted: Color,
+    link: Color,
+    inline_code_bg: Color,
+    code_block_bg: Color,
+    code_block_border: Color,
+    quote_bar: Color,
+    rule: Color,
+    selection_bg: Color,
+}
+
+fn bubble_colors(tone: MessageBubbleTone, p: &Palette) -> BubbleColors {
+    match tone {
+        MessageBubbleTone::Person => {
+            let on = p.accent.on;
+            BubbleColors {
+                text: on,
+                muted: Color { a: 0.88, ..on },
+                link: on,
+                inline_code_bg: Color::rgba8(0, 0, 0, 0.22),
+                code_block_bg: Color::rgba8(0, 0, 0, 0.24),
+                code_block_border: Color::rgba8(255, 255, 255, 0.22),
+                quote_bar: on,
+                rule: Color::rgba8(255, 255, 255, 0.26),
+                selection_bg: Color::rgba8(255, 255, 255, 0.28),
+            }
+        }
+        MessageBubbleTone::Bot => BubbleColors {
+            text: p.text.primary,
+            muted: p.text.secondary,
+            link: p.accent.fg,
+            inline_code_bg: p.surface.sunken,
+            code_block_bg: p.surface.sunken,
+            code_block_border: p.border.subtle,
+            quote_bar: p.border.strong,
+            rule: p.border.subtle,
+            selection_bg: p.selection.bg,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MdStyle {
+    bold: bool,
+    italic: bool,
+    code: bool,
+    link: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MdInline {
+    Text {
+        range: Range<usize>,
+        text: String,
+        style: MdStyle,
+    },
+    Mention {
+        range: Range<usize>,
+        raw: String,
+        pill_index: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MdListItem {
+    number: Option<u32>,
+    blocks: Vec<MdBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MdBlock {
+    Heading {
+        level: u8,
+        inlines: Vec<MdInline>,
+    },
+    Paragraph {
+        inlines: Vec<MdInline>,
+    },
+    Code {
+        language: Option<String>,
+        range: Range<usize>,
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<MdListItem>,
+    },
+    Quote {
+        blocks: Vec<MdBlock>,
+    },
+    Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedRoomMarkdown {
+    blocks: Vec<MdBlock>,
+    pills: Vec<InlinePillSpec>,
+    plain_text: String,
+}
+
+/// Parses Conference Room Markdown together with inline `@` mention pills, producing structured
+/// blocks, monotonically numbered `InlinePillSpec` items, and a contiguous copyable `plain_text`.
+fn parse_room_markdown(text: &str, line_id: &str, team: &Team) -> ParsedRoomMarkdown {
+    let normalized = normalize_line_breaks(text);
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let mut ctx = MdParseCtx {
+        line_id,
+        team,
+        pills: Vec::new(),
+        plain: String::new(),
+    };
+    let blocks = parse_md_blocks(&raw_lines, &mut ctx, false);
+    ParsedRoomMarkdown {
+        blocks,
+        pills: ctx.pills,
+        plain_text: ctx.plain,
+    }
+}
+
+struct MdParseCtx<'a> {
+    line_id: &'a str,
+    team: &'a Team,
+    pills: Vec<InlinePillSpec>,
+    plain: String,
+}
+
+impl MdParseCtx<'_> {
+    fn push_block_sep(&mut self, has_prev: bool) {
+        if has_prev && !self.plain.is_empty() {
+            self.plain.push_str("\n\n");
+        }
+    }
+
+    fn push_text(&mut self, s: &str, style: MdStyle) -> MdInline {
+        let start = self.plain.len();
+        self.plain.push_str(s);
+        let end = self.plain.len();
+        MdInline::Text {
+            range: start..end,
+            text: s.to_owned(),
+            style,
+        }
+    }
+
+    fn push_mention(&mut self, raw: &str, mention: ParsedRoomMention) -> MdInline {
+        let start = self.plain.len();
+        self.plain.push_str(raw);
+        let end = self.plain.len();
+        let pill_index = self.pills.len();
+        let mut specs =
+            room_inline_pill_specs_from(self.line_id, pill_index, &[mention], self.team);
+        if let Some(mut spec) = specs.pop() {
+            spec.range = start..end;
+            self.pills.push(spec);
+        }
+        MdInline::Mention {
+            range: start..end,
+            raw: raw.to_owned(),
+            pill_index,
+        }
+    }
+}
+
+fn parse_md_blocks(lines: &[&str], ctx: &mut MdParseCtx<'_>, inside_item: bool) -> Vec<MdBlock> {
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    let mut has_prev = false;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        ctx.push_block_sep(has_prev || inside_item && !blocks.is_empty());
+        has_prev = true;
+
+        if let Some((marker, language)) = md_fence_open(line) {
+            let start = i + 1;
+            i = start;
+            while i < lines.len() && !md_fence_close(lines[i], marker) {
+                i += 1;
+            }
+            let body = lines[start..i].join("\n");
+            let byte_start = ctx.plain.len();
+            ctx.plain.push_str(&body);
+            let byte_end = ctx.plain.len();
+            blocks.push(MdBlock::Code {
+                language,
+                range: byte_start..byte_end,
+                text: body,
+            });
+            if i < lines.len() {
+                i += 1;
+            }
+        } else if let Some((level, heading_text)) = md_heading(line) {
+            let inlines = parse_md_inlines(heading_text, MdStyle::default(), ctx);
+            blocks.push(MdBlock::Heading { level, inlines });
+            i += 1;
+        } else if md_is_rule(line) {
+            blocks.push(MdBlock::Rule);
+            i += 1;
+        } else if md_is_quote(line) {
+            let inner: Vec<&str> = lines[i..]
+                .iter()
+                .take_while(|l| md_is_quote(l))
+                .map(|l| md_strip_quote(l))
+                .collect();
+            i += inner.len();
+            let inner_blocks = parse_md_blocks(&inner, ctx, false);
+            blocks.push(MdBlock::Quote {
+                blocks: inner_blocks,
+            });
+        } else if let Some(first) = md_list_line(line) {
+            let (block, next) = md_list_at(lines, i, first, ctx);
+            blocks.push(block);
+            i = next;
+        } else {
+            let start = i;
+            i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() && !md_starts_block(lines[i]) {
+                i += 1;
+            }
+            let joined = lines[start..i].join("\n");
+            let inlines = parse_md_inlines(&joined, MdStyle::default(), ctx);
+            blocks.push(MdBlock::Paragraph { inlines });
+        }
+    }
+    blocks
+}
+
+fn md_starts_block(line: &str) -> bool {
+    md_fence_open(line).is_some()
+        || md_heading(line).is_some()
+        || md_is_rule(line)
+        || md_is_quote(line)
+        || md_list_line(line).is_some()
+}
+
+fn md_fence_open(line: &str) -> Option<(char, Option<String>)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = trimmed.chars().take_while(|c| *c == marker).count();
+    if run < 3 {
+        return None;
+    }
+    let info = trimmed[run..].trim();
+    Some((marker, (!info.is_empty()).then(|| info.to_owned())))
+}
+
+fn md_fence_close(line: &str, marker: char) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+}
+
+fn md_heading(line: &str) -> Option<(u8, &str)> {
+    let trimmed = line.trim_start();
+    let level = trimmed.bytes().take_while(|b| *b == b'#').count();
+    let rest = &trimmed[level..];
+    if !(1..=6).contains(&level) || !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    let body = rest.trim();
+    let stripped = body.trim_end_matches('#');
+    let text = if stripped.len() < body.len() && (stripped.is_empty() || stripped.ends_with(' ')) {
+        stripped.trim_end()
+    } else {
+        body
+    };
+    Some((level as u8, text))
+}
+
+fn md_is_rule(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = marks.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && marks.clone().count() >= 2 && marks.all(|c| c == first)
+}
+
+fn md_is_quote(line: &str) -> bool {
+    line.trim_start().starts_with('>')
+}
+
+fn md_strip_quote(line: &str) -> &str {
+    let rest = line.trim_start().strip_prefix('>').unwrap_or(line);
+    rest.strip_prefix(' ').unwrap_or(rest)
+}
+
+struct MdListMarker<'a> {
+    indent: usize,
+    ordered: bool,
+    number: Option<u32>,
+    content: &'a str,
+    content_col: usize,
+}
+
+fn md_list_line(line: &str) -> Option<MdListMarker<'_>> {
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = &line[indent..];
+    let (marker_len, ordered, number) = match rest.chars().next()? {
+        '-' | '*' | '+' => (1, false, None),
+        _ => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0
+                || digits > 9
+                || !matches!(rest.as_bytes().get(digits).copied(), Some(b'.' | b')'))
+            {
+                return None;
+            }
+            (digits + 1, true, rest[..digits].parse::<u32>().ok())
+        }
+    };
+    let after = &rest[marker_len..];
+    if !after.starts_with(' ') && !after.is_empty() {
+        return None;
+    }
+    let content = after.trim_start();
+    Some(MdListMarker {
+        indent,
+        ordered,
+        number,
+        content,
+        content_col: indent + marker_len + (after.len() - content.len()),
+    })
+}
+
+fn md_list_at(
+    lines: &[&str],
+    start: usize,
+    first: MdListMarker<'_>,
+    ctx: &mut MdParseCtx<'_>,
+) -> (MdBlock, usize) {
+    let (base, ordered) = (first.indent, first.ordered);
+    let mut items = Vec::new();
+    let mut marker = first;
+    let mut i = start;
+    loop {
+        if !items.is_empty() {
+            ctx.plain.push('\n');
+        }
+        let mut body = vec![marker.content];
+        i += 1;
+        while i < lines.len() {
+            let line = lines[i];
+            if line.trim().is_empty() {
+                break;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent > base {
+                let strip = indent.min(marker.content_col);
+                body.push(&line[strip..]);
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        let item_blocks = parse_md_blocks(&body, ctx, true);
+        items.push(MdListItem {
+            number: marker.number,
+            blocks: item_blocks,
+        });
+        match lines.get(i).copied().and_then(md_list_line) {
+            Some(next) if next.indent == base && next.ordered == ordered => marker = next,
+            _ => return (MdBlock::List { ordered, items }, i),
+        }
+    }
+}
+
+fn parse_md_inlines(text: &str, base_style: MdStyle, ctx: &mut MdParseCtx<'_>) -> Vec<MdInline> {
+    let mentions = if base_style.code {
+        Vec::new()
+    } else {
+        parse_room_inline_mentions(text, ctx.team)
+    };
+    let mut out = Vec::new();
+    parse_md_inlines_slice(text, 0..text.len(), base_style, &mentions, ctx, &mut out);
+    out
+}
+
+fn range_overlaps_mention(range: Range<usize>, mentions: &[ParsedRoomMention]) -> bool {
+    mentions
+        .iter()
+        .any(|m| range.start < m.range.end && range.end > m.range.start)
+}
+
+fn offset_inside_mention(offset: usize, mentions: &[ParsedRoomMention]) -> bool {
+    mentions
+        .iter()
+        .any(|m| offset >= m.range.start && offset < m.range.end)
+}
+
+fn parse_md_inlines_slice(
+    full: &str,
+    slice_range: Range<usize>,
+    style: MdStyle,
+    mentions: &[ParsedRoomMention],
+    ctx: &mut MdParseCtx<'_>,
+    out: &mut Vec<MdInline>,
+) {
+    let mut pos = slice_range.start;
+    let end = slice_range.end;
+    let mut plain = String::new();
+
+    let flush_plain = |plain: &mut String, ctx: &mut MdParseCtx<'_>, out: &mut Vec<MdInline>| {
+        if !plain.is_empty() {
+            let chunk = std::mem::take(plain);
+            out.push(ctx.push_text(&chunk, style.clone()));
+        }
+    };
+
+    while pos < end {
+        if let Some(mention) = mentions
+            .iter()
+            .find(|m| m.range.start == pos && m.range.end <= end)
+        {
+            flush_plain(&mut plain, ctx, out);
+            let raw = &full[mention.range.clone()];
+            out.push(ctx.push_mention(raw, mention.clone()));
+            pos = mention.range.end;
+            continue;
+        }
+
+        let rest = &full[pos..end];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch == '\\'
+            && let Some(escaped) = rest[1..].chars().next().filter(char::is_ascii_punctuation)
+        {
+            plain.push(escaped);
+            pos += 1 + escaped.len_utf8();
+            continue;
+        }
+
+        if ch == '`' {
+            let ticks = rest.chars().take_while(|c| *c == '`').count();
+            if let Some(close_rel) = md_closing_ticks(&rest[ticks..], ticks) {
+                let code_range = (pos + ticks)..(pos + ticks + close_rel);
+                if !range_overlaps_mention(pos..(code_range.end + ticks), mentions) {
+                    flush_plain(&mut plain, ctx, out);
+                    let raw_code = &rest[ticks..ticks + close_rel];
+                    let trimmed = if raw_code.len() >= 2
+                        && raw_code.starts_with(' ')
+                        && raw_code.ends_with(' ')
+                        && !raw_code.trim().is_empty()
+                    {
+                        &raw_code[1..raw_code.len() - 1]
+                    } else {
+                        raw_code
+                    };
+                    out.push(ctx.push_text(
+                        trimmed,
+                        MdStyle {
+                            code: true,
+                            ..style.clone()
+                        },
+                    ));
+                    pos += ticks + close_rel + ticks;
+                    continue;
+                }
+            }
+            plain.push_str(&rest[..ticks]);
+            pos += ticks;
+            continue;
+        }
+
+        if (ch == '[' || ch == '!')
+            && let Some((label_range, url, consumed_len)) = md_link_at(full, pos, end)
+            && !offset_inside_mention(pos, mentions)
+        {
+            flush_plain(&mut plain, ctx, out);
+            let inner_style = if ch == '!' {
+                style.clone()
+            } else {
+                MdStyle {
+                    link: Some(url),
+                    ..style.clone()
+                }
+            };
+            parse_md_inlines_slice(full, label_range, inner_style, mentions, ctx, out);
+            pos += consumed_len;
+            continue;
+        }
+
+        if style.link.is_none()
+            && (rest.starts_with("https://") || rest.starts_with("http://"))
+            && (pos == 0
+                || full[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<')))
+        {
+            let url_len = bare_url_len(rest);
+            if url_len > "https://".len() {
+                flush_plain(&mut plain, ctx, out);
+                let url = &rest[..url_len];
+                out.push(ctx.push_text(
+                    url,
+                    MdStyle {
+                        link: Some(url.to_owned()),
+                        ..style.clone()
+                    },
+                ));
+                pos += url_len;
+                continue;
+            }
+        }
+
+        if (ch == '*' || ch == '_') && !offset_inside_mention(pos, mentions) {
+            let run = rest.chars().take_while(|c| *c == ch).count();
+            if run <= 2
+                && let Some(close_rel) = md_emphasis_end(full, pos, end, ch, run, &plain, mentions)
+            {
+                flush_plain(&mut plain, ctx, out);
+                let emphasis = if run == 2 {
+                    MdStyle {
+                        bold: true,
+                        ..style.clone()
+                    }
+                } else {
+                    MdStyle {
+                        italic: true,
+                        ..style.clone()
+                    }
+                };
+                let inner_range = (pos + run)..(pos + close_rel);
+                parse_md_inlines_slice(full, inner_range, emphasis, mentions, ctx, out);
+                pos += close_rel + run;
+                continue;
+            }
+            plain.push_str(&rest[..run]);
+            pos += run;
+            continue;
+        }
+
+        plain.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    flush_plain(&mut plain, ctx, out);
+}
+
+fn md_closing_ticks(body: &str, ticks: usize) -> Option<usize> {
+    let mut idx = 0usize;
+    while let Some(c) = body[idx..].chars().next() {
+        if c == '`' {
+            let run = body[idx..].chars().take_while(|x| *x == '`').count();
+            if run == ticks {
+                return Some(idx);
+            }
+            idx += run;
+        } else {
+            idx += c.len_utf8();
+        }
+    }
+    None
+}
+
+fn md_link_at(full: &str, start: usize, end: usize) -> Option<(Range<usize>, String, usize)> {
+    let slice = &full[start..end];
+    let is_image = slice.starts_with('!');
+    let prefix_len = usize::from(is_image);
+    let after_bang = &slice[prefix_len..];
+    let labelled = after_bang.strip_prefix('[')?;
+    let close = labelled.find(']')?;
+    let after_label = &labelled[close + 1..];
+    let address = after_label.strip_prefix('(')?;
+    let addr_end = address.find(')')?;
+    let url = address[..addr_end].trim();
+    if url.is_empty() {
+        return None;
+    }
+    let label_start = start + prefix_len + 1;
+    let label_end = label_start + close;
+    let consumed = prefix_len + 1 + close + 1 + 1 + addr_end + 1;
+    Some((label_start..label_end, url.to_owned(), consumed))
+}
+
+fn bare_url_len(rest: &str) -> usize {
+    let raw_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let mut candidate = &rest[..raw_end];
+    while let Some(last) = candidate.chars().next_back() {
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"')
+            || (last == ')' && !candidate.contains('('))
+            || (last == ']' && !candidate.contains('['))
+        {
+            candidate = &candidate[..candidate.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    candidate.len()
+}
+
+fn md_emphasis_end(
+    full: &str,
+    pos: usize,
+    end: usize,
+    delimiter: char,
+    run: usize,
+    before: &str,
+    mentions: &[ParsedRoomMention],
+) -> Option<usize> {
+    let rest = &full[pos..end];
+    let opener_ok = delimiter == '*'
+        || !before
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+    let body = &rest[run..];
+    let first = body.chars().next()?;
+    if !opener_ok || first.is_whitespace() {
+        return None;
+    }
+    let mut idx = 0usize;
+    while let Some(c) = body[idx..].chars().next() {
+        if c == delimiter {
+            let abs = pos + run + idx;
+            let closing = body[idx..].chars().take_while(|x| *x == delimiter).count();
+            if !offset_inside_mention(abs, mentions) {
+                let after_space = body[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+                let followed_by_word = delimiter == '_'
+                    && body[idx + closing..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                if closing == run && !after_space && !followed_by_word {
+                    return Some(run + idx);
+                }
+            }
+            idx += closing;
+        } else {
+            idx += c.len_utf8();
+        }
+    }
+    None
+}
+
+enum DocBox {
+    RoundedPanel {
+        top: Pixels,
+        left: Pixels,
+        width: Pixels,
+        height: Pixels,
+        bg: Hsla,
+        border: Hsla,
+        radius: Pixels,
+    },
+    VerticalBar {
+        top: Pixels,
+        left: Pixels,
+        width: Pixels,
+        height: Pixels,
+        color: Hsla,
+    },
+    Rule {
+        top: Pixels,
+        left: Pixels,
+        width: Pixels,
+        color: Hsla,
+    },
+    Label {
+        x: Pixels,
+        y: Pixels,
+        line_height: Pixels,
+        line: Box<ShapedLine>,
+    },
+}
+
+enum DocSegment {
+    Text {
+        range: Range<usize>,
+        line: Box<ShapedLine>,
+        x: Pixels,
+        width: Pixels,
+        links: Vec<(Range<usize>, String)>,
+    },
+    Pill {
+        range: Range<usize>,
+        pill_index: usize,
+        x: Pixels,
+        width: Pixels,
+        height: Pixels,
+    },
+}
+
+impl DocSegment {
+    fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Text { range, .. } | Self::Pill { range, .. } => range,
+        }
+    }
+
+    fn x(&self) -> Pixels {
+        match self {
+            Self::Text { x, .. } | Self::Pill { x, .. } => *x,
+        }
+    }
+
+    fn right(&self) -> Pixels {
+        match self {
+            Self::Text { x, width, .. } | Self::Pill { x, width, .. } => *x + *width,
+        }
+    }
+}
+
+struct DocRow {
+    y: Pixels,
+    height: Pixels,
+    text_line_height: Pixels,
+    byte_start: usize,
+    byte_end: usize,
+    segments: Vec<DocSegment>,
+}
+
+struct DocShaped {
+    rows: Vec<DocRow>,
+    boxes: Vec<DocBox>,
+    content_width: Pixels,
+    content_height: Pixels,
+    text_len: usize,
+}
+
+impl DocShaped {
+    fn shape(
+        doc: &ParsedRoomMarkdown,
+        wrap_width: Option<Pixels>,
+        pill_sizes: &[(Range<usize>, Size<Pixels>)],
+        colors: BubbleColors,
+        window: &Window,
+    ) -> Self {
+        let mut builder = DocLayoutBuilder {
+            boxes: Vec::new(),
+            rows: Vec::new(),
+            y: px(0.),
+            max_width: px(0.),
+            pill_sizes,
+            colors,
+            window,
+        };
+        builder.layout_blocks(&doc.blocks, px(0.), wrap_width, false);
+        let content_height = builder.y;
+        Self {
+            rows: builder.rows,
+            boxes: builder.boxes,
+            content_width: builder.max_width.ceil(),
+            content_height,
+            text_len: doc.plain_text.len(),
+        }
+    }
+
+    fn offset_for_point(&self, at: Point<Pixels>) -> usize {
+        let Some(last) = self.rows.last() else {
+            return 0;
+        };
+        if at.y < px(0.) {
+            return 0;
+        }
+        if at.y >= self.content_height {
+            return self.text_len;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| at.y < row.y + row.height)
+            .unwrap_or(last);
+        let Some(first) = row.segments.first() else {
+            return row.byte_start;
+        };
+        if at.x <= first.x() {
+            return row.byte_start;
+        }
+        for seg in &row.segments {
+            if at.x < seg.right() {
+                return match seg {
+                    DocSegment::Text { range, line, x, .. } => {
+                        let local_x = px((f32::from(at.x) - f32::from(*x)).max(0.));
+                        let within = line.closest_index_for_x(local_x).min(range.len());
+                        range.start + within
+                    }
+                    DocSegment::Pill {
+                        range, x, width, ..
+                    } => {
+                        if f32::from(at.x) < f32::from(*x) + f32::from(*width) * 0.5 {
+                            range.start
+                        } else {
+                            range.end
+                        }
+                    }
+                };
+            }
+        }
+        row.byte_end
+    }
+
+    fn pill_range_for_point(&self, at: Point<Pixels>) -> Option<Range<usize>> {
+        if at.y < px(0.) || at.y >= self.content_height {
+            return None;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| at.y >= row.y && at.y < row.y + row.height)?;
+        for seg in &row.segments {
+            if let DocSegment::Pill {
+                range, x, width, ..
+            } = seg
+                && at.x >= *x
+                && at.x <= *x + *width
+            {
+                return Some(range.clone());
+            }
+        }
+        None
+    }
+
+    fn link_at_point(&self, at: Point<Pixels>) -> Option<&str> {
+        if at.y < px(0.) || at.y >= self.content_height {
+            return None;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| at.y >= row.y && at.y < row.y + row.height)?;
+        for seg in &row.segments {
+            if let DocSegment::Text {
+                range,
+                line,
+                x,
+                width,
+                links,
+            } = seg
+                && at.x >= *x
+                && at.x < *x + *width
+            {
+                let local_x = px((f32::from(at.x) - f32::from(*x)).max(0.));
+                let offset = range.start + line.closest_index_for_x(local_x).min(range.len());
+                if let Some((_, url)) = links
+                    .iter()
+                    .find(|(link_range, _)| offset >= link_range.start && offset < link_range.end)
+                {
+                    return Some(url.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    fn selection_quads(
+        &self,
+        range: Range<usize>,
+        origin: Point<Pixels>,
+        color: Hsla,
+    ) -> Vec<PaintQuad> {
+        let mut quads = Vec::new();
+        if range.start >= range.end {
+            return quads;
+        }
+        for row in &self.rows {
+            if row.segments.is_empty() {
+                if range.start <= row.byte_start && range.end > row.byte_start {
+                    let bounds = Bounds::from_corners(
+                        point(origin.x, origin.y + row.y),
+                        point(origin.x + px(6.), origin.y + row.y + row.height),
+                    );
+                    quads.push(fill(bounds, color));
+                }
+                continue;
+            }
+            for seg in &row.segments {
+                let seg_range = seg.range();
+                let from = range.start.max(seg_range.start);
+                let to = range.end.min(seg_range.end);
+                if from >= to {
+                    continue;
+                }
+                if let DocSegment::Text {
+                    range: text_range,
+                    line,
+                    x,
+                    ..
+                } = seg
+                {
+                    let left = line.x_for_index(from - text_range.start);
+                    let right = line.x_for_index(to - text_range.start);
+                    if right > left {
+                        let bounds = Bounds::from_corners(
+                            point(origin.x + *x + left, origin.y + row.y),
+                            point(origin.x + *x + right, origin.y + row.y + row.height),
+                        );
+                        quads.push(fill(bounds, color));
+                    }
+                }
+            }
+        }
+        quads
+    }
+
+    fn prepaint_pills(
+        &self,
+        pills: &mut [AnyElement],
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for row in &self.rows {
+            for seg in &row.segments {
+                if let DocSegment::Pill {
+                    pill_index,
+                    x,
+                    height,
+                    ..
+                } = seg
+                    && let Some(pill) = pills.get_mut(*pill_index)
+                {
+                    let dy = px(((f32::from(row.height) - f32::from(*height)) * 0.5).max(0.));
+                    pill.prepaint_at(point(origin.x + *x, origin.y + row.y + dy), window, cx);
+                }
+            }
+        }
+    }
+
+    fn paint(
+        &self,
+        bounds: Bounds<Pixels>,
+        selection: Vec<PaintQuad>,
+        pills: &mut [AnyElement],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let origin = bounds.origin;
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            for box_item in &self.boxes {
+                match box_item {
+                    DocBox::RoundedPanel {
+                        top,
+                        left,
+                        width,
+                        height,
+                        bg,
+                        border,
+                        radius,
+                    } => {
+                        let panel_bounds = Bounds::new(
+                            point(origin.x + *left, origin.y + *top),
+                            size(*width, *height),
+                        );
+                        window.paint_quad(gpui::quad(
+                            panel_bounds,
+                            *radius,
+                            *bg,
+                            px(1.0),
+                            *border,
+                            gpui::BorderStyle::Solid,
+                        ));
+                    }
+                    DocBox::VerticalBar {
+                        top,
+                        left,
+                        width,
+                        height,
+                        color,
+                    } => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(origin.x + *left, origin.y + *top),
+                                size(*width, *height),
+                            ),
+                            *color,
+                        ));
+                    }
+                    DocBox::Rule {
+                        top,
+                        left,
+                        width,
+                        color,
+                    } => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(origin.x + *left, origin.y + *top),
+                                size(*width, px(1.0)),
+                            ),
+                            *color,
+                        ));
+                    }
+                    DocBox::Label {
+                        x,
+                        y,
+                        line_height,
+                        line,
+                    } => {
+                        line.paint(
+                            point(origin.x + *x, origin.y + *y),
+                            *line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                    }
+                }
+            }
+            for quad in selection {
+                window.paint_quad(quad);
+            }
+            for row in &self.rows {
+                let text_dy =
+                    px(((f32::from(row.height) - f32::from(row.text_line_height)) * 0.5).max(0.));
+                for seg in &row.segments {
+                    match seg {
+                        DocSegment::Text { line, x, .. } => {
+                            let pos = point(origin.x + *x, origin.y + row.y + text_dy);
+                            line.paint_background(
+                                pos,
+                                row.text_line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .ok();
+                            line.paint(
+                                pos,
+                                row.text_line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .ok();
+                        }
+                        DocSegment::Pill { pill_index, .. } => {
+                            if let Some(pill) = pills.get_mut(*pill_index) {
+                                pill.paint(window, cx);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct DocLayoutBuilder<'a> {
+    boxes: Vec<DocBox>,
+    rows: Vec<DocRow>,
+    y: Pixels,
+    max_width: Pixels,
+    pill_sizes: &'a [(Range<usize>, Size<Pixels>)],
+    colors: BubbleColors,
+    window: &'a Window,
+}
+
+impl DocLayoutBuilder<'_> {
+    fn layout_blocks(
+        &mut self,
+        blocks: &[MdBlock],
+        left: Pixels,
+        wrap_width: Option<Pixels>,
+        muted: bool,
+    ) {
+        let block_gap = px(SPACE_2);
+        for (idx, block) in blocks.iter().enumerate() {
+            if idx > 0 {
+                self.y += block_gap;
+            }
+            match block {
+                MdBlock::Paragraph { inlines } => {
+                    self.layout_inlines(inlines, TYPE_BODY, left, wrap_width, muted, false);
+                }
+                MdBlock::Heading { level, inlines } => {
+                    let token = if *level == 1 {
+                        TYPE_TITLE_SM
+                    } else {
+                        TYPE_BODY_STRONG
+                    };
+                    self.layout_inlines(inlines, token, left, wrap_width, muted, true);
+                }
+                MdBlock::Code {
+                    language,
+                    range,
+                    text,
+                } => {
+                    self.layout_code_block(
+                        language.as_deref(),
+                        range.clone(),
+                        text,
+                        left,
+                        wrap_width,
+                    );
+                }
+                MdBlock::List { ordered, items } => {
+                    self.layout_list(*ordered, items, left, wrap_width, muted);
+                }
+                MdBlock::Quote { blocks } => {
+                    let quote_indent = px(SPACE_3);
+                    let bar_top = self.y;
+                    let inner_wrap = wrap_width.map(|w| px((f32::from(w) - SPACE_3).max(40.)));
+                    self.layout_blocks(blocks, left + quote_indent, inner_wrap, true);
+                    let bar_height = px((f32::from(self.y - bar_top)).max(TYPE_BODY.line_height));
+                    self.boxes.push(DocBox::VerticalBar {
+                        top: bar_top,
+                        left,
+                        width: px(2.0),
+                        height: bar_height,
+                        color: Hsla::from(self.colors.quote_bar),
+                    });
+                }
+                MdBlock::Rule => {
+                    let rule_w = wrap_width.unwrap_or(px(240.0));
+                    self.y += px(SPACE_1);
+                    self.boxes.push(DocBox::Rule {
+                        top: self.y,
+                        left,
+                        width: rule_w,
+                        color: Hsla::from(self.colors.rule),
+                    });
+                    self.y += px(SPACE_1 + 1.0);
+                    self.max_width = self.max_width.max(left + rule_w);
+                }
+            }
+        }
+    }
+
+    fn layout_code_block(
+        &mut self,
+        language: Option<&str>,
+        range: Range<usize>,
+        text: &str,
+        left: Pixels,
+        wrap_width: Option<Pixels>,
+    ) {
+        let pad = px(SPACE_3);
+        let box_top = self.y;
+        let inner_left = left + pad;
+        let inner_wrap = wrap_width.map(|w| px((f32::from(w) - SPACE_3 * 2.0).max(40.)));
+        self.y += pad;
+
+        if let Some(lang) = language {
+            let cap_lh = px(TYPE_CAPTION.line_height);
+            let cap_font = font_for_style(false, false, false, TYPE_CAPTION);
+            let cap_run = TextRun {
+                len: lang.len(),
+                font: cap_font,
+                color: Hsla::from(self.colors.muted),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped_cap = self.window.text_system().shape_line(
+                SharedString::from(lang.to_owned()),
+                px(TYPE_CAPTION.size),
+                &[cap_run],
+                None,
+            );
+            self.max_width = self.max_width.max(inner_left + shaped_cap.width() + pad);
+            self.boxes.push(DocBox::Label {
+                x: inner_left,
+                y: self.y,
+                line_height: cap_lh,
+                line: Box::new(shaped_cap),
+            });
+            self.y += cap_lh + px(SPACE_1);
+        }
+
+        let code_inline = MdInline::Text {
+            range,
+            text: text.to_owned(),
+            style: MdStyle::default(),
+        };
+        self.layout_inlines(
+            &[code_inline],
+            TYPE_MONO,
+            inner_left,
+            inner_wrap,
+            false,
+            false,
+        );
+        self.y += pad;
+        let box_width = wrap_width
+            .unwrap_or_else(|| (self.max_width - left + pad).max(px(120.)))
+            .max(px(80.));
+        self.max_width = self.max_width.max(left + box_width);
+        self.boxes.push(DocBox::RoundedPanel {
+            top: box_top,
+            left,
+            width: box_width,
+            height: self.y - box_top,
+            bg: Hsla::from(self.colors.code_block_bg),
+            border: Hsla::from(self.colors.code_block_border),
+            radius: px(RADIUS_MD),
+        });
+    }
+
+    fn layout_list(
+        &mut self,
+        ordered: bool,
+        items: &[MdListItem],
+        left: Pixels,
+        wrap_width: Option<Pixels>,
+        muted: bool,
+    ) {
+        let marker_indent = px(SPACE_4 + SPACE_1);
+        let marker_font = font_for_style(false, false, false, TYPE_BODY);
+        let marker_lh = px(TYPE_BODY.line_height);
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.y += px(SPACE_1);
+            }
+            let marker_text = if ordered {
+                let num = item
+                    .number
+                    .unwrap_or_else(|| u32::try_from(index + 1).unwrap_or(u32::MAX));
+                format!("{num}.")
+            } else {
+                "•".to_owned()
+            };
+            let marker_run = TextRun {
+                len: marker_text.len(),
+                font: marker_font.clone(),
+                color: Hsla::from(self.colors.muted),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped_marker = self.window.text_system().shape_line(
+                SharedString::from(marker_text),
+                px(TYPE_BODY.size),
+                &[marker_run],
+                None,
+            );
+            self.boxes.push(DocBox::Label {
+                x: left,
+                y: self.y,
+                line_height: marker_lh,
+                line: Box::new(shaped_marker),
+            });
+            let inner_wrap =
+                wrap_width.map(|w| px((f32::from(w) - f32::from(marker_indent)).max(40.)));
+            self.layout_blocks(&item.blocks, left + marker_indent, inner_wrap, muted);
+        }
+    }
+
+    fn layout_inlines(
+        &mut self,
+        inlines: &[MdInline],
+        token: TextStyleToken,
+        left: Pixels,
+        wrap_width: Option<Pixels>,
+        muted: bool,
+        force_bold: bool,
+    ) {
+        let line_height = px(token.line_height);
+        let font_size = px(token.size);
+        let default_ink = Hsla::from(if muted {
+            self.colors.muted
+        } else {
+            self.colors.text
+        });
+        let link_ink = Hsla::from(self.colors.link);
+        let code_bg = Hsla::from(self.colors.inline_code_bg);
+
+        // Split inline stream into hard lines on `\n` inside `MdInline::Text`.
+        let mut hard_lines: Vec<Vec<InlinePart>> = vec![Vec::new()];
+        for inline in inlines {
+            match inline {
+                MdInline::Mention {
+                    range, pill_index, ..
+                } => {
+                    let pill_size = self
+                        .pill_sizes
+                        .get(*pill_index)
+                        .map_or(size(px(40.), px(20.)), |(_, sz)| *sz);
+                    hard_lines.last_mut().unwrap().push(InlinePart::Pill {
+                        range: range.clone(),
+                        pill_index: *pill_index,
+                        size: pill_size,
+                    });
+                }
+                MdInline::Text { range, text, style } => {
+                    let mut cursor = 0usize;
+                    for piece in text.split('\n') {
+                        if cursor > 0 {
+                            hard_lines.push(Vec::new());
+                        }
+                        if !piece.is_empty() {
+                            let piece_start = range.start + cursor;
+                            let piece_end = piece_start + piece.len();
+                            hard_lines.last_mut().unwrap().push(InlinePart::Text {
+                                range: piece_start..piece_end,
+                                text: piece.to_owned(),
+                                style: style.clone(),
+                            });
+                        }
+                        cursor += piece.len() + 1;
+                    }
+                }
+            }
+        }
+
+        for parts in hard_lines {
+            let line_byte_start = parts.first().map_or_else(
+                || self.rows.last().map_or(0, |r| r.byte_end),
+                |p| p.range().start,
+            );
+            if parts.is_empty() {
+                self.rows.push(DocRow {
+                    y: self.y,
+                    height: line_height,
+                    text_line_height: line_height,
+                    byte_start: line_byte_start,
+                    byte_end: line_byte_start,
+                    segments: Vec::new(),
+                });
+                self.y += line_height;
+                continue;
+            }
+
+            let mut cur_x = left;
+            let mut row_height = line_height;
+            let mut row_start = line_byte_start;
+            let mut row_end = line_byte_start;
+            let mut row_segments: Vec<DocSegment> = Vec::new();
+            let max_right = wrap_width.map(|w| left + w);
+
+            // Coalesce adjacent InlinePart::Text runs until a Pill or wrap boundary.
+            let mut idx = 0usize;
+            while idx < parts.len() {
+                match &parts[idx] {
+                    InlinePart::Pill {
+                        range,
+                        pill_index,
+                        size: pill_size,
+                        ..
+                    } => {
+                        if let Some(limit_x) = max_right
+                            && cur_x > left
+                            && cur_x + pill_size.width > limit_x
+                        {
+                            self.flush_doc_row(
+                                left,
+                                line_height,
+                                row_height,
+                                row_start,
+                                row_end,
+                                &mut row_segments,
+                            );
+                            cur_x = left;
+                            row_height = line_height;
+                            row_start = range.start;
+                        }
+                        row_height = row_height.max(pill_size.height);
+                        row_segments.push(DocSegment::Pill {
+                            range: range.clone(),
+                            pill_index: *pill_index,
+                            x: cur_x,
+                            width: pill_size.width,
+                            height: pill_size.height,
+                        });
+                        cur_x += pill_size.width;
+                        row_end = range.end;
+                        idx += 1;
+                    }
+                    InlinePart::Text { .. } => {
+                        let start_idx = idx;
+                        while idx < parts.len() && matches!(parts[idx], InlinePart::Text { .. }) {
+                            idx += 1;
+                        }
+                        let text_parts = &parts[start_idx..idx];
+                        let full_str: String = text_parts
+                            .iter()
+                            .filter_map(|p| match p {
+                                InlinePart::Text { text, .. } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let seg_byte_start = text_parts[0].range().start;
+                        let mut char_offset = 0usize;
+                        while char_offset < full_str.len() {
+                            let rem = &full_str[char_offset..];
+                            let abs_start = seg_byte_start + char_offset;
+                            let abs_end = seg_byte_start + full_str.len();
+                            let (runs, links) = build_runs_for_slice(
+                                text_parts,
+                                seg_byte_start,
+                                abs_start..abs_end,
+                                token,
+                                force_bold,
+                                default_ink,
+                                link_ink,
+                                code_bg,
+                            );
+                            let shaped = self.window.text_system().shape_line(
+                                SharedString::from(rem.to_owned()),
+                                font_size,
+                                &runs,
+                                None,
+                            );
+                            let Some(limit_x) = max_right else {
+                                let w = shaped.width();
+                                row_segments.push(DocSegment::Text {
+                                    range: abs_start..abs_end,
+                                    line: Box::new(shaped),
+                                    x: cur_x,
+                                    width: w,
+                                    links,
+                                });
+                                cur_x += w;
+                                row_end = abs_end;
+                                break;
+                            };
+                            if cur_x + shaped.width() <= limit_x {
+                                let w = shaped.width();
+                                row_segments.push(DocSegment::Text {
+                                    range: abs_start..abs_end,
+                                    line: Box::new(shaped),
+                                    x: cur_x,
+                                    width: w,
+                                    links,
+                                });
+                                cur_x += w;
+                                row_end = abs_end;
+                                break;
+                            }
+                            let avail = px((f32::from(limit_x) - f32::from(cur_x)).max(0.));
+                            let at_row_start = cur_x <= left;
+                            match find_doc_wrap_split(rem, &shaped, avail, at_row_start) {
+                                None => {
+                                    let w = shaped.width();
+                                    row_segments.push(DocSegment::Text {
+                                        range: abs_start..abs_end,
+                                        line: Box::new(shaped),
+                                        x: cur_x,
+                                        width: w,
+                                        links,
+                                    });
+                                    cur_x += w;
+                                    row_end = abs_end;
+                                    break;
+                                }
+                                Some(0) => {
+                                    self.flush_doc_row(
+                                        left,
+                                        line_height,
+                                        row_height,
+                                        row_start,
+                                        row_end,
+                                        &mut row_segments,
+                                    );
+                                    cur_x = left;
+                                    row_height = line_height;
+                                    row_start = abs_start;
+                                }
+                                Some(split) => {
+                                    let head_end = abs_start + split;
+                                    let (head_runs, head_links) = build_runs_for_slice(
+                                        text_parts,
+                                        seg_byte_start,
+                                        abs_start..head_end,
+                                        token,
+                                        force_bold,
+                                        default_ink,
+                                        link_ink,
+                                        code_bg,
+                                    );
+                                    let head_shaped = self.window.text_system().shape_line(
+                                        SharedString::from(rem[..split].to_owned()),
+                                        font_size,
+                                        &head_runs,
+                                        None,
+                                    );
+                                    let w = head_shaped.width();
+                                    row_segments.push(DocSegment::Text {
+                                        range: abs_start..head_end,
+                                        line: Box::new(head_shaped),
+                                        x: cur_x,
+                                        width: w,
+                                        links: head_links,
+                                    });
+                                    cur_x += w;
+                                    char_offset += split;
+                                    row_end = head_end;
+                                    if char_offset < full_str.len() {
+                                        self.flush_doc_row(
+                                            left,
+                                            line_height,
+                                            row_height,
+                                            row_start,
+                                            row_end,
+                                            &mut row_segments,
+                                        );
+                                        cur_x = left;
+                                        row_height = line_height;
+                                        row_start = head_end;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.flush_doc_row(
+                left,
+                line_height,
+                row_height,
+                row_start,
+                row_end,
+                &mut row_segments,
+            );
+        }
+    }
+
+    fn flush_doc_row(
+        &mut self,
+        _left: Pixels,
+        text_line_height: Pixels,
+        row_height: Pixels,
+        byte_start: usize,
+        byte_end: usize,
+        segments: &mut Vec<DocSegment>,
+    ) {
+        let row_right = segments.last().map_or(px(0.), |seg| seg.right());
+        self.max_width = self.max_width.max(row_right);
+        self.rows.push(DocRow {
+            y: self.y,
+            height: row_height,
+            text_line_height,
+            byte_start,
+            byte_end,
+            segments: std::mem::take(segments),
+        });
+        self.y += row_height;
+    }
+}
+
+enum InlinePart {
+    Text {
+        range: Range<usize>,
+        text: String,
+        style: MdStyle,
+    },
+    Pill {
+        range: Range<usize>,
+        pill_index: usize,
+        size: Size<Pixels>,
+    },
+}
+
+impl InlinePart {
+    fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Text { range, .. } | Self::Pill { range, .. } => range,
+        }
+    }
+}
+
+fn font_for_style(bold: bool, italic: bool, code: bool, token: TextStyleToken) -> Font {
+    let mono = code || token.family == FontFamily::Mono;
+    Font {
+        weight: if bold {
+            FontWeight(600.0)
+        } else {
+            FontWeight(f32::from(token.weight))
+        },
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        ..font(if mono {
+            monospace_family()
+        } else {
+            interface_family()
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runs_for_slice(
+    parts: &[InlinePart],
+    _seg_byte_start: usize,
+    slice_range: Range<usize>,
+    token: TextStyleToken,
+    force_bold: bool,
+    default_ink: Hsla,
+    link_ink: Hsla,
+    code_bg: Hsla,
+) -> (Vec<TextRun>, Vec<(Range<usize>, String)>) {
+    let mut runs = Vec::new();
+    let mut links = Vec::new();
+    for part in parts {
+        let InlinePart::Text { range, style, .. } = part else {
+            continue;
+        };
+        let from = slice_range.start.max(range.start);
+        let to = slice_range.end.min(range.end);
+        if from >= to {
+            continue;
+        }
+        let is_link = style.link.is_some();
+        if let Some(url) = &style.link {
+            links.push((from..to, url.clone()));
+        }
+        runs.push(TextRun {
+            len: to - from,
+            font: font_for_style(style.bold || force_bold, style.italic, style.code, token),
+            color: if is_link { link_ink } else { default_ink },
+            background_color: style.code.then_some(code_bg),
+            underline: is_link.then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(link_ink),
+                wavy: false,
+            }),
+            strikethrough: None,
+        });
+    }
+    (runs, links)
+}
+
+fn find_doc_wrap_split(
+    slice: &str,
+    line: &ShapedLine,
+    avail: Pixels,
+    at_row_start: bool,
+) -> Option<usize> {
+    let mut limit = line.closest_index_for_x(avail).min(slice.len());
+    while limit > 0 && !slice.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    while limit > 0 && f32::from(line.x_for_index(limit)) > f32::from(avail) {
+        limit = slice[..limit]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+    }
+    if limit == slice.len() {
+        return None;
+    }
+    if let Some(ws_end) = slice[..limit]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        && ws_end > 0
+    {
+        return Some(ws_end);
+    }
+    if limit > 0
+        && slice[limit..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        return Some(limit);
+    }
+    if !at_row_start {
+        return Some(0);
+    }
+    if limit > 0 {
+        Some(limit)
+    } else {
+        slice.chars().next().map(char::len_utf8)
+    }
+}
+
 /// Read-only selectable and copyable (`Ctrl+C` / `Cmd+C`) message body text in the Conference Room,
-/// rendering parsed `@` mention tokens as rich inline pills while keeping clean multiline selection.
+/// rendering Markdown (headings, bold, italic, inline code, code blocks, lists, quotes, links)
+/// cleanly integrated with inline `@` mention pills while keeping multiline selection.
 struct SelectableMessage {
     id: ElementId,
     selector: String,
     focus_handle: FocusHandle,
+    raw_text: String,
+    tone: MessageBubbleTone,
+    doc: ParsedRoomMarkdown,
     buffer: TextBuffer,
-    pills: Vec<InlinePillSpec>,
-    shaped: Option<Rc<InlineLayout>>,
+    shaped: Option<Rc<DocShaped>>,
     bounds: Option<Bounds<Pixels>>,
     selecting: bool,
+    mouse_down_pos: Option<Point<Pixels>>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     shell: WeakEntity<Shell>,
 }
@@ -991,24 +3137,32 @@ impl Focusable for SelectableMessage {
 }
 
 impl SelectableMessage {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: ElementId,
         selector: String,
         text: &str,
-        pills: Vec<InlinePillSpec>,
+        line_id: &str,
+        team: &Team,
+        tone: MessageBubbleTone,
         active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
         shell: WeakEntity<Shell>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let doc = parse_room_markdown(text, line_id, team);
+        let buffer = TextBuffer::new(doc.plain_text.clone());
         Self {
             id,
             selector,
             focus_handle: cx.focus_handle(),
-            buffer: TextBuffer::new(normalize_line_breaks(text)),
-            pills,
+            raw_text: text.to_owned(),
+            tone,
+            doc,
+            buffer,
             shaped: None,
             bounds: None,
             selecting: false,
+            mouse_down_pos: None,
             active_selection,
             shell,
         }
@@ -1017,17 +3171,19 @@ impl SelectableMessage {
     fn set_content_if_changed(
         &mut self,
         text: &str,
-        pills: Vec<InlinePillSpec>,
+        line_id: &str,
+        team: &Team,
+        tone: MessageBubbleTone,
         cx: &mut Context<Self>,
     ) {
-        let normalized = normalize_line_breaks(text);
-        let text_changed = self.buffer.text() != normalized;
-        let pills_changed = self.pills != pills;
-        if text_changed || pills_changed {
-            if text_changed {
-                self.buffer.set_text(&normalized);
+        let next_doc = parse_room_markdown(text, line_id, team);
+        if self.raw_text != text || self.doc != next_doc || self.tone != tone {
+            if self.buffer.text() != next_doc.plain_text {
+                self.buffer.set_text(&next_doc.plain_text);
             }
-            self.pills = pills;
+            self.raw_text = text.to_owned();
+            self.tone = tone;
+            self.doc = next_doc;
             self.shaped = None;
             cx.notify();
         }
@@ -1063,7 +3219,7 @@ impl SelectableMessage {
     fn copy_selection_or_all(&self, cx: &App) {
         let selected = self.buffer.selected_text();
         let text = if selected.is_empty() {
-            self.buffer.text().to_owned()
+            self.raw_text.clone()
         } else {
             selected.to_owned()
         };
@@ -1089,30 +3245,15 @@ impl SelectableMessage {
         let _ = self.shell.update(cx, |_, cx| cx.notify());
     }
 
-    fn shape_inline(
+    fn shape_doc(
         &self,
         wrap_width: Option<Pixels>,
-        pills: &[(std::ops::Range<usize>, Size<Pixels>)],
+        pills: &[(Range<usize>, Size<Pixels>)],
         window: &Window,
         cx: &App,
-    ) -> InlineLayout {
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
-        let color = Hsla::from(cx.theme().palette.text.primary);
-        InlineLayout::shape(
-            InlineShapeRequest {
-                text: self.buffer.text(),
-                font: style.font(),
-                font_size,
-                line_height,
-                color,
-                wrap_width,
-                spans: &[],
-                pills,
-            },
-            window,
-        )
+    ) -> DocShaped {
+        let colors = bubble_colors(self.tone, &cx.theme().palette);
+        DocShaped::shape(&self.doc, wrap_width, pills, colors, window)
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
@@ -1123,7 +3264,7 @@ impl SelectableMessage {
         self.buffer.snap_to_grapheme(shaped.offset_for_point(at))
     }
 
-    fn pill_at(&self, position: Point<Pixels>) -> Option<std::ops::Range<usize>> {
+    fn pill_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
         let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
             return None;
         };
@@ -1131,10 +3272,19 @@ impl SelectableMessage {
         shaped.pill_range_for_point(at)
     }
 
+    fn link_at(&self, position: Point<Pixels>) -> Option<&str> {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return None;
+        };
+        let at = point(position.x - bounds.left(), position.y - bounds.top());
+        shaped.link_at_point(at)
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.claim_active_selection(cx);
         self.selecting = true;
+        self.mouse_down_pos = Some(event.position);
         let prev = self.buffer.selected();
         let index = self.index_at(event.position);
         let pill = self.pill_at(event.position);
@@ -1171,9 +3321,17 @@ impl SelectableMessage {
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
             self.selecting = false;
+            if let Some(down_pos) = self.mouse_down_pos.take()
+                && self.buffer.selected().is_empty()
+                && (event.position.x - down_pos.x).abs() <= px(4.0)
+                && (event.position.y - down_pos.y).abs() <= px(4.0)
+                && let Some(url) = self.link_at(event.position).map(str::to_owned)
+            {
+                cx.open_url(&url);
+            }
             cx.notify();
         }
     }
@@ -1211,13 +3369,15 @@ impl SelectableMessage {
 impl Render for SelectableMessage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selector = self.selector.clone();
+        let colors = bubble_colors(self.tone, &cx.theme().palette);
         div()
             .id(self.id.clone())
+            .min_w_0()
             .debug_selector(move || selector.clone())
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .text_style(TYPE_BODY)
-            .text_color(cx.theme().palette.text.primary)
+            .text_color(colors.text)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -1235,12 +3395,12 @@ struct SelectableMessageElement {
 
 struct SelectableRequestState {
     pills: Vec<AnyElement>,
-    pill_sizes: Vec<(std::ops::Range<usize>, Size<Pixels>)>,
+    pill_sizes: Vec<(Range<usize>, Size<Pixels>)>,
 }
 
 struct SelectablePrepaint {
-    shaped: Rc<InlineLayout>,
-    selection: Vec<gpui::PaintQuad>,
+    shaped: Rc<DocShaped>,
+    selection: Vec<PaintQuad>,
     pills: Vec<AnyElement>,
 }
 
@@ -1265,7 +3425,7 @@ impl Element for SelectableMessageElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let (selected, specs) = {
             let msg = self.message.read(cx);
-            (msg.buffer.selected(), msg.pills.clone())
+            (msg.buffer.selected(), msg.doc.pills.clone())
         };
         let mut pills = Vec::with_capacity(specs.len());
         let mut pill_sizes = Vec::with_capacity(specs.len());
@@ -1287,12 +3447,9 @@ impl Element for SelectableMessageElement {
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let wrap_width = known.width.or(match available.width {
                 AvailableSpace::Definite(width) => Some(width),
-                AvailableSpace::MinContent => Some(px(0.)),
-                AvailableSpace::MaxContent => None,
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
             });
-            let shaped = message
-                .read(cx)
-                .shape_inline(wrap_width, &sizes, window, cx);
+            let shaped = message.read(cx).shape_doc(wrap_width, &sizes, window, cx);
             let width = known.width.unwrap_or(shaped.content_width);
             size(width, shaped.content_height)
         });
@@ -1308,16 +3465,13 @@ impl Element for SelectableMessageElement {
         window: &mut Window,
         cx: &mut App,
     ) -> SelectablePrepaint {
-        let palette = cx.theme().palette;
-        let shaped = Rc::new(self.message.read(cx).shape_inline(
-            Some(bounds.size.width),
-            &state.pill_sizes,
-            window,
-            cx,
-        ));
-        let selected = self.message.read(cx).buffer.selected();
+        let msg_ref = self.message.read(cx);
+        let colors = bubble_colors(msg_ref.tone, &cx.theme().palette);
+        let shaped =
+            Rc::new(msg_ref.shape_doc(Some(bounds.size.width), &state.pill_sizes, window, cx));
+        let selected = msg_ref.buffer.selected();
         let selection = if !selected.is_empty() {
-            shaped.selection_quads(selected, bounds.origin, Hsla::from(palette.selection.bg))
+            shaped.selection_quads(selected, bounds.origin, Hsla::from(colors.selection_bg))
         } else {
             Vec::new()
         };
@@ -1361,17 +3515,9 @@ impl Element for SelectableMessageElement {
             });
         }
         let selection = std::mem::take(&mut prepaint.selection);
-        prepaint.shaped.paint(
-            InlinePaint {
-                bounds,
-                origin: bounds.origin,
-                selection,
-                pills: &mut prepaint.pills,
-                caret: None,
-            },
-            window,
-            cx,
-        );
+        prepaint
+            .shaped
+            .paint(bounds, selection, &mut prepaint.pills, window, cx);
     }
 }
 
@@ -1381,6 +3527,7 @@ fn message_action_icons(
     speaker_name: String,
     selected_text: Option<&str>,
     selectable: Option<Entity<SelectableMessage>>,
+    surface: Surface,
     frame: &RoomFrame,
 ) -> Vec<AnyElement> {
     if line.text.is_empty() {
@@ -1394,7 +3541,7 @@ fn message_action_icons(
     if let Some(msg) = selectable.clone() {
         let copy_btn = IconButton::new(format!("room-copy-{}", line.id), IconName::Copy, "Copy")
             .size(ButtonSize::Compact)
-            .surface(Surface::Canvas)
+            .surface(surface)
             .on_click(move |_, cx| {
                 msg.read(cx).copy_selection_or_all(cx);
             });
@@ -1417,7 +3564,7 @@ fn message_action_icons(
         reply_tip,
     )
     .size(ButtonSize::Compact)
-    .surface(Surface::Canvas)
+    .surface(surface)
     .on_click(move |window, cx| {
         let _ = shell.update(cx, |shell, cx| {
             shell.quote_room_line(
@@ -1426,6 +3573,7 @@ fn message_action_icons(
                     line: id.clone(),
                     speaker: speaker_name.clone(),
                     excerpt: quote_source.clone(),
+                    is_excerpt: has_selection,
                     answers_replies,
                 },
                 window,
@@ -1443,8 +3591,56 @@ fn message_action_icons(
     icons
 }
 
-/// One line: a person's bubble on the right, or a bot's row with its character, name, Lead tag, time,
-/// selectable text with inline mention pills, Copy/Reply icon buttons, and its task, routine or choice card.
+fn is_long_message(text: &str) -> bool {
+    text.chars().count() > LONG_MESSAGE_COLLAPSE_CHARS
+        || text.lines().count() > LONG_MESSAGE_COLLAPSE_LINES
+}
+
+fn clamp_long_message(text: &str) -> String {
+    clamp_preview(
+        text,
+        LONG_MESSAGE_COLLAPSE_LINES,
+        LONG_MESSAGE_COLLAPSE_CHARS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectable_message_entity(
+    state_id: ElementId,
+    selector: String,
+    text: &str,
+    line_id: &str,
+    team: &Team,
+    tone: MessageBubbleTone,
+    frame: &RoomFrame,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<SelectableMessage> {
+    let active_selection = frame.active_selection.clone();
+    let shell_weak = frame.shell.clone();
+    let initial_text = text.to_owned();
+    let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
+        SelectableMessage::new(
+            state_id,
+            selector,
+            &initial_text,
+            line_id,
+            team,
+            tone,
+            active_selection,
+            shell_weak,
+            cx,
+        )
+    });
+    entity.update(cx, |msg, cx| {
+        msg.set_content_if_changed(text, line_id, team, tone, cx);
+    });
+    entity
+}
+
+/// One line: a person's accent bubble on the right, or a bot's elevated bubble on the left with
+/// its character, name, Lead tag, time, Markdown + inline mention pills, Copy/Reply icon buttons,
+/// optional `Show full response` / `View session` controls, and its task, routine or choice card.
 fn line_view(
     index: usize,
     line: &RoomLine,
@@ -1455,33 +3651,38 @@ fn line_view(
 ) -> AnyElement {
     let (team, shell) = (&frame.team, &frame.shell);
     let palette = theme.palette;
-    let selectable = (!line.text.is_empty()).then(|| {
-        let parsed_mentions = parse_room_inline_mentions(&line.text, team);
-        let inline_pills = room_inline_pill_specs(&line.id, &parsed_mentions, team);
+    let is_person = matches!(line.speaker, Speaker::Person);
+    let tone = if is_person {
+        MessageBubbleTone::Person
+    } else {
+        MessageBubbleTone::Bot
+    };
+    let is_highlighted = frame.highlighted_message.as_deref() == Some(line.id.as_str());
+    let expanded = frame.expanded_responses.contains(&line.id);
+    let long_plain = !is_person && line.session_id.is_none() && is_long_message(&line.text);
+    let display_text = if long_plain && !expanded {
+        clamp_long_message(&line.text)
+    } else {
+        line.text.clone()
+    };
+
+    let selectable = (!display_text.is_empty()).then(|| {
         let state_id = ElementId::Name(SharedString::from(format!(
             "room-msg-text:{}:{index}:{}",
             team.id.0, line.id
         )));
         let selector = format!("room-message-text-{}", line.id);
-        let active_selection = frame.active_selection.clone();
-        let shell_weak = shell.clone();
-        let initial_text = line.text.clone();
-        let initial_pills = inline_pills.clone();
-        let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
-            SelectableMessage::new(
-                state_id,
-                selector,
-                &initial_text,
-                initial_pills,
-                active_selection,
-                shell_weak,
-                cx,
-            )
-        });
-        entity.update(cx, |msg, cx| {
-            msg.set_content_if_changed(&line.text, inline_pills, cx)
-        });
-        entity
+        selectable_message_entity(
+            state_id,
+            selector,
+            &display_text,
+            &line.id,
+            team,
+            tone,
+            frame,
+            window,
+            cx,
+        )
     });
     let selected_text = selectable
         .as_ref()
@@ -1494,6 +3695,7 @@ fn line_view(
                 "You".to_owned(),
                 selected_text.as_deref(),
                 selectable.clone(),
+                Surface::Canvas,
                 frame,
             );
             let actions = div()
@@ -1507,24 +3709,37 @@ fn line_view(
                         .child(line.time.clone()),
                 )
                 .children(action_icons);
+            let mut bubble = div()
+                .max_w(px(560.))
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .rounded(px(RADIUS_LG))
+                .bg(palette.accent.default)
+                .text_style(TYPE_BODY)
+                .text_color(palette.accent.on)
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .debug_selector(|| "room-person-bubble".to_owned());
+            if is_highlighted {
+                bubble = bubble
+                    .border_2()
+                    .border_color(palette.border.focus)
+                    .debug_selector({
+                        let id = line.id.clone();
+                        move || format!("room-message-highlighted-{id}")
+                    });
+            }
+            bubble = bubble
+                .children(quote_view(line, team.id, shell, tone, theme))
+                .when_some(selectable, |bubble, msg| bubble.child(msg));
             div()
                 .flex()
                 .flex_col()
                 .items_end()
                 .gap(px(SPACE_1))
-                .child(
-                    div()
-                        .max_w(px(560.))
-                        .px(px(SPACE_3))
-                        .py(px(SPACE_2))
-                        .rounded(px(RADIUS_LG))
-                        .bg(palette.surface.raised)
-                        .text_style(TYPE_BODY)
-                        .text_color(palette.text.primary)
-                        .debug_selector(|| "room-person-line".to_owned())
-                        .children(line.quote.as_deref().map(|quote| quote_view(quote, theme)))
-                        .when_some(selectable, |bubble, msg| bubble.child(msg)),
-                )
+                .debug_selector(|| "room-person-line".to_owned())
+                .child(bubble)
                 .child(actions)
                 .into_any_element()
         }
@@ -1576,13 +3791,14 @@ fn line_view(
             let name_color = speaker_agent_kind(speaker, team)
                 .and_then(|kind| frame.brands.get(kind))
                 .map_or(palette.text.primary, |brand| {
-                    brand_name_color(brand, palette.surface.canvas)
+                    brand_name_color(brand, palette.surface.raised)
                 });
             let action_icons = message_action_icons(
                 line,
                 name.clone(),
                 selected_text.as_deref(),
                 selectable.clone(),
+                Surface::Raised,
                 frame,
             );
             let meta = div()
@@ -1611,15 +3827,39 @@ fn line_view(
                         .child(line.time.clone()),
                 )
                 .children(action_icons);
-            let body = div()
+
+            let response_controls = response_actions_row(line, expanded, long_plain, shell);
+            let expanded_panel = (expanded && line.session_id.is_some())
+                .then(|| expanded_session_panel(line, index, frame, theme, window, cx));
+
+            let mut bubble = div()
                 .flex()
-                .flex_1()
                 .flex_col()
-                .gap(px(SPACE_1))
+                .gap(px(SPACE_2))
                 .min_w_0()
+                .max_w(px(LAYOUT_CONVERSATION_READING))
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .rounded(px(RADIUS_LG))
+                .bg(palette.surface.raised)
+                .debug_selector(|| "room-bot-bubble".to_owned());
+            if is_highlighted {
+                bubble = bubble
+                    .border_2()
+                    .border_color(palette.accent.default)
+                    .debug_selector({
+                        let id = line.id.clone();
+                        move || format!("room-message-highlighted-{id}")
+                    });
+            } else {
+                bubble = bubble.border_1().border_color(palette.border.subtle);
+            }
+            bubble = bubble
                 .child(meta)
-                .children(line.quote.as_deref().map(|quote| quote_view(quote, theme)))
+                .children(quote_view(line, team.id, shell, tone, theme))
                 .when_some(selectable, |body, msg| body.child(msg))
+                .when_some(response_controls, |body, row| body.child(row))
+                .when_some(expanded_panel, |body, panel| body.child(panel))
                 .children(
                     line.task
                         .as_ref()
@@ -1650,6 +3890,7 @@ fn line_view(
                 }));
             div()
                 .flex()
+                .items_start()
                 .gap(px(SPACE_3))
                 .debug_selector(|| "room-bot-line".to_owned())
                 .child(
@@ -1666,22 +3907,213 @@ fn line_view(
                                 .state(char_state),
                         ),
                 )
-                .child(body)
+                .child(div().flex_1().min_w_0().child(bubble))
                 .into_any_element()
         }
     }
 }
 
-/// The line a reply quotes, above its text.
-fn quote_view(quote: &str, theme: &Theme) -> impl IntoElement {
+/// Optional `Show full response` / `Show less` toggle and `View session` link for bot messages.
+fn response_actions_row(
+    line: &RoomLine,
+    expanded: bool,
+    long_plain: bool,
+    shell: &WeakEntity<Shell>,
+) -> Option<AnyElement> {
+    let has_session = line.session_id.is_some();
+    if !has_session && !long_plain {
+        return None;
+    }
+    let mut row = div().flex().flex_wrap().items_center().gap(px(SPACE_2));
+    if has_session || long_plain {
+        let toggle_shell = shell.clone();
+        let line_id = line.id.clone();
+        let sid = line.session_id.clone();
+        let label = if expanded {
+            "Show less"
+        } else {
+            "Show full response"
+        };
+        row = row.child(
+            Button::new(format!("room-full-response-{}", line.id), label)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = toggle_shell.update(cx, |shell, cx| {
+                        shell.toggle_full_response(line_id.clone(), sid.clone(), cx);
+                    });
+                }),
+        );
+    }
+    if let Some(sid) = line.session_id.clone() {
+        let open_shell = shell.clone();
+        row = row.child(
+            Button::new(format!("room-view-session-{}", line.id), "View session")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = open_shell.update(cx, |shell, cx| {
+                        shell.open_session(&sid, cx);
+                    });
+                }),
+        );
+    }
+    Some(row.into_any_element())
+}
+
+fn expanded_session_panel(
+    line: &RoomLine,
+    index: usize,
+    frame: &RoomFrame,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let p = theme.palette;
+    let sid = line.session_id.as_deref().unwrap_or_default();
+    let content: AnyElement = match frame.session_outputs.get(sid) {
+        None | Some(SessionOutputState::Loading) => div()
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.secondary)
+            .child("Loading full response…")
+            .into_any_element(),
+        Some(SessionOutputState::Loaded(Some(full_text))) => {
+            let state_id = ElementId::Name(SharedString::from(format!(
+                "room-msg-full:{}:{index}:{}",
+                frame.team.id.0, line.id
+            )));
+            let selector = format!("room-full-response-text-{}", line.id);
+            selectable_message_entity(
+                state_id,
+                selector,
+                full_text,
+                &format!("{}-full", line.id),
+                &frame.team,
+                MessageBubbleTone::Bot,
+                frame,
+                window,
+                cx,
+            )
+            .into_any_element()
+        }
+        Some(SessionOutputState::Loaded(None)) => div()
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.secondary)
+            .child("No additional session output beyond this summary.")
+            .into_any_element(),
+        Some(SessionOutputState::Failed(err)) => div()
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.secondary)
+            .child(format!("Could not load session output: {err}"))
+            .into_any_element(),
+    };
     div()
-        .pl(px(SPACE_2))
-        .border_l_1()
-        .border_color(theme.palette.border.subtle)
-        .text_style(TYPE_CAPTION)
-        .text_color(theme.palette.text.secondary)
-        .debug_selector(|| "room-quote".to_owned())
-        .child(quote.to_owned())
+        .p(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface.sunken)
+        .border_1()
+        .border_color(p.border.subtle)
+        .debug_selector({
+            let id = line.id.clone();
+            move || format!("room-full-response-body-{id}")
+        })
+        .child(content)
+        .into_any_element()
+}
+
+/// WhatsApp-style compact clickable quoted reference inside a message bubble.
+fn quote_view(
+    line: &RoomLine,
+    team: TeamId,
+    shell: &WeakEntity<Shell>,
+    tone: MessageBubbleTone,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    let p = theme.palette;
+    let (author, preview) = match (line.quote_author.as_deref(), line.quote_text.as_deref()) {
+        (Some(author), Some(text)) => (
+            Some(author.to_owned()),
+            clamp_preview(text, BUBBLE_QUOTE_MAX_LINES, BUBBLE_QUOTE_MAX_CHARS),
+        ),
+        _ => (
+            None,
+            clamp_preview(
+                line.quote.as_deref()?,
+                BUBBLE_QUOTE_MAX_LINES,
+                BUBBLE_QUOTE_MAX_CHARS,
+            ),
+        ),
+    };
+    let (bg, bar_color, author_color, body_color) = match tone {
+        MessageBubbleTone::Person => (
+            Color::rgba8(0, 0, 0, 0.18),
+            p.accent.on,
+            p.accent.on,
+            Color {
+                a: 0.88,
+                ..p.accent.on
+            },
+        ),
+        MessageBubbleTone::Bot => (
+            p.surface.sunken,
+            p.accent.default,
+            p.text.primary,
+            p.text.secondary,
+        ),
+    };
+    let mut card = div()
+        .id(format!("room-quote-jump-{}", line.id))
+        .flex()
+        .items_stretch()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_SM))
+        .bg(bg)
+        .debug_selector(|| "room-quote".to_owned());
+    if let Some(target_id) = line.reply_to.clone() {
+        let jump_shell = shell.clone();
+        card = card.cursor_pointer().on_click(move |_, _, cx| {
+            let _ = jump_shell.update(cx, |shell, cx| {
+                shell.jump_to_room_message(team, target_id.clone(), cx);
+            });
+        });
+    }
+    Some(
+        card.child(
+            div()
+                .w(px(3.0))
+                .flex_none()
+                .rounded(px(RADIUS_FULL))
+                .bg(bar_color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .debug_selector({
+                    let id = line.id.clone();
+                    move || format!("room-quote-jump-{id}")
+                })
+                .when_some(author, |col, author| {
+                    col.child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(author_color)
+                            .child(author),
+                    )
+                })
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(body_color)
+                        .child(preview),
+                ),
+        )
+        .into_any_element(),
+    )
 }
 
 /// The card of the task a line is about, with the way to its Board and the children it delegated (decision 0128).
@@ -1848,33 +4280,74 @@ fn composer_dock(frame: &RoomFrame, theme: &Theme) -> impl IntoElement {
                 .child(text.clone()),
         );
     }
-    if let Some(quote) = &frame.replying {
+    if let Some(banner) = &frame.replying {
         has_strip = true;
+        let team_id = frame.team.id;
+        let jump_shell = frame.shell.clone();
+        let jump_id = banner.line_id.clone();
         let cancel = frame.shell.clone();
+        let p = theme.palette;
         strip = strip.child(
             div()
                 .flex()
-                .items_center()
+                .items_stretch()
                 .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .rounded(px(RADIUS_MD))
+                .bg(p.surface.raised)
+                .border_1()
+                .border_color(p.border.subtle)
                 .debug_selector(|| "room-replying".to_owned())
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(theme.palette.text.secondary)
-                        .child(format!("Replying to {quote}")),
+                        .w(px(3.0))
+                        .flex_none()
+                        .rounded(px(RADIUS_FULL))
+                        .bg(p.accent.default),
                 )
                 .child(
-                    Button::new("room-reply-cancel", "Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, cx| {
-                            let _ = cancel.update(cx, |shell, cx| {
-                                shell.room_page.reply = None;
-                                cx.notify();
+                    div()
+                        .id("room-reply-preview-jump")
+                        .debug_selector(|| "room-reply-preview-jump".to_owned())
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_click(move |_, _, cx| {
+                            let _ = jump_shell.update(cx, |shell, cx| {
+                                shell.jump_to_room_message(team_id, jump_id.clone(), cx);
                             });
-                        }),
+                        })
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_STRONG)
+                                .text_color(p.accent.fg)
+                                .debug_selector(|| "room-reply-author".to_owned())
+                                .child(banner.author.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .debug_selector(|| "room-reply-preview-text".to_owned())
+                                .child(banner.preview.clone()),
+                        ),
+                )
+                .child(
+                    div().flex_none().flex().items_center().child(
+                        IconButton::new("room-reply-cancel", IconName::X, "Cancel reply")
+                            .size(ButtonSize::Compact)
+                            .surface(Surface::Raised)
+                            .on_click(move |_, cx| {
+                                let _ = cancel.update(cx, |shell, cx| {
+                                    shell.room_page.reply = None;
+                                    cx.notify();
+                                });
+                            }),
+                    ),
                 ),
         );
     }
@@ -3194,11 +5667,13 @@ mod tests {
             .read_with(cx, |shell, _| shell.room_page.reply.clone());
         assert_eq!(
             banner_quote,
-            Some((
-                TeamId(1),
-                "hello world snippet".to_owned(),
-                format!("Mara: {copied}")
-            ))
+            Some(PendingReply {
+                team: TeamId(1),
+                line: "hello world snippet".to_owned(),
+                author: "Mara".to_owned(),
+                preview: copied.clone(),
+                is_excerpt: true,
+            })
         );
         type_line(&rig, cx, "Confirming");
         click(cx, "composer-primary");
@@ -3223,11 +5698,13 @@ mod tests {
             .read_with(cx, |shell, _| shell.room_page.reply.clone());
         assert_eq!(
             person_quote,
-            Some((
-                TeamId(1),
-                "alpha beta gamma".to_owned(),
-                "You: alpha beta gamma".to_owned()
-            ))
+            Some(PendingReply {
+                team: TeamId(1),
+                line: "alpha beta gamma".to_owned(),
+                author: "You".to_owned(),
+                preview: "alpha beta gamma".to_owned(),
+                is_excerpt: false,
+            })
         );
     }
 
@@ -3498,5 +5975,530 @@ mod tests {
         assert!(cx.debug_bounds("room-line-char-coord-msg").is_some());
         assert!(cx.debug_bounds("room-typing-char-0").is_some());
         assert!(cx.debug_bounds("room-typing-dots-0").is_some());
+    }
+
+    fn many_messages(count: usize) -> Vec<TeamRoomMessage> {
+        (0..count)
+            .map(|i| {
+                let mut msg = line(
+                    if i % 2 == 0 {
+                        RoomAuthor::Person
+                    } else {
+                        RoomAuthor::Bot
+                    },
+                    (i % 2 == 1).then_some(("b1", "Mara")),
+                    &format!("Message {i}: line one\nline two\nline three"),
+                );
+                msg.id = format!("msg-{i}");
+                msg
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn auto_scroll_opens_and_returns_at_bottom_follows_near_bottom_and_respects_manual_scroll_up(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = open_room(cx);
+        let initial = many_messages(30);
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 1,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(initial.clone()),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        draw(cx);
+
+        let handle = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_scroll_handle(TeamId(1)))
+            .expect("room scroll handle");
+        let max_y = f32::from(handle.max_offset().y);
+        assert!(
+            max_y > 50.0,
+            "30 messages overflow viewport (max_y={max_y})"
+        );
+        assert!(
+            (f32::from(handle.offset().y) + max_y).abs() <= 2.0,
+            "opening room scrolls to bottom: offset={:?}, max={:?}",
+            handle.offset(),
+            handle.max_offset()
+        );
+
+        // User scrolls up to read history -> receiving a new message must not hijack scroll.
+        handle.set_offset(point(px(0.), px(0.)));
+        draw(cx);
+        let mut with_31 = initial.clone();
+        let mut msg31 = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Message 30: new arrival",
+        );
+        msg31.id = "msg-30".into();
+        with_31.push(msg31);
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 2,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(with_31.clone()),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            f32::from(handle.offset().y).abs() <= 2.0,
+            "scroll stays at top when user scrolled up: {:?}",
+            handle.offset()
+        );
+
+        // User scrolls near bottom -> receiving another message auto-scrolls to bottom.
+        let current_max = f32::from(handle.max_offset().y);
+        handle.set_offset(point(px(0.), px(-(current_max - 20.0).max(0.0))));
+        draw(cx);
+        let mut with_32 = with_31;
+        let mut msg32 = line(RoomAuthor::Bot, Some(("b1", "Mara")), "Message 31: follow");
+        msg32.id = "msg-31".into();
+        with_32.push(msg32);
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 3,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(with_32),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        draw(cx);
+        let next_max = f32::from(handle.max_offset().y);
+        assert!(
+            (f32::from(handle.offset().y) + next_max).abs() <= 2.0,
+            "near-bottom new message auto-scrolls to bottom: offset={:?}, max={next_max}",
+            handle.offset()
+        );
+
+        // Scroll up, navigate to Board, then return to Conference -> auto-scrolls to bottom again.
+        handle.set_offset(point(px(0.), px(0.)));
+        draw(cx);
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let returned_max = f32::from(handle.max_offset().y);
+        assert!(
+            (f32::from(handle.offset().y) + returned_max).abs() <= 2.0,
+            "returning to Conference scrolls back to bottom: offset={:?}, max={returned_max}",
+            handle.offset()
+        );
+    }
+
+    #[gpui::test]
+    fn markdown_renders_headings_emphasis_code_lists_links_with_inline_mentions_and_multiline_copy(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = open_room(cx);
+        let md_body = "\
+# Release Summary
+
+Check **@Mara** and *italic* with `inline_code` plus @file:my_file_name.rs and [Docs](https://example.com/docs).
+
+- First bullet for @project:duwest
+- Second bullet item
+
+```rust
+fn demo() {
+    println!(\"@Mara not_a_pill\");
+}
+```";
+        let mut msg = line(RoomAuthor::Bot, Some(("b1", "Mara")), md_body);
+        msg.id = "md-msg".into();
+
+        // Verify Markdown + mention parsing preserves mentions outside code, ignores inside code,
+        // and does not let underscores in `@file:my_file_name.rs` trigger italics.
+        let team_data = rig.shell.read_with(cx, |shell, _| {
+            shell.model.teams().team(TeamId(1)).unwrap().clone()
+        });
+        let parsed = parse_room_markdown(md_body, "md-msg", &team_data);
+        assert!(matches!(
+            parsed.blocks[0],
+            MdBlock::Heading { level: 1, .. }
+        ));
+        assert!(matches!(parsed.blocks[1], MdBlock::Paragraph { .. }));
+        assert!(matches!(
+            parsed.blocks[2],
+            MdBlock::List { ordered: false, .. }
+        ));
+        assert!(matches!(
+            parsed.blocks[3],
+            MdBlock::Code {
+                language: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            parsed.pills.len(),
+            3,
+            "mentions in code block are ignored: {:?}",
+            parsed.pills
+        );
+        assert_eq!(parsed.pills[0].name.as_ref(), "Mara");
+        assert_eq!(parsed.pills[1].name.as_ref(), "my_file_name.rs");
+        assert_eq!(parsed.pills[2].name.as_ref(), "duwest");
+
+        rig.updates
+            .send(room_read(vec![msg]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(cx.debug_bounds("room-message-text-md-msg").is_some());
+        assert!(cx.debug_bounds("room-inline-mention-md-msg-0").is_some());
+        assert!(cx.debug_bounds("room-inline-mention-md-msg-1").is_some());
+        assert!(cx.debug_bounds("room-inline-mention-md-msg-2").is_some());
+        assert!(cx.debug_bounds("room-inline-mention-md-msg-3").is_none());
+
+        let bounds = cx
+            .debug_bounds("room-message-text-md-msg")
+            .expect("markdown message bounds");
+        let start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+        let end = point(bounds.right() + px(24.0), bounds.bottom() + px(16.0));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Ctrl+C copies rendered markdown text");
+        assert!(copied.contains("Release Summary"));
+        assert!(copied.contains("inline_code"));
+        assert!(copied.contains("Docs"));
+        assert!(copied.contains("fn demo()"));
+    }
+
+    #[gpui::test]
+    fn bot_message_with_session_offers_show_full_response_and_view_session(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::chat::{ChatHistoryPage, ChatItem, MessageState};
+        use massorca_protocol::methods::tasks::{
+            CardState, Column as WireColumn, Task, TaskOrigin,
+        };
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = team("t1", "Desarrollo");
+        record.bots = vec![bot("b1", "Mara", false), bot("b2", "Bruno", true)];
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("the store listens");
+        rig.updates
+            .send(StoreUpdate::AgentChanged(Box::new(
+                crate::service::fixtures::agent("sess-42", "w1", 1),
+            )))
+            .expect("the store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        let _ = std::iter::from_fn(|| rig.script.next()).collect::<Vec<_>>();
+        let mut msg = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Done: Audit complete (summary)",
+        );
+        msg.id = "sess-msg".into();
+        msg.task = Some(Task {
+            id: "task-9".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Audit repo".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Done,
+            state: CardState::Done,
+            session_id: Some("sess-42".into()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        rig.updates
+            .send(room_read(vec![msg]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("button:room-full-response-sess-msg")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("button:room-view-session-sess-msg")
+                .is_some()
+        );
+
+        click(cx, "button:room-full-response-sess-msg");
+        let (params, reply) = std::iter::from_fn(|| rig.script.next())
+            .find_map(|cmd| match cmd {
+                Command::Chat(crate::service::ChatCommand::History { params, reply }) => {
+                    Some((params, reply))
+                }
+                _ => None,
+            })
+            .expect("Show full response fetches session chat history");
+        assert_eq!(params.session, "sess-42");
+        let _ = reply.send(Ok(ChatHistoryPage {
+            epoch: "e1".into(),
+            items: vec![ChatItem {
+                id: "c1".into(),
+                position: 1,
+                seq: 1,
+                turn: Some("t1".into()),
+                parent: None,
+                at_ms: 1,
+                body: ChatItemBody::AssistantMessage {
+                    text: "Full **detailed** audit transcript output.".into(),
+                    state: MessageState::Completed,
+                },
+            }],
+            has_older: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("room-full-response-body-sess-msg")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-full-response-text-sess-msg")
+                .is_some()
+        );
+
+        // Collapsing hides the expanded body in place.
+        click(cx, "button:room-full-response-sess-msg");
+        assert!(
+            cx.debug_bounds("room-full-response-body-sess-msg")
+                .is_none()
+        );
+
+        // Clicking View session opens the session transcript directly.
+        click(cx, "button:room-view-session-sess-msg");
+        rig.shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.model().snapshot().active_session.as_deref(),
+                Some("sess-42")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn whatsapp_reply_banner_and_clickable_quote_jump_scroll_and_highlight_original_message(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::team_room::{RoomQuote, TeamRoomPosted};
+
+        let (mut rig, cx) = open_room(cx);
+        let mut messages = many_messages(25);
+        messages[0].text = "First line of original parent\nSecond line\nThird line\nFourth line that should clamp cleanly".into();
+        let mut reply_msg = line(RoomAuthor::Person, None, "Follow up answer");
+        reply_msg.id = "msg-reply-1".into();
+        reply_msg.reply_to = Some("msg-0".into());
+        reply_msg.quoted = Some(RoomQuote {
+            id: "msg-0".into(),
+            author: RoomAuthor::Person,
+            bot_name: None,
+            text: "First line of original parent".into(),
+        });
+        messages.push(reply_msg);
+
+        rig.updates
+            .send(room_read(messages))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        draw(cx);
+
+        // Clicking quoted reference inside the sent bubble jumps to msg-0 and highlights it.
+        click(cx, "room-quote-jump-msg-reply-1");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-message-highlighted-msg-0").is_some(),
+            "parent bubble highlights on quote click"
+        );
+        let handle = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_scroll_handle(TeamId(1)))
+            .expect("scroll handle");
+        assert!(
+            f32::from(handle.offset().y) > -f32::from(handle.max_offset().y) + 20.0,
+            "scroll jumped up toward msg-0: offset={:?}, max={:?}",
+            handle.offset(),
+            handle.max_offset()
+        );
+
+        // Clicking Reply on msg-0 opens the WhatsApp-style banner without copying parent into composer.
+        click(cx, "icon-button:room-reply-msg-0");
+        assert!(cx.debug_bounds("room-replying").is_some());
+        assert!(cx.debug_bounds("room-reply-author").is_some());
+        assert!(cx.debug_bounds("room-reply-preview-text").is_some());
+        assert!(cx.debug_bounds("icon-button:room-reply-cancel").is_some());
+        rig.shell.read_with(cx, |shell, cx| {
+            let composer = shell.room_composer_entity(TeamId(1)).expect("composer");
+            assert_eq!(composer.read(cx).draft(cx), "");
+            let pending = shell.room_page.reply.as_ref().expect("pending reply");
+            assert!(
+                pending.preview.ends_with('…'),
+                "clamped preview: {}",
+                pending.preview
+            );
+        });
+
+        // Cancel button clears banner cleanly; re-opening and sending forwards `reply_to` only.
+        click(cx, "icon-button:room-reply-cancel");
+        assert!(cx.debug_bounds("room-replying").is_none());
+
+        click(cx, "icon-button:room-reply-msg-0");
+        click(cx, "room-reply-preview-jump");
+        draw(cx);
+        assert!(cx.debug_bounds("room-message-highlighted-msg-0").is_some());
+
+        type_line(&rig, cx, "Confirmed reference");
+        click(cx, "composer-primary");
+        let Some(Command::Room(RoomCommand::Post { params, reply })) = rig.script.next() else {
+            panic!("Send posts reply");
+        };
+        assert_eq!(params.reply_to.as_deref(), Some("msg-0"));
+        assert_eq!(params.text, "Confirmed reference");
+        let _ = reply.send(Ok(TeamRoomPosted {
+            messages: Vec::new(),
+        }));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn distinct_bubbles_and_compact_open_on_board_spacing_in_light_and_dark_themes(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::tasks::{
+            CardState, Column as WireColumn, Task, TaskOrigin,
+        };
+        use massorca_ui::Appearance;
+
+        // Contrast check for user accent bubble & bot elevated bubble in both Light and Dark themes.
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let p = Theme::new(appearance).palette;
+            let person = bubble_colors(MessageBubbleTone::Person, &p);
+            assert!(
+                person.text.contrast(p.accent.default) >= 4.5,
+                "{appearance:?} person text contrast"
+            );
+            assert!(
+                person.link.contrast(p.accent.default) >= 4.5,
+                "{appearance:?} person link contrast"
+            );
+            let bot_colors = bubble_colors(MessageBubbleTone::Bot, &p);
+            assert!(
+                bot_colors.text.contrast(p.surface.raised) >= 4.5,
+                "{appearance:?} bot text contrast"
+            );
+        }
+
+        let (rig, cx) = open_room(cx);
+        let mut user_msg = line(RoomAuthor::Person, None, "Ship this feature");
+        user_msg.id = "u1".into();
+        let mut bot_msg = line(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Added to the Board: Ship",
+        );
+        bot_msg.id = "b1-msg".into();
+        bot_msg.task = Some(Task {
+            id: "task-1".into(),
+            team_id: "t1".into(),
+            project_id: None,
+            bot_id: Some("b1".into()),
+            title: "Ship".into(),
+            body: String::new(),
+            origin: TaskOrigin::Room,
+            column: WireColumn::Running,
+            state: CardState::Working,
+            session_id: None,
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            last_known: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+
+        rig.updates
+            .send(room_read(vec![user_msg, bot_msg]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        let person_bubble = cx
+            .debug_bounds("room-person-bubble")
+            .expect("person bubble");
+        let bot_bubble = cx.debug_bounds("room-bot-bubble").expect("bot bubble");
+        assert!(
+            person_bubble.left() > bot_bubble.left(),
+            "person bubble is right-aligned while bot bubble is left-aligned"
+        );
+
+        let text_bounds = cx
+            .debug_bounds("room-message-text-b1-msg")
+            .expect("bot message text bounds");
+        let board_btn_bounds = cx
+            .debug_bounds("button:room-open-board-b1-msg")
+            .expect("Open on Board button bounds");
+        let vertical_span = f32::from(board_btn_bounds.top() - text_bounds.bottom());
+        assert!(
+            (0.0..=100.0).contains(&vertical_span),
+            "compact gap between bot message text and Open on Board card (span={vertical_span})"
+        );
     }
 }
