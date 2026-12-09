@@ -10,8 +10,10 @@ use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
     HostedReviewAccount, HostedReviewProgram, HostedReviewProviderStatus, HostedReviewSignedIn,
 };
+use massorca_protocol::methods::hosted_services::{GhAccount, GhAccountsStatus};
 
 use crate::command::{self, Run, StatusFailure};
+use crate::error::ReviewError;
 
 /// Per command; a settings screen waits for at most two of them, since `gh` and `glab` run side by side.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,7 +22,7 @@ pub(crate) const VERSION_ARGS: [&str; 1] = ["--version"];
 pub(crate) const STATUS_ARGS: [&str; 2] = ["auth", "status"];
 
 /// Status marks the tools print before a line, such as `✓ Logged in` or `X Failed to log in`.
-const MARKS: [char; 10] = ['✓', '✔', '✗', '✘', '×', '!', '-', '*', 'X', 'x'];
+const MARKS: [char; 11] = ['✓', '✔', '√', '✗', '✘', '×', '!', '-', '*', 'X', 'x'];
 /// Phrases that say the tool holds no usable sign-in.
 const SIGNED_OUT: [&str; 8] = [
     "not logged in",
@@ -52,26 +54,131 @@ pub(crate) struct Tool<'a> {
 
 /// The tool's status, run in the neutral temporary folder with the status environment of decision 0188.
 pub(crate) fn status(tool: Tool<'_>) -> HostedReviewProviderStatus {
+    status_with_report(tool).0
+}
+
+/// The tool's provider status together with its parsed per-account protocols.
+pub(crate) fn status_with_report(
+    tool: Tool<'_>,
+) -> (HostedReviewProviderStatus, Vec<Option<String>>) {
     let version = match command::run_status(tool.program, &VERSION_ARGS, TIMEOUT) {
         Ok(run) => version_of(&run),
-        Err(failure) => return failed(tool, failure, HostedReviewProgram::Unknown, None),
+        Err(failure) => {
+            return (
+                failed(tool, failure, HostedReviewProgram::Unknown, None),
+                Vec::new(),
+            );
+        }
     };
     let run = match command::run_status(tool.program, &STATUS_ARGS, TIMEOUT) {
         Ok(run) => run,
-        Err(failure) => return failed(tool, failure, HostedReviewProgram::Found, version),
+        Err(failure) => {
+            return (
+                failed(tool, failure, HostedReviewProgram::Found, version),
+                Vec::new(),
+            );
+        }
     };
     let report = parse(&run.stdout, &run.stderr);
     let signed_in = report.signed_in();
     let diagnostic = diagnostic(tool, signed_in, &report);
-    HostedReviewProviderStatus {
-        provider: tool.provider,
-        program: HostedReviewProgram::Found,
-        version,
-        signed_in,
-        accounts: report.accounts,
-        diagnostic,
-        unparsed_lines: (report.unparsed > 0).then_some(report.unparsed),
+    (
+        HostedReviewProviderStatus {
+            provider: tool.provider,
+            program: HostedReviewProgram::Found,
+            version,
+            signed_in,
+            accounts: report.accounts,
+            diagnostic,
+            unparsed_lines: (report.unparsed > 0).then_some(report.unparsed),
+        },
+        report.protocols,
+    )
+}
+
+/// Converts a `gh` provider status + parsed protocols into the multi-account `GhAccountsStatus`.
+pub(crate) fn to_gh_accounts_status(
+    status: &HostedReviewProviderStatus,
+    protocols: &[Option<String>],
+) -> GhAccountsStatus {
+    let accounts: Vec<GhAccount> = status
+        .accounts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let login = entry.account.clone()?;
+            let protocol = protocols.get(index).cloned().flatten();
+            let active = entry.active.unwrap_or_else(|| {
+                entry.signed_in == HostedReviewSignedIn::Yes
+                    && status
+                        .accounts
+                        .iter()
+                        .filter(|other| {
+                            other.host == entry.host
+                                && other.signed_in == HostedReviewSignedIn::Yes
+                                && other.account.is_some()
+                        })
+                        .count()
+                        == 1
+            });
+            Some(GhAccount {
+                host: entry.host.clone(),
+                login,
+                protocol,
+                active,
+                signed_in: entry.signed_in,
+                scopes: entry.scopes.clone(),
+            })
+        })
+        .collect();
+    GhAccountsStatus {
+        program: status.program,
+        version: status.version.clone(),
+        signed_in: status.signed_in,
+        accounts,
+        diagnostic: status.diagnostic.clone(),
     }
+}
+
+/// Switches the active `gh` account via `gh auth switch --hostname <host> --user <login>`.
+/// Strictly validates `host` and `login` to prevent option/flag injection.
+pub(crate) fn switch_gh_account(
+    program: &Path,
+    host: &str,
+    login: &str,
+) -> Result<(), ReviewError> {
+    let host = plain_host(host.trim())
+        .ok_or_else(|| ReviewError::Unavailable("invalid GitHub host name".to_owned()))?;
+    let login = plain_name(login.trim())
+        .filter(|name| !name.starts_with('-'))
+        .ok_or_else(|| ReviewError::Unavailable("invalid GitHub account login".to_owned()))?;
+    let run = command::run_status(
+        program,
+        &[
+            "auth",
+            "switch",
+            "--hostname",
+            host.as_str(),
+            "--user",
+            login.as_str(),
+        ],
+        TIMEOUT,
+    )
+    .map_err(|failure| match failure {
+        StatusFailure::Missing => ReviewError::CliMissing,
+        StatusFailure::NotStarted => {
+            ReviewError::Unavailable("gh could not be started on this host".to_owned())
+        }
+        StatusFailure::Unanswered => {
+            ReviewError::Unavailable("gh did not answer in time".to_owned())
+        }
+    })?;
+    if !run.succeeded() {
+        return Err(ReviewError::Unavailable(format!(
+            "gh could not switch to {login}@{host}"
+        )));
+    }
+    Ok(())
 }
 
 fn missing(tool: Tool<'_>) -> HostedReviewProviderStatus {
@@ -171,6 +278,7 @@ fn version_of(run: &Run) -> Option<String> {
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     pub(crate) accounts: Vec<HostedReviewAccount>,
+    pub(crate) protocols: Vec<Option<String>>,
     pub(crate) signed_out: bool,
     pub(crate) unparsed: u32,
 }
@@ -199,6 +307,7 @@ impl Report {
         {
             self.accounts
                 .push(account(host.clone(), None, HostedReviewSignedIn::No));
+            self.protocols.push(None);
         }
     }
 }
@@ -231,6 +340,14 @@ pub(crate) fn parse(stdout: &str, stderr: &str) -> Report {
             if let Some(last) = report.accounts.last_mut() {
                 last.active = Some(rest.trim().eq_ignore_ascii_case("true"));
             }
+        } else if let Some(rest) = strip_prefix_ignore_case(line, "git operations protocol:") {
+            if let Some(last) = report.protocols.last_mut() {
+                *last = plain_protocol(rest.trim());
+            }
+        } else if let Some(proto) = legacy_git_protocol(line) {
+            if let Some(last) = report.protocols.last_mut() {
+                *last = Some(proto);
+            }
         } else if heading && let Some(name) = plain_host(line.trim_end_matches(':')) {
             host = Some(name);
         } else if !NOISE.iter().any(|phrase| lower.starts_with(phrase)) {
@@ -259,9 +376,31 @@ fn push_account(
         _ => None,
     };
     match host.or_else(|| heading.cloned()) {
-        Some(host) => report.accounts.push(account(host, name, signed_in)),
+        Some(host) => {
+            report.accounts.push(account(host, name, signed_in));
+            report.protocols.push(None);
+        }
         None => report.unparsed = report.unparsed.saturating_add(1),
     }
+}
+
+/// Extracts `<proto>` from `Git operations for <host> configured to use <proto> protocol.`.
+fn legacy_git_protocol(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.starts_with("git operations for ") {
+        return None;
+    }
+    let (_, after) = lower.split_once("configured to use ")?;
+    let proto = after.split_whitespace().next()?;
+    plain_protocol(proto)
+}
+
+fn plain_protocol(word: &str) -> Option<String> {
+    let word = word.trim();
+    let valid = !word.is_empty()
+        && word.len() <= 16
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    valid.then(|| word.to_ascii_lowercase())
 }
 
 fn account(
@@ -499,6 +638,87 @@ mod tests {
             .collect();
         for refused in ["--show-token", "-t", "login", "logout", "refresh", "token"] {
             assert!(!passed.contains(&refused), "{refused} must never be passed");
+        }
+    }
+
+    #[test]
+    fn multi_account_gh_auth_status_parses_three_accounts_in_unix_and_windows_formats() {
+        let unix_stdout = "\
+github.com
+  \u{2713} Logged in to github.com account work-octo (keyring)
+  - Active account: true
+  - Git operations protocol: https
+  - Token: gho_SECRET1****
+  - Token scopes: 'gist', 'read:org', 'repo'
+
+  \u{2713} Logged in to github.com account personal-octo (/home/alice/.config/gh/hosts.yml)
+  - Active account: false
+  - Git operations protocol: ssh
+  - Token: gho_SECRET2****
+  - Token scopes: 'repo'
+
+  \u{2713} Logged in to github.com account oss-octo (keyring)
+  - Active account: false
+  - Git operations protocol: https
+  - Token: gho_SECRET3****
+  - Token scopes: 'gist', 'repo'
+";
+        let windows_stdout = "\
+github.com\r
+  \u{221a} Logged in to github.com account work-octo (keyring)\r
+  - Active account: true\r
+  - Git operations protocol: https\r
+  - Token: gho_SECRET1****\r
+  - Token scopes: 'gist', 'read:org', 'repo'\r
+\r
+  \u{2713} Logged in to github.com account personal-octo (C:\\Users\\Alice\\AppData\\Roaming\\GitHub CLI\\hosts.yml)\r
+  - Active account: false\r
+  - Git operations protocol: ssh\r
+  - Token: gho_SECRET2****\r
+  - Token scopes: 'repo'\r
+\r
+  * Logged in to github.com account oss-octo (keyring)\r
+  - Active account: false\r
+  - Git operations protocol: https\r
+  - Token: gho_SECRET3****\r
+  - Token scopes: 'gist', 'repo'\r
+";
+        for (label, fixture) in [("unix", unix_stdout), ("windows", windows_stdout)] {
+            let report = parse(fixture, "");
+            assert_eq!(report.signed_in(), HostedReviewSignedIn::Yes, "{label}");
+            assert_eq!(report.unparsed, 0, "{label}: {report:?}");
+            assert_eq!(report.accounts.len(), 3, "{label}");
+            assert_eq!(
+                report.protocols,
+                [
+                    Some("https".to_owned()),
+                    Some("ssh".to_owned()),
+                    Some("https".to_owned()),
+                ],
+                "{label}"
+            );
+            assert_eq!(
+                report.accounts[0].account.as_deref(),
+                Some("work-octo"),
+                "{label}"
+            );
+            assert_eq!(report.accounts[0].active, Some(true), "{label}");
+            assert_eq!(
+                report.accounts[1].account.as_deref(),
+                Some("personal-octo"),
+                "{label}"
+            );
+            assert_eq!(report.accounts[1].active, Some(false), "{label}");
+            assert_eq!(
+                report.accounts[2].account.as_deref(),
+                Some("oss-octo"),
+                "{label}"
+            );
+            assert_eq!(report.accounts[2].active, Some(false), "{label}");
+            let debug = format!("{report:?}");
+            assert!(!debug.contains("SECRET"), "{label}");
+            assert!(!debug.contains("AppData"), "{label}");
+            assert!(!debug.contains(".config"), "{label}");
         }
     }
 }

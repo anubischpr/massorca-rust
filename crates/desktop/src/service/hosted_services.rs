@@ -4,7 +4,8 @@
 
 use massorca_client::Client;
 use massorca_protocol::methods::hosted_services::{
-    ServiceConnect, ServiceList, ServiceName, ServiceStatus, ServiceStatusParams,
+    GhAccountsParams, GhAccountsStatus, GhSwitchParams, ServiceConnect, ServiceList, ServiceName,
+    ServiceStatus, ServiceStatusParams,
 };
 use tokio::sync::oneshot;
 
@@ -25,6 +26,14 @@ pub(crate) enum ServicesCommand {
     Disconnect {
         params: ServiceName,
         reply: oneshot::Sender<Result<ServiceStatus, Refusal>>,
+    },
+    GhAccounts {
+        refresh: bool,
+        reply: oneshot::Sender<Result<GhAccountsStatus, Refusal>>,
+    },
+    GhSwitch {
+        params: GhSwitchParams,
+        reply: oneshot::Sender<Result<GhAccountsStatus, Refusal>>,
     },
 }
 
@@ -66,6 +75,32 @@ impl ServiceHandle {
         })
         .await
     }
+
+    /// `marketplace.service.gh_accounts` on `host`.
+    pub async fn gh_accounts(
+        &self,
+        host: Option<String>,
+        refresh: bool,
+    ) -> Result<GhAccountsStatus, Refusal> {
+        self.ask(|reply| Command::HostedServices {
+            host,
+            command: ServicesCommand::GhAccounts { refresh, reply },
+        })
+        .await
+    }
+
+    /// `marketplace.service.gh_switch` on `host`.
+    pub async fn switch_gh_account(
+        &self,
+        host: Option<String>,
+        params: GhSwitchParams,
+    ) -> Result<GhAccountsStatus, Refusal> {
+        self.ask(|reply| Command::HostedServices {
+            host,
+            command: ServicesCommand::GhSwitch { params, reply },
+        })
+        .await
+    }
 }
 
 /// Runs one call on this computer's service, on its own task.
@@ -101,6 +136,16 @@ async fn answer(client: &Client, command: ServicesCommand) {
             let result = client.hosted_service_disconnect(&params).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
+        ServicesCommand::GhAccounts { refresh, reply } => {
+            let result = client
+                .hosted_service_gh_accounts(&GhAccountsParams { refresh })
+                .await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ServicesCommand::GhSwitch { params, reply } => {
+            let result = client.hosted_service_gh_switch(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
     }
 }
 
@@ -110,6 +155,9 @@ pub(super) fn refuse_while_down(command: ServicesCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ServicesCommand::Connect { reply, .. } | ServicesCommand::Disconnect { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ServicesCommand::GhAccounts { reply, .. } | ServicesCommand::GhSwitch { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }

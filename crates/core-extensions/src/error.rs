@@ -80,6 +80,10 @@ pub enum Error {
     Package(#[from] massorca_ext_package::Error),
     #[error("invalid source {0:?}: expected catalogue:<id>, dir:<path> or file:<path>")]
     InvalidSource(String),
+    #[error("invalid git repository URL {0}")]
+    InvalidGitUrl(String),
+    #[error("git clone failed: {0}")]
+    GitCloneFailed(String),
     #[error("no catalogue entry {0}")]
     NotFound(String),
     #[error("extension {0} is not installed")]
@@ -187,7 +191,9 @@ impl Error {
     pub fn code(&self) -> &str {
         match self {
             Self::Package(error) => error.code(),
-            Self::InvalidSource(_) => codes::INVALID_SOURCE,
+            Self::InvalidSource(_) | Self::InvalidGitUrl(_) | Self::GitCloneFailed(_) => {
+                codes::INVALID_SOURCE
+            }
             Self::NotFound(_) => codes::NOT_FOUND,
             Self::NotInstalled(_) => codes::NOT_INSTALLED,
             Self::AlreadyInstalled(_) => codes::ALREADY_INSTALLED,

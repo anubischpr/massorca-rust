@@ -6,9 +6,10 @@ use massorca_protocol::methods::extensions::{
     ExtensionInstallParams, ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog,
     ExtensionRef, ExtensionRemoveParams, ExtensionRemoved, ExtensionReview,
     ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionSettingValue, ExtensionSettings,
-    ExtensionSettingsSetParams, ExtensionUpdateParams, ProgramReinstallParams,
-    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, ProgramUpdateReview,
-    ProgramUpdated,
+    ExtensionSettingsSetParams, ExtensionUpdateParams, GitCancelParams, GitCancelResult,
+    GitInspectParams, GitInspectResult, GitInstallExtensionParams, GitInstallSkillsParams,
+    GitInstallSkillsResult, ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled,
+    ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
 };
 
 use massorca_protocol::methods::extension_points::{self, ExtensionPointsList};
@@ -170,5 +171,40 @@ impl Client {
             extensions::SETTINGS_SET,
         )?;
         self.call(extensions::SETTINGS_SET, params).await
+    }
+
+    /// `extensions.git_inspect`: clones an HTTPS Git repository into staging and detects extension or skills.
+    pub async fn extension_git_inspect(&self, url: &str) -> Result<GitInspectResult, ClientError> {
+        let params = GitInspectParams {
+            url: url.to_owned(),
+        };
+        self.call(extensions::GIT_INSPECT, &params).await
+    }
+
+    /// `extensions.git_install_extension`: installs a staged git extension checkout and removes staging.
+    pub async fn extension_git_install_extension(
+        &self,
+        params: &GitInstallExtensionParams,
+    ) -> Result<ExtensionInstalled, ClientError> {
+        self.call(extensions::GIT_INSTALL_EXTENSION, params).await
+    }
+
+    /// `extensions.git_install_skills`: places selected staged git skills via the placement engine.
+    pub async fn extension_git_install_skills(
+        &self,
+        params: &GitInstallSkillsParams,
+    ) -> Result<GitInstallSkillsResult, ClientError> {
+        self.call(extensions::GIT_INSTALL_SKILLS, params).await
+    }
+
+    /// `extensions.git_cancel`: deletes a staged git checkout when the user cancels review.
+    pub async fn extension_git_cancel(
+        &self,
+        staging_id: &str,
+    ) -> Result<GitCancelResult, ClientError> {
+        let params = GitCancelParams {
+            staging_id: staging_id.to_owned(),
+        };
+        self.call(extensions::GIT_CANCEL, &params).await
     }
 }

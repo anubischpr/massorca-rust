@@ -1,6 +1,7 @@
 //! The bounded walk that finds the `SKILL.md` files under one root (pv96's `skill-root-file-walk.ts`).
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -66,8 +67,15 @@ fn visit(
             Ok(kind) => kind.is_dir(),
             Err(_) => false,
         };
-        if is_folder && depth < max_folder_depth {
+        if is_folder && depth < max_folder_depth && !is_ignored_folder(&entry.file_name()) {
             visit(&path, depth + 1, max_folder_depth, visited, budget, walk);
         }
     }
+}
+
+/// Internal or helper directories (`_shared`, `.git`, `.github`, `node_modules`) are never walked as skills.
+/// `.system` is kept so bundled skills remain discoverable.
+fn is_ignored_folder(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    text.starts_with('_') || matches!(text.as_ref(), ".git" | ".github" | "node_modules")
 }

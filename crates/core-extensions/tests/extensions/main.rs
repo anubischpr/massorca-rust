@@ -8,6 +8,7 @@ mod contributions;
 mod fakes;
 mod first_party;
 mod fixture;
+mod git_source;
 mod host_programs;
 mod install;
 mod item;

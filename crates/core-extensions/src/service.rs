@@ -105,6 +105,28 @@ impl Extensions {
         sha256: Option<&str>,
     ) -> Result<LockEntry, Error> {
         let staged = self.stage(source, consent, run_installer, sha256)?;
+        self.finish_staged_install(staged)
+    }
+
+    /// Installs a package staged in `dir` (such as a cloned git checkout) while recording `reference` in the lockfile.
+    pub fn install_staged_dir(
+        &self,
+        dir: &Path,
+        reference: &str,
+        consent: Option<&str>,
+        run_installer: bool,
+    ) -> Result<LockEntry, Error> {
+        let mut staged = self.stage(
+            &Source::Dir(dir.to_path_buf()),
+            consent,
+            run_installer,
+            None,
+        )?;
+        staged.source.reference = reference.to_owned();
+        self.finish_staged_install(staged)
+    }
+
+    fn finish_staged_install(&self, staged: Staged) -> Result<LockEntry, Error> {
         let id = staged.manifest.id.clone();
         let to = staged.version.clone();
         let install_log = self.layout.install_log(&id);

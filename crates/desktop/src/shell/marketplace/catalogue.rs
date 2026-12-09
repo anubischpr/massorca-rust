@@ -398,7 +398,7 @@ fn add_extension(frame: &MarketplaceFrame, window: &mut Window, cx: &mut App) ->
     split.into_any_element()
 }
 
-/// The entries of More ways to add. Creator mode, Sources and a Git URL have no service path yet, so they are left out.
+/// The entries of More ways to add.
 fn add_menu_entries() -> Vec<MenuEntry> {
     vec![
         MenuItem::new("From the Marketplace")
@@ -408,15 +408,19 @@ fn add_menu_entries() -> Vec<MenuEntry> {
         MenuItem::new("From a file (.zip)")
             .icon(IconName::File)
             .into(),
+        MenuItem::new("From a GitHub URL")
+            .icon(IconName::GitBranch)
+            .into(),
     ]
 }
 
-/// Runs the entry a choice names: the Marketplace catalogue, the folder dialog, or the file picker.
+/// Runs the entry a choice names: the Marketplace catalogue, the folder dialog, the file picker, or the GitHub URL flow.
 fn add_menu_chosen(shell: &WeakEntity<Shell>, row: usize, window: &mut Window, cx: &mut App) {
     let _ = shell.update(cx, |shell, cx| match row {
         0 => shell.open_marketplace(MarketplacePage::Discover, cx),
         1 => shell.open_add_extension(cx),
         2 => shell.pick_extension_file(window, cx),
+        3 => shell.open_add_extension_git(cx),
         _ => {}
     });
 }

@@ -53,6 +53,7 @@ impl Shell {
             update: None,
             reinstall: None,
             reinstalling: true,
+            staging_id: None,
         });
         cx.notify();
         cx.spawn(async move |this, cx| {

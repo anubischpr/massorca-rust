@@ -76,6 +76,11 @@ impl LookupCache {
     pub(crate) fn forget(&mut self, dir: &Path) {
         self.entries.retain(|key, _| key.dir != dir);
     }
+
+    /// Drops every cached answer, such as after switching the active CLI account.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl From<Slot<'_>> for Key {

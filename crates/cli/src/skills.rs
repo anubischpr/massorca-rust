@@ -450,7 +450,7 @@ fn target_of(workspace: Option<String>) -> PlacementTarget {
     }
 }
 
-fn wire_agents(agents: &[AgentArg]) -> Vec<PlacementAgent> {
+pub(crate) fn wire_agents(agents: &[AgentArg]) -> Vec<PlacementAgent> {
     agents
         .iter()
         .map(|agent| match agent {

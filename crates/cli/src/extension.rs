@@ -8,12 +8,14 @@ use std::path::Path;
 
 use clap::{ArgGroup, Args, Subcommand};
 use massorca_client::Client;
+use massorca_core_extensions::git_source::{looks_like_git_url, normalize_github_input};
 use massorca_protocol::codes;
 use massorca_protocol::methods::extensions::{
     CliPlanState, ExtensionInstallParams, ExtensionRemoveParams, ExtensionReview,
     ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionSettingsSetParams, ExtensionState,
-    ExtensionUpdateParams, PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams,
-    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
+    ExtensionUpdateParams, GitInspectResult, GitInstallExtensionParams, GitInstallSkillsParams,
+    PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams, ProgramReinstallReview,
+    ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
 };
 use serde_json::{Value, json};
 
@@ -44,9 +46,9 @@ pub enum ExtensionCommand {
     },
     /// Lists the built-in catalogue and which entries are installed.
     Catalogue,
-    /// Reviews a package: its risk, permissions and what installing would run. Changes nothing.
+    /// Reviews a package or GitHub repository: its risk, permissions, or skills. Changes nothing.
     Inspect {
-        /// catalogue:<id>, dir:<path> or file:<path>, read on the service host.
+        /// catalogue:<id>, dir:<path>, file:<path>, or an https:// GitHub repository URL.
         source: String,
     },
     /// Installs a package. Without --yes it prints the review and fails with extension.consent_required.
@@ -116,11 +118,14 @@ pub struct ExtensionSettingsSetArgs {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("accept").args(["yes", "consent"])))]
 pub struct InstallArgs {
-    /// catalogue:<id>, dir:<path> or file:<path>, read on the service host.
+    /// catalogue:<id>, dir:<path>, file:<path>, or an https:// GitHub repository URL.
     pub source: String,
     /// Required for file:<path>: the archive's SHA-256, as published.
     #[arg(long, value_name = "HEX")]
     pub sha256: Option<String>,
+    /// Target agent(s) when installing a GitHub skills repository; defaults to all detected agents.
+    #[arg(long = "agent", value_enum)]
+    pub agents: Vec<crate::skills::AgentArg>,
     /// Accepts the review this command prints: the risk and the permissions.
     #[arg(long)]
     pub yes: bool,
@@ -247,10 +252,50 @@ pub async fn execute(
             );
         }
         ExtensionCommand::Inspect { source } => {
-            let review = client
-                .extension_inspect(&source_for(&source, target))
-                .await?;
-            output.success(&review, &review_lines(&review));
+            if looks_like_git_url(&source) {
+                let url = normalize_github_input(&source);
+                let inspected = client.extension_git_inspect(&url).await?;
+                let staging_id = match &inspected {
+                    GitInspectResult::Extension { staging_id, .. }
+                    | GitInspectResult::Skills { staging_id, .. } => staging_id.clone(),
+                };
+                let _ = client.extension_git_cancel(&staging_id).await;
+                match inspected {
+                    GitInspectResult::Extension { review, .. } => {
+                        output.success(review.as_ref(), &review_lines(&review));
+                    }
+                    GitInspectResult::Skills {
+                        url,
+                        skills,
+                        detected_agents,
+                        ..
+                    } => {
+                        let mut lines: Vec<String> = skills
+                            .iter()
+                            .map(|skill| match &skill.description {
+                                Some(desc) => {
+                                    format!("{} ({}) — {desc}", skill.name, skill.relative_path)
+                                }
+                                None => format!("{} ({})", skill.name, skill.relative_path),
+                            })
+                            .collect();
+                        if lines.is_empty() {
+                            lines.push(format!("no skills found in {url}"));
+                        } else if !detected_agents.is_empty() {
+                            lines.push(format!(
+                                "{} detected target agent(s)",
+                                detected_agents.len()
+                            ));
+                        }
+                        output.success(&json!({ "url": url, "skills": skills }), &lines);
+                    }
+                }
+            } else {
+                let review = client
+                    .extension_inspect(&source_for(&source, target))
+                    .await?;
+                output.success(&review, &review_lines(&review));
+            }
         }
         ExtensionCommand::Install(args) => install(&client, target, args, output).await?,
         ExtensionCommand::Update(args) => update(&client, args, output).await?,
@@ -306,6 +351,9 @@ async fn install(
     args: InstallArgs,
     output: Output,
 ) -> Result<(), CliError> {
+    if looks_like_git_url(&args.source) {
+        return install_git_url(client, args, output).await;
+    }
     let source = source_for(&args.source, target);
     if let Some(consent) = args.consent {
         // The person reviewed in an earlier run; the service refuses if the package or plan changed since.
@@ -384,6 +432,103 @@ async fn install(
         .await?;
     output.success(&installed, &installed_lines(&installed));
     Ok(())
+}
+
+async fn install_git_url(
+    client: &Client,
+    args: InstallArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let url = normalize_github_input(&args.source);
+    let inspected = client.extension_git_inspect(&url).await?;
+    match inspected {
+        GitInspectResult::Extension {
+            staging_id, review, ..
+        } => {
+            if !args.yes {
+                let _ = client.extension_git_cancel(&staging_id).await;
+                return Err(refusal(
+                    codes::EXTENSION_CONSENT_REQUIRED,
+                    "the install review was not accepted; re-run with --yes to install".to_owned(),
+                    &review,
+                    output,
+                ));
+            }
+            if review.runs_installer && !args.yes_run_installer {
+                let _ = client.extension_git_cancel(&staging_id).await;
+                return Err(refusal(
+                    codes::EXTENSION_INSTALLER_CONSENT_REQUIRED,
+                    "installing runs a vendor installer; re-run with --yes --yes-run-installer to allow it".to_owned(),
+                    &review,
+                    output,
+                ));
+            }
+            for line in review_lines(&review) {
+                output.progress(&line);
+            }
+            let installed = client
+                .extension_git_install_extension(&GitInstallExtensionParams {
+                    staging_id,
+                    consent: Some(review.consent),
+                    run_installer: args.yes_run_installer,
+                    agent_token: agent_token(),
+                })
+                .await?;
+            output.success(&installed, &installed_lines(&installed));
+            Ok(())
+        }
+        GitInspectResult::Skills {
+            staging_id,
+            url,
+            skills,
+            detected_agents,
+        } => {
+            if !args.yes {
+                let _ = client.extension_git_cancel(&staging_id).await;
+                let summary = skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CliError::new(
+                    codes::EXTENSION_CONSENT_REQUIRED,
+                    format!(
+                        "found {} skill(s) in {url} ({summary}); re-run with --yes to install",
+                        skills.len()
+                    ),
+                    exit::ERROR,
+                ));
+            }
+            let agents = if args.agents.is_empty() {
+                detected_agents
+            } else {
+                crate::skills::wire_agents(&args.agents)
+            };
+            if agents.is_empty() {
+                let _ = client.extension_git_cancel(&staging_id).await;
+                return Err(CliError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    "no detected agents on this host; pass one or more --agent <AGENT> flags",
+                    exit::ERROR,
+                ));
+            }
+            let installed = client
+                .extension_git_install_skills(&GitInstallSkillsParams {
+                    staging_id,
+                    skill_ids: skills.into_iter().map(|skill| skill.id).collect(),
+                    agents,
+                    target: Default::default(),
+                })
+                .await?;
+            let lines: Vec<String> = installed
+                .placed
+                .iter()
+                .map(|item| format!("placed {} ({} agent(s))", item.name, item.agents.len()))
+                .collect();
+            output.success(&installed, &lines);
+            Ok(())
+        }
+    }
 }
 
 async fn set_enabled(

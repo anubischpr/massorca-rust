@@ -12,6 +12,8 @@ mod dialogs;
 #[cfg(test)]
 mod extension_tests;
 mod extension_updates;
+mod gh_accounts;
+mod git_skills_review;
 mod host_pick;
 #[cfg(test)]
 mod identity_mark_tests;
@@ -114,6 +116,8 @@ pub(super) struct InstallReview {
     pub reinstall: Option<ProgramReinstallReview>,
     /// Whether the dialog is the reinstall of `program` rather than its update (decision 0155).
     pub reinstalling: bool,
+    /// Active server-side staging id when reviewing an extension cloned from a GitHub URL.
+    pub staging_id: Option<String>,
 }
 
 /// What the Marketplace pages draw for one frame, gathered by the shell.
@@ -274,6 +278,10 @@ impl Shell {
             MarketplacePage::Category(ItemKind::Service) | MarketplacePage::Installed
         ) {
             self.read_hosted_services(cx);
+        } else if let MarketplacePage::Item(id) = page
+            && self.is_github_cli_item(id)
+        {
+            self.read_gh_accounts(false, cx);
         }
         cx.notify();
     }

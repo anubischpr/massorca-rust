@@ -6,12 +6,18 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::hosted_review::{HostedReviewProgram, HostedReviewSignedIn};
+
 /// Params: [`ServiceStatusParams`]. Result: [`ServiceList`].
 pub const STATUS: &str = "marketplace.service.status";
 /// Params: [`ServiceConnect`]. Result: [`ServiceStatus`].
 pub const CONNECT: &str = "marketplace.service.connect";
 /// Params: [`ServiceName`]. Result: [`ServiceStatus`].
 pub const DISCONNECT: &str = "marketplace.service.disconnect";
+/// Params: [`GhAccountsParams`]. Result: [`GhAccountsStatus`].
+pub const GH_ACCOUNTS: &str = "marketplace.service.gh_accounts";
+/// Params: [`GhSwitchParams`]. Result: [`GhAccountsStatus`].
+pub const GH_SWITCH: &str = "marketplace.service.gh_switch";
 
 /// Every service id, in the order `status` lists them.
 pub const SERVICE_IDS: [&str; 6] = [
@@ -107,4 +113,43 @@ pub enum ServiceSource {
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,
+}
+
+/// Params of `marketplace.service.gh_accounts`. `refresh` bypasses the short status cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhAccountsParams {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Params of `marketplace.service.gh_switch`: switches the active `gh` CLI account for `host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhSwitchParams {
+    pub host: String,
+    pub login: String,
+}
+
+/// One authenticated (or failed) GitHub CLI account reported by `gh auth status`. Never holds a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhAccount {
+    pub host: String,
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    pub active: bool,
+    pub signed_in: HostedReviewSignedIn,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Multi-account status of the host's `gh` CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhAccountsStatus {
+    pub program: HostedReviewProgram,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub signed_in: HostedReviewSignedIn,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<GhAccount>,
+    pub diagnostic: String,
 }

@@ -33,6 +33,7 @@ pub fn run(folder: &str) {
         (Some("pr"), Some("list")) => "list",
         (Some("pr"), Some("create")) => "create",
         (Some("auth"), Some("status")) => "auth",
+        (Some("auth"), Some("switch")) => "switch",
         (Some("api"), Some("rate_limit")) => "rate",
         (Some("--version"), _) => "version",
         _ => "other",

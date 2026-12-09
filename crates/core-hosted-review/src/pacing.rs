@@ -123,6 +123,10 @@ impl KeptBudget {
         self.kept = Some((now, budget));
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.kept = None;
+    }
+
     /// The latest reset among the spent budgets a lookup uses: core, and GraphQL, which `gh pr list --json` calls.
     pub(crate) fn spent_reset(&self) -> Option<u64> {
         let (_, budget) = self.kept.as_ref()?;

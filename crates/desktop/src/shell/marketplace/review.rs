@@ -11,7 +11,8 @@ use crate::shell::Shell;
 use crate::shell::path_field::PickKind;
 use gpui::{Context, Window};
 use massorca_protocol::methods::extensions::{
-    ExtensionInstallParams, ExtensionInstalled, ExtensionReview, SourceKind,
+    ExtensionInstallParams, ExtensionInstalled, ExtensionReview, GitInstallExtensionParams,
+    SourceKind,
 };
 
 impl Shell {
@@ -56,6 +57,7 @@ impl Shell {
             update: None,
             reinstall: None,
             reinstalling: false,
+            staging_id: None,
         });
         cx.notify();
         let host = self.paired_host_of(item);
@@ -107,6 +109,7 @@ impl Shell {
             update: None,
             reinstall: None,
             reinstalling: false,
+            staging_id: None,
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -173,6 +176,7 @@ impl Shell {
         if dialog.sending || (review.runs_installer && !dialog.run_installer) {
             return;
         }
+        let staging_id = dialog.staging_id.clone();
         let params = ExtensionInstallParams {
             source: dialog.source.clone(),
             consent: Some(review.consent.clone()),
@@ -185,9 +189,19 @@ impl Shell {
         dialog.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = match host {
-                Some(name) => service.install_host_extension(name, request, params).await,
-                None => service.install_extension(params).await,
+            let result = match (staging_id, host) {
+                (Some(staging_id), None) => {
+                    service
+                        .git_install_extension(GitInstallExtensionParams {
+                            staging_id,
+                            consent: params.consent,
+                            run_installer: params.run_installer,
+                            agent_token: params.agent_token,
+                        })
+                        .await
+                }
+                (_, Some(name)) => service.install_host_extension(name, request, params).await,
+                (_, None) => service.install_extension(params).await,
             };
             let _ = this.update(cx, |shell, cx| {
                 // An answer for a host no longer picked is dropped.
@@ -231,9 +245,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// Closes the review. An install already sent still finishes; its answer finds no review to show.
+    /// Closes the review. If reviewing a staged GitHub checkout, cleans up its temporary staging directory.
     pub(super) fn cancel_extension_review(&mut self, cx: &mut Context<Self>) {
-        self.marketplace_review = None;
+        if let Some(review) = self.marketplace_review.take()
+            && let Some(staging_id) = review.staging_id
+            && let Some(service) = self.service.clone()
+        {
+            cx.spawn(async move |_, _| {
+                let _ = service.git_cancel_extension(staging_id).await;
+            })
+            .detach();
+        }
         cx.notify();
     }
 }

@@ -34,6 +34,18 @@ pub const SETTINGS_GET: &str = "extensions.settings.get";
 /// Params: [`ExtensionSettingsSetParams`]. Result: [`ExtensionSettingValue`]. Capability `extension-settings/1`.
 pub const SETTINGS_SET: &str = "extensions.settings.set";
 
+/// Params: [`GitInspectParams`]. Result: [`GitInspectResult`]. Clones a GitHub/HTTPS URL into temporary staging
+/// and detects whether it contains `extension.json` or `SKILL.md` skills.
+pub const GIT_INSPECT: &str = "extensions.git_inspect";
+/// Params: [`GitInstallExtensionParams`]. Result: [`ExtensionInstalled`]. Installs a staged git `extension.json`
+/// package and removes its temporary staging directory.
+pub const GIT_INSTALL_EXTENSION: &str = "extensions.git_install_extension";
+/// Params: [`GitInstallSkillsParams`]. Result: [`GitInstallSkillsResult`]. Places selected staged skills via the
+/// placement engine and removes the temporary staging directory.
+pub const GIT_INSTALL_SKILLS: &str = "extensions.git_install_skills";
+/// Params: [`GitCancelParams`]. Result: [`GitCancelResult`]. Discards a staged git checkout and deletes its temp dir.
+pub const GIT_CANCEL: &str = "extensions.git_cancel";
+
 /// Params: [`ProgramUpdateParams`] without consent. Result: [`ProgramUpdateReview`]. Changes nothing. Refused with
 /// `extension.program_update_refused` when the package did not install the program. Capability `extensions-programs/1`.
 pub const PROGRAM_UPDATE_REVIEW: &str = "extensions.program_update_review";
@@ -777,6 +789,83 @@ pub enum CliRemovalAction {
     /// An action from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,
+}
+
+/// Params of `extensions.git_inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitInspectParams {
+    pub url: String,
+}
+
+/// One `SKILL.md` discovered in a staged Git repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSkillCandidate {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub relative_path: String,
+}
+
+/// Result of `extensions.git_inspect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitInspectResult {
+    Extension {
+        staging_id: String,
+        url: String,
+        review: Box<ExtensionReview>,
+    },
+    Skills {
+        staging_id: String,
+        url: String,
+        skills: Vec<GitSkillCandidate>,
+        #[serde(default)]
+        detected_agents: Vec<super::skill_placement::PlacementAgent>,
+    },
+}
+
+/// Params of `extensions.git_install_extension`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitInstallExtensionParams {
+    pub staging_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
+    #[serde(default)]
+    pub run_installer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
+}
+
+/// Params of `extensions.git_install_skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitInstallSkillsParams {
+    pub staging_id: String,
+    pub skill_ids: Vec<String>,
+    pub agents: Vec<super::skill_placement::PlacementAgent>,
+    #[serde(flatten)]
+    pub target: super::skill_placement::PlacementTarget,
+}
+
+/// Result of `extensions.git_install_skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitInstallSkillsResult {
+    pub url: String,
+    #[serde(default)]
+    pub placed: Vec<super::skill_placement::SkillPlacementResult>,
+}
+
+/// Params of `extensions.git_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCancelParams {
+    pub staging_id: String,
+}
+
+/// Result of `extensions.git_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCancelResult {
+    pub removed: bool,
 }
 
 #[cfg(test)]

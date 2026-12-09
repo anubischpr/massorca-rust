@@ -178,3 +178,22 @@ fn a_frontmatter_description_of_exactly_240_units_is_kept_whole() {
 
     assert_eq!(summary.description, Some(exact));
 }
+
+#[test]
+fn internal_and_helper_folders_are_skipped_by_the_walk() {
+    let temp = TempDir::new().expect("a temporary folder");
+    let root = temp.path().join("skills");
+    touch(&root.join("real-skill/SKILL.md"));
+    touch(&root.join("_shared/SKILL.md"));
+    touch(&root.join("_helpers/nested/SKILL.md"));
+    touch(&root.join(".git/hooks/SKILL.md"));
+    touch(&root.join("node_modules/pkg/SKILL.md"));
+    touch(&root.join("helper-only/README.md"));
+    touch(&root.join(".system/bundled/SKILL.md"));
+
+    let found = files_of(&root, 5);
+
+    assert_eq!(found.len(), 2);
+    assert!(found.contains(&root.join("real-skill/SKILL.md")));
+    assert!(found.contains(&root.join(".system/bundled/SKILL.md")));
+}

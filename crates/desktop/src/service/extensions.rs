@@ -16,9 +16,10 @@ use massorca_protocol::methods::extensions::{
     ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog, ExtensionRemoveParams,
     ExtensionRemoved, ExtensionReview, ExtensionRollbackParams, ExtensionRun,
     ExtensionSetEnabledParams, ExtensionSettingValue, ExtensionSettings,
-    ExtensionSettingsSetParams, ExtensionUpdateParams, ProgramReinstallParams,
-    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, ProgramUpdateReview,
-    ProgramUpdated,
+    ExtensionSettingsSetParams, ExtensionUpdateParams, GitCancelResult, GitInspectResult,
+    GitInstallExtensionParams, GitInstallSkillsParams, GitInstallSkillsResult,
+    ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
+    ProgramUpdateReview, ProgramUpdated,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -196,6 +197,8 @@ pub(super) fn spawn_host_call(
             | ExtensionCommand::Points { .. }
             | ExtensionCommand::SettingsGet { .. }
             | ExtensionCommand::SettingsSet { .. }
+            | ExtensionCommand::GitInspect { .. }
+            | ExtensionCommand::GitCancel { .. }
     );
     tokio::spawn(async move {
         let listing = match live.client(&host).await {
@@ -292,6 +295,22 @@ async fn answer_host_call(client: &Client, command: ExtensionCommand) {
             let result = client.extension_settings_set(&params).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
+        ExtensionCommand::GitInspect { url, reply } => {
+            let result = client.extension_git_inspect(&url).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::GitInstallExtension { params, reply } => {
+            let result = client.extension_git_install_extension(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::GitInstallSkills { params, reply } => {
+            let result = client.extension_git_install_skills(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::GitCancel { staging_id, reply } => {
+            let result = client.extension_git_cancel(&staging_id).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
     }
 }
 
@@ -367,6 +386,26 @@ pub(crate) enum ExtensionCommand {
     SettingsSet {
         params: ExtensionSettingsSetParams,
         reply: oneshot::Sender<Result<ExtensionSettingValue, Refusal>>,
+    },
+    /// `extensions.git_inspect`: clones a GitHub/HTTPS URL into staging and detects extension or skills.
+    GitInspect {
+        url: String,
+        reply: oneshot::Sender<Result<GitInspectResult, Refusal>>,
+    },
+    /// `extensions.git_install_extension`: installs a staged git extension checkout.
+    GitInstallExtension {
+        params: GitInstallExtensionParams,
+        reply: oneshot::Sender<Result<ExtensionInstalled, Refusal>>,
+    },
+    /// `extensions.git_install_skills`: places selected staged git skills.
+    GitInstallSkills {
+        params: GitInstallSkillsParams,
+        reply: oneshot::Sender<Result<GitInstallSkillsResult, Refusal>>,
+    },
+    /// `extensions.git_cancel`: removes a staged git checkout when cancelled.
+    GitCancel {
+        staging_id: String,
+        reply: oneshot::Sender<Result<GitCancelResult, Refusal>>,
     },
 }
 
@@ -598,6 +637,41 @@ impl ServiceHandle {
         params: ExtensionSettingsSetParams,
     ) -> Result<ExtensionSettingValue, Refusal> {
         self.ask(|reply| Command::Extension(ExtensionCommand::SettingsSet { params, reply }))
+            .await
+    }
+
+    /// `extensions.git_inspect`: clones a GitHub/HTTPS URL into temporary staging and returns extension or skills.
+    pub async fn git_inspect_extension(&self, url: String) -> Result<GitInspectResult, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::GitInspect { url, reply }))
+            .await
+    }
+
+    /// `extensions.git_install_extension`: installs a staged git extension checkout.
+    pub async fn git_install_extension(
+        &self,
+        params: GitInstallExtensionParams,
+    ) -> Result<ExtensionInstalled, Refusal> {
+        self.ask(|reply| {
+            Command::Extension(ExtensionCommand::GitInstallExtension { params, reply })
+        })
+        .await
+    }
+
+    /// `extensions.git_install_skills`: places selected skills from a staged git checkout.
+    pub async fn git_install_skills(
+        &self,
+        params: GitInstallSkillsParams,
+    ) -> Result<GitInstallSkillsResult, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::GitInstallSkills { params, reply }))
+            .await
+    }
+
+    /// `extensions.git_cancel`: deletes a staged git checkout.
+    pub async fn git_cancel_extension(
+        &self,
+        staging_id: String,
+    ) -> Result<GitCancelResult, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::GitCancel { staging_id, reply }))
             .await
     }
 
@@ -854,6 +928,41 @@ pub(super) fn spawn_call(
                 let _ = reply.send(result);
             });
         }
+        ExtensionCommand::GitInspect { url, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_git_inspect(&url)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        ExtensionCommand::GitInstallExtension { params, reply } => {
+            write(client, updates, reads, reply, move |client| async move {
+                client.extension_git_install_extension(&params).await
+            });
+        }
+        ExtensionCommand::GitInstallSkills { params, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_git_install_skills(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        ExtensionCommand::GitCancel { staging_id, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_git_cancel(&staging_id)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
     }
 }
 
@@ -931,6 +1040,18 @@ pub(super) fn refuse_while_down(command: ExtensionCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::SettingsSet { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::GitInspect { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::GitInstallExtension { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::GitInstallSkills { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::GitCancel { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }

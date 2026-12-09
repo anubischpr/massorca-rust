@@ -23,15 +23,27 @@ fn open_more_ways_to_add(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn the_more_ways_to_add_menu_lists_the_three_entries_that_work(cx: &mut TestAppContext) {
+fn the_more_ways_to_add_menu_lists_the_four_entries_that_work(cx: &mut TestAppContext) {
     let (_rig, cx) = rig(cx, &[]);
     open_more_ways_to_add(cx);
     assert!(shown(cx, "menu-item-0"), "From the Marketplace is listed");
     assert!(shown(cx, "menu-item-1"), "From a folder is listed");
     assert!(shown(cx, "menu-item-2"), "From a file (.zip) is listed");
+    assert!(shown(cx, "menu-item-3"), "From a GitHub URL is listed");
+    assert!(!shown(cx, "menu-item-4"));
+}
+
+#[gpui::test]
+fn from_a_github_url_opens_the_add_extension_dialog_in_github_mode(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[]);
+    open_more_ways_to_add(cx);
+    click(cx, "menu-item-3");
+    draw(cx);
+    assert!(shown(cx, "marketplace-add-url-field"));
     assert!(
-        !shown(cx, "menu-item-3"),
-        "no entry without a service path: Creator mode, Sources and From a Git URL are left out"
+        rig.shell
+            .read_with(cx, |shell, _| shell.marketplace_add.is_some()),
+        "the GitHub URL entry opens the Add extension dialog"
     );
 }
 

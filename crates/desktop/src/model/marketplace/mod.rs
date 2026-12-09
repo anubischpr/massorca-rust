@@ -57,7 +57,8 @@ pub use item_images::{ImageKey, ImageSlots};
 pub use item_page::{
     CLI_REMOVAL_SENTENCE, ContributionGroup, PARTS, Part, absent_reason, advanced_rows,
     banner_palette_slot, banner_tag, contribution_groups, information, information_links,
-    offers_cli_removal, settings_rows, state_chip, uninstall_body, uninstall_body_for,
+    is_github_cli, offers_cli_removal, settings_rows, state_chip, uninstall_body,
+    uninstall_body_for,
 };
 pub use launch_settings::{
     SECTION_TITLE, choice_of_option, clear_params, offered_for_field, option_id, set_params,
@@ -82,8 +83,8 @@ pub use sample::SampleMarketplaceSource;
 pub use service_accounts::ServiceAccounts;
 pub use service_source::{ServiceMarketplace, agent_snapshot};
 pub use skill_placement::{
-    ManagedRow, detected_agents, managed_rows, place_review_sentence, plan_detail_lines,
-    remove_review_sentence, result_sentence,
+    ManagedRow, agent_label, detected_agents, managed_rows, place_review_sentence,
+    plan_detail_lines, remove_review_sentence, result_sentence,
 };
 pub use skills::{
     RootRow, SkillRow, TrashRow, deletable_skill_ids, delete_guard_line, delete_plan_lines,

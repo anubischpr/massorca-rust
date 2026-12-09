@@ -1,7 +1,8 @@
 //! Typed helpers over the `services/1` methods (SKL-35). The token travels in `connect` only and no answer carries it.
 
 use massorca_protocol::methods::hosted_services::{
-    self, ServiceConnect, ServiceList, ServiceName, ServiceStatus, ServiceStatusParams,
+    self, GhAccountsParams, GhAccountsStatus, GhSwitchParams, ServiceConnect, ServiceList,
+    ServiceName, ServiceStatus, ServiceStatusParams,
 };
 
 use crate::client::Client;
@@ -30,5 +31,21 @@ impl Client {
         params: &ServiceName,
     ) -> Result<ServiceStatus, ClientError> {
         self.call(hosted_services::DISCONNECT, params).await
+    }
+
+    /// `marketplace.service.gh_accounts`: lists all GitHub CLI accounts on the host.
+    pub async fn hosted_service_gh_accounts(
+        &self,
+        params: &GhAccountsParams,
+    ) -> Result<GhAccountsStatus, ClientError> {
+        self.call(hosted_services::GH_ACCOUNTS, params).await
+    }
+
+    /// `marketplace.service.gh_switch`: switches the active GitHub CLI account on the host.
+    pub async fn hosted_service_gh_switch(
+        &self,
+        params: &GhSwitchParams,
+    ) -> Result<GhAccountsStatus, ClientError> {
+        self.call(hosted_services::GH_SWITCH, params).await
     }
 }

@@ -352,3 +352,19 @@ fn a_tree_wider_than_the_scan_budget_is_cut_off_and_marked_truncated() {
     );
     assert!(report.skills.len() <= MAX_SCAN_ENTRIES);
 }
+
+#[test]
+fn helper_folders_without_skill_md_and_underscore_shared_folders_are_never_surfaced() {
+    let temp = TempDir::new().expect("a temporary folder");
+    let home = temp.path();
+    skill_at(home, ".agents/skills/real-skill", "real-skill");
+    skill_at(home, ".agents/skills/_shared", "shared-helper");
+    write(
+        &home.join(".agents/skills/helper-only/guide.md"),
+        "# Helper\n\nHelper files only.\n",
+    );
+
+    let report = scan(home);
+
+    assert_eq!(names(&report), ["real-skill"]);
+}

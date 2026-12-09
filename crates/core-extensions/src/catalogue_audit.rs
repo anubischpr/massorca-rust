@@ -163,6 +163,7 @@ fn sections_of(item: &Item) -> Vec<AuditSection> {
         .as_ref()
         .is_some_and(|banner| !banner.examples.is_empty());
     let is_agent = item.listing.category == "agents" && !item.agents.is_empty();
+    let has_connection = is_agent || item.id == "massorca.gh";
     vec![
         always("Logo"),
         always("Name"),
@@ -174,7 +175,7 @@ fn sections_of(item: &Item) -> Vec<AuditSection> {
         ),
         when(
             "Connection",
-            is_agent,
+            has_connection,
             "Only agents connect to accounts, so this item has no connection.",
         ),
         always("Information"),

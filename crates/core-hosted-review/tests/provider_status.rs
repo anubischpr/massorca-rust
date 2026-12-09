@@ -385,3 +385,61 @@ fn concurrent_callers_share_one_refresh() {
         "one refresh for every caller"
     );
 }
+
+#[test]
+fn multi_account_gh_accounts_lists_all_accounts_and_switches_active() {
+    let host = Host::new();
+    host.answer("fake-gh", "version.out", "gh version 2.60.0 (2025-01-01)\n");
+    host.answer(
+        "fake-gh",
+        "auth.out",
+        "github.com\n  \u{2713} Logged in to github.com account work-user (keyring)\n  - Active account: true\n  - Git operations protocol: https\n  - Token: gho_FAKE1****\n  - Token scopes: 'repo'\n  \u{2713} Logged in to github.com account personal-user (keyring)\n  - Active account: false\n  - Git operations protocol: ssh\n  - Token: gho_FAKE2****\n  - Token scopes: 'gist', 'repo'\n  \u{2713} Logged in to github.com account oss-user (keyring)\n  - Active account: false\n  - Git operations protocol: https\n  - Token: gho_FAKE3****\n  - Token scopes: 'read:org'\n",
+    );
+
+    let reviews = HostedReviews::new(host.gh())
+        .with_glab(host.missing_program())
+        .with_status_ttl(Duration::from_secs(60));
+    let initial = reviews.gh_accounts(false);
+    assert_eq!(initial.accounts.len(), 3);
+    assert_eq!(initial.accounts[0].login, "work-user");
+    assert!(initial.accounts[0].active);
+    assert_eq!(initial.accounts[0].protocol.as_deref(), Some("https"));
+    assert_eq!(initial.accounts[1].login, "personal-user");
+    assert!(!initial.accounts[1].active);
+    assert_eq!(initial.accounts[1].protocol.as_deref(), Some("ssh"));
+    assert_eq!(initial.accounts[2].login, "oss-user");
+    assert!(!initial.accounts[2].active);
+
+    // Cached second call does not re-spawn `gh`.
+    let _ = reviews.gh_accounts(false);
+    assert_eq!(host.calls("fake-gh").len(), 2);
+
+    // Refresh bypasses the cache.
+    let _ = reviews.gh_accounts(true);
+    assert_eq!(host.calls("fake-gh").len(), 4);
+
+    // Update fixture to reflect switched active user and execute switch.
+    host.answer(
+        "fake-gh",
+        "auth.out",
+        "github.com\n  \u{2713} Logged in to github.com account work-user (keyring)\n  - Active account: false\n  - Git operations protocol: https\n  - Token: gho_FAKE1****\n  - Token scopes: 'repo'\n  \u{2713} Logged in to github.com account personal-user (keyring)\n  - Active account: true\n  - Git operations protocol: ssh\n  - Token: gho_FAKE2****\n  - Token scopes: 'gist', 'repo'\n  \u{2713} Logged in to github.com account oss-user (keyring)\n  - Active account: false\n  - Git operations protocol: https\n  - Token: gho_FAKE3****\n  - Token scopes: 'read:org'\n",
+    );
+    let switched = reviews
+        .switch_gh_account("github.com", "personal-user")
+        .expect("switch succeeds");
+    assert!(!switched.accounts[0].active);
+    assert!(switched.accounts[1].active);
+    assert_eq!(
+        host.calls("fake-gh").get(4).map(String::as_str),
+        Some("switch auth switch --hostname github.com --user personal-user")
+    );
+}
+
+#[test]
+fn switch_gh_account_rejects_flag_injection() {
+    let host = Host::new();
+    let reviews = service(host.gh(), host.missing_program());
+    assert!(reviews.switch_gh_account("--bad", "user").is_err());
+    assert!(reviews.switch_gh_account("github.com", "--user").is_err());
+    assert!(host.calls("fake-gh").is_empty());
+}

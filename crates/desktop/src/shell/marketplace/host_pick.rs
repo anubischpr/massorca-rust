@@ -278,6 +278,7 @@ impl Shell {
         let saved = target.clone();
         ui_state::remember(cx, |state| state.marketplace_host = Some(saved));
         self.read_picked_host(target);
+        super::gh_accounts::reset(cx);
         if matches!(
             self.model.navigation().page,
             Page::Marketplace(MarketplacePage::Item(_))

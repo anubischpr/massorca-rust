@@ -14,6 +14,7 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewLookup, HostedReviewProviderStatus, HostedReviewProviderStatusList,
     HostedReviewRateLimit, HostedReviewStale, HostedReviewStaleReason,
 };
+use massorca_protocol::methods::hosted_services::GhAccountsStatus;
 
 use crate::cache::{LookupCache, Slot};
 use crate::error::ReviewError;
@@ -29,8 +30,12 @@ const DEFAULT_STATUS_TTL: Duration = Duration::from_secs(60);
 /// How long the request budget is reused; a failed read is reused too (0189).
 const DEFAULT_BUDGET_TTL: Duration = Duration::from_secs(30);
 
-/// The provider sign-in rows and when they were read.
-type KeptStatus = (Instant, Vec<HostedReviewProviderStatus>);
+/// The provider sign-in rows and when they were read, plus the parsed per-account protocols for `gh`.
+type KeptStatus = (
+    Instant,
+    Vec<HostedReviewProviderStatus>,
+    Vec<Option<String>>,
+);
 
 /// The hosted review service. It holds the `gh` and `glab` programs to run and the recent answers; it holds no token.
 #[derive(Debug)]
@@ -152,28 +157,61 @@ impl HostedReviews {
     /// workspace. `first` puts that provider's row first. The rows are kept for the status lifetime, for every caller on
     /// this host; one refresh runs at a time, and callers that arrive during it wait for its rows.
     pub fn provider_status(&self, first: Option<Provider>) -> HostedReviewProviderStatusList {
-        let mut kept = self.status_cache();
-        let fresh = kept
-            .as_ref()
-            .filter(|(stored, _)| stored.elapsed() < self.status_ttl)
-            .map(|(_, rows)| rows.clone());
-        let mut providers = match fresh {
-            Some(rows) => rows,
-            None => {
-                let rows = self.read_status();
-                *kept = Some((Instant::now(), rows.clone()));
-                rows
-            }
-        };
-        drop(kept);
+        let (mut providers, _) = self.cached_status(false);
         if let Some(first) = first {
             providers.sort_by_key(|row| row.provider != first);
         }
         HostedReviewProviderStatusList { providers }
     }
 
+    /// Multi-account GitHub CLI status (`gh auth status`), with optional cache bypass (`refresh`).
+    pub fn gh_accounts(&self, refresh: bool) -> GhAccountsStatus {
+        let (providers, gh_protocols) = self.cached_status(refresh);
+        let github = providers
+            .iter()
+            .find(|row| row.provider == Provider::Github)
+            .expect("read_status always returns GitHub first");
+        sign_in::to_gh_accounts_status(github, &gh_protocols)
+    }
+
+    /// Switches the active `gh` CLI account via `gh auth switch --hostname <host> --user <login>`,
+    /// clears cached review/status state, and returns the freshly read account status.
+    pub fn switch_gh_account(
+        &self,
+        host: &str,
+        login: &str,
+    ) -> Result<GhAccountsStatus, ReviewError> {
+        sign_in::switch_gh_account(&self.gh, host, login)?;
+        *self.status_cache() = None;
+        self.cache().clear();
+        self.budget().clear();
+        Ok(self.gh_accounts(true))
+    }
+
+    fn cached_status(
+        &self,
+        refresh: bool,
+    ) -> (Vec<HostedReviewProviderStatus>, Vec<Option<String>>) {
+        let mut kept = self.status_cache();
+        if refresh {
+            *kept = None;
+        }
+        let fresh = kept
+            .as_ref()
+            .filter(|(stored, _, _)| stored.elapsed() < self.status_ttl)
+            .map(|(_, rows, protocols)| (rows.clone(), protocols.clone()));
+        match fresh {
+            Some(cached) => cached,
+            None => {
+                let (rows, protocols) = self.read_status();
+                *kept = Some((Instant::now(), rows.clone(), protocols.clone()));
+                (rows, protocols)
+            }
+        }
+    }
+
     /// Runs `gh` and `glab` at the same time and returns their rows, GitHub first.
-    fn read_status(&self) -> Vec<HostedReviewProviderStatus> {
+    fn read_status(&self) -> (Vec<HostedReviewProviderStatus>, Vec<Option<String>>) {
         let gh = Tool {
             provider: Provider::Github,
             name: "gh",
@@ -186,9 +224,9 @@ impl HostedReviews {
         };
         std::thread::scope(|scope| {
             let gitlab = scope.spawn(move || sign_in::status(glab));
-            let github = sign_in::status(gh);
+            let (github, gh_protocols) = sign_in::status_with_report(gh);
             let gitlab = gitlab.join().unwrap_or_else(|_| sign_in::panicked(glab));
-            vec![github, gitlab]
+            (vec![github, gitlab], gh_protocols)
         })
     }
 

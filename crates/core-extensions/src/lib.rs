@@ -8,6 +8,7 @@ pub mod catalogue;
 pub mod catalogue_audit;
 pub mod contributions;
 mod error;
+pub mod git_source;
 pub mod hooks;
 pub mod host;
 mod install_log_tail;

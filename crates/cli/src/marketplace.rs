@@ -4,7 +4,8 @@
 
 use clap::{Args, Subcommand};
 use massorca_protocol::methods::hosted_services::{
-    ServiceConnect, ServiceList, ServiceName, ServiceState, ServiceStatus, ServiceStatusParams,
+    GhAccountsParams, GhAccountsStatus, GhSwitchParams, ServiceConnect, ServiceList, ServiceName,
+    ServiceState, ServiceStatus, ServiceStatusParams,
 };
 use massorca_protocol::methods::marketplace_audit::{
     CatalogAuditPage, CatalogAuditRow, CatalogAuditSource,
@@ -38,7 +39,7 @@ pub struct AuditArgs {
 #[derive(Debug, Subcommand)]
 pub enum ServicesCommand {
     /// Lists each service and its connection state on the host.
-    List,
+    List(ListArgs),
     /// Connects a service with a token read from stdin, a hidden prompt, or `--token-env`.
     Connect(ConnectArgs),
     /// Deletes what MassOrca stored for a service on the host.
@@ -46,6 +47,22 @@ pub enum ServicesCommand {
         /// gitlab, bitbucket, azure-devops or gitea.
         service: String,
     },
+}
+
+#[derive(Debug, Default, Args)]
+pub struct ListArgs {
+    /// Also list authenticated GitHub CLI accounts (`gh auth status`).
+    #[arg(long)]
+    pub gh: bool,
+    /// Bypass the status cache and re-read `gh auth status`.
+    #[arg(long)]
+    pub refresh: bool,
+    /// Switch the active `gh` CLI account login (use with `--gh-host` or defaults to github.com).
+    #[arg(long, value_name = "LOGIN")]
+    pub switch_gh: Option<String>,
+    /// GitHub host for `--switch-gh`.
+    #[arg(long, value_name = "HOST", default_value = "github.com")]
+    pub gh_host: String,
 }
 
 #[derive(Debug, Args)]
@@ -81,7 +98,26 @@ pub async fn execute(
     };
     let client = connect(target, autostart).await?;
     let row = match command {
-        ServicesCommand::List => {
+        ServicesCommand::List(args) => {
+            if let Some(login) = args.switch_gh {
+                let gh = client
+                    .hosted_service_gh_switch(&GhSwitchParams {
+                        host: args.gh_host,
+                        login,
+                    })
+                    .await?;
+                output.success(&gh, &gh_lines(&gh));
+                return Ok(());
+            }
+            if args.gh {
+                let gh = client
+                    .hosted_service_gh_accounts(&GhAccountsParams {
+                        refresh: args.refresh,
+                    })
+                    .await?;
+                output.success(&gh, &gh_lines(&gh));
+                return Ok(());
+            }
             let list = client
                 .hosted_service_status(&ServiceStatusParams::default())
                 .await?;
@@ -208,4 +244,22 @@ fn line(row: &ServiceStatus) -> String {
         .or(row.base_url.as_ref())
         .map_or_else(String::new, |detail| format!(" ({detail})"));
     format!("{}: {state}{account}{detail}", row.name)
+}
+
+fn gh_lines(status: &GhAccountsStatus) -> Vec<String> {
+    if status.accounts.is_empty() {
+        return vec![status.diagnostic.clone()];
+    }
+    status
+        .accounts
+        .iter()
+        .map(|account| {
+            let active = if account.active { " (active)" } else { "" };
+            let proto = account
+                .protocol
+                .as_deref()
+                .map_or_else(String::new, |p| format!(" [{p}]"));
+            format!("{}@{}{proto}{active}", account.login, account.host)
+        })
+        .collect()
 }

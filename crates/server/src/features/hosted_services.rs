@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use massorca_core_vault::{SecretValue, ServiceConnection, Vault, VaultError};
 use massorca_protocol::methods::hosted_services::{
-    self as wire, SERVICE_IDS, ServiceConnect, ServiceList, ServiceName, ServiceSource,
-    ServiceState, ServiceStatus, ServiceStatusParams,
+    self as wire, GhAccountsParams, GhAccountsStatus, GhSwitchParams, SERVICE_IDS, ServiceConnect,
+    ServiceList, ServiceName, ServiceSource, ServiceState, ServiceStatus, ServiceStatusParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -48,7 +48,35 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::HostAdmin,
             disconnect,
         )?,
+        methods.register(
+            Owner::Core,
+            wire::GH_ACCOUNTS,
+            cap,
+            Permission::Read,
+            gh_accounts,
+        )?,
+        methods.register(
+            Owner::Core,
+            wire::GH_SWITCH,
+            cap,
+            Permission::HostAdmin,
+            gh_switch,
+        )?,
     ])
+}
+
+async fn gh_accounts(
+    _ctx: RequestCtx,
+    params: GhAccountsParams,
+) -> Result<GhAccountsStatus, ErrorBody> {
+    super::hosted_review::gh_accounts(params.refresh).await
+}
+
+async fn gh_switch(
+    _ctx: RequestCtx,
+    params: GhSwitchParams,
+) -> Result<GhAccountsStatus, ErrorBody> {
+    super::hosted_review::switch_gh_account(params.host, params.login).await
 }
 
 fn display_name(id: &str) -> &'static str {

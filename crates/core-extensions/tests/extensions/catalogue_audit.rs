@@ -51,8 +51,8 @@ fn every_catalogue_entry_is_a_row_whose_page_opens_with_the_nine_parts_in_order(
         assert!(part(row, "Information").applies, "{}", row.id);
         assert_eq!(
             part(row, "Connection").applies,
-            row.kind.as_deref() == Some("agents"),
-            "only agents connect to accounts: {}",
+            row.kind.as_deref() == Some("agents") || row.id == "massorca.gh",
+            "only agents and GitHub CLI connect to accounts: {}",
             row.id
         );
         assert_eq!(row.provenance, "built-in catalogue", "{}", row.id);

@@ -12,7 +12,8 @@ use crate::model::marketplace::{
     AccountActivity, AccountState, AccountView, ContributionGroup, ItemState, MarketplaceItem,
     MarketplaceItemId, PARTS, Part, ProblemAlert, ProblemTone, absent_reason, account_block,
     advanced_rows, banner_palette_slot, banner_tag, connection_rows, contribution_groups,
-    information, information_links, problem_alert, settings_rows, state_chip, uninstall_body,
+    information, information_links, is_github_cli, problem_alert, settings_rows, state_chip,
+    uninstall_body,
 };
 use crate::model::settings_sections::NOT_AVAILABLE;
 use crate::shell::Shell;
@@ -316,6 +317,14 @@ fn connection(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> Any
             "marketplace-part-connection",
             "Connection",
             absent_note(reason, cx),
+            cx,
+        );
+    }
+    if is_github_cli(item) {
+        return part_section(
+            "marketplace-part-connection",
+            "Connection",
+            super::gh_accounts::connection_body(frame, cx),
             cx,
         );
     }

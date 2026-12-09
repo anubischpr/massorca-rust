@@ -7,14 +7,22 @@
 
 pub(super) mod commands;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use massorca_core_extensions::git_source::{
+    self, DiscoveredGitSkill, GitInspectOutcome, GitStagingDir,
+};
 use massorca_core_extensions::item::Item;
 use massorca_core_extensions::package_settings::{
     clear_package_settings, get_package_settings, set_package_setting,
 };
+use massorca_core_extensions::skills as core_skills;
 use massorca_core_extensions::source::Source;
 use massorca_core_extensions::{Diagnosis, Error, Extensions};
 use massorca_protocol::methods::events::{
@@ -27,9 +35,13 @@ use massorca_protocol::methods::extensions::{
     ExtensionList, ExtensionLog, ExtensionRef, ExtensionRemoveParams, ExtensionRemoved,
     ExtensionReview, ExtensionRollbackParams, ExtensionRun, ExtensionSetEnabledParams,
     ExtensionSettingValue, ExtensionSettings, ExtensionSettingsSetParams, ExtensionUpdateParams,
+    GitCancelParams, GitCancelResult, GitInspectParams, GitInspectResult,
+    GitInstallExtensionParams, GitInstallSkillsParams, GitInstallSkillsResult, GitSkillCandidate,
     ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
     ProgramUpdateReview, ProgramUpdated,
 };
+use massorca_protocol::methods::skill_placement::{PlacementScope, PlacementTarget};
+use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -38,10 +50,78 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::extension_points::sync_extension_points;
 use crate::features::NoParams;
-use crate::features::workspace_domain::publish;
+use crate::features::skill_placement::{
+    core_agents, record, report_to_wire, run as run_placement, wire_agent,
+};
+use crate::features::skills::discovery_request;
+use crate::features::workspace_domain::{blocking, publish, shared};
 use crate::owner::Owner;
 use crate::permission::{Permission, authorize};
 use crate::registry::RegistrationHandle;
+
+const GIT_STAGING_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_GIT_STAGINGS: usize = 16;
+
+static GIT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+static GIT_STAGINGS: LazyLock<Mutex<HashMap<String, StagedGitCheckout>>> =
+    LazyLock::new(Mutex::default);
+
+enum StagedGitCheckout {
+    Extension {
+        staging: GitStagingDir,
+        url: String,
+        repo_dir: PathBuf,
+        created_at: Instant,
+    },
+    Skills {
+        staging: GitStagingDir,
+        url: String,
+        skills: Vec<DiscoveredGitSkill>,
+        created_at: Instant,
+    },
+}
+
+impl StagedGitCheckout {
+    fn created_at(&self) -> Instant {
+        match self {
+            Self::Extension { created_at, .. } | Self::Skills { created_at, .. } => *created_at,
+        }
+    }
+}
+
+fn next_staging_id() -> String {
+    let seq = GIT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("git-stage-{seq}")
+}
+
+fn insert_git_staging(entry: StagedGitCheckout) -> String {
+    let mut guard = GIT_STAGINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|_, item| item.created_at().elapsed() < GIT_STAGING_TTL);
+    while guard.len() >= MAX_GIT_STAGINGS {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, item)| item.created_at())
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    let id = next_staging_id();
+    guard.insert(id.clone(), entry);
+    id
+}
+
+fn take_git_staging(staging_id: &str) -> Option<StagedGitCheckout> {
+    let mut guard = GIT_STAGINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|_, item| item.created_at().elapsed() < GIT_STAGING_TTL);
+    guard.remove(staging_id)
+}
+
+fn restore_git_staging(staging_id: String, entry: StagedGitCheckout) {
+    let mut guard = GIT_STAGINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.insert(staging_id, entry);
+}
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let methods = &registries.methods;
@@ -169,6 +249,34 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::EXTENSION_SETTINGS,
             Permission::HostAdmin,
             settings_set,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::GIT_INSPECT,
+            cap,
+            Permission::HostAdmin,
+            git_inspect,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::GIT_INSTALL_EXTENSION,
+            cap,
+            Permission::HostAdmin,
+            git_install_extension,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::GIT_INSTALL_SKILLS,
+            cap,
+            Permission::HostAdmin,
+            git_install_skills,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::GIT_CANCEL,
+            cap,
+            Permission::HostAdmin,
+            git_cancel,
         )?,
     ])
 }
@@ -472,6 +580,296 @@ async fn settings_set(
         &format!("ext:{}/{}", params.id, updated.key),
     );
     wire(&updated)
+}
+
+async fn git_inspect(
+    ctx: RequestCtx,
+    params: GitInspectParams,
+) -> Result<GitInspectResult, ErrorBody> {
+    let url = params.url;
+    let outcome = on_extensions(&ctx, move |extensions| {
+        git_source::clone_and_inspect(extensions, &url)
+    })
+    .await?;
+
+    match outcome {
+        GitInspectOutcome::Extension {
+            staging,
+            url,
+            repo_dir,
+            review,
+        } => {
+            let review: ExtensionReview = wire(&review)?;
+            let staging_id = insert_git_staging(StagedGitCheckout::Extension {
+                staging,
+                url: url.clone(),
+                repo_dir,
+                created_at: Instant::now(),
+            });
+            Ok(GitInspectResult::Extension {
+                staging_id,
+                url,
+                review: Box::new(review),
+            })
+        }
+        GitInspectOutcome::Skills {
+            staging,
+            url,
+            skills,
+        } => {
+            let detected_agents = match discovery_request(&ctx, Vec::new()).await {
+                Ok(request) => match ctx.state.skills.scan(request, false).await {
+                    Ok(scan) => core_skills::detected_agents(&scan.sources)
+                        .into_iter()
+                        .map(wire_agent)
+                        .collect(),
+                    Err(_) => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            };
+            let candidates = skills
+                .iter()
+                .map(|skill| GitSkillCandidate {
+                    id: skill.id.clone(),
+                    slug: skill.slug.clone(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    relative_path: skill.relative_path.clone(),
+                })
+                .collect();
+            let staging_id = insert_git_staging(StagedGitCheckout::Skills {
+                staging,
+                url: url.clone(),
+                skills,
+                created_at: Instant::now(),
+            });
+            Ok(GitInspectResult::Skills {
+                staging_id,
+                url,
+                skills: candidates,
+                detected_agents,
+            })
+        }
+    }
+}
+
+async fn git_install_extension(
+    ctx: RequestCtx,
+    params: GitInstallExtensionParams,
+) -> Result<ExtensionInstalled, ErrorBody> {
+    if params.run_installer {
+        refuse_agent_run(
+            params.agent_token.as_deref(),
+            "an agent cannot run a vendor installer; ask the person to run the command",
+        )?;
+    }
+    let Some(entry) = take_git_staging(&params.staging_id) else {
+        return Err(ErrorBody::new(
+            codes::EXTENSION_NOT_FOUND,
+            "the staged repository expired or was already closed; clone it again",
+        ));
+    };
+    let StagedGitCheckout::Extension {
+        staging,
+        url,
+        repo_dir,
+        created_at,
+    } = entry
+    else {
+        return Err(ErrorBody::new(
+            codes::EXTENSION_INVALID_SOURCE,
+            "the staged repository contains skills, not an extension.json package",
+        ));
+    };
+
+    let staging_id = params.staging_id.clone();
+    let repo_for_install = repo_dir.clone();
+    let url_for_install = url.clone();
+    let extensions = Arc::clone(&ctx.state.extensions);
+    let points = Arc::clone(&ctx.state.extension_points);
+    let may_see_paths = may_see_host_paths(&ctx);
+    let consent = params.consent.clone();
+    let run_installer = params.run_installer;
+
+    let result = ctx
+        .state
+        .activity
+        .blocking(move || {
+            let outcome = extensions.install_staged_dir(
+                &repo_for_install,
+                &url_for_install,
+                consent.as_deref(),
+                run_installer,
+            );
+            sync_extension_points(&points, &extensions);
+            outcome
+        })
+        .await
+        .map_err(|error| {
+            ErrorBody::new(
+                codes::INTERNAL,
+                format!("the extensions task failed: {error}"),
+            )
+        })?;
+
+    let installed = match result {
+        Ok(entry) => {
+            drop(staging);
+            entry
+        }
+        Err(
+            err @ (Error::ConsentRequired
+            | Error::ConsentMismatch
+            | Error::InstallerConsentRequired),
+        ) => {
+            restore_git_staging(
+                staging_id,
+                StagedGitCheckout::Extension {
+                    staging,
+                    url,
+                    repo_dir,
+                    created_at,
+                },
+            );
+            return Err(refusal_body(err, may_see_paths));
+        }
+        Err(err) => {
+            drop(staging);
+            return Err(refusal_body(err, may_see_paths));
+        }
+    };
+
+    publish(&ctx, TOPIC_EXTENSION_INSTALLED, &installed.id);
+    wire(&installed)
+}
+
+async fn git_install_skills(
+    ctx: RequestCtx,
+    params: GitInstallSkillsParams,
+) -> Result<GitInstallSkillsResult, ErrorBody> {
+    if params.skill_ids.is_empty() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "select at least one skill to install",
+        ));
+    }
+    let agents = core_agents(&params.agents)?;
+    let (root, scope) = git_skill_scope(&ctx, &params.target).await?;
+
+    let Some(entry) = take_git_staging(&params.staging_id) else {
+        return Err(ErrorBody::new(
+            codes::EXTENSION_NOT_FOUND,
+            "the staged repository expired or was already closed; clone it again",
+        ));
+    };
+    let StagedGitCheckout::Skills {
+        staging,
+        url,
+        skills,
+        created_at,
+    } = entry
+    else {
+        return Err(ErrorBody::new(
+            codes::EXTENSION_INVALID_SOURCE,
+            "the staged repository contains an extension package, not standalone skills",
+        ));
+    };
+
+    let selected: Vec<DiscoveredGitSkill> = params
+        .skill_ids
+        .iter()
+        .filter_map(|id| skills.iter().find(|s| &s.id == id).cloned())
+        .collect();
+    if selected.len() != params.skill_ids.len() {
+        restore_git_staging(
+            params.staging_id,
+            StagedGitCheckout::Skills {
+                staging,
+                url,
+                skills,
+                created_at,
+            },
+        );
+        return Err(ErrorBody::new(
+            codes::SKILL_NOT_FOUND,
+            "one or more selected skills were not found in the staged repository",
+        ));
+    }
+
+    let store = record(&ctx);
+    let lock = Arc::clone(&ctx.state.skills.placements);
+    let mut placed = Vec::with_capacity(selected.len());
+    for skill in selected {
+        let root = root.clone();
+        let scope = scope.clone();
+        let store = store.clone();
+        let agents = agents.clone();
+        let lock = Arc::clone(&lock);
+        let skill_dir = skill.skill_dir.clone();
+        let report = run_placement(move || {
+            let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            core_skills::place_skill_in(&root, &scope, &store, &skill_dir, &agents)
+        })
+        .await?;
+        placed.push(report_to_wire(&report, true));
+    }
+
+    drop(staging);
+    ctx.state.skills.invalidate();
+    Ok(GitInstallSkillsResult { url, placed })
+}
+
+async fn git_skill_scope(
+    ctx: &RequestCtx,
+    target: &PlacementTarget,
+) -> Result<(PathBuf, core_skills::PlacementScope), ErrorBody> {
+    match (target.scope, target.workspace_id.as_deref()) {
+        (PlacementScope::Global, None) => Ok((
+            ctx.state.skills.home()?,
+            core_skills::PlacementScope::Global,
+        )),
+        (PlacementScope::Global, Some(_)) => Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "a global placement names no workspace",
+        )),
+        (PlacementScope::Workspace, Some(id)) if !id.is_empty() => {
+            let domain = shared(ctx);
+            let selector = id.to_owned();
+            let workspace = blocking(move || domain.show_workspace(&selector)).await?;
+            if workspace.id != id || workspace.state == WorkspaceState::Removing {
+                return Err(ErrorBody::new(
+                    codes::WORKSPACE_NOT_FOUND,
+                    "no workspace with that id is found on this host",
+                ));
+            }
+            if workspace.missing {
+                return Err(ErrorBody::new(
+                    codes::PATH_NOT_FOUND,
+                    "the folder of that workspace is missing",
+                ));
+            }
+            Ok((
+                PathBuf::from(workspace.path),
+                core_skills::PlacementScope::Workspace(id.to_owned()),
+            ))
+        }
+        (PlacementScope::Workspace, _) => Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "a workspace placement names its workspace_id",
+        )),
+        (PlacementScope::Unknown, _) => Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "`scope` names a scope this build does not know",
+        )),
+    }
+}
+
+async fn git_cancel(
+    _ctx: RequestCtx,
+    params: GitCancelParams,
+) -> Result<GitCancelResult, ErrorBody> {
+    let removed = take_git_staging(&params.staging_id).is_some();
+    Ok(GitCancelResult { removed })
 }
 
 /// Whether the caller may see host paths: only a host administrator, since a path names the service host's files.

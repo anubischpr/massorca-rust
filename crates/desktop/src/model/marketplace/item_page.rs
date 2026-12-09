@@ -51,11 +51,19 @@ pub const PARTS: [Part; 9] = [
     Part::DangerZone,
 ];
 
+/// Whether this item is the built-in GitHub CLI package (`massorca.gh`), which exposes its Connection
+/// section for multi-account `gh auth status` management.
+pub fn is_github_cli(item: &MarketplaceItem) -> bool {
+    item.extension
+        .as_deref()
+        .is_some_and(|entry| entry.id == "massorca.gh")
+}
+
 /// Why a part does not apply to the item, in one sentence; None when it applies. The banner has no sentence: with
 /// no example prompts it is left out of the page.
 pub fn absent_reason(item: &MarketplaceItem, part: Part) -> Option<&'static str> {
     match part {
-        Part::Connection if item.agent_kind.is_none() => {
+        Part::Connection if item.agent_kind.is_none() && !is_github_cli(item) => {
             Some("Only agents connect to accounts, so this item has no connection.")
         }
         Part::AdvancedOptions if !item.state.is_installed() => {
@@ -450,6 +458,15 @@ mod tests {
             absent_reason(&find(&snapshot, 3), Part::Connection),
             Some("Only agents connect to accounts, so this item has no connection.")
         );
+
+        let mut gh = find(&snapshot, 3);
+        gh.extension = Some(Box::new(super::super::extension_items::tests::package(
+            "massorca.gh",
+            "tools",
+            massorca_protocol::methods::extensions::ExtensionState::Available,
+        )));
+        assert!(is_github_cli(&gh));
+        assert_eq!(absent_reason(&gh, Part::Connection), None);
     }
 
     #[test]

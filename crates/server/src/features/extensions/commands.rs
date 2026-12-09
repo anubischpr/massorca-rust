@@ -191,6 +191,47 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 json!({ "id": { "type": "string" }, "path": { "type": "string" } }),
             ),
         ),
+        command(
+            "extension.git-inspect",
+            "Clone and inspect an HTTPS GitHub/Git repository for extension.json or SKILL.md skills",
+            "extensions.git_inspect",
+            args(&["url"], json!({ "url": { "type": "string" } })),
+        ),
+        command(
+            "extension.git-install-extension",
+            "Install a staged extension cloned from a Git repository",
+            "extensions.git_install_extension",
+            args(
+                &["staging_id"],
+                json!({
+                    "staging_id": { "type": "string" },
+                    "consent": { "type": "string" },
+                    "run_installer": { "type": "boolean" }
+                }),
+            ),
+        ),
+        command(
+            "extension.git-install-skills",
+            "Place selected skills discovered in a staged Git repository",
+            "extensions.git_install_skills",
+            args(
+                &["staging_id", "skill_ids", "agents"],
+                json!({
+                    "staging_id": { "type": "string" },
+                    "skill_ids": { "type": "array", "items": { "type": "string" } },
+                    "agents": { "type": "array", "items": { "type": "string" } }
+                }),
+            ),
+        ),
+        command(
+            "extension.git-cancel",
+            "Discard a staged Git repository checkout and delete its temporary directory",
+            "extensions.git_cancel",
+            args(
+                &["staging_id"],
+                json!({ "staging_id": { "type": "string" } }),
+            ),
+        ),
     ]
 }
 

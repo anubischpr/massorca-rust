@@ -35,6 +35,28 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "marketplace.service.disconnect",
             json!({ "type": "object", "required": ["service"], "properties": { "service": service } }),
         ),
+        command(
+            "marketplace.services.gh_accounts",
+            "List authenticated GitHub CLI accounts on this host",
+            "marketplace.service.gh_accounts",
+            json!({
+                "type": "object",
+                "properties": { "refresh": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "marketplace.services.gh_switch",
+            "Switch the active GitHub CLI account on this host",
+            "marketplace.service.gh_switch",
+            json!({
+                "type": "object",
+                "required": ["host", "login"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "login": { "type": "string" }
+                }
+            }),
+        ),
     ]
 }
 

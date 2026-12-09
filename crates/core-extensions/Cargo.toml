@@ -10,17 +10,17 @@ publish.workspace = true
 [dependencies]
 massorca-core-store.workspace = true
 massorca-ext-package.workspace = true
+massorca-process.workspace = true
 massorca-profile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 roxmltree = "0.21"
-tempfile.workspace = true
 zip.workspace = true
-massorca-process.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 junction = "=2.1.0"

@@ -38,6 +38,9 @@ pub(in crate::shell) fn dialog(
     if let Some(dialog) = super::add_folder::dialog(shell, weak, cx) {
         return Some(dialog);
     }
+    if let Some(dialog) = super::git_skills_review::dialog(shell, weak, cx) {
+        return Some(dialog);
+    }
     if let Some(dialog) = super::services::dialog(shell, weak, cx) {
         return Some(dialog);
     }

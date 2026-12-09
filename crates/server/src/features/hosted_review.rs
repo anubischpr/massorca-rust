@@ -21,6 +21,7 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewRefreshParams,
     HostedReviewRefreshQueued, HostedReviewWorkspaceParams,
 };
+use massorca_protocol::methods::hosted_services::GhAccountsStatus;
 use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -264,6 +265,24 @@ async fn provider_status(
                 .ok()
         });
         Ok(REVIEWS.provider_status(first))
+    })
+    .await
+}
+
+/// Multi-account `gh` CLI status (`gh auth status`), sharing the process-wide `HostedReviews` cache.
+pub(crate) async fn gh_accounts(refresh: bool) -> Result<GhAccountsStatus, ErrorBody> {
+    blocking(move || Ok(REVIEWS.gh_accounts(refresh))).await
+}
+
+/// Switches the active `gh` CLI account via `gh auth switch --hostname <host> --user <login>`.
+pub(crate) async fn switch_gh_account(
+    host: String,
+    login: String,
+) -> Result<GhAccountsStatus, ErrorBody> {
+    blocking(move || {
+        REVIEWS
+            .switch_gh_account(&host, &login)
+            .map_err(review_error)
     })
     .await
 }
