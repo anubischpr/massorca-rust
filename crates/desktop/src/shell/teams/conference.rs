@@ -2,12 +2,16 @@
 //! the bots, the thread of the room with its task, routine and choice cards, and a composer whose receiver picks the
 //! bot a line naming none goes to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::super::Shell;
 use super::room_mentions::{MentionSuggestions, suggestions_row};
-use super::{bot_character_state, team_character_state, team_pill, team_shape};
+use super::swarm_panel::active_work_groups_panel;
+use super::{
+    bot_character_state, coordinator_character_state, monitor_character_state,
+    swarm_worker_character_state, team_character_state, team_pill, team_shape,
+};
 use crate::model::canvas::Canvas;
 use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
@@ -20,6 +24,7 @@ use gpui::{
 };
 use jiff::tz::TimeZone;
 use massorca_protocol::methods::team_room::{RoomCard, TeamRoomAnswerParams, TeamRoomPostParams};
+use massorca_protocol::methods::teams::{SwarmSenderKind, SwarmWorkerStatus};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
@@ -60,6 +65,14 @@ pub(in crate::shell) struct RoomPage {
     ask: bool,
     /// The room reads asked for, by the service's team id, so each team is read once per open page.
     requested: Option<String>,
+    /// The Swarm reads asked for, by the service's team id, when Swarm Mode is offered.
+    swarm_requested: Option<String>,
+    /// Teams whose Active Work Groups header panel is collapsed.
+    collapsed_work_groups: BTreeSet<TeamId>,
+    /// Mission id currently being cancelled.
+    cancelling_mission: Option<String>,
+    /// Mission task id currently running manual bring-back retry.
+    bringing_back: Option<String>,
     pub(in crate::shell) receiver_menu: Option<OpenReceiverMenu>,
     /// What the composer's last `@` word can name (AUTO-13).
     pub(in crate::shell) mentions: MentionSuggestions,
@@ -99,7 +112,7 @@ pub(in crate::shell) struct OpenReceiverMenu {
 
 /// What the Conference page draws.
 pub(in crate::shell) struct RoomFrame {
-    team: Team,
+    pub(super) team: Team,
     view: RoomView,
     field: Entity<TextField>,
     /// The bot a line naming none goes to, and whether it is the lead.
@@ -122,7 +135,15 @@ pub(in crate::shell) struct RoomFrame {
     ask: bool,
     /// What the composer's last `@` word can name.
     mentions: Vec<massorca_protocol::methods::team_room::RoomMention>,
-    shell: WeakEntity<Shell>,
+    /// Whether Swarm Mode (`team-swarm/1` / Coordinator & Monitor) is available.
+    pub(super) swarm_offered: bool,
+    /// Whether the Active Work Groups panel is collapsed for this team.
+    pub(super) work_groups_collapsed: bool,
+    /// Mission id currently being cancelled.
+    pub(super) cancelling_mission: Option<String>,
+    /// Mission task id currently retrying bring-back.
+    pub(super) bringing_back: Option<String>,
+    pub(super) shell: WeakEntity<Shell>,
 }
 
 impl Shell {
@@ -135,9 +156,11 @@ impl Shell {
     ) -> Option<RoomFrame> {
         let Canvas::Team(TeamPage::Conference(team_id)) = self.model.canvas() else {
             self.room_page.requested = None;
+            self.room_page.swarm_requested = None;
             return None;
         };
         let team = self.model.teams().team(team_id)?.clone();
+        let swarm_offered = self.model.teams().is_swarm_offered() || team.swarm.is_some();
         let key = self.team_key(team_id, cx);
         let (mut answers_cards, mut answers_replies, mut typing) = (false, false, None);
         let view = match (&self.service, &key) {
@@ -145,6 +168,13 @@ impl Shell {
                 if self.room_page.requested.as_deref() != Some(key.as_str()) {
                     self.room_page.requested = Some(key.clone());
                     service.read_team_room(key.clone());
+                }
+                if swarm_offered
+                    && team.swarm.is_none()
+                    && self.room_page.swarm_requested.as_deref() != Some(key.as_str())
+                {
+                    self.room_page.swarm_requested = Some(key.clone());
+                    service.read_team_swarm(key.clone());
                 }
                 let state = self.store.read(cx).state();
                 if let Some(read) = state.team_rooms.get(key) {
@@ -195,8 +225,82 @@ impl Shell {
                 .map(|(_, _, quote)| quote.clone()),
             ask: self.room_page.ask && answers_replies,
             mentions: self.mentions_of(team_id),
+            swarm_offered,
+            work_groups_collapsed: self.room_page.collapsed_work_groups.contains(&team_id),
+            cancelling_mission: self.room_page.cancelling_mission.clone(),
+            bringing_back: self.room_page.bringing_back.clone(),
             shell: cx.entity().downgrade(),
         })
+    }
+
+    /// Toggles the collapsible Active Work Groups panel in `team`'s Conference Room.
+    pub(super) fn toggle_work_groups(&mut self, team: TeamId, cx: &mut Context<Self>) {
+        if !self.room_page.collapsed_work_groups.remove(&team) {
+            self.room_page.collapsed_work_groups.insert(team);
+        }
+        cx.notify();
+    }
+
+    /// Cancels an active or planning Swarm mission from the Active Work Groups panel.
+    pub(super) fn cancel_swarm_mission(
+        &mut self,
+        team: TeamId,
+        mission: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.room_page.cancelling_mission.is_some() {
+            return;
+        }
+        let (Some(service), Some(key)) = (self.service.clone(), self.team_key(team, cx)) else {
+            return;
+        };
+        self.room_page.cancelling_mission = Some(mission.clone());
+        self.room_page.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = service.cancel_team_mission(key, mission).await;
+            this.update(cx, |shell, cx| {
+                shell.room_page.cancelling_mission = None;
+                if let Err(refusal) = answer {
+                    shell.room_page.notice = Some((team, refusal.message()));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Retries or triggers `team.swarm_bring_back` for a mission task from the Room or Board.
+    pub(in crate::shell) fn bring_back_swarm_task(
+        &mut self,
+        team: TeamId,
+        mission_task: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.room_page.bringing_back.is_some() {
+            return;
+        }
+        let (Some(service), Some(key)) = (self.service.clone(), self.team_key(team, cx)) else {
+            return;
+        };
+        self.room_page.bringing_back = Some(mission_task.clone());
+        self.room_page.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = service.bring_back_mission_task(key, mission_task).await;
+            this.update(cx, |shell, cx| {
+                shell.room_page.bringing_back = None;
+                if let Err(refusal) = answer {
+                    let message = refusal.message();
+                    shell.room_page.notice = Some((team, message.clone()));
+                    shell.model.teams_mut().set_notice(Some(message));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Makes the next line of `team`'s room a reply to the bot line `line`, quoted as `quote`.
@@ -392,9 +496,11 @@ impl Shell {
         let Some(team_data) = self.model.teams().team(team) else {
             return;
         };
-        let chosen = receiver(team_data, self.room_page.picks.get(&team).copied());
+        let swarm_offered = self.model.teams().is_swarm_offered() || team_data.swarm.is_some();
+        let picked = self.room_page.picks.get(&team).copied();
+        let chosen = receiver(team_data, picked);
         let bots: Vec<BotId> = team_data.bots.iter().map(|bot| bot.id).collect();
-        let entries: Vec<MenuEntry> = team_data
+        let mut entries: Vec<MenuEntry> = team_data
             .bots
             .iter()
             .map(|bot| {
@@ -406,14 +512,27 @@ impl Shell {
                 MenuItem::new(label).checked(Some(bot.id) == chosen).into()
             })
             .collect();
+        let auto_row = if swarm_offered {
+            let row = entries.len();
+            entries.push(
+                MenuItem::new("Auto (Coordinator routes)")
+                    .checked(picked.is_none())
+                    .into(),
+            );
+            Some(row)
+        } else {
+            None
+        };
         let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(OverlayLayer::Page));
         let subscription =
             cx.subscribe_in(&menu, window, move |shell, _, event: &MenuEvent, _, cx| {
                 shell.room_page.receiver_menu = None;
-                if let MenuEvent::Chosen(choice) = event
-                    && let Some(bot) = bots.get(choice.row)
-                {
-                    shell.room_page.picks.insert(team, *bot);
+                if let MenuEvent::Chosen(choice) = event {
+                    if auto_row == Some(choice.row) {
+                        shell.room_page.picks.remove(&team);
+                    } else if let Some(bot) = bots.get(choice.row) {
+                        shell.room_page.picks.insert(team, *bot);
+                    }
                 }
                 cx.notify();
             });
@@ -492,12 +611,17 @@ pub(in crate::shell) fn conference_page(
                 }))
                 .into_any_element(),
         };
-    let ready = matches!(frame.view, RoomView::Lines(_)) && !frame.team.bots.is_empty();
+    let ready = matches!(frame.view, RoomView::Lines(_))
+        && (!frame.team.bots.is_empty() || frame.swarm_offered);
+    let show_work_groups = frame.swarm_offered || frame.team.swarm.is_some();
     div()
         .size_full()
         .flex()
         .flex_col()
         .child(header)
+        .when(show_work_groups, |page| {
+            page.child(active_work_groups_panel(&frame, &theme))
+        })
         .child(
             div().flex_1().min_h_0().child(
                 ScrollArea::new("room-thread")
@@ -509,12 +633,18 @@ pub(in crate::shell) fn conference_page(
         .into_any_element()
 }
 
-/// The team's bots as their characters, then how many there are.
+/// The team's permanent bots as their characters, then how many there are, plus an ephemeral worker count if active.
 fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
     let count = match team.bots.len() {
         1 => "1 bot".to_owned(),
         count => format!("{count} bots"),
     };
+    let ephemeral_active = team.swarm.as_ref().map_or(0, |s| {
+        s.active_workers
+            .iter()
+            .filter(|w| !matches!(w.status, SwarmWorkerStatus::Archived))
+            .count()
+    });
     div()
         .flex()
         .items_center()
@@ -532,6 +662,9 @@ fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
                 .text_color(theme.palette.text.secondary)
                 .child(count),
         )
+        .when(ephemeral_active > 0, |row| {
+            row.child(Badge::tag(format!("+{ephemeral_active} ephemeral")).tone(BadgeTone::Info))
+        })
 }
 
 /// One line: a person's bubble on the right, or a bot's row with its character, name, Lead tag, time, and its task,
@@ -558,14 +691,62 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
             )
             .into_any_element(),
         speaker => {
-            let (name, lead, character) = match speaker {
+            let (name, badge, character, char_state) = match speaker {
                 Speaker::Bot {
+                    bot_id,
                     name,
                     lead,
                     character,
-                } => (name.clone(), *lead, *character),
-                Speaker::Room => (ROOM_SPEAKER.to_owned(), false, team.character),
-                _ => ("A removed bot".to_owned(), false, team.character),
+                } => (
+                    name.clone(),
+                    lead.then_some(("Lead", BadgeTone::Accent)),
+                    *character,
+                    bot_id.map_or(CharacterState::Idle, |id| bot_character_state(team, id)),
+                ),
+                Speaker::Swarm {
+                    kind,
+                    sender_id,
+                    name,
+                    character,
+                } => {
+                    let badge = match kind {
+                        SwarmSenderKind::Coordinator => Some(("Coordinator", BadgeTone::Accent)),
+                        SwarmSenderKind::Monitor => Some(("Monitor", BadgeTone::Info)),
+                        SwarmSenderKind::Worker => Some(("Worker", BadgeTone::Neutral)),
+                        SwarmSenderKind::Unknown => None,
+                    };
+                    let state = match kind {
+                        SwarmSenderKind::Coordinator => coordinator_character_state(team),
+                        SwarmSenderKind::Monitor => monitor_character_state(team),
+                        SwarmSenderKind::Worker => sender_id
+                            .as_deref()
+                            .and_then(|sid| {
+                                team.swarm.as_ref().and_then(|s| {
+                                    s.active_workers
+                                        .iter()
+                                        .chain(s.missions.iter().flat_map(|m| m.workers.iter()))
+                                        .find(|w| w.id == sid)
+                                })
+                            })
+                            .map_or(CharacterState::Idle, |w| {
+                                swarm_worker_character_state(w.status, team.reach)
+                            }),
+                        SwarmSenderKind::Unknown => CharacterState::Idle,
+                    };
+                    (name.clone(), badge, *character, state)
+                }
+                Speaker::Room => (
+                    ROOM_SPEAKER.to_owned(),
+                    None,
+                    team.character,
+                    CharacterState::Idle,
+                ),
+                _ => (
+                    "A removed bot".to_owned(),
+                    None,
+                    team.character,
+                    CharacterState::Unreachable,
+                ),
             };
             let meta = div()
                 .flex()
@@ -577,8 +758,8 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                         .text_color(palette.text.primary)
                         .child(name.clone()),
                 )
-                .when(lead, |meta| {
-                    meta.child(Badge::tag("Lead").tone(BadgeTone::Accent))
+                .when_some(badge, |meta, (tag, tone)| {
+                    meta.child(Badge::tag(tag).tone(tone))
                 })
                 .child(
                     div()
@@ -586,8 +767,9 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                         .text_color(palette.text.tertiary)
                         .child(line.time.clone()),
                 );
-            // A bot's own line can be replied to, which asks that bot (decision 0122).
-            let reply = matches!(speaker, Speaker::Bot { .. }) && frame.answers_replies;
+            // A bot or Swarm participant's line can be replied to (decision 0122).
+            let reply = matches!(speaker, Speaker::Bot { .. } | Speaker::Swarm { .. })
+                && frame.answers_replies;
             let meta = meta.when(reply, |meta| {
                 let (shell, team, id) = (shell.clone(), team.id, line.id.clone());
                 let quote = format!("{name}: {}", line.text);
@@ -651,11 +833,7 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                     TeamCharacterMark::new(team_shape(character), name)
                         .id(format!("room-line-char-{}", line.id))
                         .size(SIZE_AVATAR_MD)
-                        .state(if matches!(speaker, Speaker::Bot { .. }) {
-                            CharacterState::Idle
-                        } else {
-                            CharacterState::Unreachable
-                        }),
+                        .state(char_state),
                 )
                 .child(body)
                 .into_any_element()
@@ -826,7 +1004,7 @@ fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
         frame.shell.clone(),
         frame.shell.clone(),
     );
-    let reason = if frame.team.bots.is_empty() {
+    let reason = if frame.team.bots.is_empty() && !frame.swarm_offered {
         Some(NO_BOTS.to_owned())
     } else {
         frame.notice.clone()
@@ -834,6 +1012,7 @@ fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
     let receiver = match &frame.receiver {
         Some((name, true)) => format!("Lead bot: {name}"),
         Some((name, false)) => format!("To: {name}"),
+        None if frame.swarm_offered && frame.team.bots.is_empty() => "To: Coordinator".to_owned(),
         None if !frame.team.bots.is_empty() => "To: choose on a card".to_owned(),
         None => "No bot".to_owned(),
     };
@@ -892,7 +1071,7 @@ fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Compact)
                         .trailing_icon(IconName::ChevronDown)
-                        .disabled(!ready)
+                        .disabled(!ready || frame.team.bots.is_empty())
                         .on_click(move |window, cx| {
                             let _ = pick.update(cx, |shell, cx| {
                                 shell.open_receiver_menu(team, window, cx);
@@ -958,11 +1137,17 @@ mod tests {
     use super::*;
     use crate::model::teams::TeamPage;
     use crate::service::fixtures::team;
-    use crate::service::{Command, RoomCommand, StoreUpdate, TeamRoomRead, TeamsRead};
+    use crate::service::{
+        Command, RoomCommand, StoreUpdate, SwarmCommand, TeamRoomRead, TeamSwarmRead, TeamsRead,
+    };
     use crate::shell::service_tests::{click, draw, rig};
     use gpui::{TestAppContext, VisualTestContext};
     use massorca_protocol::methods::team_room::{RoomAuthor, TeamRoomMessage};
-    use massorca_protocol::methods::teams::Bot as WireBot;
+    use massorca_protocol::methods::teams::{
+        Bot as WireBot, MissionStatus, MissionTask, MissionTaskQueueState, MonitorState,
+        SwarmCharacter, SwarmWorker, SwarmWorkerStatus, SystemRoleKind, TeamLaneQueue, TeamMission,
+        TeamRoomSwarmSender, TeamSwarmConfig, TeamSwarmState, TeamSystemRole,
+    };
 
     fn bot(id: &str, name: &str, lead: bool) -> WireBot {
         WireBot {
@@ -1530,5 +1715,232 @@ mod tests {
             cx.debug_bounds("room-mentions").is_none(),
             "a space ends the word"
         );
+    }
+
+    fn swarm_snapshot(running: bool) -> TeamSwarmState {
+        let worker_status = if running {
+            SwarmWorkerStatus::Running
+        } else {
+            SwarmWorkerStatus::Completed
+        };
+        let worker = SwarmWorker {
+            id: "w1".into(),
+            team_id: "t1".into(),
+            mission_id: "m1".into(),
+            name: "parser-worker".into(),
+            role: "Parser".into(),
+            brief: "Parse logs".into(),
+            character: SwarmCharacter::Hexagon,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: worker_status,
+            task_id: Some("k1".into()),
+            session_id: Some("s1".into()),
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        };
+        let mt_running = MissionTask {
+            id: "mt1".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k1".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w1".into()),
+            worker_name: Some("parser-worker".into()),
+            worker_character: Some(SwarmCharacter::Hexagon),
+            role: "Parser".into(),
+            brief: "Parse logs".into(),
+            read_only: false,
+            queue_state: if running {
+                MissionTaskQueueState::Running
+            } else {
+                MissionTaskQueueState::Done
+            },
+            queue_position: 1,
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: vec![
+                TeamSystemRole {
+                    id: "t1:coordinator".into(),
+                    team_id: "t1".into(),
+                    role: SystemRoleKind::Coordinator,
+                    character: SwarmCharacter::Triangle,
+                    kind: "claude".into(),
+                    model: None,
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                TeamSystemRole {
+                    id: "t1:monitor".into(),
+                    team_id: "t1".into(),
+                    role: SystemRoleKind::Monitor,
+                    character: SwarmCharacter::Diamond,
+                    kind: "claude".into(),
+                    model: Some("haiku".into()),
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+            monitor_state: if running {
+                MonitorState::Awake
+            } else {
+                MonitorState::Sleeping
+            },
+            missions: vec![TeamMission {
+                id: "m1".into(),
+                team_id: "t1".into(),
+                room_message_id: None,
+                title: "Refactor parser".into(),
+                goal: "Split parser into modules and verify tests".into(),
+                status: if running {
+                    MissionStatus::Active
+                } else {
+                    MissionStatus::Completed
+                },
+                coordinator_session_id: None,
+                monitor_state: if running {
+                    MonitorState::Awake
+                } else {
+                    MonitorState::Sleeping
+                },
+                monitor_last_check_at_ms: None,
+                tasks: vec![mt_running.clone()],
+                workers: vec![worker.clone()],
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            active_workers: vec![worker],
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: u32::from(running),
+                queued_count: 1,
+                running: if running {
+                    vec![mt_running]
+                } else {
+                    Vec::new()
+                },
+                queued: Vec::new(),
+            },
+            room_senders: vec![TeamRoomSwarmSender {
+                message_id: "coord-msg".into(),
+                kind: SwarmSenderKind::Coordinator,
+                sender_id: Some("t1:coordinator".into()),
+                name: "Coordinator".into(),
+                character: SwarmCharacter::Triangle,
+            }],
+        }
+    }
+
+    #[gpui::test]
+    fn active_work_groups_panel_collapses_expands_and_keeps_composer_always_unlocked(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[]);
+        // Zero permanent user bots — Swarm Coordinator + ephemeral worker are active.
+        let record = team("t1", "Desarrollo");
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm_snapshot(true)),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        let coord_line = line(RoomAuthor::Bot, None, "coord-msg");
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 1,
+                answers_cards: true,
+                answers_replies: true,
+                typing: vec!["Coordinator".into(), "parser-worker".into()],
+                delegations: Vec::new(),
+                room: Ok(vec![coord_line]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Collapsible Active Work Groups panel renders mission, monitor, counts, and ephemeral workers.
+        assert!(cx.debug_bounds("room-work-groups").is_some());
+        assert!(cx.debug_bounds("room-work-groups-counts").is_some());
+        assert!(cx.debug_bounds("room-monitor-state").is_some());
+        assert!(cx.debug_bounds("room-work-groups-body").is_some());
+        assert!(cx.debug_bounds("room-work-group").is_some());
+        assert!(cx.debug_bounds("room-ephemeral-workers").is_some());
+        assert!(cx.debug_bounds("room-bot-line").is_some());
+
+        // Collapsing hides the body and clicking again restores it.
+        click(cx, "room-work-groups-toggle");
+        assert!(cx.debug_bounds("room-work-groups-body").is_none());
+        click(cx, "room-work-groups-toggle");
+        assert!(cx.debug_bounds("room-work-groups-body").is_some());
+
+        // Composer remains unlocked while missions/workers/typing are active (even with 0 user bots).
+        assert!(cx.debug_bounds("room-notice").is_none());
+        type_line(&rig, cx, "@Co");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-mentions").is_some(),
+            "@Coordinator mention suggestion renders immediately"
+        );
+        type_line(&rig, cx, "@Coordinator status?");
+        click(cx, "room-send");
+        let posted = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
+            Command::Room(RoomCommand::Post { params, .. }) => Some(params),
+            _ => None,
+        });
+        let params = posted.expect("composer stays unlocked and posts during active Swarm mission");
+        assert_eq!(params.text, "@Coordinator status?");
+
+        // Cancelling the mission from the work group panel dispatches team.mission_cancel.
+        click(cx, "button:room-mission-cancel-m1");
+        let cancelled = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
+            Command::Swarm(SwarmCommand::CancelMission { team, params, .. }) => {
+                Some((team, params.mission))
+            }
+            _ => None,
+        });
+        assert_eq!(cancelled, Some(("t1".into(), "m1".into())));
     }
 }
