@@ -1200,12 +1200,12 @@ impl Agents {
         }
         let begun = match (&started, &viewed) {
             // Its journal opens, its output is read and its first prompt is sent only now that its row exists.
-            (Started::Chat(chat_run), Ok(_)) => {
-                self.begin_chat(&session_id, chat_run, params.prompt.as_deref())
-            }
-            _ => Ok(()),
+            (Started::Chat(chat_run), Ok(_)) => self
+                .begin_chat(&session_id, chat_run, params.prompt.as_deref())
+                .and_then(|()| self.show(&session_id)),
+            _ => viewed.clone(),
         };
-        let mut session = match viewed.and_then(|session| begun.map(|()| session)) {
+        let mut session = match viewed.and(begun) {
             Ok(session) => session,
             Err(mut error) => {
                 // The readiness watch was not started: its run keeps no switching mark (decision 0083, amended).
@@ -3731,7 +3731,13 @@ impl Agents {
         };
         let catalog = changed.then(|| Catalog::load(self.kind_packages(), self.profile_dir()));
         // A turn that ended before the exit was told to the parent then (decision 0170).
-        let told = live.get(&row.id).is_some_and(|run| run.finished);
+        let told = live.get(&row.id).is_some_and(|run| run.finished)
+            || match run {
+                RunRef::Chat(run_id) => self.chat_run(&row.id).is_some_and(|chat| {
+                    chat.run_id == run_id && chat.finished.load(std::sync::atomic::Ordering::SeqCst)
+                }),
+                RunRef::Terminal(_) => false,
+            };
         if let Some(catalog) = &catalog {
             self.capture_exit_output(row, run);
             if matches!(run, RunRef::Terminal(_)) {

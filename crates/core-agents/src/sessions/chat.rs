@@ -6,10 +6,12 @@
 //! is the process (no terminal: [`crate::chat::pipe`]) and where its output goes (the journal).
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use massorca_core_store::{RunExit, RunExitReason, RunMode, StoreError, StoredActivity, now_ms};
+use massorca_core_store::{
+    AgentSessionRow, RunExit, RunExitReason, RunMode, StoreError, StoredActivity, now_ms,
+};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     Activity, AgentSession, AgentStartParams, Execution, PromptReceipt, ReceiptKind,
@@ -67,6 +69,9 @@ pub(crate) struct ChatRun {
     adapter: Mutex<Box<dyn ChatAdapter>>,
     /// A queued prompt is being sent (decision 0084).
     pub(crate) delivering: AtomicBool,
+    /// Whether the current (or newest) turn has completed (`Done`), updated in `change_journal` so `unfinished()`
+    /// can read it under `status` without taking `journals`.
+    pub(crate) finished: AtomicBool,
     /// How the run's kind names an attached file, `{path}` for its path (decision 0172).
     mention: Option<String>,
     /// Mode held before an in-flight live switch, restored if the CLI refuses the switch.
@@ -202,11 +207,24 @@ impl Agents {
         params: AgentStartParams,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
+        self.start_chat_session_as(params, None, grant)
+    }
+
+    /// Starts a chat session, optionally delegated from `parent`. Returns `agent.chat_unsupported` when the kind
+    /// declares no chat support or its CLI version is unsupported.
+    pub(super) fn start_chat_session_as(
+        &self,
+        params: AgentStartParams,
+        parent: Option<&AgentSessionRow>,
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
         let (decl, program) = self.startable_kind(&params.kind)?;
-        // No gate is held yet, so pending version and help probes are waited for.
-        let _ = crate::instructions::help_output(&decl, &program);
+        if decl.chat.is_some() {
+            // No gate is held yet, so pending version and help probes are waited for.
+            let _ = crate::instructions::help_output(&decl, &program);
+        }
         let adapter = chat_adapter_for(self, &decl, &program, true)?;
-        self.start_chat(params, grant, adapter)
+        self.start_session_as(params, parent, grant, RunStart::Chat(adapter), None)
     }
 
     /// Writes a run's files and starts its program with piped standard streams in the workspace root. The run is
@@ -280,6 +298,7 @@ impl Agents {
             pipe,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             mention,
             previous_mode: Mutex::new(None),
         });
@@ -510,26 +529,63 @@ impl Agents {
             let mut writer = JournalWriter::new(self.store(), session, state);
             let applied = change(&mut writer);
             let activity = writer.activity_change();
+            let result = writer.last_result().map(str::to_owned);
             let batch = writer.finish();
+            let chat_run = self.chat_run(session);
             let recorded = activity
-                .filter(|_| self.chat_run(session).is_some())
+                .filter(|_| chat_run.is_some())
                 .and_then(|activity| {
-                    self.record_chat_activity(session, activity)
-                        .map(|wire| (activity, wire))
+                    let newly_finished = match (&chat_run, activity) {
+                        (Some(run), ChatActivity::Working) => {
+                            run.finished.store(false, Ordering::SeqCst);
+                            false
+                        }
+                        (Some(run), ChatActivity::Done(_)) => {
+                            !run.finished.swap(true, Ordering::SeqCst)
+                        }
+                        _ => false,
+                    };
+                    self.record_chat_activity(session, activity, result.as_deref())
+                        .map(|wire| (activity, newly_finished, wire))
                 });
             // What was applied before a failure is announced, so the stream matches the store.
             if let Some(mut batch) = batch {
-                batch.activity = recorded.as_ref().map(|(_, wire)| wire.clone());
+                batch.activity = recorded.as_ref().map(|(_, _, wire)| wire.clone());
                 self.notify(Change::Chat(Box::new(ChatChanged {
                     session: session.to_owned(),
                     batch,
                 })));
             }
-            (applied, recorded.map(|(activity, _)| activity))
+            (applied, recorded)
         };
-        if let Some(activity) = activity {
-            if let Ok(shown) = self.show(session) {
+        if let Some((activity, newly_finished, wire)) = activity {
+            let mut parent = None;
+            let shown = {
+                let mut live = lock(&self.inner.status);
+                if newly_finished
+                    && matches!(activity, ChatActivity::Done(_))
+                    && let Ok(Some(row)) = self.store().get_agent_session(session)
+                    && row.parent_id.is_some()
+                {
+                    let outcome = super::delegation::turn_outcome(
+                        row.activity
+                            .as_ref()
+                            .and_then(|stored| stored.outcome.as_deref()),
+                    );
+                    let key = format!("done:{}", wire.at_ms);
+                    parent = self.queue_child_notice(&live, &row, &outcome, &key);
+                }
+                self.store()
+                    .get_agent_session(session)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| self.view_with(&mut live, row).ok())
+            };
+            if let Some(shown) = shown {
                 self.notify(Change::Updated(Box::new(shown)));
+            }
+            if let Some(parent) = parent {
+                self.drain_parent_later(parent);
             }
             // An idle or done agent takes the head of its queue (decision 0084, D3).
             if matches!(activity, ChatActivity::Idle | ChatActivity::Done(_)) {
@@ -539,12 +595,20 @@ impl Agents {
         Ok(applied?)
     }
 
-    /// Records a chat session's activity in its row, keeping its result; returns it in wire form.
-    fn record_chat_activity(&self, session: &str, activity: ChatActivity) -> Option<Activity> {
+    /// Records a chat session's activity and turn result in its row; returns the activity in wire form.
+    fn record_chat_activity(
+        &self,
+        session: &str,
+        activity: ChatActivity,
+        result: Option<&str>,
+    ) -> Option<Activity> {
         let stored = stored_activity(activity);
-        let row = self.store().get_agent_session(session).ok()??;
+        let result = match activity {
+            ChatActivity::Done(_) => result,
+            ChatActivity::Working | ChatActivity::Waiting | ChatActivity::Idle => None,
+        };
         self.store()
-            .set_agent_session_status(session, Some(&stored), row.result.as_deref(), None)
+            .set_agent_session_status(session, Some(&stored), result, None)
             .ok()?;
         activity_of(&stored)
     }
@@ -1252,6 +1316,7 @@ impl Agents {
             pipe,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             mention: None,
             previous_mode: Mutex::new(None),
         });

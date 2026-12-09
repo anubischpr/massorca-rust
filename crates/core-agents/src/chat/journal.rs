@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use massorca_core_store::{ChatItemRow, NewChatItem, Store, StoreError, now_ms};
-use massorca_protocol::methods::agents::Outcome;
+use massorca_protocol::methods::agents::{MAX_RESULT_BYTES, Outcome};
 use massorca_protocol::methods::chat::{
     Approval, ApprovalScope, ApprovalState, ChatBatch, ChatCursor, ChatItem, ChatItemBody,
     ChatUpdate, MessageState, ResetReason, SubagentStatus, TokenUsage, ToolStatus, Turn, TurnState,
@@ -35,6 +35,8 @@ pub(crate) struct JournalState {
     last_end: Option<(TurnState, Option<Outcome>)>,
     /// The activity last recorded for the session, so only a change is written.
     recorded: Option<ChatActivity>,
+    /// Last non-empty assistant message text of the newest completed turn, truncated to `MAX_RESULT_BYTES`.
+    last_result: Option<String>,
 }
 
 /// What a chat session is doing, as its journal shows it: the activity the service records for it (decision 0101).
@@ -98,6 +100,7 @@ impl JournalState {
             pending_approvals,
             last_end: None,
             recorded: None,
+            last_result: None,
         })
     }
 }
@@ -187,6 +190,11 @@ impl<'a> JournalWriter<'a> {
             self.state.recorded = Some(now);
             now
         })
+    }
+
+    /// Last non-empty assistant message text of the newest completed turn, truncated to `MAX_RESULT_BYTES`.
+    pub(crate) fn last_result(&self) -> Option<&str> {
+        self.state.last_result.as_deref()
     }
 
     /// The batch of every change applied, or `None` when nothing changed.
@@ -295,6 +303,7 @@ impl<'a> JournalWriter<'a> {
             self.state.held_turns.push(turn_id.clone());
         } else {
             self.state.open_turn = Some(turn_id.clone());
+            self.state.last_result = None;
         }
         Ok(turn_id)
     }
@@ -310,6 +319,7 @@ impl<'a> JournalWriter<'a> {
         let held = std::mem::take(&mut self.state.held_turns);
         if !held.is_empty() || self.state.open_turn.is_some() {
             self.state.last_end = Some((state, outcome));
+            self.state.last_result = None;
         }
         for held in held {
             self.close_turn(&held, state, outcome)?;
@@ -320,12 +330,20 @@ impl<'a> JournalWriter<'a> {
         if state != TurnState::Completed {
             self.interrupt_open_calls(&turn_id)?;
         }
+        let mut last_assistant_text = None;
         for item_type in ["assistant_message", "thinking"] {
             for row in self
                 .store
                 .chat_turn_items(self.session, &turn_id, item_type)?
             {
                 let item = item_of(row);
+                if item_type == "assistant_message"
+                    && state == TurnState::Completed
+                    && let ChatItemBody::AssistantMessage { text, .. } = &item.body
+                    && !text.trim().is_empty()
+                {
+                    last_assistant_text = Some(text.clone());
+                }
                 let completed = match item.body {
                     ChatItemBody::AssistantMessage {
                         text,
@@ -345,6 +363,10 @@ impl<'a> JournalWriter<'a> {
                 };
                 self.replace(&item.id, &completed)?;
             }
+        }
+        if state == TurnState::Completed {
+            self.state.last_result =
+                last_assistant_text.map(|text| crate::status::truncate(text, MAX_RESULT_BYTES));
         }
         self.close_turn(&turn_id, state, outcome)
     }
@@ -1139,5 +1161,58 @@ mod tests {
         };
         assert_eq!(ended.state, TurnState::Completed);
         assert_eq!(ended.usage, Some(usage));
+    }
+
+    #[test]
+    fn end_turn_records_last_non_empty_assistant_message_and_truncates_utf8() {
+        let (store, session) = chat_session();
+        let mut state = JournalState::open(&store, &session).unwrap();
+
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("first").unwrap();
+        writer
+            .apply(JournalOp::Add {
+                key: Some("m1".to_owned()),
+                parent: None,
+                body: ChatItemBody::AssistantMessage {
+                    text: "earlier reply".to_owned(),
+                    state: MessageState::Completed,
+                },
+            })
+            .unwrap();
+        writer.apply(text("m2", "final answer")).unwrap();
+        writer.apply(text("m3", "   \n  ")).unwrap();
+        writer
+            .apply(JournalOp::EndTurn {
+                state: TurnState::Completed,
+                outcome: Some(Outcome::Success),
+            })
+            .unwrap();
+        assert_eq!(writer.last_result(), Some("final answer"));
+        writer.finish();
+
+        // Starting a new turn clears the previous result; interrupting clears it as well.
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("second").unwrap();
+        assert_eq!(writer.last_result(), None);
+        writer.apply(text("m4", "partial")).unwrap();
+        writer.end_turn(TurnState::Interrupted, None).unwrap();
+        assert_eq!(writer.last_result(), None);
+        writer.finish();
+
+        // Results longer than MAX_RESULT_BYTES are truncated on a UTF-8 character boundary.
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("third").unwrap();
+        let long = "é".repeat(MAX_RESULT_BYTES);
+        writer.apply(text("m5", &long)).unwrap();
+        writer
+            .apply(JournalOp::EndTurn {
+                state: TurnState::Completed,
+                outcome: Some(Outcome::Success),
+            })
+            .unwrap();
+        let truncated = writer.last_result().expect("truncated result");
+        assert_eq!(truncated.len(), MAX_RESULT_BYTES);
+        assert!(truncated.chars().all(|ch| ch == 'é'));
     }
 }

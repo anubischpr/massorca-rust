@@ -11,13 +11,15 @@ use massorca_core_store::{
 use massorca_protocol::capabilities::AGENT_CHAT;
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    self, AgentDelegateParams, AgentDelegated, AgentModeSet, AgentResumeParams, AgentSession,
-    AgentSessionRef, AgentSetModeParams, ModeApplied,
+    self, ActivityState, AgentDelegateParams, AgentDelegated, AgentModeSet, AgentResumeParams,
+    AgentSession, AgentSessionRef, AgentSetModeParams, AgentWatchEvent, AgentWatchParams,
+    ModeApplied, QUEUE_REASON_BUSY, QUEUE_REASON_PAUSED_STOPPED, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{
     self, ChatCursor, ChatEvent, ChatHistoryPage, ChatHistoryParams, ChatItemBody,
     ChatSubscribeParams, EndReason, ResetReason, RunType,
 };
+use massorca_protocol::methods::terminals::TerminalState;
 use tokio::time::timeout;
 
 use super::common::{REPLY_WAIT, connect, profile, remote_code, start, stop, temp_home};
@@ -854,6 +856,341 @@ async fn agent_delegate_honors_explicit_kind_persists_token_on_resume_and_smart_
     }
 
     for sid in [explicit.session.id, smart.session.id, parent.id] {
+        let _ = client
+            .call::<_, AgentSession>(
+                agents::STOP,
+                &serde_json::json!({ "session": sid, "force": true }),
+            )
+            .await;
+    }
+    drop(client);
+    stop(running).await;
+}
+
+fn write_fake_gentle_shell_rpc_binary(dir: &Path, log_path: &Path) -> PathBuf {
+    let log = log_path.display().to_string();
+    #[cfg(windows)]
+    {
+        let log_ps = log.replace('\'', "''");
+        let ps_path = dir.join("fake-gentle-shell.ps1");
+        std::fs::write(
+            &ps_path,
+            format!(
+                "if ($args -contains '--version') {{ Write-Output '0.5.0'; exit 0 }}\n\
+                 if ($args -contains '--help') {{ Write-Output 'usage: gentle-shell'; exit 0 }}\n\
+                 [IO.File]::AppendAllText('{log_ps}', ('ARGS:' + ($args -join ' ')) + \"`n\")\n\
+                 while (($l = [Console]::In.ReadLine()) -ne $null) {{\n\
+                   [IO.File]::AppendAllText('{log_ps}', ('STDIN:' + $l) + \"`n\")\n\
+                   try {{ $j = $l | ConvertFrom-Json }} catch {{ $j = $null }}\n\
+                   if ($j -and $j.type -eq 'get_state') {{\n\
+                     $r = @{{ id = $j.id; type = 'response'; command = 'get_state'; success = $true; data = @{{ sessionId = 'gs-test-1' }} }} | ConvertTo-Json -Compress -Depth 6\n\
+                     [Console]::Out.WriteLine($r)\n\
+                     [Console]::Out.Flush()\n\
+                   }} elseif ($j -and $j.type -eq 'prompt') {{\n\
+                     $lines = @(\n\
+                       (@{{ type = 'agent_start' }} | ConvertTo-Json -Compress),\n\
+                       (@{{ type = 'message_start'; message = @{{ role = 'assistant' }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                       (@{{ type = 'message_update'; assistantMessageEvent = @{{ type = 'text_start'; contentIndex = 0 }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                       (@{{ type = 'message_update'; assistantMessageEvent = @{{ type = 'text_delta'; contentIndex = 0; delta = 'Gentle answer ready' }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                       (@{{ type = 'message_end'; message = @{{ role = 'assistant'; content = @(@{{ type = 'text'; text = 'Gentle answer ready' }}) }} }} | ConvertTo-Json -Compress -Depth 8),\n\
+                       (@{{ type = 'agent_settled'; aborted = $false }} | ConvertTo-Json -Compress)\n\
+                     )\n\
+                     foreach ($out in $lines) {{ [Console]::Out.WriteLine($out) }}\n\
+                     [Console]::Out.Flush()\n\
+                   }}\n\
+                 }}"
+            ),
+        )
+        .unwrap();
+        let cmd_path = dir.join("fake-gentle-shell.cmd");
+        std::fs::write(
+            &cmd_path,
+            format!(
+                "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps_path.display()
+            ),
+        )
+        .unwrap();
+        cmd_path
+    }
+    #[cfg(not(windows))]
+    {
+        let log_sh = log.replace('\'', "'\\''");
+        let sh_path = dir.join("fake-gentle-shell.sh");
+        std::fs::write(
+            &sh_path,
+            format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--version\" ]; then echo '0.5.0'; exit 0; fi\n\
+                   if [ \"$a\" = \"--help\" ]; then echo 'usage: gentle-shell'; exit 0; fi\n\
+                 done\n\
+                 printf 'ARGS:%s\\n' \"$*\" >> '{log_sh}'\n\
+                 while IFS= read -r l; do\n\
+                   printf 'STDIN:%s\\n' \"$l\" >> '{log_sh}'\n\
+                   case \"$l\" in\n\
+                     *\"\\\"type\\\":\\\"get_state\\\"\"*)\n\
+                       id=$(printf '%s' \"$l\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+                       printf '{{\"id\":\"%s\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"sessionId\":\"gs-test-1\"}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                     *\"\\\"type\\\":\\\"prompt\\\"\"*)\n\
+                       printf '{{\"type\":\"agent_start\"}}\\n'\n\
+                       printf '{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}\\n'\n\
+                       printf '{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_start\",\"contentIndex\":0}}}}\\n'\n\
+                       printf '{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Gentle answer ready\"}}}}\\n'\n\
+                       printf '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Gentle answer ready\"}}]}}}}\\n'\n\
+                       printf '{{\"type\":\"agent_settled\",\"aborted\":false}}\\n'\n\
+                       ;;\n\
+                   esac\n\
+                 done\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh_path, perms).unwrap();
+        sh_path
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_first_delegation_resolves_until_done_populates_result_notifies_chat_parent_and_falls_back_for_terminal_only()
+ {
+    let home = temp_home();
+    let running = start(home.path(), "server").await;
+    let prof = profile(home.path(), "server");
+    let store = Store::open(prof.store_path()).expect("store");
+    let workspace_id = seed_workspace(&store, home.path());
+    drop(store);
+
+    let parent_log = home.path().join("claude-parent.log");
+    let parent_prog = write_fake_claude_rpc_binary(home.path(), &parent_log, true);
+    let gentle_log = home.path().join("gentle-child.log");
+    let gentle_prog = write_fake_gentle_shell_rpc_binary(home.path(), &gentle_log);
+    let term_log = home.path().join("terminal-only.log");
+    let term_prog = write_fake_claude_rpc_binary(home.path(), &term_log, false);
+
+    massorca_core_agents::chat::version::allow_test_version_probe(&parent_prog);
+    massorca_core_agents::chat::version::allow_test_version_probe(&gentle_prog);
+
+    let kinds_dir = prof
+        .store_path()
+        .parent()
+        .expect("profile dir")
+        .join("agents")
+        .join("kinds");
+    std::fs::create_dir_all(&kinds_dir).unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-claude-chat.json"),
+        serde_json::json!({
+            "id": "fake-claude-chat",
+            "name": "Fake Claude Chat",
+            "program": [parent_prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"],
+            "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-gentle-shell.json"),
+        serde_json::json!({
+            "id": "fake-gentle-shell",
+            "name": "Fake Gentle Shell",
+            "program": [gentle_prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "status": { "mechanism": "none" },
+            "chat": { "adapter": "gentle-shell-rpc", "min_version": "0.1.0", "max_major": 1 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-terminal-only.json"),
+        serde_json::json!({
+            "id": "fake-terminal-only",
+            "name": "Fake Terminal Only",
+            "program": [term_prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv" },
+            "status": { "mechanism": "none" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let client = connect(home.path(), "server").await;
+
+    // Start live chat parent with an active turn so child notice waits unpaused in its queue first.
+    let parent: AgentSession = client
+        .call(
+            chat::START,
+            &serde_json::json!({
+                "workspace": workspace_id,
+                "kind": "fake-claude-chat",
+                "prompt": "Coordinate child"
+            }),
+        )
+        .await
+        .expect("start chat parent");
+    assert_eq!(
+        parent.activity.as_ref().map(|a| a.state),
+        Some(ActivityState::Working)
+    );
+
+    let token_log = wait_for_file_needle(&parent_log, "TOKEN:").await;
+    let parent_token = token_log
+        .lines()
+        .find_map(|line| line.strip_prefix("TOKEN:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // 1. Delegate to kind with `status.mechanism == "none"` and chat support -> starts as Chat + Working.
+    let delegated: AgentDelegated = client
+        .call(
+            agents::DELEGATE,
+            &AgentDelegateParams {
+                parent: parent.id.clone(),
+                kind: Some("fake-gentle-shell".to_owned()),
+                prompt: "Report status".to_owned(),
+                name: None,
+                title: None,
+                read_only: false,
+                same_workspace: false,
+                token: Some(parent_token.clone()),
+                request_id: Some(new_id()),
+                permission_mode: None,
+                model: None,
+                effort: None,
+                fast: None,
+                auto: false,
+            },
+        )
+        .await
+        .expect("chat-first delegation succeeds");
+    assert_eq!(delegated.session.run, RunType::Chat);
+    assert_eq!(delegated.session.terminal_id, None);
+    assert_eq!(
+        delegated.session.activity.as_ref().map(|a| a.state),
+        Some(ActivityState::Working)
+    );
+
+    // 2. `agent.watch` (backing `massorca agent status --until done`) resolves with `Done` and `result`.
+    let mut watch = client
+        .subscribe(
+            agents::WATCH,
+            &AgentWatchParams {
+                workspace: None,
+                session: Some(delegated.session.id.clone()),
+            },
+        )
+        .await
+        .expect("agent.watch");
+    let reached = timeout(Duration::from_secs(15), async {
+        loop {
+            let ev = watch
+                .next_as::<AgentWatchEvent>()
+                .await
+                .expect("watch open")
+                .expect("watch item");
+            let sessions = match ev {
+                AgentWatchEvent::Snapshot { sessions } => sessions,
+                AgentWatchEvent::Changed { session } => vec![*session],
+                AgentWatchEvent::Unknown => Vec::new(),
+            };
+            if let Some(done) = sessions.into_iter().find(|s| {
+                s.activity
+                    .as_ref()
+                    .is_some_and(|a| a.state == ActivityState::Done)
+            }) {
+                break done;
+            }
+        }
+    })
+    .await
+    .expect("child reached Done in time");
+    assert_eq!(reached.result.as_deref(), Some("Gentle answer ready"));
+
+    // 3. Live chat parent received a non-paused notice in its queue.
+    let queue: massorca_protocol::methods::agents::AgentQueueList = client
+        .call(
+            agents::QUEUE_LIST,
+            &AgentSessionRef {
+                session: parent.id.clone(),
+            },
+        )
+        .await
+        .expect("queue list");
+    assert_eq!(queue.items.len(), 1, "{queue:?}");
+    let queued: &QueuedPrompt = &queue.items[0];
+    assert_ne!(
+        queued.reason.as_deref(),
+        Some(QUEUE_REASON_PAUSED_STOPPED),
+        "live chat parent must not pause notice"
+    );
+    assert_eq!(queued.reason.as_deref(), Some(QUEUE_REASON_BUSY));
+    assert!(queued.text.contains(&delegated.session.id));
+    assert!(queued.text.contains("finished: done."));
+
+    // 4. Stopping the already-Done child does NOT emit a duplicate notice and preserves its result.
+    let stopped_child: AgentSession = client
+        .call(
+            agents::STOP,
+            &serde_json::json!({ "session": delegated.session.id, "force": true }),
+        )
+        .await
+        .expect("stop child");
+    assert_eq!(stopped_child.execution.state, TerminalState::Exited);
+    assert_eq!(stopped_child.result.as_deref(), Some("Gentle answer ready"));
+
+    let queue_after: massorca_protocol::methods::agents::AgentQueueList = client
+        .call(
+            agents::QUEUE_LIST,
+            &AgentSessionRef {
+                session: parent.id.clone(),
+            },
+        )
+        .await
+        .expect("queue list after stop");
+    assert_eq!(
+        queue_after.items.len(),
+        1,
+        "stopping an already-Done chat child must not queue a duplicate notice: {queue_after:?}"
+    );
+
+    // 5. Fallback to Terminal when kind has no chat support (`agent.chat_unsupported`).
+    let fallback: AgentDelegated = client
+        .call(
+            agents::DELEGATE,
+            &AgentDelegateParams {
+                parent: parent.id.clone(),
+                kind: Some("fake-terminal-only".to_owned()),
+                prompt: "Run in terminal".to_owned(),
+                name: None,
+                title: None,
+                read_only: true,
+                same_workspace: false,
+                token: Some(parent_token),
+                request_id: Some(new_id()),
+                permission_mode: None,
+                model: None,
+                effort: None,
+                fast: None,
+                auto: false,
+            },
+        )
+        .await
+        .expect("terminal fallback delegation succeeds");
+    assert_eq!(fallback.session.run, RunType::Terminal);
+    assert!(fallback.session.terminal_id.is_some());
+
+    for sid in [fallback.session.id, parent.id] {
         let _ = client
             .call::<_, AgentSession>(
                 agents::STOP,

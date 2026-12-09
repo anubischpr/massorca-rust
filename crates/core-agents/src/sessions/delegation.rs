@@ -18,6 +18,7 @@ use massorca_protocol::methods::agents::{
     AgentStartParams, AgentTree, BringBackResult, DelegationOptions, MAX_QUEUED_PROMPTS,
     QUEUE_REASON_PAUSED_STOPPED, WritingChild,
 };
+use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, WorkspaceKind};
 use serde_json::{Value, json};
@@ -252,28 +253,30 @@ impl Agents {
                 Some(child),
             )
         };
-        let started = self.start_session(
-            AgentStartParams {
-                account: None,
-                workspace: Some(workspace),
-                kind,
-                title: child_title(params.title.as_deref(), &params.prompt),
-                prompt: Some(params.prompt),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                read_only: params.read_only,
-                cols: None,
-                rows: None,
-                request_id: params.request_id,
-                permission_mode: params.permission_mode,
-                model: params.model,
-                effort: params.effort,
-                fast: params.fast,
-                trust_vendor_home: None,
-            },
-            Some(&parent),
-            grant,
-        );
+        let start_params = AgentStartParams {
+            account: None,
+            workspace: Some(workspace),
+            kind,
+            title: child_title(params.title.as_deref(), &params.prompt),
+            prompt: Some(params.prompt),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            read_only: params.read_only,
+            cols: None,
+            rows: None,
+            request_id: params.request_id,
+            permission_mode: params.permission_mode,
+            model: params.model,
+            effort: params.effort,
+            fast: params.fast,
+            trust_vendor_home: None,
+        };
+        let started = match self.start_chat_session_as(start_params.clone(), Some(&parent), grant) {
+            Err(error) if error.code == codes::AGENT_CHAT_UNSUPPORTED => {
+                self.start_session(start_params, Some(&parent), grant)
+            }
+            other => other,
+        };
         let session = match (started, kept) {
             (Ok(session), _) => session,
             (Err(error), None) => return Err(error),
@@ -1067,10 +1070,15 @@ impl Agents {
     }
 
     /// Whether `session` has a live run that has not finished (decision 0170). A chat run (decision 0101) has no hook
-    /// run in `live`: it counts as unfinished until it ends.
+    /// run in `live`: it counts as unfinished until its turn completes (`finished` becomes `true`).
     fn unfinished(&self, live: &LiveRuns, session: &str) -> bool {
-        live.get(session)
-            .map_or_else(|| self.chat_run(session).is_some(), |run| !run.finished)
+        live.get(session).map_or_else(
+            || {
+                self.chat_run(session)
+                    .is_some_and(|run| !run.finished.load(std::sync::atomic::Ordering::SeqCst))
+            },
+            |run| !run.finished,
+        )
     }
 
     /// Whether `session` has a live run, hook or chat, finished or not.
@@ -1150,7 +1158,8 @@ impl Agents {
                 return Some(parent.id);
             }
         }
-        if self.require_queue_kind(&parent.kind).is_err() {
+        let parent_is_chat = self.run_type_of(&parent.id).ok() == Some(RunType::Chat);
+        if !parent_is_chat && self.require_queue_kind(&parent.kind).is_err() {
             tracing::info!(parent = %parent.id, child = %child.id, "a child finished; its parent's kind has no queue to tell it");
             return Some(parent.id);
         }
@@ -1174,7 +1183,7 @@ impl Agents {
         });
         match stored {
             Ok(row) => {
-                if !live.contains_key(&parent.id)
+                if !self.runs(live, &parent.id)
                     && let Err(error) = self.store().set_queued_prompt_state(
                         &row.id,
                         QueuedState::Waiting,
@@ -2559,6 +2568,413 @@ then report"
             .unwrap_err();
         assert_eq!(wrong_err.code, codes::AGENT_HOOK_REFUSED);
 
+        agents.stop(&parent.id, true).unwrap();
+    }
+
+    #[test]
+    fn chat_child_unfinished_tracks_finished_flag_and_chat_parent_with_none_status_gets_unpaused_notice()
+     {
+        use std::sync::atomic::Ordering;
+
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        std::fs::write(
+            kinds_dir.join("gentle-none.json"),
+            serde_json::json!({
+                "id": "gentle-none",
+                "name": "Gentle None",
+                "program": ["nonexistent-gentle"],
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let parent = AgentSessionRow {
+            kind: "gentle-none".to_owned(),
+            terminal_id: None,
+            exit: None,
+            ..session_row(&workspace_id, None)
+        };
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        let parent_run = agents.spawn_test_chat_run(
+            &parent.id,
+            program.clone(),
+            args.clone(),
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(crate::chat::TestAdapter::default()),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &parent,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&parent_run.run_id),
+                false,
+            )
+            .unwrap();
+
+        let child = AgentSessionRow {
+            kind: "gentle-none".to_owned(),
+            read_only: false,
+            terminal_id: None,
+            exit: None,
+            ..session_row(&workspace_id, Some(&parent.id))
+        };
+        let child_run = agents.spawn_test_chat_run(
+            &child.id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(crate::chat::TestAdapter::default()),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &child,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&child_run.run_id),
+                false,
+            )
+            .unwrap();
+
+        // While unfinished, `unfinished()` and `writing_child()` block the parent; `journals` lock is never taken under `status`.
+        {
+            let live = lock(&agents.inner.status);
+            assert!(agents.unfinished(&live, &child.id));
+            assert_eq!(agents.writing_child(&live, &parent), Some(child.id.clone()));
+        }
+
+        // Transitioning `ChatRun.finished` to `true` unblocks `unfinished()` and `writing_child()`.
+        child_run.finished.store(true, Ordering::SeqCst);
+        {
+            let live = lock(&agents.inner.status);
+            assert!(!agents.unfinished(&live, &child.id));
+            assert_eq!(agents.writing_child(&live, &parent), None);
+        }
+
+        // A live `RunType::Chat` parent whose kind has `status.mechanism == "none"` accepts a non-paused child notice.
+        {
+            let live = lock(&agents.inner.status);
+            assert_eq!(
+                agents.queue_child_notice(&live, &child, "done", "done:1"),
+                Some(parent.id.clone())
+            );
+        }
+        let list = agents.queue_list(&parent.id).unwrap();
+        assert_eq!(list.items.len(), 1, "{list:?}");
+        assert_ne!(
+            list.items[0].reason.as_deref(),
+            Some(QUEUE_REASON_PAUSED_STOPPED),
+            "live chat parent must receive a non-paused notice"
+        );
+        let stored_queue = agents.store().list_queued_prompts(&parent.id).unwrap();
+        assert_eq!(stored_queue.len(), 1);
+        assert_eq!(stored_queue[0].reason, None);
+
+        agents.stop(&child.id, true).unwrap();
+        agents.stop(&parent.id, true).unwrap();
+    }
+
+    #[test]
+    fn chat_first_delegation_resolves_working_to_done_and_falls_back_to_terminal_when_unsupported()
+    {
+        use massorca_protocol::methods::agents::ActivityState;
+        use massorca_protocol::methods::chat::RunType;
+
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+
+        let parent_log = profile.path().join("parent-chat.log");
+        #[cfg(windows)]
+        let chat_prog = {
+            let ps_path = profile.path().join("fake-gentle-unit.ps1");
+            let log_ps = parent_log.display().to_string().replace('\'', "''");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "if ($args -contains '--version') {{ Write-Output '0.5.0'; exit 0 }}\n\
+                     if ($args -contains '--help') {{ Write-Output 'usage: gentle'; exit 0 }}\n\
+                     [IO.File]::AppendAllText('{log_ps}', ('TOKEN:' + $env:MASSORCA_AGENT_TOKEN) + \"`n\")\n\
+                     while (($l = [Console]::In.ReadLine()) -ne $null) {{\n\
+                       [IO.File]::AppendAllText('{log_ps}', ('STDIN:' + $l) + \"`n\")\n\
+                       try {{ $j = $l | ConvertFrom-Json }} catch {{ $j = $null }}\n\
+                       if ($j -and $j.type -eq 'get_state') {{\n\
+                         $r = @{{ id = $j.id; type = 'response'; command = 'get_state'; success = $true; data = @{{ sessionId = 'gs-unit-1' }} }} | ConvertTo-Json -Compress -Depth 6\n\
+                         [Console]::Out.WriteLine($r)\n\
+                         [Console]::Out.Flush()\n\
+                       }} elseif ($j -and $j.type -eq 'prompt') {{\n\
+                         $lines = @(\n\
+                           (@{{ type = 'agent_start' }} | ConvertTo-Json -Compress),\n\
+                           (@{{ type = 'message_start'; message = @{{ role = 'assistant' }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                           (@{{ type = 'message_update'; assistantMessageEvent = @{{ type = 'text_start'; contentIndex = 0 }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                           (@{{ type = 'message_update'; assistantMessageEvent = @{{ type = 'text_delta'; contentIndex = 0; delta = 'Child result text' }} }} | ConvertTo-Json -Compress -Depth 6),\n\
+                           (@{{ type = 'message_end'; message = @{{ role = 'assistant'; content = @(@{{ type = 'text'; text = 'Child result text' }}) }} }} | ConvertTo-Json -Compress -Depth 8),\n\
+                           (@{{ type = 'agent_settled'; aborted = $false }} | ConvertTo-Json -Compress)\n\
+                         )\n\
+                         foreach ($out in $lines) {{ [Console]::Out.WriteLine($out) }}\n\
+                         [Console]::Out.Flush()\n\
+                       }}\n\
+                     }}"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("fake-gentle-unit.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let chat_prog = {
+            let sh_path = profile.path().join("fake-gentle-unit.sh");
+            let log_sh = parent_log.display().to_string().replace('\'', "'\\''");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$a\" = \"--version\" ]; then echo '0.5.0'; exit 0; fi\n\
+                       if [ \"$a\" = \"--help\" ]; then echo 'usage: gentle'; exit 0; fi\n\
+                     done\n\
+                     printf 'TOKEN:%s\\n' \"$MASSORCA_AGENT_TOKEN\" >> '{log_sh}'\n\
+                     while IFS= read -r l; do\n\
+                       printf 'STDIN:%s\\n' \"$l\" >> '{log_sh}'\n\
+                       case \"$l\" in\n\
+                         *\"\\\"type\\\":\\\"get_state\\\"\"*)\n\
+                           id=$(printf '%s' \"$l\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+                           printf '{{\"id\":\"%s\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"sessionId\":\"gs-unit-1\"}}}}\\n' \"$id\"\n\
+                           ;;\n\
+                         *\"\\\"type\\\":\\\"prompt\\\"\"*)\n\
+                           printf '{{\"type\":\"agent_start\"}}\\n'\n\
+                           printf '{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}\\n'\n\
+                           printf '{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_start\",\"contentIndex\":0}}}}\\n'\n\
+                           printf '{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Child result text\"}}}}\\n'\n\
+                           printf '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Child result text\"}}]}}}}\\n'\n\
+                           printf '{{\"type\":\"agent_settled\",\"aborted\":false}}\\n'\n\
+                           ;;\n\
+                       esac\n\
+                     done\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        #[cfg(windows)]
+        let term_prog = {
+            let ps_path = profile.path().join("fake-term-unit.ps1");
+            std::fs::write(&ps_path, "Start-Sleep -Seconds 30").unwrap();
+            let cmd = profile.path().join("fake-term-unit.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let term_prog = {
+            let sh_path = profile.path().join("fake-term-unit.sh");
+            std::fs::write(&sh_path, "#!/bin/sh\nsleep 30\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        crate::chat::version::allow_test_version_probe(&chat_prog);
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        std::fs::write(
+            kinds_dir.join("gentle-chat.json"),
+            serde_json::json!({
+                "id": "gentle-chat",
+                "name": "Gentle Chat",
+                "program": [chat_prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" },
+                "chat": { "adapter": "gentle-shell-rpc", "min_version": "0.1.0", "max_major": 1 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            kinds_dir.join("term-only.json"),
+            serde_json::json!({
+                "id": "term-only",
+                "name": "Term Only",
+                "program": [term_prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let parent = agents
+            .start_chat_session(
+                AgentStartParams {
+                    workspace: Some(workspace_id),
+                    kind: "gentle-chat".to_owned(),
+                    prompt: None,
+                    title: None,
+                    read_only: false,
+                    request_id: None,
+                    cols: None,
+                    rows: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("start chat parent");
+
+        let delegated = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("gentle-chat".to_owned()),
+                    read_only: false,
+                    prompt: "Inspect repo".to_owned(),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("chat-first delegation succeeds");
+        assert_eq!(delegated.session.run, RunType::Chat);
+        assert_eq!(delegated.session.terminal_id, None);
+        assert_eq!(
+            delegated.session.activity.as_ref().map(|a| a.state),
+            Some(ActivityState::Working)
+        );
+
+        // Wait for child to transition to Done with result populated and unfinished() unblocked.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let done_child = loop {
+            let shown = agents.show(&delegated.session.id).unwrap();
+            if shown
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.state == ActivityState::Done)
+            {
+                break shown;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for chat child Done: {shown:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert_eq!(done_child.result.as_deref(), Some("Child result text"));
+        assert!(!agents.unfinished(&lock(&agents.inner.status), &delegated.session.id));
+
+        // Live chat parent receives the non-paused notice (drained to its stdin).
+        let notice_needle = format!(
+            "MassOrca: child session {} finished: done.",
+            delegated.session.id
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&parent_log)
+                && text.contains(&notice_needle)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for parent stdin notice"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Stopping the already-Done child fires zero duplicate notices.
+        agents.stop(&delegated.session.id, true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agents.show(&delegated.session.id).unwrap().execution.state
+            != massorca_protocol::methods::terminals::TerminalState::Exited
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let final_log = std::fs::read_to_string(&parent_log).unwrap_or_default();
+        let notice_count = final_log.matches(&notice_needle).count();
+        assert_eq!(
+            notice_count, 1,
+            "must not send duplicate notice: {final_log}"
+        );
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+
+        // Fallback to Terminal when kind declares no chat support (`agent.chat_unsupported`).
+        let fallback = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("term-only".to_owned()),
+                    read_only: true,
+                    prompt: "Run terminal".to_owned(),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("terminal fallback succeeds");
+        assert_eq!(fallback.session.run, RunType::Terminal);
+        assert!(fallback.session.terminal_id.is_some());
+
+        agents.stop(&fallback.session.id, true).unwrap();
         agents.stop(&parent.id, true).unwrap();
     }
 }
