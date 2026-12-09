@@ -255,10 +255,46 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
     let Ok(Some(route)) = route else {
         return;
     };
+    let route_team_id = route.team_id.clone();
     let workspaces = match for_mutation_in(state).await {
         Ok(w) => w,
         Err(error) => {
             tracing::warn!(code = %error.code, "swarm route settle waiting: {}", error.message);
+            let _ = blocking_state(state, move |store, agents| {
+                let Some(claimed) = store
+                    .claim_team_room_swarm_route(&route.message_id)
+                    .map_err(store_error)?
+                else {
+                    return Ok(());
+                };
+                stop_run(agents, Some(&session));
+                let team = selectors::team(store, &claimed.team_id)?;
+                ensure_defaults(store, &team.id, now_ms())?;
+                if let Some(coordinator) = store
+                    .get_team_system_role(&team.id, "coordinator")
+                    .map_err(store_error)?
+                {
+                    let _ = insert_swarm_room_line(
+                        store,
+                        &team,
+                        SwarmSenderKind::Coordinator,
+                        Some(coordinator.id),
+                        "Coordinator",
+                        &coordinator.character,
+                        format!(
+                            "Coordinator could not settle this request: {}",
+                            error.message
+                        ),
+                        None,
+                    );
+                }
+                Ok(())
+            })
+            .await;
+            state.events.publish(ChangeEvent {
+                topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+                id: route_team_id,
+            });
             return;
         }
     };
@@ -306,10 +342,12 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
     match settled {
         Ok(Some((team_id, changes, wake))) => {
             publish_changes(state, &changes);
-            state.events.publish(ChangeEvent {
-                topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
-                id: team_id.clone(),
-            });
+            if changes.room.as_deref() != Some(team_id.as_str()) {
+                state.events.publish(ChangeEvent {
+                    topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+                    id: team_id.clone(),
+                });
+            }
             state.events.publish(ChangeEvent {
                 topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
                 id: team_id,
@@ -321,6 +359,10 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(code = %error.code, "swarm route settle failed: {}", error.message);
+            state.events.publish(ChangeEvent {
+                topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+                id: route_team_id,
+            });
         }
     }
 }

@@ -4,14 +4,15 @@
 //! channel, none of which needs a reactor.
 
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use massorca_client::{Autostart, Client, ClientError, ConnectOptions, HostRecord, Subscription};
 use massorca_profile::Profile;
-use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentMarkSeenParams, AgentModeSet,
     AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams,
@@ -49,6 +50,7 @@ use massorca_protocol::methods::workspaces::{
     Workspace, WorkspaceCreateParams, WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams,
     WorkspaceRemoved,
 };
+use massorca_protocol::{capabilities, codes};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::sleep;
 
@@ -60,7 +62,10 @@ use super::agents;
 use super::automations::{self, AutomationCommand};
 use super::calendar::{self, CalendarCommand};
 use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
-use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
+use super::connection::{
+    Backoff, ConnectionState, LocalDaemonMismatch, after_failed_attempt, after_loss, backoff,
+    check_local_welcome, check_sibling_binary_freshness,
+};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
 use super::history::{self, HistoryCommand};
@@ -85,6 +90,9 @@ use super::update::StoreUpdate;
 pub(super) const BRIDGE_STOPPED: &str = "The link to the service has stopped.";
 /// The fast speed of `agent.start`, which no service ships yet; it must match the service's name when one does.
 const AGENT_FAST_CAPABILITY: &str = "agent-fast/1";
+const STALE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const STALE_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(12);
+const STALE_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Who the desktop says it is in the handshake, and whether it may start the service.
 pub fn connect_options(autostart: Option<Autostart>) -> ConnectOptions {
@@ -811,6 +819,25 @@ pub struct ServiceBridge {
 impl ServiceBridge {
     /// Starts the runtime thread and begins connecting to the service of `profile`.
     pub fn start(profile: Profile, options: ConnectOptions) -> io::Result<Self> {
+        let sibling_exe = options
+            .autostart
+            .as_ref()
+            .map(|a| a.exe.clone())
+            .or_else(super::launch::sibling_cli_next_to_current_exe);
+        Self::start_with_guard(
+            profile,
+            options,
+            sibling_exe,
+            env!("CARGO_PKG_VERSION").to_owned(),
+        )
+    }
+
+    fn start_with_guard(
+        profile: Profile,
+        options: ConnectOptions,
+        sibling_exe: Option<PathBuf>,
+        desktop_version: String,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -823,6 +850,9 @@ impl ServiceBridge {
         let link = Link {
             profile,
             options,
+            sibling_exe,
+            desktop_version,
+            stale_restart_attempted: false,
             commands: command_rx,
             updates: updates_tx,
             connection: connection_tx,
@@ -922,10 +952,22 @@ enum Outcome {
     Lost,
 }
 
+enum ConnectOutcome {
+    Ready(Client),
+    Client(ClientError),
+    StaleDaemon {
+        reason: String,
+        restart_attempted: bool,
+    },
+}
+
 /// Everything the runtime thread owns.
 struct Link {
     profile: Profile,
     options: ConnectOptions,
+    sibling_exe: Option<PathBuf>,
+    desktop_version: String,
+    stale_restart_attempted: bool,
     commands: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::UnboundedSender<StoreUpdate>,
     connection: watch::Sender<ConnectionState>,
@@ -968,13 +1010,29 @@ impl Link {
         let mut link_was_up = false;
         self.publish(ConnectionState::Connecting);
         loop {
-            let (profile, options) = (self.profile.clone(), self.options.clone());
-            let attempt = async move { Client::connect(&profile, options).await };
+            let (profile, options, sibling_exe, desktop_version, stale_restart_attempted) = (
+                self.profile.clone(),
+                self.options.clone(),
+                self.sibling_exe.clone(),
+                self.desktop_version.clone(),
+                self.stale_restart_attempted,
+            );
+            let attempt = async move {
+                connect_local_checked(
+                    &profile,
+                    options,
+                    sibling_exe.as_deref(),
+                    &desktop_version,
+                    stale_restart_attempted,
+                )
+                .await
+            };
             let Some(outcome) = self.while_connecting(attempt).await else {
                 return;
             };
             let pause = match outcome {
-                Ok(client) => {
+                ConnectOutcome::Ready(client) => {
+                    self.stale_restart_attempted = false;
                     link_was_up = true;
                     backoff.reset();
                     let server = &client.welcome().server;
@@ -991,7 +1049,16 @@ impl Link {
                         }
                     }
                 }
-                Err(error) => {
+                ConnectOutcome::StaleDaemon {
+                    reason,
+                    restart_attempted,
+                } => {
+                    self.stale_restart_attempted = restart_attempted;
+                    let delay = backoff.next_delay();
+                    self.publish(ConnectionState::Unreachable { reason });
+                    delay
+                }
+                ConnectOutcome::Client(error) => {
                     let (state, delay) =
                         after_failed_attempt(link_was_up, &error, &mut backoff, Instant::now());
                     self.publish(state);
@@ -1104,8 +1171,8 @@ impl Link {
     /// Runs a connect attempt while still answering commands. `None` means stop.
     async fn while_connecting(
         &mut self,
-        attempt: impl Future<Output = Result<Client, ClientError>>,
-    ) -> Option<Result<Client, ClientError>> {
+        attempt: impl Future<Output = ConnectOutcome>,
+    ) -> Option<ConnectOutcome> {
         tokio::pin!(attempt);
         loop {
             tokio::select! {
@@ -1140,6 +1207,7 @@ impl Link {
                     None => return false,
                     Some(Command::RetryNow) => {
                         backoff.reset();
+                        self.stale_restart_attempted = false;
                         return true;
                     }
                     Some(command) => {
@@ -2174,10 +2242,149 @@ fn refuse_while_down(command: Command) {
     }
 }
 
+/// Connects to the local daemon and rejects stale/mismatched local builds, performing at most one
+/// bounded graceful restart when `autostart` is enabled. Remote/paired hosts never use this path.
+async fn connect_local_checked(
+    profile: &Profile,
+    options: ConnectOptions,
+    sibling_exe: Option<&Path>,
+    desktop_version: &str,
+    stale_restart_attempted: bool,
+) -> ConnectOutcome {
+    let client = match Client::connect(profile, options.clone()).await {
+        Ok(client) => client,
+        Err(error) => return ConnectOutcome::Client(error),
+    };
+    let Err(mismatch) = check_local_daemon(&client, desktop_version, sibling_exe).await else {
+        return ConnectOutcome::Ready(client);
+    };
+
+    if options.autostart.is_none() {
+        client.close();
+        return ConnectOutcome::StaleDaemon {
+            reason: mismatch.no_autostart_reason(),
+            restart_attempted: stale_restart_attempted,
+        };
+    }
+
+    if stale_restart_attempted {
+        client.close();
+        return ConnectOutcome::StaleDaemon {
+            reason: mismatch.restart_failed_reason("automatic restart was already attempted once"),
+            restart_attempted: true,
+        };
+    }
+
+    match restart_stale_local_daemon(profile, options, client, sibling_exe, desktop_version).await {
+        Ok(new_client) => ConnectOutcome::Ready(new_client),
+        Err(detail) => ConnectOutcome::StaleDaemon {
+            reason: mismatch.restart_failed_reason(&detail),
+            restart_attempted: true,
+        },
+    }
+}
+
+async fn check_local_daemon(
+    client: &Client,
+    desktop_version: &str,
+    sibling_exe: Option<&Path>,
+) -> Result<(), LocalDaemonMismatch> {
+    check_local_welcome(client.welcome(), desktop_version)?;
+    if let Some(path) = sibling_exe
+        && client.has_capability(capabilities::SERVICE)
+        && let Ok(info) = client.service_info().await
+    {
+        check_sibling_binary_freshness(path, info.started_at_ms)?;
+    }
+    Ok(())
+}
+
+async fn restart_stale_local_daemon(
+    profile: &Profile,
+    options: ConnectOptions,
+    client: Client,
+    sibling_exe: Option<&Path>,
+    desktop_version: &str,
+) -> Result<Client, String> {
+    if !client.has_capability(capabilities::SERVICE) {
+        client.close();
+        return Err("the running local service does not support graceful shutdown".to_owned());
+    }
+    let stop_result = tokio::time::timeout(STALE_SHUTDOWN_TIMEOUT, client.shutdown()).await;
+    client.close();
+    drop(client);
+    match stop_result {
+        Ok(Ok(())) | Ok(Err(ClientError::Disconnected)) => {}
+        Ok(Err(error)) => {
+            return Err(format!("graceful shutdown failed: {error}"));
+        }
+        Err(_) => {
+            return Err("the outdated local service did not stop in time".to_owned());
+        }
+    }
+
+    wait_for_lock_release(&profile.lock_path()).await?;
+
+    let new_client = Client::connect(profile, options)
+        .await
+        .map_err(|error| format!("reconnect after restart failed: {error}"))?;
+    if let Err(still_mismatch) = check_local_daemon(&new_client, desktop_version, sibling_exe).await
+    {
+        new_client.close();
+        return Err(format!(
+            "the restarted daemon is still mismatched ({})",
+            still_mismatch.describe()
+        ));
+    }
+    Ok(new_client)
+}
+
+async fn wait_for_lock_release(lock_path: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + STALE_LOCK_RELEASE_TIMEOUT;
+    loop {
+        match lock_is_free(lock_path) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect the service profile lock: {error}"
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "the outdated local service did not release its profile lock in time".to_owned(),
+            );
+        }
+        sleep(STALE_LOCK_POLL).await;
+    }
+}
+
+fn lock_is_free(path: &Path) -> io::Result<bool> {
+    let file: File = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use massorca_protocol::PeerInfo;
     use massorca_protocol::methods::agents::AgentDelegateParams;
+    use massorca_server::{Service, ServiceConfig};
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -2192,5 +2399,237 @@ mod tests {
             answer.try_recv(),
             Ok(Err(Refusal::Unavailable { .. }))
         ));
+    }
+
+    fn test_profile(home: &Path) -> Profile {
+        Profile::resolve_with(Some(home.to_path_buf()), Some("default".to_owned()), |_| {
+            None
+        })
+        .expect("profile")
+    }
+
+    fn test_options(autostart: Option<Autostart>) -> ConnectOptions {
+        let mut opts = ConnectOptions::new(PeerInfo {
+            name: "massorca-desktop-test".to_owned(),
+            version: "0.1.0".to_owned(),
+        });
+        opts.autostart = autostart;
+        opts.connect_timeout = Duration::from_secs(5);
+        opts
+    }
+
+    async fn start_test_service(home: &Path, version: &str) -> massorca_server::RunningService {
+        Service::start(ServiceConfig {
+            profile: test_profile(home),
+            server_name: "massorca".to_owned(),
+            server_version: version.to_owned(),
+        })
+        .await
+        .expect("service starts")
+    }
+
+    #[tokio::test]
+    async fn no_autostart_surfaces_warning_instead_of_staying_attached_to_stale_daemon() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        massorca_profile::create_home(&home).expect("create home");
+        let stale = start_test_service(&home, "0.0.9").await;
+
+        let bridge = ServiceBridge::start_with_guard(
+            test_profile(&home),
+            test_options(None),
+            None,
+            "0.1.0".to_owned(),
+        )
+        .expect("bridge starts");
+        let mut conn = bridge.handle().watch_connection();
+        timeout(
+            Duration::from_secs(10),
+            conn.wait_for(|s| matches!(s, ConnectionState::Unreachable { .. })),
+        )
+        .await
+        .expect("unreachable arrives")
+        .expect("watch open");
+
+        let state = bridge.handle().connection();
+        match state {
+            ConnectionState::Unreachable { reason } => {
+                assert!(reason.contains("0.0.9"), "{reason}");
+                assert!(reason.contains("0.1.0"), "{reason}");
+                assert!(reason.contains("automatic restart is disabled"), "{reason}");
+            }
+            other => panic!("expected Unreachable with warning, got {other:?}"),
+        }
+
+        drop(bridge);
+        stale.shutdown_handle().shutdown();
+        let _ = stale.wait().await;
+    }
+
+    #[tokio::test]
+    async fn newer_sibling_binary_detects_stale_same_version_daemon() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        massorca_profile::create_home(&home).expect("create home");
+        let running = start_test_service(&home, "0.1.0").await;
+
+        let sibling = temp.path().join("massorca.exe");
+        let file = std::fs::File::create(&sibling).expect("create sibling");
+        file.set_modified(SystemTime::now() + Duration::from_secs(30))
+            .expect("set future mtime");
+
+        let bridge = ServiceBridge::start_with_guard(
+            test_profile(&home),
+            test_options(None),
+            Some(sibling),
+            "0.1.0".to_owned(),
+        )
+        .expect("bridge starts");
+        let mut conn = bridge.handle().watch_connection();
+        timeout(
+            Duration::from_secs(10),
+            conn.wait_for(|s| matches!(s, ConnectionState::Unreachable { .. })),
+        )
+        .await
+        .expect("unreachable arrives")
+        .expect("watch open");
+
+        let state = bridge.handle().connection();
+        assert!(
+            matches!(&state, ConnectionState::Unreachable { reason } if reason.contains("predates")),
+            "expected stale binary warning, got {state:?}"
+        );
+
+        drop(bridge);
+        running.shutdown_handle().shutdown();
+        let _ = running.wait().await;
+    }
+
+    #[tokio::test]
+    async fn bounded_restart_shuts_down_stale_daemon_and_reconnects_or_stops_after_one_try() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        massorca_profile::create_home(&home).expect("create home");
+        let stale = start_test_service(&home, "0.0.9").await;
+
+        // Provide a harmless runnable script as sibling autostart so `Client::connect` never fails
+        // with an invalid executable format if it spawns during the brief replacement window.
+        let dummy_exe = if cfg!(windows) {
+            let script = temp.path().join("massorca-dummy.cmd");
+            std::fs::write(&script, "@echo off\r\nping -n 3 127.0.0.1 >nul\r\n")
+                .expect("dummy cmd");
+            script
+        } else {
+            let script = temp.path().join("massorca-dummy.sh");
+            std::fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("dummy sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&script, perms).expect("chmod");
+            }
+            script
+        };
+        let options = test_options(Some(Autostart {
+            exe: dummy_exe.clone(),
+            args_extra: Vec::new(),
+        }));
+
+        // When the stale daemon gracefully stops, allow `wait_for_lock_release` to observe the
+        // unlocked profile before bringing up the replacement "0.1.0" daemon for reconnect.
+        let replacement_home = home.clone();
+        let (fresh_tx, fresh_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = stale.wait().await;
+            sleep(Duration::from_millis(200)).await;
+            let fresh = start_test_service(&replacement_home, "0.1.0").await;
+            let _ = fresh_tx.send(fresh);
+        });
+
+        let outcome =
+            connect_local_checked(&test_profile(&home), options, None, "0.1.0", false).await;
+        match outcome {
+            ConnectOutcome::Ready(client) => {
+                assert_eq!(client.welcome().server.version, "0.1.0");
+                client.close();
+            }
+            ConnectOutcome::Client(e) => panic!("unexpected client error: {e}"),
+            ConnectOutcome::StaleDaemon { reason, .. } => {
+                panic!("unexpected stale failure: {reason}")
+            }
+        }
+
+        let fresh = fresh_rx.await.expect("fresh daemon started");
+
+        // If `stale_restart_attempted` is already true, a second mismatch must not restart again.
+        let second = connect_local_checked(
+            &test_profile(&home),
+            test_options(Some(Autostart {
+                exe: dummy_exe,
+                args_extra: Vec::new(),
+            })),
+            None,
+            "0.2.0",
+            true,
+        )
+        .await;
+        assert!(matches!(
+            second,
+            ConnectOutcome::StaleDaemon {
+                restart_attempted: true,
+                ..
+            }
+        ));
+
+        fresh.shutdown_handle().shutdown();
+        let _ = fresh.wait().await;
+    }
+
+    #[tokio::test]
+    async fn remote_paired_host_links_remain_exempt_from_local_stale_daemon_guard() {
+        use massorca_client::{Connect, LiveHost, LiveState};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("remote-home");
+        massorca_profile::create_home(&home).expect("create home");
+        let remote_like = start_test_service(&home, "0.0.1").await;
+        let profile = test_profile(&home);
+
+        #[derive(Clone)]
+        struct RemoteStandIn(Profile);
+
+        impl Connect for RemoteStandIn {
+            async fn connect(&mut self) -> Result<Client, ClientError> {
+                Client::connect(&self.0, test_options(None)).await
+            }
+        }
+
+        let live = LiveHost::start(
+            RemoteStandIn(profile.clone()),
+            Backoff::new(Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        let mut states = live.subscribe();
+        timeout(
+            Duration::from_secs(10),
+            states.wait_for(|s| matches!(s, LiveState::Connected { .. })),
+        )
+        .await
+        .expect("remote host connects despite version mismatch")
+        .expect("watch open");
+
+        assert!(matches!(
+            &*states.borrow(),
+            LiveState::Connected { version, .. } if version == "0.0.1"
+        ));
+
+        // By contrast, the local daemon guard rejects the exact same "0.0.1" daemon for local links.
+        let local_outcome =
+            connect_local_checked(&profile, test_options(None), None, "0.1.0", false).await;
+        assert!(matches!(local_outcome, ConnectOutcome::StaleDaemon { .. }));
+
+        drop(live);
+        remote_like.shutdown_handle().shutdown();
+        let _ = remote_like.wait().await;
     }
 }

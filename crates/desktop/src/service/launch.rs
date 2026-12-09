@@ -71,13 +71,25 @@ impl LaunchOptions {
 }
 
 /// `massorca` beside `desktop_exe`, when it exists.
-pub fn autostart_next_to(desktop_exe: &Path) -> Option<Autostart> {
+pub fn sibling_cli_path(desktop_exe: &Path) -> Option<PathBuf> {
     let exe = desktop_exe.parent()?.join(CLI_NAME);
-    exe.is_file().then(|| Autostart {
+    exe.is_file().then_some(exe)
+}
+
+/// `massorca` beside `desktop_exe`, when it exists.
+pub fn autostart_next_to(desktop_exe: &Path) -> Option<Autostart> {
+    let exe = sibling_cli_path(desktop_exe)?;
+    Some(Autostart {
         exe,
         // Lets the service repoint a stale `massorca` command at itself after an update (decision 0113).
         args_extra: vec!["--repair-command".to_owned()],
     })
+}
+
+/// `massorca` beside the running desktop executable, even when autostart is disabled.
+pub(super) fn sibling_cli_next_to_current_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    sibling_cli_path(&exe)
 }
 
 fn value_of(flag: &str, value: Option<OsString>) -> Result<String, String> {
@@ -192,5 +204,10 @@ mod tests {
             ..LaunchOptions::default()
         };
         assert_eq!(off.autostart(&desktop), None);
+        assert_eq!(
+            sibling_cli_path(&desktop),
+            Some(dir.path().join(CLI_NAME)),
+            "sibling CLI path is still detected when autostart is off"
+        );
     }
 }

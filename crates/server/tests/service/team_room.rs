@@ -5,12 +5,15 @@
 //! quoted line (decision 0122); a conversation, which starts a bot's reply run, is covered by the CLI tests.
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::events::TOPIC_TEAM_CHANGED;
+use massorca_protocol::methods::events::{TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED};
 use massorca_protocol::methods::tasks::{Column, Task, TaskListParams};
 use massorca_protocol::methods::team_room::{
-    RoomAuthor, TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
+    RoomAuthor, RoomTyping, TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
 };
-use massorca_protocol::methods::teams::{BotAddParams, RoutineCadence, TeamCreateParams, TeamRef};
+use massorca_protocol::methods::teams::{
+    BotAddParams, RoutineCadence, SystemRoleKind, TeamCreateParams, TeamRef,
+    TeamSystemRoleUpdateParams,
+};
 
 use super::common::{connect, remote_code, start, stop, temp_home};
 
@@ -397,5 +400,229 @@ In reply to Person: The login page is slow"
         .expect("team.room_list");
     assert_eq!(room.messages.len(), 4, "the refused line is not stored");
     assert!(room.typing.is_empty(), "no bot works on a held task");
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn explicit_coordinator_and_monitor_targets_route_without_cards_and_emit_room_changed() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    team_with(&client, "alpha", &[("Mara", false), ("Bruno", false)]).await;
+    let mut events = client.subscribe_events().await.expect("events");
+
+    let mut to_coord = held("Add audit logging");
+    to_coord.to = Some("Coordinator".to_owned());
+    let coord_post = client
+        .team_room_post(&to_coord)
+        .await
+        .expect("Coordinator target");
+    assert_eq!(
+        coord_post.messages[1].bot_name.as_deref(),
+        Some("Coordinator")
+    );
+    assert!(coord_post.messages.iter().all(|m| m.card.is_none()));
+
+    let mut to_monitor = held("Status?");
+    to_monitor.to = Some("Monitor".to_owned());
+    let monitor_post = client
+        .team_room_post(&to_monitor)
+        .await
+        .expect("Monitor target");
+    assert_eq!(
+        monitor_post.messages[1].bot_name.as_deref(),
+        Some("Coordinator")
+    );
+    assert!(monitor_post.messages.iter().all(|m| m.card.is_none()));
+
+    let mut saw_room_changed = false;
+    while let Ok(Some(Ok(ev))) = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+    )
+    .await
+    {
+        if ev.topic == TOPIC_TEAM_ROOM_CHANGED {
+            saw_room_changed = true;
+            break;
+        }
+    }
+    assert!(saw_room_changed, "expected team.room_changed event");
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn live_coordinator_turn_reports_typing_and_emits_room_changed_on_start_and_end() {
+    let home = temp_home();
+    let gate_dir = tempfile::tempdir().expect("gate tempdir");
+    let gate_file = gate_dir.path().join("release.txt");
+
+    // Register a custom read-only fake agent kind that holds until `gate_file` appears.
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    let kinds_dir = profile_dir.join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("coord.cmd");
+        let gate_str = gate_file.to_string_lossy().replace('/', "\\");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\n:wait\r\nif exist \"{gate_str}\" goto done\r\nping -n 1 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho SWARM_DECISION:{{\"intent\":\"conversation\",\"reply\":\"All clear from live Coordinator.\"}}\r\n"
+            ),
+        )
+        .expect("coord.cmd");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("coord.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.05; done\necho 'SWARM_DECISION:{{\"intent\":\"conversation\",\"reply\":\"All clear from live Coordinator.\"}}'\n",
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("coord.sh");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    let kind = serde_json::json!({
+        "id": "coord-fake",
+        "name": "Coord Fake",
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "permission_modes": [
+            { "id": "plan", "label": "Plan", "args": [] }
+        ],
+        "default_permission_mode": "plan"
+    });
+    std::fs::write(kinds_dir.join("coord-fake.json"), kind.to_string()).expect("kind json");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    let coord_kind = kinds
+        .kinds
+        .iter()
+        .find(|k| k.id == "coord-fake")
+        .expect("coord-fake registered");
+    assert!(coord_kind.installed, "coord-fake installed: {coord_kind:?}");
+    let team = client
+        .team_create(&TeamCreateParams {
+            name: "live-coord".to_owned(),
+            purpose: None,
+            character: None,
+            access: None,
+            workspaces: None,
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: "live-coord".to_owned(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("coord-fake".to_owned()),
+            model: None,
+            effort: None,
+            enabled: Some(true),
+        })
+        .await
+        .expect("set coordinator kind");
+
+    let mut events = client.subscribe_events().await.expect("events");
+    let posted = client
+        .team_room_post(&TeamRoomPostParams {
+            team: "live-coord".to_owned(),
+            text: "How are things going?".to_owned(),
+            bot: None,
+            to: None,
+            session: None,
+            agent_token: None,
+            start: Some(true),
+            reply_to: None,
+            ask: None,
+            route: None,
+        })
+        .await
+        .expect("non-blocking coordinator post");
+    assert_eq!(posted.messages.len(), 1, "person line stored immediately");
+
+    // Start event must arrive with Coordinator in `typing`.
+    let mut saw_start_event = false;
+    while let Ok(Some(Ok(ev))) = tokio::time::timeout(
+        super::common::REPLY_WAIT,
+        events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+    )
+    .await
+    {
+        if ev.topic == TOPIC_TEAM_ROOM_CHANGED && ev.id == team.id {
+            saw_start_event = true;
+            break;
+        }
+    }
+    assert!(saw_start_event, "expected team.room_changed on turn start");
+
+    let while_running = client
+        .team_room_list(&TeamRoomListParams {
+            team: "live-coord".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("room_list while running");
+    assert_eq!(
+        while_running.typing,
+        vec![RoomTyping {
+            bot_id: format!("{}:coordinator", team.id),
+            bot_name: "Coordinator".to_owned(),
+        }]
+    );
+
+    // Release the fake coordinator agent and confirm completion event + typing cleared.
+    std::fs::write(&gate_file, "go").expect("release gate");
+    let mut saw_end_event = false;
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(ev))) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+        )
+        .await
+            && ev.topic == TOPIC_TEAM_ROOM_CHANGED
+            && ev.id == team.id
+        {
+            let room = client
+                .team_room_list(&TeamRoomListParams {
+                    team: "live-coord".to_owned(),
+                    limit: None,
+                })
+                .await
+                .expect("room_list after settle");
+            if room.messages.len() >= 2 {
+                assert!(room.typing.is_empty(), "Coordinator cleared after settle");
+                assert_eq!(room.messages[1].bot_name.as_deref(), Some("Coordinator"));
+                assert!(!room.messages[1].text.is_empty());
+                saw_end_event = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_end_event,
+        "expected team.room_changed and reply on turn end"
+    );
+
     stop(running).await;
 }

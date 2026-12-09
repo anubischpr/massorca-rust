@@ -236,7 +236,9 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
     if wake_monitor {
         ctx.state.swarm_wakeup.notify_one();
     }
-    publish(&ctx, TOPIC_TEAM_ROOM_CHANGED, &team_id);
+    if changes.room.as_deref() != Some(team_id.as_str()) {
+        publish(&ctx, TOPIC_TEAM_ROOM_CHANGED, &team_id);
+    }
     Ok(TeamRoomPosted { messages })
 }
 
@@ -325,11 +327,19 @@ fn person_line(
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let bots = store.list_bots(&team.id).map_err(store_error)?;
-    let to = asked
+    let to_system_role = asked
         .to
         .as_deref()
-        .map(|to| selectors::bot(store, team, to))
-        .transpose()?;
+        .is_some_and(|selector| super::swarm::is_system_role_selector(&team.id, selector));
+    let to = if to_system_role {
+        None
+    } else {
+        asked
+            .to
+            .as_deref()
+            .map(|to| selectors::bot(store, team, to))
+            .transpose()?
+    };
     let quoted = asked
         .reply_to
         .as_deref()
@@ -339,7 +349,8 @@ fn person_line(
     let mentions = room_mention::resolve(store, team, &bots, &projects, &text)?;
     let notes = mentions.notes();
 
-    let coordinator_targeted = mentions_coordinator(&text) || mentions_monitor(&text);
+    let coordinator_targeted =
+        to_system_role || mentions_coordinator(&text) || mentions_monitor(&text);
     let direct_bot = if coordinator_targeted {
         None
     } else {

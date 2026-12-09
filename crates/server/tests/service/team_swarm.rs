@@ -401,6 +401,11 @@ async fn mention_fast_path_skips_swarm_and_concurrency_cap_queues_overflow() {
             .iter()
             .any(|l| l.text.contains("Swarm mission started"))
     );
+    assert!(
+        room.typing.is_empty(),
+        "held mission with only queued tasks does not report typing: {:?}",
+        room.typing
+    );
     assert_eq!(
         client
             .task_list(&TaskListParams {
