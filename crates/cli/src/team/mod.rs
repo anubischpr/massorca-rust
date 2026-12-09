@@ -5,9 +5,11 @@ mod text;
 
 mod delegate;
 mod message;
+mod swarm;
 use delegate::DelegateArgs;
 use message::{InboxArgs, MessageCommand};
 use routine::RoutineCommand;
+use swarm::SwarmCommand;
 
 use crate::agent_hook::{ENV_SESSION, ENV_TOKEN};
 use crate::target::Target;
@@ -86,6 +88,11 @@ pub enum TeamCommand {
     Routine {
         #[command(subcommand)]
         command: RoutineCommand,
+    },
+    /// Inspects and configures Bot Teams Swarm Mode (system roles, concurrency cap, missions, ephemeral workers).
+    Swarm {
+        #[command(subcommand)]
+        command: SwarmCommand,
     },
     /// Shows a team's Board: its tasks in four columns, or only one project's, or only the tasks
     /// no project holds.
@@ -474,6 +481,9 @@ pub async fn execute(
             return message::run(target, autostart, command, output).await;
         }
         TeamCommand::Inbox(args) => return message::inbox(target, autostart, args, output).await,
+        TeamCommand::Swarm { command } => {
+            return swarm::run(target, autostart, command, output).await;
+        }
         other => other,
     };
     let client = connect(target, autostart).await?;
@@ -523,8 +533,11 @@ pub async fn execute(
         TeamCommand::Memory { command } => run_memory(&client, command, output).await?,
         TeamCommand::Room { command } => run_room(&client, command, output).await?,
         TeamCommand::Routine { command } => routine::run(&client, command, output).await?,
-        TeamCommand::Delegate(_) | TeamCommand::Message { .. } | TeamCommand::Inbox(_) => {
-            unreachable!("run-only team commands are handled before connecting")
+        TeamCommand::Delegate(_)
+        | TeamCommand::Message { .. }
+        | TeamCommand::Inbox(_)
+        | TeamCommand::Swarm { .. } => {
+            unreachable!("run-only and swarm team commands are handled before connecting")
         }
         TeamCommand::Board {
             team,
