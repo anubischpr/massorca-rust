@@ -88,6 +88,10 @@ pub struct AppState {
     pub(crate) activity: Activity,
     /// Which workspaces the first-prompt rename has decided (decision 0118); held in memory for the service's run.
     pub(crate) first_prompt_titles: crate::features::first_prompt_rename::TitleBook,
+    /// Per-workspace browser tabs and worktree preview host labels (decision 0254).
+    pub(crate) browser_tabs: crate::features::browser::BrowserTabBook,
+    /// Per-workspace opened file and diff tabs (decision 0254).
+    pub(crate) file_tabs: crate::features::files::FileTabBook,
 }
 
 /// The context a handler receives. The principal is read from here only.

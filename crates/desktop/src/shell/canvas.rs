@@ -6,14 +6,17 @@ use std::rc::Rc;
 use super::Shell;
 use super::automations::{self, AutomationsFrame};
 use super::calendar::{self, CalendarFrame};
+use super::history_browser_views::{self, HistoryBrowserFrame};
 use super::home_start::{self, HomeFrame};
 use super::marketplace::{self, MarketplaceFrame};
 use super::pairing::{self, PairingFrame};
+use super::prototypes::{self, PrototypesFrame};
 use super::remote_session_view as remote_session;
 use super::session_view::{self, SessionFrame};
 use super::settings::{self, SettingsFrame};
 use super::setup;
 use super::start_page::{self, StartFrame};
+use super::tasks::{self, TasksFrame};
 use super::teams;
 use super::work_panel::{self, WorkFrame};
 use super::zones::{ZoneFocus, region_focus_ring};
@@ -24,12 +27,14 @@ use crate::model::regions::Region;
 use crate::model::shell::{ServiceNotice, ServiceTone};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{BoardOwner, TeamPage};
+use crate::model::work_panel::ToastPlacement;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, IntoElement, MouseButton, WeakEntity, Window, div,
     prelude::*, px,
 };
 use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
 use massorca_ui::components::rose_logo::rose_logo;
+use massorca_ui::components::toast::Toasts;
 use massorca_ui::theme::box_shadows;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_MIN, LAYOUT_CONVERSATION_READING, RADIUS_CANVAS, RADIUS_LG, SIZE_TOOLBAR,
@@ -57,6 +62,12 @@ pub(super) struct PageFrames<'a> {
     pub automations: Option<AutomationsFrame>,
     /// The Calendar page's frame, while the Canvas shows that page (decision 0124).
     pub calendar: Option<CalendarFrame>,
+    /// The Tasks page's frame, while the Canvas shows that page (SCM-22, STAT-15).
+    pub tasks: Option<TasksFrame>,
+    /// The Past Sessions browser page's frame, while the Canvas shows `Page::History` (HIST-01).
+    pub history_browser: Option<HistoryBrowserFrame>,
+    /// The Prototypes page's frame, while the Canvas shows `Page::Prototypes` (PROTO-04).
+    pub prototypes: Option<PrototypesFrame>,
     /// The Pairing page's state and fields (D-PR-01).
     pub pairing: PairingFrame,
     /// The open session's view, while the Canvas shows a session.
@@ -67,6 +78,8 @@ pub(super) struct PageFrames<'a> {
     pub room: Option<teams::RoomFrame>,
     /// The New or Edit routine form, while the Canvas shows that page.
     pub routine_form: Option<&'a teams::RoutineForm>,
+    /// Where the Canvas toast stack anchors to stay clear of any active browser tab.
+    pub toast_placement: ToastPlacement,
 }
 
 pub(super) fn canvas(
@@ -82,6 +95,7 @@ pub(super) fn canvas(
     let shell = cx.entity().downgrade();
     let mut work = pages.work_panel.take();
     let mut project = pages.project.take();
+    let toast_placement = pages.toast_placement;
     let surface = div()
         .debug_selector(|| "canvas".to_owned())
         .track_focus(zones.get(Zone::Conversation))
@@ -113,15 +127,32 @@ pub(super) fn canvas(
                 body,
             )
         }));
-    surface.children(overlay.map(|region| {
-        let body = region_body(region, &mut work, &mut project, cx);
-        overlay_panel(
-            region,
-            zones.get(Zone::of_region(region)).clone(),
-            &theme,
-            body,
-        )
-    }))
+    let toast_host = match toast_placement {
+        ToastPlacement::BottomRight => div()
+            .debug_selector(|| "toast-host-right".to_owned())
+            .absolute()
+            .inset_0()
+            .child(Toasts::stack(cx)),
+        ToastPlacement::BottomLeft { lane_width, .. } => div()
+            .debug_selector(|| "toast-host-left".to_owned())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(lane_width))
+            .child(Toasts::stack(cx)),
+    };
+    surface
+        .children(overlay.map(|region| {
+            let body = region_body(region, &mut work, &mut project, cx);
+            overlay_panel(
+                region,
+                zones.get(Zone::of_region(region)).clone(),
+                &theme,
+                body,
+            )
+        }))
+        .child(toast_host)
 }
 
 /// The body of a region, taken once: the Work panel's pane or the Project sidebar's body, and
@@ -252,6 +283,21 @@ fn conversation(
             Some(frame) => calendar::page(&frame, cx),
             None => {
                 placeholder("Calendar", "This page is not built yet.", theme).into_any_element()
+            }
+        },
+        Canvas::Page(Page::Tasks) => match pages.tasks {
+            Some(frame) => tasks::page(&frame, cx),
+            None => placeholder("Tasks", "This page is not built yet.", theme).into_any_element(),
+        },
+        Canvas::Page(Page::History) => match pages.history_browser {
+            Some(frame) => history_browser_views::page(&frame, cx),
+            None => placeholder("Session history", "This page is not built yet.", theme)
+                .into_any_element(),
+        },
+        Canvas::Page(Page::Prototypes) => match pages.prototypes {
+            Some(frame) => prototypes::page(&frame, cx),
+            None => {
+                placeholder("Prototypes", "This page is not built yet.", theme).into_any_element()
             }
         },
         Canvas::Page(page) => {

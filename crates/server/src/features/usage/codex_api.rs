@@ -25,6 +25,10 @@ const MAX_PLAN_CHARS: usize = 64;
 /// The user agent Codex sends to the endpoint.
 const USER_AGENT: &str = "codex-cli";
 
+/// Path on Codex's official origin for spending one earned rate-limit reset credit.
+pub(super) const RESET_CREDITS_CONSUME_PATH: &str =
+    "/backend-api/wham/rate-limit-reset-credits/consume";
+
 /// The request headers: the bearer token, the account id when the credential has one, and Codex's user agent.
 pub(super) fn headers(credential: &Credential) -> Vec<(&'static str, Zeroizing<String>)> {
     let mut headers = vec![official::bearer(credential)];
@@ -35,6 +39,16 @@ pub(super) fn headers(credential: &Credential) -> Vec<(&'static str, Zeroizing<S
         ));
     }
     headers.push(("User-Agent", Zeroizing::new(USER_AGENT.to_owned())));
+    headers
+}
+
+/// Headers for `POST /backend-api/wham/rate-limit-reset-credits/consume`.
+pub(super) fn consume_headers(credential: &Credential) -> Vec<(&'static str, Zeroizing<String>)> {
+    let mut headers = headers(credential);
+    headers.push((
+        "Content-Type",
+        Zeroizing::new("application/json".to_owned()),
+    ));
     headers
 }
 
@@ -107,11 +121,29 @@ fn window(value: Option<&Value>) -> Option<UsageWindow> {
 
 /// The reset credits left, when the answer counts them.
 fn reset_credits(answer: &Map<String, Value>) -> Option<u32> {
-    let count = number(
+    count_u32(
         answer
             .get("rate_limit_reset_credits")
             .and_then(|credits| credits.get("available_count")),
-    )?;
+    )
+}
+
+/// Parses a 2xx response from `POST /backend-api/wham/rate-limit-reset-credits/consume`, returning the remaining
+/// reset credits when the vendor includes them.
+pub(super) fn parse_consume(body: &[u8]) -> Result<Option<u32>, String> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let answer = official::object(body)?;
+    Ok(reset_credits(&answer).or_else(|| {
+        ["available_count", "remaining", "reset_credits_available"]
+            .into_iter()
+            .find_map(|key| count_u32(answer.get(key)))
+    }))
+}
+
+fn count_u32(value: Option<&Value>) -> Option<u32> {
+    let count = number(value)?;
     let count = count.floor().max(0.0);
     (count <= f64::from(u32::MAX)).then_some(count as u32)
 }
@@ -126,7 +158,7 @@ mod tests {
     use massorca_protocol::methods::usage::{UsageSource, WindowKind};
     use serde_json::{Value, json};
 
-    use super::parse;
+    use super::{parse, parse_consume};
     use crate::features::usage::Reading;
     use crate::features::usage::fake_endpoint::Captured;
 
@@ -303,5 +335,23 @@ mod tests {
         assert!(logs.contains("email_hint"), "{logs}");
         assert!(logs.contains("and 1 other keys"), "{logs}");
         assert!(!logs.contains(MARKER), "{logs}");
+    }
+
+    #[test]
+    fn parse_consume_reads_optional_remaining_count_and_accepts_empty_body() {
+        assert_eq!(parse_consume(b"").unwrap(), None);
+        assert_eq!(parse_consume(b"   ").unwrap(), None);
+        assert_eq!(parse_consume(b"{}").unwrap(), None);
+        assert_eq!(
+            parse_consume(br#"{"rate_limit_reset_credits":{"available_count":2}}"#).unwrap(),
+            Some(2)
+        );
+        assert_eq!(parse_consume(br#"{"available_count":1}"#).unwrap(), Some(1));
+        assert_eq!(parse_consume(br#"{"remaining":0}"#).unwrap(), Some(0));
+        assert_eq!(
+            parse_consume(br#"{"reset_credits_available":3}"#).unwrap(),
+            Some(3)
+        );
+        assert!(parse_consume(b"[1,2]").is_err());
     }
 }

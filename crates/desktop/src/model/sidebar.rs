@@ -145,7 +145,7 @@ pub fn sidebar_content(snapshot: &ShellSnapshot, mode: Mode) -> SidebarContent {
                     kind: NavKind::Prototypes,
                     label: "Prototypes",
                     count: Some(snapshot.prototypes),
-                    page: None,
+                    page: Some(Page::Prototypes),
                     chevron: true,
                 },
                 NavRow {
@@ -455,6 +455,7 @@ mod tests {
             vec!["Prototypes", "Tasks", "Automations", "MassOrca Mobile"]
         );
         assert_eq!(nav[0].count, Some(3));
+        assert_eq!(nav[0].page, Some(Page::Prototypes));
         assert_eq!(nav[2].page, Some(Page::Automations));
         assert_eq!(nav[3].page, None);
     }

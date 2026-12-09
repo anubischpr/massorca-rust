@@ -1652,6 +1652,7 @@ fn session_metadata_is_flat_on_the_wire() {
         branch: Some("feature".to_owned()),
         preview: Some("done: hello".to_owned()),
         forked_from: Some("s-0".to_owned()),
+        ..Default::default()
     };
     let mut expected = serde_json::to_value(live_session()).unwrap();
     for (key, value) in [
@@ -1792,4 +1793,71 @@ fn delegate_auto_and_routing_roundtrip_and_stay_backwards_compatible() {
         serde_json::from_value::<AgentDelegated>(encoded_with).unwrap(),
         with_routing
     );
+}
+
+#[test]
+fn bring_back_policy_and_dry_run_envelopes_decode_legacy_and_round_trip() {
+    use massorca_protocol::methods::agents::{
+        AgentBringBackParams, AgentBringBackRequest, AgentDelegateRequest, AgentLaunchParams,
+        BringBackPolicy, BringBackState,
+    };
+
+    assert_eq!(
+        capabilities::AGENT_BRING_BACK_POLICY,
+        "agent-bring-back-policy/1"
+    );
+
+    let legacy_delegate: AgentDelegateRequest = serde_json::from_value(json!({
+        "parent": "s-1",
+        "prompt": "do work"
+    }))
+    .unwrap();
+    assert_eq!(legacy_delegate.bring_back_policy, None);
+
+    let policy_delegate = AgentDelegateRequest {
+        params: legacy_delegate.params.clone(),
+        bring_back_policy: Some(BringBackPolicy::Auto),
+    };
+    let wire = serde_json::to_value(&policy_delegate).unwrap();
+    assert_eq!(wire["bring_back_policy"], json!("auto"));
+    assert_eq!(
+        serde_json::from_value::<AgentDelegateRequest>(wire).unwrap(),
+        policy_delegate
+    );
+
+    let legacy_bb: AgentBringBackRequest = serde_json::from_value(json!({
+        "child": "s-2"
+    }))
+    .unwrap();
+    assert!(!legacy_bb.dry_run);
+    assert!(legacy_bb.params.merge);
+    assert!(legacy_bb.params.prompt);
+
+    let dry_run_bb = AgentBringBackRequest {
+        params: AgentBringBackParams {
+            child: "s-2".to_owned(),
+            merge: true,
+            prompt: false,
+            token: None,
+        },
+        dry_run: true,
+    };
+    let bb_wire = serde_json::to_value(&dry_run_bb).unwrap();
+    assert_eq!(bb_wire["dry_run"], json!(true));
+    assert_eq!(
+        serde_json::from_value::<AgentBringBackRequest>(bb_wire).unwrap(),
+        dry_run_bb
+    );
+
+    let launch: AgentLaunchParams = serde_json::from_value(json!({
+        "kind": "claude",
+        "bring_back_policy": "full"
+    }))
+    .unwrap();
+    assert_eq!(launch.bring_back_policy, Some(BringBackPolicy::Full));
+
+    let future_policy: BringBackPolicy = serde_json::from_value(json!("future_mode")).unwrap();
+    assert_eq!(future_policy, BringBackPolicy::Unknown);
+    let future_state: BringBackState = serde_json::from_value(json!("future_state")).unwrap();
+    assert_eq!(future_state, BringBackState::Unknown);
 }
