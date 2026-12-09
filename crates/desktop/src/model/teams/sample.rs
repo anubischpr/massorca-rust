@@ -223,6 +223,7 @@ fn desarrollo() -> Team {
             name: "Desarrollo onboarding".into(),
             brief: "How a new bot picks up a task from the Board, and where it reports back."
                 .into(),
+            source_project: None,
             link: None,
             link_saved: true,
             code_source: None,

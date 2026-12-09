@@ -43,9 +43,15 @@ pub(in crate::shell) fn project_page(
         project_data.link_saved,
     );
     let selected = project_data
-        .link
+        .source_project
         .as_ref()
-        .and_then(|link| links.iter().position(|name| name == link))
+        .and_then(|id| links.iter().position(|(choice_id, _)| choice_id == id))
+        .or_else(|| {
+            project_data
+                .link
+                .as_ref()
+                .and_then(|link| links.iter().position(|(_, name)| name == link))
+        })
         .map_or(0, |index| index + 1);
     let brief = if project_data.brief.is_empty() {
         "No brief yet.".to_owned()
@@ -112,6 +118,13 @@ pub(in crate::shell) fn project_page(
         )));
     let link_section = section("Link to a Workspaces project", &theme)
         .child(link_control)
+        .children(project_data.link.as_deref().map(|linked| {
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(theme.palette.text.secondary)
+                .debug_selector(|| "project-linked-workspaces".to_owned())
+                .child(format!("Linked Workspaces project: {linked}"))
+        }))
         .child(note(link_note, &theme));
     let code_control = code_control(
         shell,
@@ -140,17 +153,17 @@ pub(in crate::shell) fn project_page(
         .into_any_element()
 }
 
-/// The Workspaces projects on the team's host, which a project can link to (4.4).
-fn link_choices(model: &ShellModel, host: &str) -> Vec<String> {
-    let mut names: Vec<String> = model
-        .snapshot()
-        .projects
-        .iter()
-        .filter(|project| project.hosts.iter().any(|item| item.name == host))
-        .map(|project| project.name.clone())
-        .collect();
-    names.dedup();
-    names
+/// The Workspaces projects on the team's host, `(id, name)`, which a project can link to (4.4).
+fn link_choices(model: &ShellModel, host: &str) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = Vec::new();
+    for project in &model.snapshot().projects {
+        if project.hosts.iter().any(|item| item.name == host)
+            && !choices.iter().any(|(id, _)| id == &project.id)
+        {
+            choices.push((project.id.clone(), project.name.clone()));
+        }
+    }
+    choices
 }
 
 /// "None" first, then each linkable project. A host that cannot link disables the control.
@@ -158,12 +171,12 @@ fn link_control(
     shell: &WeakEntity<Shell>,
     team: TeamId,
     project: ProjectId,
-    links: &[String],
+    links: &[(String, String)],
     selected: usize,
     linkable: bool,
 ) -> impl IntoElement {
     let segments = std::iter::once("None")
-        .chain(links.iter().map(String::as_str))
+        .chain(links.iter().map(|(_, name)| name.as_str()))
         .map(Segment::text)
         .collect();
     let choices = links.to_vec();
@@ -172,12 +185,15 @@ fn link_control(
         .selected(selected)
         .disabled(!linkable)
         .on_change(move |index, _, cx| {
-            let link = match index {
-                0 => None,
-                index => choices.get(index - 1).cloned(),
+            let (source_id, link_name) = match index {
+                0 => (None, None),
+                index => choices
+                    .get(index - 1)
+                    .map(|(id, name)| (Some(id.clone()), Some(name.clone())))
+                    .unwrap_or((None, None)),
             };
             let _ = shell.update(cx, |shell, cx| {
-                shell.set_project_link(team, project, link, cx)
+                shell.set_project_source_link(team, project, source_id, link_name, cx)
             });
         })
 }
@@ -449,6 +465,99 @@ mod tests {
         assert!(code_choice_enabled(true, 1));
         assert_eq!(code_note(false), WORKSPACES_OFF);
         assert!(code_note(true).starts_with("Records where the code is"));
+    }
+
+    #[gpui::test]
+    fn linked_service_project_displays_and_can_be_changed_or_unlinked(cx: &mut TestAppContext) {
+        use crate::service::fixtures::{project as wire_project, team as wire_team};
+        use crate::service::{Command, ProjectRecord, StoreUpdate, TeamCommand, TeamsRead};
+        use crate::shell::service_tests::{draw, rig};
+        use massorca_protocol::methods::teams::{Board, TeamProject};
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha"), ("p2", "beta")]);
+        rig.updates
+            .send(StoreUpdate::Resync {
+                projects: vec![wire_project("ws-1", "alpha"), wire_project("ws-2", "beta")],
+                workspaces: Vec::new(),
+            })
+            .expect("store listens");
+        let mut record = wire_team("t1", "Desarrollo");
+        record.team.workspaces = true;
+        record.projects.push(ProjectRecord {
+            project: TeamProject {
+                id: "tp1".into(),
+                team_id: "t1".into(),
+                name: "Checkout".into(),
+                goal: String::new(),
+                brief: String::new(),
+                created_at_ms: 1,
+                source_project: Some("ws-1".into()),
+                source_project_name: Some("alpha".into()),
+                source_kind: None,
+                code_source: Some(CodeSource::ExistingRepository),
+            },
+            board: Board {
+                project_id: Some("tp1".into()),
+                ..crate::service::fixtures::base_board()
+            },
+        });
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell
+                .model
+                .open_team_page(TeamPage::Project(TeamId(1), ProjectId(2)));
+            cx.notify();
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("project-linked-workspaces").is_some(),
+            "linked Workspaces project summary must render on the project page"
+        );
+
+        // Change link to ws-2 (beta).
+        rig.shell.update(cx, |shell, cx| {
+            shell.set_project_source_link(
+                TeamId(1),
+                ProjectId(2),
+                Some("ws-2".into()),
+                Some("beta".into()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::SetSourceProject {
+            team,
+            project,
+            source_project,
+            ..
+        })) = rig.script.next()
+        else {
+            panic!("expected SetSourceProject command");
+        };
+        assert_eq!(
+            (team.as_str(), project.as_str(), source_project.as_str()),
+            ("t1", "tp1", "ws-2")
+        );
+
+        // Unlink (None -> empty source_project).
+        rig.shell.update(cx, |shell, cx| {
+            shell.set_project_source_link(TeamId(1), ProjectId(2), None, None, cx);
+        });
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::SetSourceProject { source_project, .. })) =
+            rig.script.next()
+        else {
+            panic!("expected unlink SetSourceProject command");
+        };
+        assert_eq!(source_project, "");
     }
 
     #[test]

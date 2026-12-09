@@ -170,6 +170,12 @@ pub(crate) enum TeamCommand {
         code_source: CodeSource,
         reply: oneshot::Sender<Result<TeamProject, Refusal>>,
     },
+    SetSourceProject {
+        team: String,
+        project: String,
+        source_project: String,
+        reply: oneshot::Sender<Result<TeamProject, Refusal>>,
+    },
     SetAccess {
         team: String,
         access: TeamAccess,
@@ -265,6 +271,26 @@ pub(super) fn spawn_call(
                         brief: None,
                         source_project: None,
                         code_source: Some(code_source),
+                    })
+                    .await
+            });
+        }
+        TeamCommand::SetSourceProject {
+            team,
+            project,
+            source_project,
+            reply,
+        } => {
+            spawn_write(client, updates, sequence, reply, move |client| async move {
+                client
+                    .team_project_update(&TeamProjectUpdateParams {
+                        team,
+                        project,
+                        name: None,
+                        goal: None,
+                        brief: None,
+                        source_project: Some(source_project),
+                        code_source: None,
                     })
                     .await
             });
@@ -365,7 +391,8 @@ pub(super) fn refuse(command: TeamCommand, refusal: Refusal) {
         }
         TeamCommand::SaveBrief { reply, .. }
         | TeamCommand::DeleteProject { reply, .. }
-        | TeamCommand::SetCodeSource { reply, .. } => {
+        | TeamCommand::SetCodeSource { reply, .. }
+        | TeamCommand::SetSourceProject { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         TeamCommand::AddProject { reply, .. } => {
@@ -496,6 +523,24 @@ impl ServiceHandle {
                 team,
                 project,
                 code_source,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// `team.project_update` with a linked Workspaces project id; `None` clears the link.
+    pub async fn set_project_source_project(
+        &self,
+        team: String,
+        project: String,
+        source_project: Option<String>,
+    ) -> Result<TeamProject, Refusal> {
+        self.ask(|reply| {
+            Command::Team(TeamCommand::SetSourceProject {
+                team,
+                project,
+                source_project: source_project.unwrap_or_default(),
                 reply,
             })
         })

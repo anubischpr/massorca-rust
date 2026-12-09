@@ -80,6 +80,11 @@ pub(in crate::shell) enum TeamFormMode {
 }
 
 impl TeamFormDialog {
+    #[cfg(test)]
+    pub(super) fn is_edit(&self) -> bool {
+        matches!(self.mode, TeamFormMode::Edit { .. })
+    }
+
     /// The team an Edit team form changes, the values it opened with, its values now, and any changed concurrency cap;
     /// `None` for a New team form.
     fn edit_values(&self, cx: &App) -> Option<(TeamId, TeamForm, TeamForm, Option<u32>)> {
@@ -137,6 +142,11 @@ struct BotEdit {
 }
 
 impl AddBotDialog {
+    #[cfg(test)]
+    pub(super) fn is_edit(&self) -> bool {
+        self.edit.is_some()
+    }
+
     /// The values the form holds now, as the service names them.
     fn form(&self, cx: &App) -> BotForm {
         let picker = self.picker.read(cx).state();
@@ -1162,6 +1172,8 @@ impl Shell {
     }
 
     /// Links a project's Board to a Workspaces project, or to none (4.4).
+    /// On a connected service, sends `team.project_update` with `source_project`; on sample data, updates locally.
+    #[cfg(test)]
     pub(super) fn set_project_link(
         &mut self,
         team: TeamId,
@@ -1169,7 +1181,37 @@ impl Shell {
         link: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.model.teams_mut().link_project(team, project, link);
+        self.set_project_source_link(team, project, link.clone(), link, cx);
+    }
+
+    /// Links a project's Board to a Workspaces project by `source_id` (and sample `link_name`), or unlinks when `None`.
+    pub(super) fn set_project_source_link(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        source_id: Option<String>,
+        link_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(service) = self.service.clone() {
+            let (Some(team_key), Some(project_key)) =
+                (self.team_key(team, cx), self.service_key(project.0, cx))
+            else {
+                return;
+            };
+            cx.spawn(async move |_this, _cx| {
+                let _ = service
+                    .set_project_source_project(team_key, project_key, source_id)
+                    .await;
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let _ = self
+            .model
+            .teams_mut()
+            .link_project(team, project, link_name);
         cx.notify();
     }
 
@@ -1417,7 +1459,7 @@ fn swarm_concurrency_control(
         )
 }
 
-fn labeled_field(
+pub(super) fn labeled_field(
     label: &'static str,
     control: impl IntoElement,
     theme: &Theme,
@@ -2404,15 +2446,6 @@ mod tests {
         })
     }
 
-    /// Picks row `index` of `select` as the menu does: the value moves to it and the owner hears the change.
-    fn choose(select: &Entity<SelectView>, index: usize, cx: &mut VisualTestContext) {
-        select.update(cx, |select, cx| {
-            select.set_selected(Some(index), cx);
-            cx.emit(SelectEvent::Changed(index));
-        });
-        cx.run_until_parked();
-    }
-
     /// Opens the Edit bot form of team 1's first bot from the team's Edit form, as a person does.
     fn open_first_bot_edit(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         shell.update_in(cx, |shell, window, cx| {
@@ -2698,8 +2731,9 @@ mod tests {
         draw(cx);
         let name = bot_form(&rig.shell, cx, |form| form.name.clone());
         name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
-        let picker = bot_form(&rig.shell, cx, |form| form.skills.picker.clone());
-        choose(&picker, 1, cx);
+        click(cx, "bot-skill-add-trigger");
+        draw(cx);
+        click(cx, "bot-skill-option-1");
         draw(cx);
         assert_eq!(
             bot_form(&rig.shell, cx, |form| form.skills.chosen.clone()),
@@ -2731,8 +2765,11 @@ mod tests {
             "a bot has no skills by default"
         );
         discover(&rig, &["deploy"], cx);
-        let picker = bot_form(&rig.shell, cx, |form| form.skills.picker.clone());
-        choose(&picker, 0, cx);
+        draw(cx);
+        click(cx, "bot-skill-add-trigger");
+        draw(cx);
+        click(cx, "bot-skill-option-0");
+        draw(cx);
         rig.shell
             .update(cx, |shell, cx| shell.submit_team_dialog(cx));
         cx.run_until_parked();
@@ -2808,6 +2845,82 @@ mod tests {
             panic!("the edit goes to the service");
         };
         assert_eq!(params.character, Some(TeamCharacter::Diamond));
+    }
+
+    #[gpui::test]
+    fn edit_bot_save_resync_and_reopen_preserves_bot_character_distinct_from_team(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = team_with_nora();
+        record.team.character = TeamCharacter::Square;
+        record.bots[0].character = TeamCharacter::Hexagon;
+        connect(&rig, vec![claude_options()], record.clone(), cx);
+
+        open_first_bot_edit(&rig.shell, cx);
+        assert_eq!(
+            bot_form(&rig.shell, cx, |form| form.character),
+            TeamCharacter::Hexagon
+        );
+        click(cx, "char-option-diamond");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateBot { params, reply })) = next_call(&mut rig)
+        else {
+            panic!("the edit goes to the service");
+        };
+        assert_eq!(params.character, Some(TeamCharacter::Diamond));
+
+        let mut updated_bot = record.bots[0].clone();
+        updated_bot.character = TeamCharacter::Diamond;
+        let _ = reply.send(Ok(updated_bot.clone()));
+        record.bots[0] = updated_bot;
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 2,
+                teams: Ok(vec![record.clone()]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        // Changing team.character via Edit team and resyncing must never overwrite user bot's character.
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "char-option-blob");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateTeam { params, reply })) = next_call(&mut rig)
+        else {
+            panic!("team edit goes to the service");
+        };
+        assert_eq!(params.character, Some(TeamCharacter::Blob));
+        record.team.character = TeamCharacter::Blob;
+        let _ = reply.send(Ok(record.team.clone()));
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 3,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.read_with(cx, |shell, _| {
+            let team = shell.model().teams().team(TeamId(1)).unwrap();
+            assert_eq!(team.character, TeamCharacter::Blob);
+            assert_eq!(team.bots[0].character, TeamCharacter::Diamond);
+        });
+
+        // Reopening Edit bot selects the bot's saved character (Diamond), not team.character (Blob).
+        open_first_bot_edit(&rig.shell, cx);
+        assert_eq!(
+            bot_form(&rig.shell, cx, |form| form.character),
+            TeamCharacter::Diamond
+        );
     }
 
     #[gpui::test]

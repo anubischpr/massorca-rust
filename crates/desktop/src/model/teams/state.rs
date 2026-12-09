@@ -326,6 +326,7 @@ impl TeamsState {
             id,
             name,
             brief: String::new(),
+            source_project: None,
             link: None,
             link_saved: true,
             code_source: None,
@@ -665,6 +666,9 @@ impl TeamsState {
         }
         if let Some(effort) = &change.effort {
             target.effort = (!effort.is_empty()).then(|| effort.clone());
+        }
+        if let Some(skills) = &change.skills {
+            target.skills = skills.clone();
         }
         if let Some(character) = change.character {
             target.character = character;

@@ -182,9 +182,11 @@ pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub brief: String,
+    /// The linked Workspaces project id (`source_project`) when backed by the service.
+    pub source_project: Option<String>,
     /// The Workspaces project the Board links to (D-WS-31), by name.
     pub link: Option<String>,
-    /// Whether a link can be chosen here. The service keeps no link, so a project it reads has none.
+    /// Whether a link can be chosen and saved here.
     pub link_saved: bool,
     /// Where the owner recorded the code (AUTO-33); `None` when no kind is recorded.
     pub code_source: Option<CodeSource>,

@@ -158,3 +158,80 @@ pub(crate) fn insert_bot_row_with_character(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::teams::TeamRow;
+
+    fn store_with_team(team_character: &str) -> Store {
+        let store = Store::open_in_memory().expect("in-memory store");
+        store
+            .insert_team(&TeamRow {
+                id: "team-1".into(),
+                name: "Platform".into(),
+                purpose: String::new(),
+                character: team_character.into(),
+                access: "full".into(),
+                workspaces: false,
+                created_at: 1,
+            })
+            .expect("insert team");
+        store
+    }
+
+    fn bot_row(id: &str, name: &str) -> BotRow {
+        BotRow {
+            id: id.into(),
+            team_id: "team-1".into(),
+            name: name.into(),
+            job: "Reviews".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 10,
+        }
+    }
+
+    #[test]
+    fn bot_character_persists_independently_of_team_and_survives_update_bot() {
+        let store = store_with_team("square");
+        let mut row = bot_row("bot-1", "Nora");
+        store
+            .insert_bot_with_details(&row, &["review".into()], "hexagon")
+            .expect("insert bot with character");
+
+        assert_eq!(
+            store.bot_character("bot-1").unwrap().as_deref(),
+            Some("hexagon")
+        );
+        assert_eq!(
+            store
+                .team_bot_characters("team-1")
+                .unwrap()
+                .get("bot-1")
+                .map(String::as_str),
+            Some("hexagon")
+        );
+
+        assert!(store.set_bot_character("bot-1", "diamond").unwrap());
+        assert_eq!(
+            store.bot_character("bot-1").unwrap().as_deref(),
+            Some("diamond")
+        );
+
+        // Updating non-character bot fields must never overwrite or reset `bots.character`.
+        row.name = "Lucia".into();
+        row.job = "Architecture".into();
+        assert!(store.update_bot(&row).unwrap());
+        assert_eq!(
+            store.bot_character("bot-1").unwrap().as_deref(),
+            Some("diamond")
+        );
+        assert_eq!(
+            store.get_team("team-1").unwrap().unwrap().character,
+            "square"
+        );
+    }
+}

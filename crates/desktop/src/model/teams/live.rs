@@ -173,8 +173,13 @@ fn live_project(
         id: ProjectId(ids.get(&record.project.id)?),
         name: record.project.name.clone(),
         brief: record.project.brief.clone(),
-        link: None,
-        link_saved: false,
+        source_project: record.project.source_project.clone(),
+        link: record
+            .project
+            .source_project_name
+            .clone()
+            .or_else(|| record.project.source_project.clone()),
+        link_saved: true,
         code_source: record.project.code_source,
         tasks: live_tasks(ids, &record.board, swarm),
     })
@@ -550,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_read_from_the_service_keeps_no_link() {
+    fn a_project_read_from_the_service_keeps_its_source_project_link() {
         let mut records = [record("t1", Vec::new())];
         records[0].projects = vec![ProjectRecord {
             project: WireProject {
@@ -560,10 +565,12 @@ mod tests {
                 goal: String::new(),
                 brief: String::new(),
                 created_at_ms: 1,
-                source_project: None,
-                source_project_name: None,
+                source_project: Some("ws-1".into()),
+                source_project_name: Some("alpha".into()),
                 source_kind: None,
-                code_source: None,
+                code_source: Some(
+                    massorca_protocol::methods::teams::CodeSource::ExistingRepository,
+                ),
             },
             board: Board {
                 project_id: Some("p1".into()),
@@ -572,8 +579,9 @@ mod tests {
         }];
         let view = live_teams(&numbered(&records), "This PC", &records, &[]);
         let project = &view.teams()[0].projects[0];
-        assert!(!project.link_saved);
-        assert_eq!(project.link, None);
+        assert!(project.link_saved);
+        assert_eq!(project.source_project.as_deref(), Some("ws-1"));
+        assert_eq!(project.link.as_deref(), Some("alpha"));
     }
 
     fn wire_routine(id: &str, cadence: RoutineCadence) -> WireRoutine {

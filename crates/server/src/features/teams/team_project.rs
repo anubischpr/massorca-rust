@@ -395,3 +395,132 @@ fn project_view(row: &TeamProjectRow, linked: &[WorkspaceProject]) -> TeamProjec
         code_source: row.code_source.as_deref().map(code_source_of),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+    use crate::features::teams::team::create_team;
+    use massorca_core_git::Git;
+    use massorca_protocol::methods::projects::ProjectAddParams;
+    use massorca_protocol::methods::teams::TeamCreateParams;
+
+    #[test]
+    fn source_project_persists_lists_and_can_be_changed_or_unlinked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_a = dir.path().join("alpha");
+        let repo_b = dir.path().join("beta");
+        let ws_root = dir.path().join("workspaces");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        let workspaces = Workspaces::new(store.clone(), Git::from_env(), ws_root.clone());
+        let agents = agents_over(&store, dir.path());
+
+        let ws_a = workspaces
+            .add_project(ProjectAddParams {
+                path: repo_a.to_string_lossy().into_owned(),
+                name: Some("alpha".into()),
+                kind: None,
+                workspaces_root: Some(ws_root.to_string_lossy().into_owned()),
+                icon: None,
+            })
+            .expect("add workspace project a");
+        let ws_b = workspaces
+            .add_project(ProjectAddParams {
+                path: repo_b.to_string_lossy().into_owned(),
+                name: Some("beta".into()),
+                kind: None,
+                workspaces_root: Some(ws_root.to_string_lossy().into_owned()),
+                icon: None,
+            })
+            .expect("add workspace project b");
+
+        let team = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "Platform".into(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: Some(true),
+            },
+        )
+        .expect("create team");
+
+        let added = add_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectAddParams {
+                team: team.id.clone(),
+                name: "Checkout".into(),
+                goal: None,
+                brief: None,
+                source_project: Some(ws_a.id.clone()),
+                code_source: Some(CodeSource::ExistingRepository),
+            },
+        )
+        .expect("add project with source_project");
+        assert_eq!(added.source_project.as_deref(), Some(ws_a.id.as_str()));
+        assert_eq!(added.source_project_name.as_deref(), Some("alpha"));
+        assert_eq!(added.code_source, Some(CodeSource::ExistingRepository));
+
+        let listed = list_projects(
+            &store,
+            &agents,
+            &workspaces,
+            &TeamRef {
+                team: team.id.clone(),
+            },
+        )
+        .expect("list projects");
+        assert_eq!(
+            listed.projects[0].source_project.as_deref(),
+            Some(ws_a.id.as_str())
+        );
+        assert_eq!(
+            listed.projects[0].source_project_name.as_deref(),
+            Some("alpha")
+        );
+
+        let relinked = update_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectUpdateParams {
+                team: team.id.clone(),
+                project: added.id.clone(),
+                name: None,
+                goal: None,
+                brief: None,
+                source_project: Some(ws_b.id.clone()),
+                code_source: None,
+            },
+        )
+        .expect("relink source_project");
+        assert_eq!(relinked.source_project.as_deref(), Some(ws_b.id.as_str()));
+        assert_eq!(relinked.source_project_name.as_deref(), Some("beta"));
+
+        let unlinked = update_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            TeamProjectUpdateParams {
+                team: team.id.clone(),
+                project: added.id.clone(),
+                name: None,
+                goal: None,
+                brief: None,
+                source_project: Some(String::new()),
+                code_source: None,
+            },
+        )
+        .expect("unlink source_project");
+        assert_eq!(unlinked.source_project, None);
+        assert_eq!(unlinked.source_project_name, None);
+    }
+}

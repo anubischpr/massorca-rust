@@ -342,3 +342,128 @@ fn bot_view(row: &BotRow, skills: Vec<String>, character: TeamCharacter) -> Bot 
         character,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+    use crate::features::teams::team::{create_team, show_team, update_team};
+    use massorca_protocol::methods::teams::{TeamCreateParams, TeamUpdateParams};
+
+    #[test]
+    fn bot_character_persists_in_sqlite_and_stays_isolated_from_team_character() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        let created_team = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "Platform".into(),
+                purpose: None,
+                character: Some(TeamCharacter::Square),
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("create team");
+        assert_eq!(created_team.character, TeamCharacter::Square);
+
+        let added = add_bot(
+            &store,
+            &Principal::Owner,
+            BotAddParams {
+                team: created_team.id.clone(),
+                name: "Nora".into(),
+                job: "Reviews".into(),
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                lead: false,
+                skills: Vec::new(),
+                character: Some(TeamCharacter::Hexagon),
+            },
+        )
+        .expect("add bot");
+        assert_eq!(added.character, TeamCharacter::Hexagon);
+
+        // Updating only character persists in SQLite and is returned by update_bot & list_bots.
+        let updated = update_bot(
+            &store,
+            &Principal::Owner,
+            BotUpdateParams {
+                team: created_team.id.clone(),
+                bot: added.id.clone(),
+                name: None,
+                job: None,
+                kind: None,
+                model: None,
+                effort: None,
+                lead: None,
+                skills: None,
+                character: Some(TeamCharacter::Diamond),
+            },
+        )
+        .expect("update bot character");
+        assert_eq!(updated.character, TeamCharacter::Diamond);
+
+        // Updating another bot field with character=None keeps the saved character.
+        let renamed = update_bot(
+            &store,
+            &Principal::Owner,
+            BotUpdateParams {
+                team: created_team.id.clone(),
+                bot: added.id.clone(),
+                name: Some("Lucia".into()),
+                job: None,
+                kind: None,
+                model: None,
+                effort: None,
+                lead: None,
+                skills: None,
+                character: None,
+            },
+        )
+        .expect("rename bot");
+        assert_eq!(renamed.character, TeamCharacter::Diamond);
+
+        // Changing team.character never overwrites user bots' characters.
+        let updated_team = update_team(
+            &store,
+            &Principal::Owner,
+            TeamUpdateParams {
+                team: created_team.id.clone(),
+                name: None,
+                purpose: None,
+                character: Some(TeamCharacter::Blob),
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("update team character");
+        assert_eq!(updated_team.character, TeamCharacter::Blob);
+
+        let team_after = show_team(
+            &store,
+            &agents,
+            &TeamRef {
+                team: created_team.id.clone(),
+            },
+        )
+        .expect("show team");
+        assert_eq!(team_after.character, TeamCharacter::Blob);
+
+        let listed = list_bots(
+            &store,
+            &agents,
+            &TeamRef {
+                team: created_team.id,
+            },
+        )
+        .expect("list bots");
+        assert_eq!(listed.bots.len(), 1);
+        assert_eq!(listed.bots[0].name, "Lucia");
+        assert_eq!(listed.bots[0].character, TeamCharacter::Diamond);
+    }
+}

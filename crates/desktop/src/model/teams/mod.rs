@@ -26,7 +26,8 @@ pub use board::{BoardView, CardView, ColumnView, Landing, PickStep};
 pub use board_move::{BoardMove, board_move};
 pub use bot_edit::{BotChange, BotForm};
 pub use bot_skills::{
-    NO_SKILLS_FOUND, SKILLS_FULL, discovered_skill_names, skills_to_add, with_skill, without_skill,
+    NO_SKILLS_FOUND, SKILLS_FULL, SkillOption, available_skill_options, discovered_skill_names,
+    discovered_skill_options, filter_skill_options, skills_to_add, with_skill, without_skill,
 };
 pub use card_menu::{CardMenuRow, card_menu_rows};
 pub use filters::{BoardFilterRow, ProjectFilter, board_filter_rows};
