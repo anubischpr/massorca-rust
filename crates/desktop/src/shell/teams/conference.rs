@@ -3023,7 +3023,10 @@ fn font_for_style(bold: bool, italic: bool, code: bool, token: TextStyleToken) -
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes explicit inline styling, colors, and slice bounds without an extra struct"
+)]
 fn build_runs_for_slice(
     parts: &[InlinePart],
     _seg_byte_start: usize,
@@ -3137,7 +3140,10 @@ impl Focusable for SelectableMessage {
 }
 
 impl SelectableMessage {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs GPUI entity state directly from room render parameters"
+    )]
     fn new(
         id: ElementId,
         selector: String,
@@ -3604,7 +3610,10 @@ fn clamp_long_message(text: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards room line metadata and GPUI context to keyed window state"
+)]
 fn selectable_message_entity(
     state_id: ElementId,
     selector: String,
@@ -4125,6 +4134,7 @@ fn task_card(
     theme: &Theme,
 ) -> impl IntoElement {
     let shell = shell.clone();
+    let task_id = task.id.clone();
     let mut card = Card::new(format!("room-task-{line}"))
         .padding(CardPadding::Compact)
         .title(task.title.clone())
@@ -4138,9 +4148,9 @@ fn task_card(
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Compact)
                 .on_click(move |_, cx| {
+                    let task_id = task_id.clone();
                     let _ = shell.update(cx, |shell, cx| {
-                        shell.model.open_team_page(TeamPage::Board(team));
-                        cx.notify();
+                        shell.open_board_task(team, task_id, cx);
                     });
                 }),
         ),
@@ -6500,5 +6510,16 @@ fn demo() {
             (0.0..=100.0).contains(&vertical_span),
             "compact gap between bot message text and Open on Board card (span={vertical_span})"
         );
+
+        let center = board_btn_bounds.center();
+        cx.simulate_click(center, gpui::Modifiers::none());
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.model().canvas(),
+                crate::shell::Canvas::Team(TeamPage::Board(TeamId(1)))
+            );
+            assert_eq!(shell.model().teams().highlighted_task(), Some("task-1"));
+        });
     }
 }

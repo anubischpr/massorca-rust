@@ -362,7 +362,14 @@ fn resolve_line_session_id(
 /// Extracts an explicit structured session reference like `session:<id>`, `[session: <id>]`,
 /// or `session_id:<id>` when present in a bot message summary.
 fn extract_session_ref(text: &str) -> Option<String> {
-    for prefix in ["session_id:", "session_id=", "session:", "session: "] {
+    for prefix in [
+        "session_id:",
+        "session_id=",
+        "session_id `",
+        "session:",
+        "session: ",
+        "session `",
+    ] {
         let mut cursor = 0usize;
         while let Some(rel) = text[cursor..].find(prefix) {
             let start = cursor + rel;
@@ -1059,6 +1066,11 @@ mod tests {
             Some(("b1", "Mara")),
             "Completed analysis [session: sess-ref-99]",
         );
+        let direct_msg = message(
+            RoomAuthor::Bot,
+            Some(("b1", "Mara")),
+            "Detailed summary (session `sess-direct-77`)",
+        );
 
         let read = TeamRoomRead {
             team: "t".to_owned(),
@@ -1067,7 +1079,7 @@ mod tests {
             answers_replies: true,
             typing: Vec::new(),
             delegations: Vec::new(),
-            room: Ok(vec![task_msg, coord_msg, worker_msg, ref_msg]),
+            room: Ok(vec![task_msg, coord_msg, worker_msg, ref_msg, direct_msg]),
         };
         let RoomView::Lines(lines) =
             room_view(Some(&read), &team, &TeamIds::default(), &TimeZone::UTC)
@@ -1085,5 +1097,6 @@ mod tests {
         assert_eq!(lines[1].session_id.as_deref(), Some("sess-coord-1"));
         assert_eq!(lines[2].session_id.as_deref(), Some("sess-worker-1"));
         assert_eq!(lines[3].session_id.as_deref(), Some("sess-ref-99"));
+        assert_eq!(lines[4].session_id.as_deref(), Some("sess-direct-77"));
     }
 }

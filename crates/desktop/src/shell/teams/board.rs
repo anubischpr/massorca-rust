@@ -1554,7 +1554,6 @@ impl Shell {
     }
 
     /// Opens `team`'s Board and highlights + focuses `task_id` until the user interacts or leaves.
-    #[allow(dead_code)] // Wired by conference.rs Open on Board during integration.
     pub(in crate::shell) fn open_board_task(
         &mut self,
         team: TeamId,
