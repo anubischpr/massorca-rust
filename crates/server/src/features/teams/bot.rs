@@ -5,7 +5,8 @@ use massorca_core_store::{BotRow, Store, new_id, now_ms};
 use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED};
 use massorca_protocol::methods::tasks::Column;
 use massorca_protocol::methods::teams::{
-    self, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams, MAX_BOT_SKILLS, TeamRef,
+    self, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams, MAX_BOT_SKILLS,
+    TeamCharacter, TeamRef,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -66,10 +67,17 @@ pub(super) fn list_bots(
     let team = super::run_lists::visible_team(store, agents, teams::BOT_LIST, &params.team)?;
     let rows = store.list_bots(&team.id).map_err(store_error)?;
     let mut skills = store.team_bot_skills(&team.id).map_err(store_error)?;
+    let mut characters = store.team_bot_characters(&team.id).map_err(store_error)?;
     Ok(BotList {
         bots: rows
             .iter()
-            .map(|row| bot_view(row, skills.remove(&row.id).unwrap_or_default()))
+            .map(|row| {
+                let character = characters
+                    .remove(&row.id)
+                    .map(|name| super::team::character_of(&name))
+                    .unwrap_or_default();
+                bot_view(row, skills.remove(&row.id).unwrap_or_default(), character)
+            })
             .collect(),
     })
 }
@@ -118,6 +126,10 @@ pub(super) fn add_bot(
     let team = selectors::team(store, &params.team)?;
     super::require_team_in_scope(store, principal, teams::BOT_ADD, &team)?;
     let skills = skill_names(params.skills)?;
+    let character = match params.character {
+        Some(character) => super::team::character_name(character)?.to_owned(),
+        None => default_bot_character(store, &team.id)?.to_owned(),
+    };
     let row = BotRow {
         id: new_id(),
         team_id: team.id.clone(),
@@ -130,9 +142,13 @@ pub(super) fn add_bot(
         created_at: now_ms(),
     };
     store
-        .insert_bot_with_skills(&row, &skills)
+        .insert_bot_with_details(&row, &skills, &character)
         .map_err(store_error)?;
-    Ok(bot_view(&row, skills))
+    Ok(bot_view(
+        &row,
+        skills,
+        super::team::character_of(&character),
+    ))
 }
 
 /// Changes a bot. Its team starts that bot later in every place it uses, so an agent run changes only a bot of a team in
@@ -157,6 +173,10 @@ pub(super) fn update_bot(
     }
     let mut row = selectors::bot(store, &team, &params.bot)?;
     let skills = params.skills.map(skill_names).transpose()?;
+    let next_character = params
+        .character
+        .map(super::team::character_name)
+        .transpose()?;
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the bot name")?;
     }
@@ -181,6 +201,19 @@ pub(super) fn update_bot(
             "the bot was removed by another call",
         ));
     }
+    let character = match next_character {
+        Some(name) => {
+            store
+                .set_bot_character(&row.id, name)
+                .map_err(store_error)?;
+            super::team::character_of(name)
+        }
+        None => store
+            .bot_character(&row.id)
+            .map_err(store_error)?
+            .map(|name| super::team::character_of(&name))
+            .unwrap_or_default(),
+    };
     let skills = match skills {
         Some(skills) => {
             store
@@ -190,7 +223,7 @@ pub(super) fn update_bot(
         }
         None => store.bot_skills(&row.id).map_err(store_error)?,
     };
-    Ok(bot_view(&row, skills))
+    Ok(bot_view(&row, skills, character))
 }
 
 /// Refused while the bot owns open tasks, unless `unassign` is given. Returns the bot and the ids of its linked tasks.
@@ -205,6 +238,11 @@ pub(super) fn remove_bot(
     super::require_team_in_scope(store, principal, teams::BOT_REMOVE, &team)?;
     let row = selectors::bot(store, &team, &params.bot)?;
     let skills = store.bot_skills(&row.id).map_err(store_error)?;
+    let character = store
+        .bot_character(&row.id)
+        .map_err(store_error)?
+        .map(|name| super::team::character_of(&name))
+        .unwrap_or_default();
     let linked = store.list_tasks_of_bot(&row.id).map_err(store_error)?;
     let mut open = 0;
     for task in &linked {
@@ -229,7 +267,7 @@ pub(super) fn remove_bot(
         ));
     }
     let tasks = linked.into_iter().map(|task| task.id).collect();
-    Ok((bot_view(&row, skills), tasks))
+    Ok((bot_view(&row, skills, character), tasks))
 }
 
 /// The skill names as given, trimmed, without blanks or repeats; more than [`MAX_BOT_SKILLS`] is refused.
@@ -250,7 +288,22 @@ fn skill_names(given: Vec<String>) -> Result<Vec<String>, ErrorBody> {
     Ok(names)
 }
 
-fn bot_view(row: &BotRow, skills: Vec<String>) -> Bot {
+/// Picks the first unused character in `team_id` among the six characters, or cycles by bot count when all are used.
+fn default_bot_character(store: &Store, team_id: &str) -> Result<&'static str, ErrorBody> {
+    let existing = store.team_bot_characters(team_id).map_err(store_error)?;
+    let used: Vec<TeamCharacter> = existing
+        .values()
+        .map(|name| super::team::character_of(name))
+        .collect();
+    let chosen = TeamCharacter::ALL
+        .iter()
+        .copied()
+        .find(|candidate| !used.contains(candidate))
+        .unwrap_or_else(|| TeamCharacter::ALL[existing.len() % TeamCharacter::ALL.len()]);
+    super::team::character_name(chosen)
+}
+
+fn bot_view(row: &BotRow, skills: Vec<String>, character: TeamCharacter) -> Bot {
     Bot {
         id: row.id.clone(),
         team_id: row.team_id.clone(),
@@ -262,5 +315,6 @@ fn bot_view(row: &BotRow, skills: Vec<String>) -> Bot {
         lead: row.lead,
         created_at_ms: row.created_at,
         skills,
+        character,
     }
 }

@@ -8,16 +8,15 @@ use crate::model::teams::{
 };
 use crate::service::SkillsListing;
 use gpui::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Subscription, WeakEntity,
-    div, px,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
+    Subscription, WeakEntity, div, px,
 };
 use massorca_protocol::methods::teams::MAX_BOT_SKILLS;
-use massorca_ui::components::badge::Badge;
 use massorca_ui::components::button::ButtonSize;
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::select::{SelectEvent, SelectView};
-use massorca_ui::tokens::{SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_CAPTION};
+use massorca_ui::tokens::{RADIUS_FULL, SPACE_1, SPACE_2, SPACE_HALF, TYPE_LABEL};
 use massorca_ui::{ActiveTheme, IconName, TextStyled};
 
 /// The Skills field of a bot form: the chosen names and the picker that offers the discovered ones not yet chosen.
@@ -122,71 +121,75 @@ impl Shell {
     }
 }
 
-/// "Skills": a chip per chosen skill with its remove button, then the picker.
+/// "Skills": removable chips for chosen skills with an inline `+ Add skill` chip picker.
 pub(super) fn skills_view(
     skills: &SkillChips,
     shell: &WeakEntity<Shell>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = *cx.theme();
+    let p = theme.palette;
     let label = div()
-        .text_style(TYPE_CAPTION)
-        .text_color(theme.palette.text.secondary)
+        .text_style(TYPE_LABEL)
+        .text_color(p.text.secondary)
         .child("Skills");
-    let chips =
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(SPACE_2))
-            .children(skills.chosen.iter().enumerate().map(|(index, skill)| {
-                let (shell, name) = (shell.clone(), skill.clone());
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_1))
-                    .child(Badge::tag(skill.clone()))
-                    .child(
-                        IconButton::new(
-                            format!("bot-skill-remove-{index}"),
-                            IconName::X,
-                            format!("Remove {skill}"),
-                        )
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, cx| {
-                            let _ = shell.update(cx, |shell, cx| shell.remove_bot_skill(&name, cx));
-                        }),
+    let chips = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(SPACE_1 + SPACE_HALF))
+        .debug_selector(|| "bot-skill-chips".to_owned())
+        .children(skills.chosen.iter().enumerate().map(|(index, skill)| {
+            let (shell, name) = (shell.clone(), skill.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .h(px(24.0))
+                .pl(px(SPACE_2))
+                .pr(px(SPACE_HALF))
+                .rounded(px(RADIUS_FULL))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .child(
+                    div()
+                        .text_style(TYPE_LABEL)
+                        .text_color(p.text.primary)
+                        .child(skill.clone()),
+                )
+                .child(
+                    IconButton::new(
+                        format!("bot-skill-remove-{index}"),
+                        IconName::X,
+                        format!("Remove {skill}"),
                     )
-            }));
-    let note = skills.offered.is_empty().then(|| {
-        let reason = if skills.chosen.len() >= MAX_BOT_SKILLS {
-            SKILLS_FULL
-        } else {
-            NO_SKILLS_FOUND
-        };
-        div()
-            .text_style(TYPE_BODY_SM)
-            .text_color(theme.palette.text.secondary)
-            .child(reason)
-    });
+                    .size(ButtonSize::Compact)
+                    .on_click(move |_, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.remove_bot_skill(&name, cx));
+                    }),
+                )
+        }))
+        .child(skills.picker.clone());
     div()
         .flex()
         .flex_col()
-        .gap(px(SPACE_2))
+        .gap(px(SPACE_1))
         .child(label)
         .child(chips)
-        .child(skills.picker.clone())
-        .children(note)
 }
 
-/// The picker over `offered`; it is off with the reason when nothing is offered or the bot keeps the most it may.
+/// The `+ Add skill` chip picker over `offered`.
 fn picker(offered: &[String], chosen: usize, cx: &mut Context<Shell>) -> Entity<SelectView> {
     let full = chosen >= MAX_BOT_SKILLS;
     cx.new(|cx| {
         SelectView::new(offered.to_vec(), cx)
-            .placeholder("Add a skill")
+            .label("Add skill")
+            .placeholder("+ Add skill")
             .empty_text(if full { SKILLS_FULL } else { NO_SKILLS_FOUND })
             .selected(None)
             .disabled(full || offered.is_empty())
+            .chip_trigger(true)
             .layer(OverlayLayer::Dialog)
     })
 }

@@ -5,6 +5,7 @@ mod board;
 mod bot_choice;
 mod bot_skills;
 mod card_menu;
+mod character_picker;
 mod conference;
 mod dialogs;
 mod files;
@@ -28,13 +29,14 @@ mod team_switch;
 
 use super::Shell;
 use super::sidebar::row_focus;
-use crate::model::teams::TeamPage;
+use crate::model::shell::HostReach;
+use crate::model::teams::{BotId, Column, Team, TeamPage};
 use gpui::{
     App, IntoElement, KeyDownEvent, ParentElement, Role, Styled, WeakEntity, Window, div,
     prelude::*, px,
 };
 use massorca_protocol::methods::teams::TeamCharacter;
-use massorca_ui::components::team_character::{TeamCharacterMark, TeamShape};
+use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::style::FocusRing;
 use massorca_ui::tokens::{
     RADIUS_FULL, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_HALF, TYPE_BODY_STRONG,
@@ -66,6 +68,7 @@ fn team_pill(
     page: TeamPage,
     name: &str,
     character: TeamCharacter,
+    state: CharacterState,
     shell: &WeakEntity<Shell>,
     window: &mut Window,
     cx: &mut App,
@@ -99,10 +102,11 @@ fn team_pill(
                 cx.stop_propagation();
             }
         })
-        .child(TeamCharacterMark::new(
-            team_shape(character),
-            name.to_owned(),
-        ))
+        .child(
+            TeamCharacterMark::new(team_shape(character), name.to_owned())
+                .id(format!("team-pill-char-{name}"))
+                .state(state),
+        )
         .child(
             div()
                 .text_style(TYPE_BODY_STRONG)
@@ -119,12 +123,54 @@ fn team_pill(
 /// The shape a team's character draws. A character the service does not name draws the triangle.
 fn team_shape(character: TeamCharacter) -> TeamShape {
     match character {
-        TeamCharacter::Triangle | TeamCharacter::Unknown => TeamShape::Triangle,
         TeamCharacter::Square => TeamShape::Square,
         TeamCharacter::Circle => TeamShape::Circle,
-        TeamCharacter::Diamond => TeamShape::Diamond,
+        TeamCharacter::Triangle | TeamCharacter::Unknown => TeamShape::Triangle,
         TeamCharacter::Hexagon => TeamShape::Hexagon,
-        TeamCharacter::Star => TeamShape::Star,
+        TeamCharacter::Diamond => TeamShape::Diamond,
+        TeamCharacter::Blob => TeamShape::Blob,
+    }
+}
+
+/// Live character state for a team based on host reachability and task columns.
+pub(super) fn team_character_state(team: &Team) -> CharacterState {
+    if matches!(team.reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    let mut tasks = team.tasks.iter().chain(
+        team.projects
+            .iter()
+            .flat_map(|project| project.tasks.iter()),
+    );
+    if tasks.clone().any(|task| task.column == Column::Running) {
+        CharacterState::Working
+    } else if tasks.any(|task| task.column == Column::Waiting) {
+        CharacterState::Waiting
+    } else {
+        CharacterState::Idle
+    }
+}
+
+/// Live character state for one bot based on its tasks in `team`.
+pub(super) fn bot_character_state(team: &Team, bot: BotId) -> CharacterState {
+    if matches!(team.reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    let mut bot_tasks = team
+        .tasks
+        .iter()
+        .chain(
+            team.projects
+                .iter()
+                .flat_map(|project| project.tasks.iter()),
+        )
+        .filter(|task| task.bot == Some(bot));
+    if bot_tasks.clone().any(|task| task.column == Column::Running) {
+        CharacterState::Working
+    } else if bot_tasks.any(|task| task.column == Column::Waiting) {
+        CharacterState::Waiting
+    } else {
+        CharacterState::Idle
     }
 }
 
@@ -142,12 +188,12 @@ mod tests {
 
     #[test]
     fn every_team_character_draws_its_own_shape_and_an_unknown_one_the_triangle() {
-        assert_eq!(team_shape(TeamCharacter::Triangle), TeamShape::Triangle);
         assert_eq!(team_shape(TeamCharacter::Square), TeamShape::Square);
         assert_eq!(team_shape(TeamCharacter::Circle), TeamShape::Circle);
-        assert_eq!(team_shape(TeamCharacter::Diamond), TeamShape::Diamond);
+        assert_eq!(team_shape(TeamCharacter::Triangle), TeamShape::Triangle);
         assert_eq!(team_shape(TeamCharacter::Hexagon), TeamShape::Hexagon);
-        assert_eq!(team_shape(TeamCharacter::Star), TeamShape::Star);
+        assert_eq!(team_shape(TeamCharacter::Diamond), TeamShape::Diamond);
+        assert_eq!(team_shape(TeamCharacter::Blob), TeamShape::Blob);
         assert_eq!(team_shape(TeamCharacter::Unknown), TeamShape::Triangle);
     }
     use crate::model::teams::{TeamsSource, TeamsState};

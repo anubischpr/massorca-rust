@@ -8,7 +8,7 @@ use massorca_protocol::methods::tasks::Column as WireColumn;
 use massorca_protocol::methods::team_room::{
     RoomAuthor, RoomCard, RoomQuote, TeamRoomMessage, WorkerOutcome,
 };
-use massorca_protocol::methods::teams::{DelegationLink, Routine, RoutineCadence};
+use massorca_protocol::methods::teams::{DelegationLink, Routine, RoutineCadence, TeamCharacter};
 
 use super::types::{BotId, Team};
 use crate::service::{TeamIds, TeamRoomRead};
@@ -62,6 +62,7 @@ pub enum Speaker {
     Bot {
         name: String,
         lead: bool,
+        character: TeamCharacter,
     },
     /// The room itself, which asks on a choice card who takes a request.
     Room,
@@ -142,10 +143,17 @@ fn room_line(
         RoomAuthor::Person => Speaker::Person,
         RoomAuthor::Bot if message.card.is_some() => Speaker::Room,
         RoomAuthor::Bot => match (&message.bot_name, message.bot_id.as_deref()) {
-            (Some(name), Some(id)) => Speaker::Bot {
-                name: name.clone(),
-                lead: team.lead.is_some() && ids.get(id).map(BotId) == team.lead,
-            },
+            (Some(name), Some(id)) => {
+                let bot_id = ids.get(id).map(BotId);
+                let character = bot_id
+                    .and_then(|bot_id| team.bot(bot_id))
+                    .map_or(team.character, |bot| bot.character);
+                Speaker::Bot {
+                    name: name.clone(),
+                    lead: team.lead.is_some() && bot_id == team.lead,
+                    character,
+                }
+            }
             _ => Speaker::Gone,
         },
         RoomAuthor::Unknown => Speaker::Gone,
@@ -421,7 +429,8 @@ mod tests {
             lines[1].speaker,
             Speaker::Bot {
                 name: "Mara".to_owned(),
-                lead: false
+                lead: false,
+                character: TeamCharacter::Triangle,
             }
         );
         assert_eq!(

@@ -4,6 +4,7 @@
 
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::badge::Badge;
+use crate::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
@@ -36,6 +37,7 @@ pub struct BoardCard {
     title: SharedString,
     focus: FocusHandle,
     bot: Option<SharedString>,
+    bot_character: Option<(TeamShape, CharacterState)>,
     /// No bot works on the card: its meta row shows the Unassigned chip.
     unassigned: bool,
     status: Option<(AgentState, SharedString)>,
@@ -70,6 +72,7 @@ impl BoardCard {
             title: title.into(),
             focus: focus.tab_stop(true),
             bot: None,
+            bot_character: None,
             unassigned: false,
             status: None,
             time: None,
@@ -85,6 +88,12 @@ impl BoardCard {
     /// The bot's name, after the status.
     pub fn bot(mut self, name: impl Into<SharedString>) -> Self {
         self.bot = Some(name.into());
+        self
+    }
+
+    /// The bot's animated character beside its name.
+    pub fn bot_character(mut self, shape: TeamShape, state: CharacterState) -> Self {
+        self.bot_character = Some((shape, state));
         self
     }
 
@@ -167,14 +176,22 @@ impl BoardCard {
             (None, None) => {}
         }
         if let Some(bot) = &self.bot {
-            meta_items.push(
-                div()
-                    .debug_selector(|| "board-card-bot".into())
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.secondary)
-                    .child(bot.clone())
-                    .into_any_element(),
-            );
+            let mut bot_el = div()
+                .debug_selector(|| "board-card-bot".into())
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary);
+            if let Some((shape, state)) = self.bot_character {
+                bot_el = bot_el.child(
+                    TeamCharacterMark::new(shape, bot.clone())
+                        .id(format!("board-card-char-{:?}-{}", self.id, bot))
+                        .size(16.0)
+                        .state(state),
+                );
+            }
+            meta_items.push(bot_el.child(bot.clone()).into_any_element());
         } else if self.unassigned {
             meta_items.push(unassigned_chip().into_any_element());
         }

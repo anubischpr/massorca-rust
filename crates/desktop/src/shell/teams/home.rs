@@ -3,7 +3,7 @@
 use super::super::Shell;
 use super::super::change;
 use super::access::access_control;
-use super::team_shape;
+use super::{team_character_state, team_shape};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{Team, TeamError, TeamPage, TeamsState};
 use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, WeakEntity, div, px};
@@ -152,7 +152,9 @@ fn team_card(
             .title(team.name.clone())
             .header_action(
                 TeamCharacterMark::new(team_shape(team.character), team.name.clone())
-                    .size(SIZE_AVATAR_MD),
+                    .id(format!("home-team-char-{}", id.0))
+                    .size(SIZE_AVATAR_MD)
+                    .state(team_character_state(team)),
             )
             .child(line(lead, theme))
             .child(line(bots, theme))

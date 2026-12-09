@@ -234,3 +234,32 @@ fn a_teams_folder_workspace_is_recorded_once_set() {
     assert_eq!(store.team_workspace("missing").unwrap(), None);
     assert!(!store.set_team_workspace("missing", "workspace-2").unwrap());
 }
+
+#[test]
+fn bot_character_persists_with_details_and_updates() {
+    let store = store();
+    let team = team_row("alpha");
+    store.insert_team(&team).unwrap();
+    let mara = bot_row(&team.id, "mara", true);
+    store
+        .insert_bot_with_details(&mara, &["review".to_owned()], "hexagon")
+        .unwrap();
+
+    assert_eq!(
+        store.bot_character(&mara.id).unwrap().as_deref(),
+        Some("hexagon")
+    );
+    assert_eq!(
+        store
+            .team_bot_characters(&team.id)
+            .unwrap()
+            .get(&mara.id)
+            .map(String::as_str),
+        Some("hexagon")
+    );
+    assert!(store.set_bot_character(&mara.id, "blob").unwrap());
+    assert_eq!(
+        store.bot_character(&mara.id).unwrap().as_deref(),
+        Some("blob")
+    );
+}

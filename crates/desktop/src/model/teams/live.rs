@@ -87,6 +87,7 @@ fn live_bot(ids: &TeamIds, bot: &WireBot, kinds: &[AgentKind]) -> Option<Bot> {
         effort: bot.effort.clone(),
         kind_unavailable: kind_unavailable_reason(kinds, &bot.kind),
         skills: bot.skills.clone(),
+        character: bot.character,
     })
 }
 
@@ -594,6 +595,7 @@ mod tests {
             lead: false,
             created_at_ms: 1,
             skills: Vec::new(),
+            character: TeamCharacter::Triangle,
         }
     }
 

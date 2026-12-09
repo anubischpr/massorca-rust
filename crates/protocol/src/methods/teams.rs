@@ -65,20 +65,59 @@ pub const ROUTINE_RUNS: &str = "team.routine_runs";
 /// Makes one run now without moving the schedule.
 pub const ROUTINE_RUN: &str = "team.routine_run";
 
-/// The shape a team is drawn with. Cosmetic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// The shape a team or bot character is drawn with. Cosmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamCharacter {
-    #[default]
-    Triangle,
     Square,
     Circle,
-    Diamond,
+    #[default]
+    Triangle,
     Hexagon,
-    Star,
+    Diamond,
+    #[serde(alias = "star")]
+    Blob,
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,
+}
+
+impl TeamCharacter {
+    /// The six character shapes in picker order.
+    pub const ALL: [Self; 6] = [
+        Self::Square,
+        Self::Circle,
+        Self::Triangle,
+        Self::Hexagon,
+        Self::Diamond,
+        Self::Blob,
+    ];
+
+    /// The wire/store key for a known character, or `None` for [`Self::Unknown`].
+    pub const fn wire_name(self) -> Option<&'static str> {
+        match self {
+            Self::Square => Some("square"),
+            Self::Circle => Some("circle"),
+            Self::Triangle => Some("triangle"),
+            Self::Hexagon => Some("hexagon"),
+            Self::Diamond => Some("diamond"),
+            Self::Blob => Some("blob"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Display label for a character shape.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Square => "Square",
+            Self::Circle => "Circle",
+            Self::Triangle => "Triangle",
+            Self::Hexagon => "Hexagon",
+            Self::Diamond => "Diamond",
+            Self::Blob => "Blob",
+            Self::Unknown => "Unknown",
+        }
+    }
 }
 
 /// How a team's bots run (decision 0072, amendment "team access"; decision 0083).
@@ -188,6 +227,9 @@ pub struct Bot {
     /// The skills the bot is given, by name, in the order chosen. Absent from older hosts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// The bot's character shape. Absent from older hosts.
+    #[serde(default)]
+    pub character: TeamCharacter,
 }
 
 /// The most skills one bot keeps.
@@ -209,6 +251,9 @@ pub struct BotAddParams {
     /// Skill names, at most [`MAX_BOT_SKILLS`]; blanks and repeats are dropped. An older host ignores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Character shape for the bot. Unset picks a deterministic default for the team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<TeamCharacter>,
 }
 
 /// Params of `team.bot_update`. Only the fields given change; an empty `model` or `effort` clears it.
@@ -232,6 +277,9 @@ pub struct BotUpdateParams {
     /// Replaces the bot's skills; an empty list clears them. An older host ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// Changes the bot's character shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<TeamCharacter>,
 }
 
 /// Params of `team.bot_rm`. `unassign` removes a bot that owns open tasks, which then have no bot.

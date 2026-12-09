@@ -79,6 +79,7 @@ pub struct NewBot {
     pub kind: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub character: Option<TeamCharacter>,
 }
 
 /// All Bot Teams data the shell shows. `connected` is false when no service backs it.
@@ -279,6 +280,13 @@ impl TeamsState {
         let name = check_name(&new.name)?;
         let id = BotId(self.fresh());
         let team = &mut self.teams[index];
+        let character = new.character.unwrap_or_else(|| {
+            TeamCharacter::ALL
+                .iter()
+                .copied()
+                .find(|candidate| !team.bots.iter().any(|bot| bot.character == *candidate))
+                .unwrap_or_else(|| TeamCharacter::ALL[team.bots.len() % TeamCharacter::ALL.len()])
+        });
         team.bots.push(Bot {
             id,
             name,
@@ -289,6 +297,7 @@ impl TeamsState {
             effort: new.effort,
             kind_unavailable: None,
             skills: Vec::new(),
+            character,
         });
         if team.lead.is_none() {
             team.lead = Some(id);
@@ -644,6 +653,9 @@ impl TeamsState {
         }
         if let Some(effort) = &change.effort {
             target.effort = (!effort.is_empty()).then(|| effort.clone());
+        }
+        if let Some(character) = change.character {
+            target.character = character;
         }
         Ok(())
     }
@@ -1005,6 +1017,7 @@ mod tests {
                     kind: "codex".into(),
                     model: None,
                     effort: None,
+                    character: None,
                 },
             )
             .unwrap();
@@ -1028,6 +1041,7 @@ mod tests {
                     kind: "my-own-kind".into(),
                     model: None,
                     effort: None,
+                    character: None,
                 },
             )
             .unwrap();
@@ -1178,6 +1192,7 @@ mod tests {
                     kind: "claude".into(),
                     model: Some("haiku".into()),
                     effort: None,
+                    character: None,
                 },
             )
             .expect("the bot is added");
@@ -1238,6 +1253,7 @@ mod tests {
                     kind: "claude".into(),
                     model: None,
                     effort: None,
+                    character: None,
                 },
             )
             .expect("the bot is added");

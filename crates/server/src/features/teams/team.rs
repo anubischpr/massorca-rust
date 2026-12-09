@@ -23,14 +23,14 @@ use super::run_lists;
 use super::task;
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
 
-/// The six shapes a team can take, with the name each one has in the store.
+/// The six shapes a team or bot can take, with the name each one has in the store.
 const CHARACTERS: [(TeamCharacter, &str); 6] = [
-    (TeamCharacter::Triangle, "triangle"),
     (TeamCharacter::Square, "square"),
     (TeamCharacter::Circle, "circle"),
-    (TeamCharacter::Diamond, "diamond"),
+    (TeamCharacter::Triangle, "triangle"),
     (TeamCharacter::Hexagon, "hexagon"),
-    (TeamCharacter::Star, "star"),
+    (TeamCharacter::Diamond, "diamond"),
+    (TeamCharacter::Blob, "blob"),
 ];
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -267,7 +267,7 @@ fn removed_meanwhile(what: &str) -> ErrorBody {
 }
 
 /// The store name of a shape. A shape from a newer peer is refused.
-fn character_name(character: TeamCharacter) -> Result<&'static str, ErrorBody> {
+pub(super) fn character_name(character: TeamCharacter) -> Result<&'static str, ErrorBody> {
     CHARACTERS
         .iter()
         .find(|(known, _)| *known == character)
@@ -275,7 +275,10 @@ fn character_name(character: TeamCharacter) -> Result<&'static str, ErrorBody> {
         .ok_or_else(|| invalid("the team character is not one of the six shapes"))
 }
 
-fn character_of(name: &str) -> TeamCharacter {
+pub(super) fn character_of(name: &str) -> TeamCharacter {
+    if name == "star" {
+        return TeamCharacter::Blob;
+    }
     CHARACTERS
         .iter()
         .find(|(_, known)| *known == name)

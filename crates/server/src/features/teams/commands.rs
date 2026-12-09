@@ -17,7 +17,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "name": { "type": "string" },
                     "purpose": { "type": "string" },
-                    "character": { "enum": ["triangle", "square", "circle", "diamond", "hexagon", "star"] },
+                    "character": { "enum": ["square", "circle", "triangle", "hexagon", "diamond", "blob"] },
                     "access": { "enum": ["full"] },
                     "workspaces": { "type": "boolean" }
                 }
@@ -36,7 +36,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "team": { "type": "string" },
                     "name": { "type": "string" },
                     "purpose": { "type": "string" },
-                    "character": { "enum": ["triangle", "square", "circle", "diamond", "hexagon", "star"] },
+                    "character": { "enum": ["square", "circle", "triangle", "hexagon", "diamond", "blob"] },
                     "access": { "enum": ["full"] },
                     "workspaces": { "type": "boolean" }
                 }
@@ -72,7 +72,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
-                    "lead": { "type": "boolean" }
+                    "lead": { "type": "boolean" },
+                    "character": { "enum": ["square", "circle", "triangle", "hexagon", "diamond", "blob"] }
                 }
             }),
         ),
@@ -91,7 +92,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
-                    "lead": { "type": "boolean" }
+                    "lead": { "type": "boolean" },
+                    "character": { "enum": ["square", "circle", "triangle", "hexagon", "diamond", "blob"] }
                 }
             }),
         ),

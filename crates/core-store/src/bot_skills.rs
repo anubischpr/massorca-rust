@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Transaction, params};
 
-use crate::bots::{BotRow, insert_bot_row};
+use crate::bots::{BotRow, insert_bot_row_with_character};
 use crate::error::StoreError;
 use crate::store::Store;
 
@@ -48,9 +48,19 @@ impl Store {
         row: &BotRow,
         skills: &[String],
     ) -> Result<(), StoreError> {
+        self.insert_bot_with_details(row, skills, "triangle")
+    }
+
+    /// Inserts a bot, its skills, and its character together in one transaction.
+    pub fn insert_bot_with_details(
+        &self,
+        row: &BotRow,
+        skills: &[String],
+        character: &str,
+    ) -> Result<(), StoreError> {
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
-        insert_bot_row(&transaction, row)?;
+        insert_bot_row_with_character(&transaction, row, character)?;
         write_skills(&transaction, &row.id, skills)?;
         transaction.commit()?;
         Ok(())

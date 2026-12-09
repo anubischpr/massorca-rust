@@ -109,6 +109,8 @@ pub struct Bot {
     pub kind_unavailable: Option<&'static str>,
     /// The skills the bot is given, by name, in the order chosen.
     pub skills: Vec<String>,
+    /// The bot's character shape.
+    pub character: TeamCharacter,
 }
 
 /// A task on a Board. Its card shows the column's status word, the bot and the time.

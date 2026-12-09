@@ -28,6 +28,8 @@ pub struct TeamRow {
     pub name: String,
     /// The team's character, drawn before its name (A57).
     pub character: TeamCharacter,
+    pub working: bool,
+    pub waiting: bool,
     pub reach: HostReach,
     /// A page of this team is on screen.
     pub selected: bool,
@@ -94,10 +96,19 @@ pub fn teams_sidebar(state: &TeamsState, page: Page) -> TeamsSidebar {
 fn team_row(team: &Team, current: Option<TeamPage>) -> TeamRow {
     let conference = TeamPage::Conference(team.id);
     let board = TeamPage::Board(team.id);
+    let mut all_tasks = team.tasks.iter().chain(
+        team.projects
+            .iter()
+            .flat_map(|project| project.tasks.iter()),
+    );
+    let working = all_tasks.clone().any(|task| task.column == Column::Running);
+    let waiting = all_tasks.any(|task| task.column == Column::Waiting);
     TeamRow {
         id: team.id,
         name: team.name.clone(),
         character: team.character,
+        working,
+        waiting,
         reach: team.reach,
         selected: current.is_some_and(|page| page.team() == team.id),
         conference: ChildRow {

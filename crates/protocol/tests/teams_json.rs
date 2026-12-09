@@ -66,6 +66,7 @@ fn an_unset_bot_model_is_left_out_of_the_document() {
         lead: true,
         created_at_ms: 2,
         skills: Vec::new(),
+        character: TeamCharacter::Triangle,
     };
 
     assert_eq!(
@@ -78,7 +79,8 @@ fn an_unset_bot_model_is_left_out_of_the_document() {
             "kind": "claude",
             "effort": "high",
             "lead": true,
-            "created_at_ms": 2
+            "created_at_ms": 2,
+            "character": "triangle"
         })
     );
 }
@@ -354,15 +356,22 @@ fn a_bots_skills_are_sent_in_order_and_an_older_document_without_them_reads_as_n
     }))
     .unwrap();
     assert!(old.skills.is_empty());
+    assert_eq!(old.character, TeamCharacter::Triangle);
 
     let bot = Bot {
         skills: vec!["review".to_owned(), "release-notes".to_owned()],
+        character: TeamCharacter::Blob,
         ..old
     };
-    assert_eq!(
-        serde_json::to_value(&bot).unwrap()["skills"],
-        json!(["review", "release-notes"])
-    );
+    let encoded = serde_json::to_value(&bot).unwrap();
+    assert_eq!(encoded["skills"], json!(["review", "release-notes"]));
+    assert_eq!(encoded["character"], json!("blob"));
+}
+
+#[test]
+fn legacy_star_character_deserializes_as_blob() {
+    let decoded: TeamCharacter = serde_json::from_value(json!("star")).unwrap();
+    assert_eq!(decoded, TeamCharacter::Blob);
 }
 
 #[test]
@@ -377,6 +386,7 @@ fn a_bot_update_sends_skills_only_when_given_and_an_empty_list_to_clear_them() {
         effort: None,
         lead: None,
         skills,
+        character: None,
     };
     assert!(
         serde_json::to_value(update(None))

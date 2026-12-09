@@ -265,7 +265,8 @@ fn a_team_is_updated_and_only_the_fields_given_change() {
         ],
     );
     assert_eq!(updated["name"], "beta");
-    assert_eq!(updated["character"], "star");
+    // Legacy "star" alias maps cleanly onto "blob".
+    assert_eq!(updated["character"], "blob");
     assert_eq!(updated["workspaces"], true);
     assert_eq!(updated["purpose"], "old purpose");
 

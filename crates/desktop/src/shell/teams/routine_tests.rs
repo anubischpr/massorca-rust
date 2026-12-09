@@ -31,6 +31,7 @@ fn wire_bot() -> WireBot {
         lead: false,
         created_at_ms: 1,
         skills: Vec::new(),
+        character: massorca_protocol::methods::teams::TeamCharacter::Triangle,
     }
 }
 

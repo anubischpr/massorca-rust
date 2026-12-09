@@ -2,10 +2,12 @@
 
 use super::super::Shell;
 use super::dialogs::TeamConfirm;
+use super::team_shape;
 use crate::model::teams::{Bot, TeamId, TeamsState};
 use gpui::{App, IntoElement, ParentElement, Styled, WeakEntity, div, px};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::icon_button::IconButton;
+use massorca_ui::components::team_character::TeamCharacterMark;
 use massorca_ui::tokens::{SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_BODY_STRONG};
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -85,6 +87,11 @@ fn bot_row(team: TeamId, bot: &Bot, shell: &WeakEntity<Shell>, theme: &Theme) ->
         .flex_row()
         .items_center()
         .gap(px(SPACE_2))
+        .child(
+            TeamCharacterMark::new(team_shape(bot.character), bot.name.clone())
+                .id(format!("edit-team-bot-char-{}", id.0))
+                .size(24.0),
+        )
         .child(
             div()
                 .flex()

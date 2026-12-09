@@ -40,6 +40,7 @@ fn bot_params(team: &str, name: &str, lead: bool) -> BotAddParams {
         effort: None,
         lead,
         skills: Vec::new(),
+        character: None,
     }
 }
 
