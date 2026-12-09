@@ -45,6 +45,10 @@ use tokio::sync::watch;
 
 use super::Shell;
 use super::session_grid::pane_grid;
+#[cfg(target_os = "windows")]
+use super::webview_host::{EnvApplier, capture_windows_env};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::webview_host::{HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview};
 use crate::model::regions::Region;
 use crate::model::session_ended::is_agent_run_terminal;
 use crate::model::source_control_diff::{diff_status, parse_patch};
@@ -88,6 +92,37 @@ pub(super) enum BrowserEngineEvent {
     OpenTabRequested(String),
 }
 
+/// Rebindable event sender passed into a mounted child `wry::WebView` so recycled hosts can
+/// route callbacks to a newly opened browser tab without recreating the WebView.
+pub(super) type BrowserEventSink = Rc<RefCell<UnboundedSender<BrowserEngineEvent>>>;
+
+/// A detached `wry::WebView` kept in the warm pool after its tab closes so reopening skips
+/// WebView2 environment/controller creation and avoids nested message-pump re-entrancy.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(super) struct RecycledBrowserWebView {
+    pub(super) webview: wry::WebView,
+    pub(super) events_sink: BrowserEventSink,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl std::fmt::Debug for RecycledBrowserWebView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecycledBrowserWebView")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(super) type RemovedBrowserWebViews = Vec<RecycledBrowserWebView>;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(super) type RemovedBrowserWebViews = ();
+
+struct BrowserMountPlan {
+    data_directory: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    cached_env: Option<EnvApplier>,
+}
+
 /// Synchronized state of a child WebView host, shared between prepaint and `Shell` overlay/focus rules.
 #[derive(Default)]
 pub(super) struct BrowserHostSync {
@@ -96,6 +131,7 @@ pub(super) struct BrowserHostSync {
     pub(super) last_scale_factor: Option<f32>,
     pub(super) visible: bool,
     pub(super) mounted: bool,
+    pub(super) mounting: bool,
     pub(super) mount_error: Option<String>,
     pub(super) focus_returned_count: u32,
     pub(super) focus_page_count: u32,
@@ -106,7 +142,7 @@ pub(super) struct BrowserHostSync {
     pub(super) loaded_urls: Vec<String>,
     pending_url: Option<String>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    webview: Option<wry::WebView>,
+    mounted_host: Option<RecycledBrowserWebView>,
 }
 
 impl std::fmt::Debug for BrowserHostSync {
@@ -117,6 +153,7 @@ impl std::fmt::Debug for BrowserHostSync {
             .field("last_scale_factor", &self.last_scale_factor)
             .field("visible", &self.visible)
             .field("mounted", &self.mounted)
+            .field("mounting", &self.mounting)
             .field("mount_error", &self.mount_error)
             .field("focus_returned_count", &self.focus_returned_count)
             .field("focus_page_count", &self.focus_page_count)
@@ -130,9 +167,14 @@ impl std::fmt::Debug for BrowserHostSync {
 }
 
 impl BrowserHostSync {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn webview(&self) -> Option<&wry::WebView> {
+        self.mounted_host.as_ref().map(|host| &host.webview)
+    }
+
     fn hide_and_return_focus(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.set_visible(false);
             let _ = webview.focus_parent();
         }
@@ -144,7 +186,7 @@ impl BrowserHostSync {
 
     fn return_focus_to_parent(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.focus_parent();
         }
         self.focus_returned_count += 1;
@@ -152,7 +194,7 @@ impl BrowserHostSync {
 
     fn focus_page(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.focus();
         }
         self.focus_page_count += 1;
@@ -161,7 +203,7 @@ impl BrowserHostSync {
     fn load_url(&mut self, url: &str) {
         self.loaded_urls.push(url.to_owned());
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.load_url(url);
             return;
         }
@@ -171,7 +213,7 @@ impl BrowserHostSync {
     fn go_back(&mut self) {
         self.back_count += 1;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.go_back();
         }
     }
@@ -179,7 +221,7 @@ impl BrowserHostSync {
     fn go_forward(&mut self) {
         self.forward_count += 1;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.go_forward();
         }
     }
@@ -187,7 +229,7 @@ impl BrowserHostSync {
     fn reload(&mut self) {
         self.reload_count += 1;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.reload();
         }
     }
@@ -199,7 +241,7 @@ impl BrowserHostSync {
 
     fn history_state(&self) -> Option<(bool, bool)> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let can_back = webview.can_go_back().unwrap_or(false);
             let can_forward = webview.can_go_forward().unwrap_or(false);
             return Some((can_back, can_forward));
@@ -209,7 +251,7 @@ impl BrowserHostSync {
 
     fn eval_script(&self, script: &str) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.evaluate_script(script);
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -218,11 +260,22 @@ impl BrowserHostSync {
 
     fn set_zoom(&self, zoom_percent: u32) {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(webview) = &self.webview {
+        if let Some(webview) = self.webview() {
             let _ = webview.zoom(f64::from(zoom_percent) / 100.0);
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let _ = zoom_percent;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn take_for_recycle(&mut self) -> Option<RecycledBrowserWebView> {
+        self.hide_and_return_focus();
+        self.mounted = false;
+        self.mounting = false;
+        self.pending_url = None;
+        let recycled = self.mounted_host.take()?;
+        let _ = recycled.webview.load_url("about:blank");
+        Some(recycled)
     }
 }
 
@@ -237,7 +290,7 @@ pub(super) struct BrowserView {
 }
 
 /// Per-workspace browser tabs and their live WebView hosts owned by `Shell`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct BrowserTabsState {
     next_id: u64,
     pub(super) tabs_by_workspace: BTreeMap<String, Vec<BrowserTabModel>>,
@@ -249,7 +302,24 @@ pub(super) struct BrowserTabsState {
     pub(super) active_browser_id: Option<String>,
     pub(super) data_directory: Option<PathBuf>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub(super) web_context: Rc<RefCell<Option<wry::WebContext>>>,
+    pub(super) recycled_webviews: Vec<RecycledBrowserWebView>,
+    #[cfg(target_os = "windows")]
+    pub(super) cached_env: Option<EnvApplier>,
+}
+
+impl std::fmt::Debug for BrowserTabsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserTabsState")
+            .field("next_id", &self.next_id)
+            .field("tabs_by_workspace", &self.tabs_by_workspace)
+            .field("selected_by_workspace", &self.selected_by_workspace)
+            .field("last_service_active", &self.last_service_active)
+            .field("pending_closes", &self.pending_closes)
+            .field("views", &self.views)
+            .field("active_browser_id", &self.active_browser_id)
+            .field("data_directory", &self.data_directory)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Per-workspace file and diff tabs synced from `file-tabs/1` and their loaded bodies.
@@ -287,11 +357,24 @@ impl BrowserTabsState {
         if self.data_directory == dir {
             return;
         }
-        self.data_directory = dir.clone();
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.data_directory = dir;
+        #[cfg(target_os = "windows")]
         {
-            *self.web_context.borrow_mut() = dir.map(|path| wry::WebContext::new(Some(path)));
+            self.cached_env = None;
         }
+    }
+}
+
+/// Returns whether a closed child WebView should be kept in the warm recycling pool.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn should_keep_recycled_webview(pool_len: usize) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        pool_len < MAX_RECYCLED_WEBVIEWS
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        pool_len < 2
     }
 }
 
@@ -338,9 +421,6 @@ enum WorkBody {
         address: Entity<TextField>,
         host_sync: Rc<RefCell<BrowserHostSync>>,
         events_tx: UnboundedSender<BrowserEngineEvent>,
-        data_directory: Option<PathBuf>,
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        web_context: Rc<RefCell<Option<wry::WebContext>>>,
         visibility: WebViewVisibility,
         page_rect: Rc<Cell<Option<LogicalRect>>>,
         pane_size: Rc<Cell<Option<(f32, f32)>>>,
@@ -559,9 +639,6 @@ impl Shell {
                                 address: view.address.clone(),
                                 host_sync: view.host_sync.clone(),
                                 events_tx: view.events_tx.clone(),
-                                data_directory: self.browser.data_directory.clone(),
-                                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                                web_context: self.browser.web_context.clone(),
                                 visibility,
                                 page_rect: self.browser.active_page_rect.clone(),
                                 pane_size: self.work_panel_size.clone(),
@@ -888,8 +965,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Synchronizes service-reported browser, file, and diff tabs into the Work panel model.
-    pub(super) fn sync_store_work_tabs(&mut self, state: &StoreState) {
+    /// Synchronizes service-reported browser, file, and diff tabs into the Work panel model,
+    /// returning any removed browser WebViews to recycle/drop outside store borrow scopes.
+    pub(super) fn sync_store_work_tabs(&mut self, state: &StoreState) -> RemovedBrowserWebViews {
         let workspaces: std::collections::BTreeSet<String> = state
             .workspaces
             .iter()
@@ -1056,8 +1134,15 @@ impl Shell {
             .filter(|id| !live_browser_ids.contains(*id))
             .cloned()
             .collect();
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let mut removed_webviews = Vec::new();
         for id in gone_views {
             if let Some(view) = self.browser.views.remove(&id) {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if let Some(recycled) = view.host_sync.borrow_mut().take_for_recycle() {
+                    removed_webviews.push(recycled);
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 view.host_sync.borrow_mut().hide_and_return_focus();
             }
             if self.browser.active_browser_id.as_deref() == Some(id.as_str()) {
@@ -1077,6 +1162,36 @@ impl Shell {
 
         if reveal_work_panel {
             self.model.show_region(Region::WorkPanel);
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            removed_webviews
+        }
+    }
+
+    pub(super) fn recycle_browser_webviews(
+        &mut self,
+        removed: RemovedBrowserWebViews,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        for recycled in removed {
+            self.recycle_or_drop_webview(recycled, cx);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = (removed, cx);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn recycle_or_drop_webview(
+        &mut self,
+        recycled: RecycledBrowserWebView,
+        cx: &mut Context<Self>,
+    ) {
+        if should_keep_recycled_webview(self.browser.recycled_webviews.len()) {
+            self.browser.recycled_webviews.push(recycled);
+        } else {
+            defer_drop_webview(recycled.webview, cx);
         }
     }
 
@@ -1214,17 +1329,119 @@ impl Shell {
         }
     }
 
-    fn ensure_browser_web_context(&mut self, cx: &App) {
+    pub(super) fn ensure_browser_web_context(&mut self, cx: &App) {
         if self.browser.data_directory.is_none()
             && let Some(dir) = crate::ui_state::browser_data_dir(cx)
         {
             self.browser.set_data_directory(Some(dir));
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if self.browser.web_context.borrow().is_none()
-            && let Some(dir) = self.browser.data_directory.clone()
-        {
-            *self.browser.web_context.borrow_mut() = Some(wry::WebContext::new(Some(dir)));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn prepare_browser_webview_mount(
+        &mut self,
+        host_sync: &Rc<RefCell<BrowserHostSync>>,
+        initial_url: &str,
+        events_tx: &UnboundedSender<BrowserEngineEvent>,
+        cx: &mut Context<Self>,
+    ) -> Option<BrowserMountPlan> {
+        let is_live = self
+            .browser
+            .views
+            .values()
+            .any(|view| Rc::ptr_eq(&view.host_sync, host_sync));
+        if !is_live {
+            host_sync.borrow_mut().mounting = false;
+            return None;
+        }
+        if let Some(recycled) = self.browser.recycled_webviews.pop() {
+            *recycled.events_sink.borrow_mut() = events_tx.clone();
+            let mut sync = host_sync.borrow_mut();
+            let pending = sync.pending_url.take();
+            let target_url = pending.as_deref().unwrap_or(initial_url);
+            if !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank") {
+                let _ = recycled.webview.load_url(target_url);
+            }
+            if let Some(bounds) = sync.last_physical_bounds
+                && bounds.width > 0
+                && bounds.height > 0
+            {
+                let _ = recycled.webview.set_bounds(to_wry_rect(bounds));
+            }
+            let _ = recycled.webview.set_visible(sync.visible);
+            sync.mounted_host = Some(recycled);
+            sync.mounted = true;
+            sync.mounting = false;
+            cx.notify();
+            return None;
+        }
+        self.ensure_browser_web_context(cx);
+        Some(BrowserMountPlan {
+            data_directory: self.browser.data_directory.clone(),
+            #[cfg(target_os = "windows")]
+            cached_env: self.browser.cached_env.clone(),
+        })
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn finish_browser_webview_mount(
+        &mut self,
+        host_sync: &Rc<RefCell<BrowserHostSync>>,
+        built: Result<wry::WebView, String>,
+        events_sink: BrowserEventSink,
+        cx: &mut Context<Self>,
+    ) {
+        let is_live = self
+            .browser
+            .views
+            .values()
+            .any(|view| Rc::ptr_eq(&view.host_sync, host_sync));
+        match built {
+            Ok(webview) => {
+                #[cfg(target_os = "windows")]
+                if self.browser.cached_env.is_none() {
+                    self.browser.cached_env = Some(capture_windows_env(&webview));
+                }
+                if !is_live {
+                    host_sync.borrow_mut().mounting = false;
+                    let _ = webview.set_visible(false);
+                    let _ = webview.load_url("about:blank");
+                    self.recycle_or_drop_webview(
+                        RecycledBrowserWebView {
+                            webview,
+                            events_sink,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let mut sync = host_sync.borrow_mut();
+                if let Some(pending) = sync.pending_url.take() {
+                    let _ = webview.load_url(&pending);
+                }
+                if let Some(bounds) = sync.last_physical_bounds
+                    && bounds.width > 0
+                    && bounds.height > 0
+                {
+                    let _ = webview.set_bounds(to_wry_rect(bounds));
+                }
+                let _ = webview.set_visible(sync.visible);
+                sync.mounted_host = Some(RecycledBrowserWebView {
+                    webview,
+                    events_sink,
+                });
+                sync.mounted = true;
+                sync.mounting = false;
+                cx.notify();
+            }
+            Err(error) => {
+                let mut sync = host_sync.borrow_mut();
+                sync.mounting = false;
+                sync.mount_error = Some(error);
+                if is_live {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -1276,7 +1493,7 @@ impl Shell {
                     .await;
                 if let Ok(tab) = answer {
                     let _ = shell.update(cx, |shell, cx| {
-                        shell.promote_provisional_browser_tab(&provisional_id, &tab);
+                        shell.promote_provisional_browser_tab(&provisional_id, &tab, cx);
                         cx.notify();
                     });
                 }
@@ -1286,7 +1503,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn promote_provisional_browser_tab(&mut self, provisional_id: &str, tab: &BrowserTab) {
+    fn promote_provisional_browser_tab(
+        &mut self,
+        provisional_id: &str,
+        tab: &BrowserTab,
+        cx: &mut Context<Self>,
+    ) {
         let already_synced = self
             .browser
             .tabs_by_workspace
@@ -1300,7 +1522,17 @@ impl Shell {
                 if !self.browser.views.contains_key(&tab.id) {
                     self.browser.views.insert(tab.id.clone(), view);
                 } else {
-                    view.host_sync.borrow_mut().hide_and_return_focus();
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    {
+                        if let Some(recycled) = view.host_sync.borrow_mut().take_for_recycle() {
+                            self.recycle_or_drop_webview(recycled, cx);
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = cx;
+                        view.host_sync.borrow_mut().hide_and_return_focus();
+                    }
                 }
             }
         } else {
@@ -1367,6 +1599,13 @@ impl Shell {
             self.browser.tabs_by_workspace.remove(workspace);
         }
         if let Some(view) = self.browser.views.remove(tab_id) {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                if let Some(recycled) = view.host_sync.borrow_mut().take_for_recycle() {
+                    self.recycle_or_drop_webview(recycled, cx);
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             view.host_sync.borrow_mut().hide_and_return_focus();
         }
         if self.browser.active_browser_id.as_deref() == Some(tab_id) {
@@ -2227,9 +2466,6 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
             address,
             host_sync,
             events_tx,
-            data_directory,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            web_context,
             visibility,
             page_rect,
             pane_size,
@@ -2241,12 +2477,10 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
             let tab_id = tab.id.clone();
             let action_shell = shell.clone();
             let page_slot = browser_page_slot(
+                shell.clone(),
                 tab.url.clone(),
                 host_sync,
                 events_tx,
-                data_directory,
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                web_context,
                 visibility,
                 page_rect,
                 pane_size,
@@ -2512,13 +2746,10 @@ fn file_tab_element(
 /// and shows a static `surface.sunken` placeholder whenever an overlay covers it (ADR 0026).
 #[allow(clippy::too_many_arguments)]
 fn browser_page_slot(
+    shell: WeakEntity<Shell>,
     initial_url: String,
     host_sync: Rc<RefCell<BrowserHostSync>>,
     events_tx: UnboundedSender<BrowserEngineEvent>,
-    data_directory: Option<PathBuf>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] web_context: Rc<
-        RefCell<Option<wry::WebContext>>,
-    >,
     visibility: WebViewVisibility,
     page_rect: Rc<Cell<Option<LogicalRect>>>,
     pane_size: Rc<Cell<Option<(f32, f32)>>>,
@@ -2547,7 +2778,7 @@ fn browser_page_slot(
         .min_h_0()
         .child(
             gpui::canvas(
-                move |bounds, window, _| {
+                move |bounds, window, app| {
                     let logical = LogicalRect {
                         x: f32::from(bounds.origin.x),
                         y: f32::from(bounds.origin.y),
@@ -2562,20 +2793,66 @@ fn browser_page_slot(
                     });
                     let scale = window.scale_factor();
                     let physical = scale_rect_to_physical(logical, scale);
-                    let mut sync = host_sync.borrow_mut();
-                    sync_webview_in_prepaint(
-                        &mut sync,
-                        logical,
-                        physical,
-                        scale,
-                        should_show,
-                        &initial_url,
-                        &events_tx,
-                        data_directory.as_deref(),
-                        #[cfg(any(target_os = "windows", target_os = "macos"))]
-                        &web_context,
-                        window,
-                    );
+                    let mount_request = {
+                        let mut sync = host_sync.borrow_mut();
+                        sync_webview_in_prepaint(
+                            &mut sync,
+                            logical,
+                            physical,
+                            scale,
+                            should_show,
+                            window,
+                        )
+                    };
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some(host_handle) = mount_request {
+                        let shell = shell.clone();
+                        let host_sync = host_sync.clone();
+                        let initial_url = initial_url.clone();
+                        let events_tx = events_tx.clone();
+                        app.spawn(async move |cx| {
+                            let Ok(Some(plan)) = shell.update(cx, |shell, cx| {
+                                shell.prepare_browser_webview_mount(
+                                    &host_sync,
+                                    &initial_url,
+                                    &events_tx,
+                                    cx,
+                                )
+                            }) else {
+                                return;
+                            };
+                            #[allow(unused_mut)]
+                            let mut local_context = plan
+                                .data_directory
+                                .as_ref()
+                                .map(|dir| wry::WebContext::new(Some(dir.clone())));
+                            let events_sink = Rc::new(RefCell::new(events_tx));
+                            let built = build_child_webview(
+                                &host_handle,
+                                &initial_url,
+                                physical,
+                                should_show,
+                                &events_sink,
+                                plan.data_directory.as_deref(),
+                                local_context.as_mut(),
+                                #[cfg(target_os = "windows")]
+                                plan.cached_env.as_ref(),
+                            );
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.finish_browser_webview_mount(
+                                    &host_sync,
+                                    built,
+                                    events_sink,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = (&shell, &initial_url, &events_tx, app, mount_request);
+                    }
                 },
                 |_, (), _, _| (),
             )
@@ -2586,52 +2863,42 @@ fn browser_page_slot(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+type MountRequest = Option<HostWindowHandle>;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+type MountRequest = ();
+
 fn sync_webview_in_prepaint(
     sync: &mut BrowserHostSync,
     logical: LogicalRect,
     physical: PhysicalRect,
     scale_factor: f32,
     should_show: bool,
-    initial_url: &str,
-    events_tx: &UnboundedSender<BrowserEngineEvent>,
-    data_directory: Option<&std::path::Path>,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] web_context: &Rc<
-        RefCell<Option<wry::WebContext>>,
-    >,
     window: &Window,
-) {
+) -> MountRequest {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        if sync.webview.is_none()
+        let mount_request = if sync.mounted_host.is_none()
+            && !sync.mounting
             && sync.mount_error.is_none()
             && physical.width > 0
             && physical.height > 0
         {
-            let mut web_context = web_context.borrow_mut();
-            match build_child_webview(
-                window,
-                initial_url,
-                physical,
-                should_show,
-                events_tx,
-                data_directory,
-                web_context.as_mut(),
-            ) {
-                Ok(webview) => {
-                    if let Some(pending) = sync.pending_url.take() {
-                        let _ = webview.load_url(&pending);
-                    }
-                    sync.webview = Some(webview);
-                    sync.mounted = true;
+            match HostWindowHandle::from_window(window) {
+                Ok(handle) => {
+                    sync.mounting = true;
+                    Some(handle)
                 }
                 Err(error) => {
                     sync.mount_error = Some(error);
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
         sync_child_webview_geometry_and_visibility(
-            sync.webview.as_ref(),
+            sync.mounted_host.as_ref().map(|host| &host.webview),
             logical,
             physical,
             scale_factor,
@@ -2642,10 +2909,11 @@ fn sync_webview_in_prepaint(
             &mut sync.visible,
             &mut sync.focus_returned_count,
         );
+        mount_request
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (initial_url, events_tx, data_directory, window);
+        let _ = window;
         sync_child_webview_geometry_and_visibility(
             logical,
             physical,
@@ -2718,25 +2986,28 @@ pub(super) fn to_wry_rect(physical: PhysicalRect) -> wry::Rect {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 fn build_child_webview(
-    window: &Window,
+    parent: &HostWindowHandle,
     initial_url: &str,
     physical: PhysicalRect,
     visible: bool,
-    events_tx: &UnboundedSender<BrowserEngineEvent>,
+    events_sink: &BrowserEventSink,
     data_directory: Option<&std::path::Path>,
     web_context: Option<&mut wry::WebContext>,
+    #[cfg(target_os = "windows")] cached_env: Option<&EnvApplier>,
 ) -> Result<wry::WebView, String> {
-    if let Err(err) = raw_window_handle::HasWindowHandle::window_handle(window) {
-        return Err(format!("Window handle unavailable: {err}"));
-    }
-    let title_tx = events_tx.clone();
-    let load_tx = events_tx.clone();
-    let popup_tx = events_tx.clone();
+    let title_sink = Rc::clone(events_sink);
+    let load_sink = Rc::clone(events_sink);
+    let popup_sink = Rc::clone(events_sink);
     let mut builder = match web_context {
         Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
         None => wry::WebViewBuilder::new(),
     };
+    #[cfg(target_os = "windows")]
+    if let Some(apply_env) = cached_env {
+        builder = apply_env(builder);
+    }
     #[cfg(target_os = "macos")]
     if let Some(dir) = data_directory {
         use wry::WebViewBuilderExtDarwin;
@@ -2749,19 +3020,23 @@ fn build_child_webview(
         .with_visible(visible)
         .with_focused(false)
         .with_document_title_changed_handler(move |title| {
-            let _ = title_tx.send(BrowserEngineEvent::TitleChanged(title));
+            let _ = title_sink
+                .borrow()
+                .send(BrowserEngineEvent::TitleChanged(title));
         })
         .with_on_page_load_handler(move |event, url| {
             let msg = match event {
                 wry::PageLoadEvent::Started => BrowserEngineEvent::LoadStarted(url),
                 wry::PageLoadEvent::Finished => BrowserEngineEvent::LoadFinished(url),
             };
-            let _ = load_tx.send(msg);
+            let _ = load_sink.borrow().send(msg);
         })
         .with_navigation_handler(|url| is_allowed_webview_navigation(&url))
         .with_new_window_req_handler(move |url, _features| {
             if let Some(target) = popup_target_url(&url) {
-                let _ = popup_tx.send(BrowserEngineEvent::OpenTabRequested(target));
+                let _ = popup_sink
+                    .borrow()
+                    .send(BrowserEngineEvent::OpenTabRequested(target));
             }
             wry::NewWindowResponse::Deny
         });
@@ -2771,7 +3046,7 @@ fn build_child_webview(
         builder = builder.with_html("");
     }
     builder
-        .build_as_child(window)
+        .build_as_child(parent)
         .map_err(|err| err.to_string())
 }
 

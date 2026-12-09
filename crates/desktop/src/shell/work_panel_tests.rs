@@ -2,7 +2,7 @@
 //! they make, and the attach streams they follow. Each call is answered by hand, and no window
 //! opens.
 
-use std::time::Instant;
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext, px};
 use massorca_client::AttachUpdate;
@@ -24,7 +24,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use super::service_tests::{Rig, click, connected, draw, rig};
-use super::work_panel::{BrowserEngineEvent, PANE_WAIT_FRAMES};
+use super::work_panel::{
+    BrowserEngineEvent, BrowserEventSink, PANE_WAIT_FRAMES, should_keep_recycled_webview,
+};
 use super::*;
 use crate::model::work_panel::{
     LogicalRect, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS, WorkTabId, rects_overlap,
@@ -1442,4 +1444,157 @@ fn service_file_open_and_diff_tabs_sync_and_render_in_work_panel(cx: &mut TestAp
             Some("btab-html")
         );
     });
+}
+
+fn browser_open_call(script: &mut Script) -> Option<oneshot::Sender<Result<BrowserTab, Refusal>>> {
+    find_call(script, |command| match command {
+        Command::Browser(BrowserCommand::Open { reply, .. }) => Some(reply),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn open_close_and_reopen_browser_tabs_with_service_sync_stays_consistent(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    rig.updates
+        .send(StoreUpdate::BrowserTabsOffered(true))
+        .expect("the store listens");
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.show_region(Region::WorkPanel);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    // 1. Open first browser tab and promote it via browser.open reply.
+    click(cx, "New browser tab");
+    draw(cx);
+    let open_reply_1 = browser_open_call(&mut rig.script).expect("first browser.open call");
+    let _ = open_reply_1.send(Ok(BrowserTab {
+        id: "btab-cycle-1".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "https://example.com/1".to_owned(),
+        title: Some("Cycle 1".to_owned()),
+        active: true,
+        preview: false,
+        target_url: None,
+        preview_host: None,
+        source_path: None,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    // 2. Close it while service browser.close is in flight, then immediately open a new tab.
+    click(cx, "close-0");
+    let (close_params_1, close_reply_1) =
+        browser_close_call(&mut rig.script).expect("first browser.close call");
+    assert_eq!(close_params_1.tab, "btab-cycle-1");
+    let _ = close_reply_1.send(Ok(BrowserClosed {
+        tab_id: "btab-cycle-1".to_owned(),
+        workspace_id: "w1".to_owned(),
+        active_tab_id: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "New browser tab");
+    draw(cx);
+    let open_reply_2 = browser_open_call(&mut rig.script).expect("second browser.open call");
+    let _ = open_reply_2.send(Ok(BrowserTab {
+        id: "btab-cycle-2".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "https://example.com/2".to_owned(),
+        title: Some("Cycle 2".to_owned()),
+        active: true,
+        preview: false,
+        target_url: None,
+        preview_host: None,
+        source_path: None,
+        created_at_ms: 20,
+        updated_at_ms: 20,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    // 3. Repeat close + reopen once more and verify views/selection converge cleanly.
+    click(cx, "close-0");
+    let (close_params_2, close_reply_2) =
+        browser_close_call(&mut rig.script).expect("second browser.close call");
+    assert_eq!(close_params_2.tab, "btab-cycle-2");
+    let _ = close_reply_2.send(Ok(BrowserClosed {
+        tab_id: "btab-cycle-2".to_owned(),
+        workspace_id: "w1".to_owned(),
+        active_tab_id: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    let tab_3 = open_browser_in_work_panel(&mut rig, cx);
+    let open_reply_3 = browser_open_call(&mut rig.script).expect("third browser.open call");
+    let _ = open_reply_3.send(Ok(BrowserTab {
+        id: "btab-cycle-3".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "https://example.com/3".to_owned(),
+        title: Some("Cycle 3".to_owned()),
+        active: true,
+        preview: false,
+        target_url: None,
+        preview_host: None,
+        source_path: None,
+        created_at_ms: 30,
+        updated_at_ms: 30,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!tab_3.is_empty());
+        assert!(!shell.browser.views.contains_key("btab-cycle-1"));
+        assert!(!shell.browser.views.contains_key("btab-cycle-2"));
+        assert!(shell.browser.views.contains_key("btab-cycle-3"));
+        assert_eq!(
+            shell.browser.active_browser_id.as_deref(),
+            Some("btab-cycle-3")
+        );
+        assert_eq!(
+            shell.browser.selected_by_workspace.get("w1"),
+            Some(&WorkTabId::Browser("btab-cycle-3".to_owned()))
+        );
+    });
+}
+
+#[test]
+fn browser_event_sink_rebinds_to_new_receiver_when_recycled() {
+    let (tx1, mut rx1) = unbounded_channel::<BrowserEngineEvent>();
+    let (tx2, mut rx2) = unbounded_channel::<BrowserEngineEvent>();
+    let sink: BrowserEventSink = Rc::new(RefCell::new(tx1));
+
+    let _ = sink.borrow().send(BrowserEngineEvent::LoadStarted(
+        "https://example.com".to_owned(),
+    ));
+    assert!(matches!(
+        rx1.try_recv(),
+        Ok(BrowserEngineEvent::LoadStarted(url)) if url == "https://example.com"
+    ));
+
+    *sink.borrow_mut() = tx2;
+    let _ = sink
+        .borrow()
+        .send(BrowserEngineEvent::TitleChanged("Rebound".to_owned()));
+
+    assert!(rx1.try_recv().is_err());
+    assert!(matches!(
+        rx2.try_recv(),
+        Ok(BrowserEngineEvent::TitleChanged(title)) if title == "Rebound"
+    ));
+}
+
+#[test]
+fn should_keep_recycled_webview_caps_pool_at_limit() {
+    assert!(should_keep_recycled_webview(0));
+    assert!(should_keep_recycled_webview(1));
+    assert!(!should_keep_recycled_webview(2));
+    assert!(!should_keep_recycled_webview(3));
 }

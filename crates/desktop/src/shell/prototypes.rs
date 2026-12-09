@@ -34,6 +34,10 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use super::Shell;
 use super::project_mark::project_mark;
 use super::rail::agent_kind;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::webview_host::HostWindowHandle;
+#[cfg(target_os = "windows")]
+use super::webview_host::{EnvApplier, capture_windows_env};
 use super::work_panel::sync_child_webview_geometry_and_visibility;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::work_panel::to_wry_rect;
@@ -60,6 +64,8 @@ pub(super) struct PrototypeHostSync {
     pub(super) last_scale_factor: Option<f32>,
     pub(super) visible: bool,
     pub(super) mounted: bool,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) mounting: bool,
     pub(super) mount_error: Option<String>,
     pub(super) focus_returned_count: u32,
     pub(super) loaded_doc_hash: Option<u64>,
@@ -1653,6 +1659,8 @@ fn viewer_stage(
         let ipc_tx = frame.ipc_tx.clone();
         let html_for_click = raw_html.to_owned();
         let click_shell = frame.shell.clone();
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let mount_shell = frame.shell.clone();
         let is_annotate = model.viewer_mode == PrototypeViewerMode::Annotate;
 
         let mut surface = div()
@@ -1717,7 +1725,7 @@ fn viewer_stage(
             .size_full()
             .child(
                 gpui::canvas(
-                    move |bounds, window, _| {
+                    move |bounds, window, cx| {
                         let logical = LogicalRect {
                             x: f32::from(bounds.origin.x),
                             y: f32::from(bounds.origin.y),
@@ -1731,18 +1739,101 @@ fn viewer_stage(
                         });
                         let scale = window.scale_factor();
                         let physical = scale_rect_to_physical(logical, scale);
-                        let mut sync = host_sync.borrow_mut();
-                        sync_prototype_webview_in_prepaint(
-                            &mut sync,
-                            logical,
-                            physical,
-                            scale,
-                            should_show,
-                            &prepared,
-                            doc_hash,
-                            &ipc_tx,
-                            window,
-                        );
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        let mount_request = {
+                            let mut sync = host_sync.borrow_mut();
+                            sync_prototype_webview_in_prepaint(
+                                &mut sync,
+                                logical,
+                                physical,
+                                scale,
+                                should_show,
+                                &prepared,
+                                doc_hash,
+                                window,
+                            )
+                        };
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        {
+                            let _ = cx;
+                            let mut sync = host_sync.borrow_mut();
+                            sync_prototype_webview_in_prepaint(
+                                &mut sync,
+                                logical,
+                                physical,
+                                scale,
+                                should_show,
+                                &prepared,
+                                doc_hash,
+                                window,
+                            );
+                        }
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        if let Some(host_window) = mount_request {
+                            let window_handle_id = window.window_handle();
+                            let mount_shell = mount_shell.clone();
+                            let host_sync = host_sync.clone();
+                            let mount_html = prepared.clone();
+                            let mount_ipc_tx = ipc_tx.clone();
+                            cx.spawn(async move |cx| {
+                                let still_open = cx.update(|cx| {
+                                    cx.windows().into_iter().any(|w| w == window_handle_id)
+                                });
+                                if !still_open {
+                                    let _ = mount_shell.update(cx, |_, _| {
+                                        host_sync.borrow_mut().mounting = false;
+                                    });
+                                    return;
+                                }
+                                #[cfg(target_os = "windows")]
+                                let cached_env = mount_shell
+                                    .update(cx, |shell, _| shell.browser.cached_env.clone())
+                                    .ok()
+                                    .flatten();
+                                let built = build_prototype_child_webview(
+                                    &host_window,
+                                    &mount_html,
+                                    physical,
+                                    should_show,
+                                    &mount_ipc_tx,
+                                    #[cfg(target_os = "windows")]
+                                    cached_env.as_ref(),
+                                );
+                                let _ = mount_shell.update(cx, |shell, cx| {
+                                    #[cfg(target_os = "windows")]
+                                    if let Ok(webview) = &built
+                                        && shell.browser.cached_env.is_none()
+                                    {
+                                        shell.browser.cached_env =
+                                            Some(capture_windows_env(webview));
+                                    }
+                                    let mut sync = host_sync.borrow_mut();
+                                    sync.mounting = false;
+                                    match built {
+                                        Ok(webview) => {
+                                            let _ = webview.set_visible(sync.visible);
+                                            if let Some(latest_physical) = sync.last_physical_bounds
+                                            {
+                                                let _ = webview
+                                                    .set_bounds(to_wry_rect(latest_physical));
+                                            }
+                                            sync.webview = Some(webview);
+                                            sync.mounted = true;
+                                            sync.loaded_doc_hash = Some(doc_hash);
+                                            sync.loaded_documents += 1;
+                                        }
+                                        Err(error) => {
+                                            sync.mount_error = Some(error);
+                                            sync.loaded_doc_hash = Some(doc_hash);
+                                            sync.loaded_documents += 1;
+                                        }
+                                    }
+                                    let _ = shell;
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
                     },
                     |_, (), _, _| (),
                 )
@@ -2333,6 +2424,7 @@ fn hash_document(
     hasher.finish()
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn sync_prototype_webview_in_prepaint(
     sync: &mut PrototypeHostSync,
@@ -2342,89 +2434,89 @@ fn sync_prototype_webview_in_prepaint(
     should_show: bool,
     prepared_html: &str,
     doc_hash: u64,
-    ipc_tx: &UnboundedSender<PrototypeElementPick>,
+    window: &Window,
+) -> Option<HostWindowHandle> {
+    let mut mount_request = None;
+    if sync.webview.is_none()
+        && !sync.mounting
+        && sync.mount_error.is_none()
+        && physical.width > 0
+        && physical.height > 0
+    {
+        match HostWindowHandle::from_window(window) {
+            Ok(host_window) => {
+                sync.mounting = true;
+                mount_request = Some(host_window);
+            }
+            Err(error) => {
+                sync.mount_error = Some(error);
+                sync.loaded_doc_hash = Some(doc_hash);
+                sync.loaded_documents += 1;
+            }
+        }
+    } else if !sync.mounting && sync.loaded_doc_hash != Some(doc_hash) {
+        if let Some(webview) = &sync.webview {
+            let _ = webview.load_html(prepared_html);
+        }
+        sync.loaded_doc_hash = Some(doc_hash);
+        sync.loaded_documents += 1;
+    }
+    sync_child_webview_geometry_and_visibility(
+        sync.webview.as_ref(),
+        logical,
+        physical,
+        scale_factor,
+        should_show,
+        &mut sync.last_logical_bounds,
+        &mut sync.last_physical_bounds,
+        &mut sync.last_scale_factor,
+        &mut sync.visible,
+        &mut sync.focus_returned_count,
+    );
+    mount_request
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn sync_prototype_webview_in_prepaint(
+    sync: &mut PrototypeHostSync,
+    logical: LogicalRect,
+    physical: PhysicalRect,
+    scale_factor: f32,
+    should_show: bool,
+    prepared_html: &str,
+    doc_hash: u64,
     window: &Window,
 ) {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    {
-        if sync.webview.is_none()
-            && sync.mount_error.is_none()
-            && physical.width > 0
-            && physical.height > 0
-        {
-            match build_prototype_child_webview(
-                window,
-                prepared_html,
-                physical,
-                should_show,
-                ipc_tx,
-            ) {
-                Ok(webview) => {
-                    sync.webview = Some(webview);
-                    sync.mounted = true;
-                    sync.loaded_doc_hash = Some(doc_hash);
-                    sync.loaded_documents += 1;
-                }
-                Err(error) => {
-                    sync.mount_error = Some(error);
-                    sync.loaded_doc_hash = Some(doc_hash);
-                    sync.loaded_documents += 1;
-                }
-            }
-        } else if sync.loaded_doc_hash != Some(doc_hash) {
-            if let Some(webview) = &sync.webview {
-                let _ = webview.load_html(prepared_html);
-            }
-            sync.loaded_doc_hash = Some(doc_hash);
-            sync.loaded_documents += 1;
-        }
-        sync_child_webview_geometry_and_visibility(
-            sync.webview.as_ref(),
-            logical,
-            physical,
-            scale_factor,
-            should_show,
-            &mut sync.last_logical_bounds,
-            &mut sync.last_physical_bounds,
-            &mut sync.last_scale_factor,
-            &mut sync.visible,
-            &mut sync.focus_returned_count,
-        );
+    let _ = (prepared_html, window);
+    if sync.loaded_doc_hash != Some(doc_hash) {
+        sync.loaded_doc_hash = Some(doc_hash);
+        sync.loaded_documents += 1;
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (prepared_html, ipc_tx, window);
-        if sync.loaded_doc_hash != Some(doc_hash) {
-            sync.loaded_doc_hash = Some(doc_hash);
-            sync.loaded_documents += 1;
-        }
-        sync_child_webview_geometry_and_visibility(
-            logical,
-            physical,
-            scale_factor,
-            should_show,
-            &mut sync.last_logical_bounds,
-            &mut sync.last_physical_bounds,
-            &mut sync.last_scale_factor,
-            &mut sync.visible,
-            &mut sync.focus_returned_count,
-        );
-    }
+    sync_child_webview_geometry_and_visibility(
+        logical,
+        physical,
+        scale_factor,
+        should_show,
+        &mut sync.last_logical_bounds,
+        &mut sync.last_physical_bounds,
+        &mut sync.last_scale_factor,
+        &mut sync.visible,
+        &mut sync.focus_returned_count,
+    );
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn build_prototype_child_webview(
-    window: &Window,
+    host_window: &HostWindowHandle,
     prepared_html: &str,
     physical: PhysicalRect,
     visible: bool,
     ipc_tx: &UnboundedSender<PrototypeElementPick>,
+    #[cfg(target_os = "windows")] cached_env: Option<&EnvApplier>,
 ) -> Result<wry::WebView, String> {
-    if let Err(err) = raw_window_handle::HasWindowHandle::window_handle(window) {
-        return Err(format!("Window handle unavailable: {err}"));
-    }
     let tx = ipc_tx.clone();
-    wry::WebViewBuilder::new()
+    let mut builder = wry::WebViewBuilder::new()
         .with_bounds(to_wry_rect(physical))
         .with_visible(visible)
         .with_focused(false)
@@ -2434,8 +2526,13 @@ fn build_prototype_child_webview(
             if let Ok(pick) = serde_json::from_str::<PrototypeElementPick>(req.body()) {
                 let _ = tx.send(pick);
             }
-        })
-        .build_as_child(window)
+        });
+    #[cfg(target_os = "windows")]
+    if let Some(apply_env) = cached_env {
+        builder = apply_env(builder);
+    }
+    builder
+        .build_as_child(host_window)
         .map_err(|err| err.to_string())
 }
 

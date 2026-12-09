@@ -67,6 +67,7 @@ mod title_bar;
 mod tooltip;
 mod transcript_rows;
 mod usage_popover;
+mod webview_host;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -578,7 +579,8 @@ impl Shell {
                 shell.settings.folder.forget_read_failure();
             }
             shell.prune_terminal_views(store.read(cx).state());
-            shell.sync_store_work_tabs(store.read(cx).state());
+            let recycled_webviews = shell.sync_store_work_tabs(store.read(cx).state());
+            shell.recycle_browser_webviews(recycled_webviews, cx);
             shell.model.set_snapshot(snapshot);
             let hosts =
                 crate::model::hosts::host_rows(&store.read(cx).state().hosts, Instant::now());
