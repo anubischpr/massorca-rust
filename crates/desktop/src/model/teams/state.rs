@@ -94,6 +94,8 @@ pub struct TeamsState {
     pick: Option<Pick>,
     /// The Board card whose task/session detail panel is open.
     selected_board_task: Option<(BoardOwner, TaskId)>,
+    /// The Board card task id to scroll to, focus, and highlight after `Open on Board`.
+    highlighted_task: Option<String>,
     /// The memory tab the Memory page shows.
     memory_tab: MemoryTab,
     /// Why the last card move was refused, shown on the Board until the next pick.
@@ -131,6 +133,7 @@ impl TeamsState {
             selected: None,
             pick: None,
             selected_board_task: None,
+            highlighted_task: None,
             memory_tab: MemoryTab::default(),
             notice: None,
             access_notice: None,
@@ -196,6 +199,11 @@ impl TeamsState {
         fresh.selected = selected;
         fresh.pick = pick;
         fresh.selected_board_task = selected_board_task;
+        fresh.highlighted_task = if selected.is_some() || self.selected.is_none() {
+            self.highlighted_task.clone()
+        } else {
+            None
+        };
         fresh.memory_tab = self.memory_tab;
         fresh.notice = self.notice.clone();
         fresh.access_notice = self.access_notice.clone();
@@ -229,6 +237,7 @@ impl TeamsState {
         self.team(team).ok_or(TeamError::Missing)?;
         self.board_filters.insert(team, filter);
         self.pick = None;
+        self.highlighted_task = None;
         Ok(())
     }
 
@@ -260,12 +269,32 @@ impl TeamsState {
             return Err(TeamError::Missing);
         }
         self.selected_board_task = Some((board, task));
+        self.highlighted_task = None;
         Ok(())
     }
 
     /// Closes the Board's task/session detail panel.
     pub fn clear_board_task(&mut self) {
         self.selected_board_task = None;
+        self.highlighted_task = None;
+    }
+
+    /// The task id currently highlighted on the Board, if any.
+    pub fn highlighted_task(&self) -> Option<&str> {
+        self.highlighted_task.as_deref()
+    }
+
+    /// Clears any active Board task highlight.
+    pub fn clear_highlighted_task(&mut self) {
+        self.highlighted_task = None;
+    }
+
+    /// Selects `team` and marks `task_id` to be focused and highlighted on its Board.
+    pub fn open_board_task(&mut self, team: TeamId, task_id: String) {
+        self.select(team);
+        self.pick = None;
+        let trimmed = task_id.trim();
+        self.highlighted_task = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
 
     pub fn memory_tab(&self) -> MemoryTab {
@@ -656,6 +685,7 @@ impl TeamsState {
         self.teams.remove(index);
         if self.selected == Some(team) {
             self.selected = None;
+            self.highlighted_task = None;
         }
         Ok(())
     }
@@ -1321,5 +1351,39 @@ mod tests {
                 .and_then(|team| team.bot(bot))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn open_board_task_sets_highlight_and_clears_on_interaction_or_team_removal() {
+        let mut state = SampleTeamsSource.teams();
+        assert_eq!(state.highlighted_task(), None);
+
+        state.open_board_task(TeamId(1), "task-42".into());
+        assert_eq!(state.selected(), Some(TeamId(1)));
+        assert_eq!(state.highlighted_task(), Some("task-42"));
+
+        let kept = state.refreshed(SampleTeamsSource.teams());
+        assert_eq!(kept.highlighted_task(), Some("task-42"));
+
+        let dropped = state.refreshed(TeamsState::unavailable());
+        assert_eq!(dropped.highlighted_task(), None);
+
+        state
+            .select_board_task(BoardOwner::Team(TeamId(1)), TaskId(1))
+            .unwrap();
+        assert_eq!(state.highlighted_task(), None);
+
+        state.open_board_task(TeamId(1), "task-99".into());
+        state
+            .set_board_filter(TeamId(1), ProjectFilter::NoProject)
+            .unwrap();
+        assert_eq!(state.highlighted_task(), None);
+
+        state.open_board_task(TeamId(1), "   ".into());
+        assert_eq!(state.highlighted_task(), None);
+
+        state.open_board_task(TeamId(1), "task-77".into());
+        state.clear_highlighted_task();
+        assert_eq!(state.highlighted_task(), None);
     }
 }

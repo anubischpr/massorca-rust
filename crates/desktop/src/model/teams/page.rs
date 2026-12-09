@@ -54,4 +54,24 @@ impl TeamPage {
             TeamPage::RoutineHistory(_, _) => "Run history",
         }
     }
+
+    /// Whether this page displays a Board (`Board` or a `Project`'s Board).
+    pub fn is_board(self) -> bool {
+        matches!(self, TeamPage::Board(_) | TeamPage::Project(_, _))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_board_and_project_pages_are_boards() {
+        assert!(TeamPage::Board(TeamId(1)).is_board());
+        assert!(TeamPage::Project(TeamId(1), ProjectId(1)).is_board());
+        assert!(!TeamPage::Conference(TeamId(1)).is_board());
+        assert!(!TeamPage::Routines(TeamId(1)).is_board());
+        assert!(!TeamPage::Memory(TeamId(1)).is_board());
+        assert!(!TeamPage::Files(TeamId(1)).is_board());
+    }
 }

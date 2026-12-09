@@ -18,8 +18,9 @@ use crate::service::{Refusal, ServiceHandle, StoreState};
 use crate::store::ServiceStore;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Global, ParentElement, Role, SharedString, Styled,
-    WeakEntity, Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Context, FocusHandle, Global, Hsla,
+    MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Subscription, WeakEntity,
+    Window, div, point, prelude::*, px,
 };
 use massorca_protocol::methods::agents::{ActivityState, AgentPromptParams, AgentSession, Outcome};
 use massorca_protocol::methods::chat::{
@@ -45,6 +46,7 @@ use massorca_ui::tokens::{
 };
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 use std::future::Future;
+use std::time::Duration;
 
 /// The keys a picked card reads: Space, the arrows and Escape.
 const PICK_KEYS: [&str; 6] = ["space", "left", "right", "up", "down", "escape"];
@@ -54,6 +56,53 @@ const HEADER_HEIGHT: f32 = 56.0;
 
 struct BoardStoreHandle(WeakEntity<ServiceStore>);
 impl Global for BoardStoreHandle {}
+
+struct BoardHighlightGuard {
+    _sub: Option<Subscription>,
+}
+
+struct BoardHighlightNav {
+    last_target: Option<String>,
+    horiz_scroll: ScrollHandle,
+    col_scrolls: [ScrollHandle; 4],
+}
+
+fn matches_highlighted_task(
+    highlighted: Option<&str>,
+    card_id: TaskId,
+    team_ids: Option<&crate::service::TeamIds>,
+) -> bool {
+    let Some(target) = highlighted else {
+        return false;
+    };
+    if let Some(ids) = team_ids {
+        if let Some(mapped) = ids.get(target) {
+            return mapped == card_id.0;
+        }
+        if ids.key(card_id.0).is_some() {
+            return false;
+        }
+    }
+    card_id.0.to_string() == target
+}
+
+fn scroll_column_into_view(horiz_scroll: &ScrollHandle, inset: f32, col_idx: usize) {
+    let viewport_w = f32::from(horiz_scroll.bounds().size.width);
+    let max_x = f32::from(horiz_scroll.max_offset().x);
+    if viewport_w <= 0.0 || max_x <= 0.0 {
+        return;
+    }
+    let col_left = inset + (col_idx as f32) * (LAYOUT_BOARD_COLUMN_WIDTH + SPACE_3);
+    let col_right = col_left + LAYOUT_BOARD_COLUMN_WIDTH;
+    let current_x = -f32::from(horiz_scroll.offset().x);
+    if col_left < current_x + inset {
+        let target_x = (col_left - inset).clamp(0.0, max_x);
+        horiz_scroll.set_offset(point(px(-target_x), horiz_scroll.offset().y));
+    } else if col_right > current_x + viewport_w - inset {
+        let target_x = (col_right + inset - viewport_w).clamp(0.0, max_x);
+        horiz_scroll.set_offset(point(px(-target_x), horiz_scroll.offset().y));
+    }
+}
 
 /// The Board page of a team: its header, the team pill and the four columns (4.3).
 pub(in crate::shell) fn board_page(
@@ -187,9 +236,69 @@ pub(in crate::shell) fn board_columns(
         BoardOwner::Team(team) | BoardOwner::Project(team, _) => team,
     };
     let selected_task = teams_state.selected_board_task(owner);
+    let highlighted_task = teams_state.highlighted_task().map(str::to_owned);
+    let reduce_motion = cx.reduce_motion();
 
-    let mut columns = div().flex().gap(px(SPACE_3)).h_full().px(px(inset));
-    for column in view.columns {
+    let observer_shell = shell.clone();
+    let _guard =
+        window.use_keyed_state(SharedString::from("board-highlight-guard"), cx, |_, cx| {
+            let sub = observer_shell.upgrade().map(|entity| {
+                cx.observe(&entity, |_, shell, cx| {
+                    shell.update(cx, |shell, _| {
+                        let on_board = matches!(
+                            shell.model.canvas(),
+                            crate::model::canvas::Canvas::Team(page) if page.is_board()
+                        );
+                        if !on_board && shell.model.teams().highlighted_task().is_some() {
+                            shell.model.teams_mut().clear_highlighted_task();
+                        }
+                    });
+                })
+            });
+            BoardHighlightGuard { _sub: sub }
+        });
+
+    let nav = window.use_keyed_state(SharedString::from("board-highlight-nav"), cx, |_, _| {
+        BoardHighlightNav {
+            last_target: None,
+            horiz_scroll: ScrollHandle::new(),
+            col_scrolls: std::array::from_fn(|_| ScrollHandle::new()),
+        }
+    });
+    let (last_target, horiz_scroll, col_scrolls) = {
+        let nav_state = nav.read(cx);
+        (
+            nav_state.last_target.clone(),
+            nav_state.horiz_scroll.clone(),
+            nav_state.col_scrolls.clone(),
+        )
+    };
+
+    let store_handle = cx
+        .try_global::<BoardStoreHandle>()
+        .and_then(|handle| handle.0.upgrade());
+    let highlighted_card_id = highlighted_task.as_deref().and_then(|target| {
+        let store_state = store_handle.as_ref().map(|store| store.read(cx).state());
+        let team_ids = store_state.map(|s| &s.team_ids);
+        view.columns
+            .iter()
+            .flat_map(|col| col.cards.iter())
+            .find(|card| matches_highlighted_task(Some(target), card.id, team_ids))
+            .map(|card| card.id)
+    });
+    let mut matched_target: Option<(usize, usize, FocusHandle)> = None;
+
+    let col_count = view.columns.len();
+    let total_width = 2.0 * inset
+        + (col_count as f32) * LAYOUT_BOARD_COLUMN_WIDTH
+        + (col_count.saturating_sub(1) as f32) * SPACE_3;
+    let mut columns = div()
+        .flex()
+        .gap(px(SPACE_3))
+        .w(px(total_width))
+        .h_full()
+        .px(px(inset));
+    for (col_idx, column) in view.columns.into_iter().enumerate() {
         let count = column.cards.len();
         let title = column.column.title();
         let header = div()
@@ -212,6 +321,7 @@ pub(in crate::shell) fn board_columns(
             );
         let mut cards_col = div()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(SPACE_2))
@@ -230,27 +340,85 @@ pub(in crate::shell) fn board_columns(
                     .child(EMPTY_COLUMN_TEXT),
             );
         } else {
-            for card in column.cards {
+            let mut cards_scroll = ScrollArea::new(format!("board-column-scroll-{title}"))
+                .axis(ScrollAxis::Vertical)
+                .focusable(false)
+                .handle(col_scrolls[col_idx].clone());
+            for (card_idx, card) in column.cards.into_iter().enumerate() {
                 let focus = row_focus(window, cx, format!("board-card-{}", card.id.0));
                 let card_id = card.id;
                 let is_selected = selected_task == Some(card_id);
+                let is_highlighted = highlighted_card_id == Some(card_id);
+                if is_highlighted {
+                    matched_target = Some((col_idx, card_idx, focus.clone()));
+                }
                 let click_shell = shell.clone();
                 let built = board_card(team, &card, column.column, owner, shell, focus);
-                cards_col = cards_col.child(
-                    div()
-                        .id(format!("board-card-select-{}", card.id.0))
-                        .debug_selector(|| "board-card-select".to_owned())
-                        .cursor_pointer()
+                let select_el = div()
+                    .id(format!("board-card-select-{}", card.id.0))
+                    .debug_selector(|| "board-card-select".to_owned())
+                    .cursor_pointer()
+                    .rounded(px(RADIUS_LG))
+                    .when(is_selected, |el| el.border_2().border_color(p.border.focus))
+                    .on_click(move |_, _, cx| {
+                        let _ = click_shell.update(cx, |shell, cx| {
+                            shell.select_board_task(owner, card_id, cx);
+                        });
+                    })
+                    .child(built);
+                let card_el = if is_highlighted {
+                    let accent: Hsla = p.accent.r#default.into();
+                    let highlight_wrap = div()
+                        .id(format!("board-card-highlight-{}", card.id.0))
+                        .debug_selector(|| "board-card-highlighted".to_owned())
                         .rounded(px(RADIUS_LG))
-                        .when(is_selected, |el| el.border_2().border_color(p.border.focus))
-                        .on_click(move |_, _, cx| {
-                            let _ = click_shell.update(cx, |shell, cx| {
-                                shell.select_board_task(owner, card_id, cx);
-                            });
-                        })
-                        .child(built),
+                        .border_2()
+                        .border_color(accent)
+                        .child(select_el);
+                    if reduce_motion {
+                        let mut halo = accent;
+                        halo.a *= 0.35;
+                        highlight_wrap
+                            .shadow(vec![BoxShadow {
+                                color: halo,
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(10.),
+                                spread_radius: px(3.),
+                                inset: false,
+                            }])
+                            .into_any_element()
+                    } else {
+                        highlight_wrap
+                            .with_animation(
+                                format!("board-card-pulse-{}", card.id.0),
+                                Animation::new(Duration::from_millis(1200)).repeat(),
+                                move |el, delta| {
+                                    let wave = 1.0 - (2.0 * delta - 1.0).abs();
+                                    let mut border = accent;
+                                    border.a *= 0.6 + 0.4 * wave;
+                                    let mut halo = accent;
+                                    halo.a *= 0.18 + 0.32 * wave;
+                                    el.border_color(border).shadow(vec![BoxShadow {
+                                        color: halo,
+                                        offset: point(px(0.), px(0.)),
+                                        blur_radius: px(6.0 + 6.0 * wave),
+                                        spread_radius: px(1.0 + 3.0 * wave),
+                                        inset: false,
+                                    }])
+                                },
+                            )
+                            .into_any_element()
+                    }
+                } else {
+                    select_el.into_any_element()
+                };
+                cards_scroll = cards_scroll.child(
+                    div()
+                        .when(card_idx > 0, |el| el.pt(px(SPACE_2)))
+                        .child(card_el),
                 );
             }
+            cards_col = cards_col.child(div().flex_1().min_h_0().child(cards_scroll));
         }
         columns = columns.child(
             div()
@@ -271,10 +439,32 @@ pub(in crate::shell) fn board_columns(
         );
     }
 
+    if let (Some(target), Some((col_idx, card_idx, card_focus))) =
+        (highlighted_task.as_deref(), matched_target)
+    {
+        if last_target.as_deref() != Some(target) {
+            let target_owned = target.to_owned();
+            nav.update(cx, |nav_state, _| {
+                nav_state.last_target = Some(target_owned);
+            });
+            scroll_column_into_view(&horiz_scroll, inset, col_idx);
+            col_scrolls[col_idx].scroll_to_item(card_idx);
+            let next_horiz = horiz_scroll.clone();
+            let next_col = col_scrolls[col_idx].clone();
+            window.on_next_frame(move |window, cx| {
+                scroll_column_into_view(&next_horiz, inset, col_idx);
+                next_col.scroll_to_item(card_idx);
+                window.focus(&card_focus, cx);
+                window.refresh();
+            });
+        }
+    } else if highlighted_task.is_none() && last_target.is_some() {
+        nav.update(cx, |nav_state, _| {
+            nav_state.last_target = None;
+        });
+    }
+
     let detail = selected_task.and_then(|task_id| {
-        let store_handle = cx
-            .try_global::<BoardStoreHandle>()
-            .and_then(|handle| handle.0.upgrade());
         let store_state = store_handle.as_ref().map(|store| store.read(cx).state());
         build_task_detail(teams_state, store_state, owner, task_id)
     });
@@ -282,16 +472,26 @@ pub(in crate::shell) fn board_columns(
         board_task_detail_panel(detail, team, shell, teams_state.is_connected(), window, cx)
     });
 
+    let clear_shell = shell.clone();
     div()
         .flex()
         .flex_1()
         .size_full()
         .min_h_0()
         .gap(px(SPACE_4))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = clear_shell.update(cx, |shell, cx| {
+                if shell.model.teams().highlighted_task().is_some() {
+                    shell.model.teams_mut().clear_highlighted_task();
+                    cx.notify();
+                }
+            });
+        })
         .child(
             div().flex_1().min_w_0().min_h_0().child(
                 ScrollArea::new("board-columns")
                     .axis(ScrollAxis::Horizontal)
+                    .handle(horiz_scroll)
                     .child(columns),
             ),
         )
@@ -335,6 +535,14 @@ fn board_card(
             None => built.unassigned(),
         },
     };
+    if let (Some(initial), Some(current)) = (
+        card.initial_bot.as_deref(),
+        card.bot
+            .as_deref()
+            .or_else(|| card.swarm.as_ref().and_then(|s| s.worker_name.as_deref())),
+    ) {
+        built = built.badge(format!("{initial} → {current}"), BadgeTone::Neutral);
+    }
     if let Some((state, word)) = status_of(column) {
         built = built.status(state, word);
     }
@@ -464,6 +672,7 @@ struct TaskDetailView {
     team_key: Option<String>,
     task_key: Option<String>,
     assignee: Option<String>,
+    initial_bot: Option<String>,
     mention_handle: Option<String>,
     state_label: &'static str,
     state_tone: BadgeTone,
@@ -505,6 +714,7 @@ fn build_task_detail(
         .bot
         .and_then(|bot_id| team_row.bot(bot_id).map(|b| b.name.clone()))
         .or_else(|| task.swarm.as_ref().and_then(|s| s.worker_name.clone()));
+    let initial_bot = teams.initial_bot_for_task(team_id, &task, assignee.as_deref());
     let mention_handle = assignee.clone();
 
     let team_key = store.and_then(|s| s.team_ids.key(team_id.0).map(str::to_owned));
@@ -640,6 +850,7 @@ fn build_task_detail(
         team_key,
         task_key,
         assignee,
+        initial_bot,
         mention_handle,
         state_label,
         state_tone,
@@ -763,12 +974,15 @@ fn board_task_detail_panel(
                         .items_center()
                         .gap(px(SPACE_1))
                         .child(Badge::tag(detail.state_label).tone(detail.state_tone))
-                        .children(
-                            detail
-                                .assignee
-                                .as_ref()
-                                .map(|who| Badge::tag(who.clone()).tone(BadgeTone::Neutral)),
-                        )
+                        .children(detail.assignee.as_ref().map(|who| {
+                            let label = match detail.initial_bot.as_deref() {
+                                Some(initial) => format!("{initial} → {who}"),
+                                None => who.clone(),
+                            };
+                            div()
+                                .debug_selector(|| "board-detail-assignee".to_owned())
+                                .child(Badge::tag(label).tone(BadgeTone::Neutral))
+                        }))
                         .children(
                             detail
                                 .branch
@@ -1311,6 +1525,7 @@ impl Shell {
             return true;
         }
         let teams = self.model.teams_mut();
+        let had_highlight = teams.highlighted_task().is_some();
         let picked = teams.pick().is_some();
         let handled = match key {
             "space" if picked => teams.drop_pick().is_ok(),
@@ -1323,10 +1538,63 @@ impl Shell {
                 teams.cancel_pick();
                 true
             }
-            _ => false,
+            "escape" if had_highlight => {
+                teams.clear_highlighted_task();
+                true
+            }
+            _ => {
+                if had_highlight {
+                    teams.clear_highlighted_task();
+                }
+                false
+            }
         };
         cx.notify();
         handled
+    }
+
+    /// Opens `team`'s Board and highlights + focuses `task_id` until the user interacts or leaves.
+    #[allow(dead_code)] // Wired by conference.rs Open on Board during integration.
+    pub(in crate::shell) fn open_board_task(
+        &mut self,
+        team: TeamId,
+        task_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.set_global(BoardStoreHandle(self.store.downgrade()));
+        let mapped_id = self
+            .store
+            .read(cx)
+            .state()
+            .team_ids
+            .get(&task_id)
+            .map(TaskId);
+        if let Some(mapped) = mapped_id
+            && self
+                .model
+                .teams()
+                .tasks(BoardOwner::Team(team))
+                .is_some_and(|tasks| tasks.iter().any(|t| t.id == mapped))
+            && self
+                .model
+                .teams()
+                .board_view(BoardOwner::Team(team))
+                .is_some_and(|view| {
+                    !view
+                        .columns
+                        .iter()
+                        .flat_map(|col| col.cards.iter())
+                        .any(|c| c.id == mapped)
+                })
+        {
+            let _ = self
+                .model
+                .teams_mut()
+                .set_board_filter(team, ProjectFilter::All);
+        }
+        self.model.teams_mut().open_board_task(team, task_id);
+        self.model.open_team_page(TeamPage::Board(team));
+        cx.notify();
     }
 
     /// Opens `task` in the Board task/session detail panel and starts watching its chat transcript when live/chat.
@@ -2117,5 +2385,405 @@ mod tests {
         click(cx, "button:board-detail-close");
         draw(cx);
         assert!(cx.debug_bounds("board-task-detail").is_none());
+    }
+
+    #[gpui::test]
+    fn open_board_task_highlights_focuses_scrolls_and_clears_on_interaction_or_leaving(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::model::canvas::Canvas;
+        use crate::service::fixtures::team;
+        use crate::service::{StoreUpdate, TeamsRead};
+        use crate::shell::service_tests::{draw, rig};
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn};
+        use massorca_protocol::methods::teams::{
+            Board, BoardCard as WireBoardCard, BoardColumn as WireBoardColumn,
+        };
+
+        let (rig, cx) = rig(cx, &[]);
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        let mut record = team("t1", "QA");
+        record.board = Board {
+            team_id: "t1".into(),
+            project_id: None,
+            columns: vec![
+                WireBoardColumn {
+                    column: WireColumn::Open,
+                    cards: vec![WireBoardCard {
+                        id: "k-open".into(),
+                        title: "Open card".into(),
+                        bot: None,
+                        bot_id: None,
+                        state: CardState::NotStarted,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: None,
+                        at_ms: 1,
+                    }],
+                },
+                WireBoardColumn {
+                    column: WireColumn::Done,
+                    cards: vec![WireBoardCard {
+                        id: "k-done".into(),
+                        title: "Target done card".into(),
+                        bot: None,
+                        bot_id: None,
+                        state: CardState::Done,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: None,
+                        at_ms: 2,
+                    }],
+                },
+            ],
+        };
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_board_task(TeamId(1), "k-done".into(), cx);
+        });
+        draw(cx);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+
+        let target_id = rig.shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.model().canvas(),
+                Canvas::Team(TeamPage::Board(TeamId(1)))
+            );
+            assert_eq!(shell.model().teams().highlighted_task(), Some("k-done"));
+            shell
+                .model()
+                .teams()
+                .team(TeamId(1))
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.title == "Target done card")
+                .unwrap()
+                .id
+        });
+        let highlighted_bounds = cx
+            .debug_bounds("board-card-highlighted")
+            .expect("target card is visually highlighted");
+        assert!(
+            highlighted_bounds.right() <= px(800.),
+            "highlighted card scrolled into viewport: {highlighted_bounds:?}"
+        );
+        let is_focused = cx.update(|window, cx| window.focused(cx).is_some());
+        assert!(is_focused, "highlighted card receives keyboard focus");
+
+        // Leaving the Board clears the highlight so returning via Sidebar does not re-highlight.
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        draw(cx);
+        rig.shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.model().teams().highlighted_task(), None);
+        });
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("board-card-highlighted").is_none());
+
+        // Highlighting again and pressing Escape through window focus clears the highlight.
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_board_task(TeamId(1), "k-done".into(), cx);
+        });
+        draw(cx);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("board-card-highlighted").is_some());
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        rig.shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.model().teams().highlighted_task(), None);
+        });
+        assert!(cx.debug_bounds("board-card-highlighted").is_none());
+        let _ = target_id;
+    }
+
+    #[gpui::test]
+    fn board_card_and_detail_panel_show_initial_and_completing_bot_without_duplication(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::fixtures::team;
+        use crate::service::{StoreUpdate, TeamSwarmRead, TeamsRead};
+        use crate::shell::service_tests::{draw, rig};
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn};
+        use massorca_protocol::methods::teams::{
+            Board, BoardCard as WireBoardCard, BoardColumn as WireBoardColumn, Bot as WireBot,
+            MissionStatus, MissionTask, MissionTaskQueueState, MonitorState, TeamCharacter,
+            TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSwarmState,
+        };
+
+        let (rig, cx) = rig(cx, &[]);
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let mut record = team("t1", "QA");
+        record.bots = vec![
+            WireBot {
+                id: "b-javier".into(),
+                team_id: "t1".into(),
+                name: "Javier".into(),
+                job: "Backend".into(),
+                kind: "codex".into(),
+                model: None,
+                effort: None,
+                lead: false,
+                created_at_ms: 1,
+                skills: Vec::new(),
+                character: TeamCharacter::Circle,
+            },
+            WireBot {
+                id: "b-estrellita".into(),
+                team_id: "t1".into(),
+                name: "Estrellita".into(),
+                job: "Backend".into(),
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                lead: false,
+                created_at_ms: 2,
+                skills: Vec::new(),
+                character: TeamCharacter::Diamond,
+            },
+        ];
+        record.board = Board {
+            team_id: "t1".into(),
+            project_id: None,
+            columns: vec![WireBoardColumn {
+                column: WireColumn::Done,
+                cards: vec![
+                    WireBoardCard {
+                        id: "k-handoff".into(),
+                        title: "Reassigned task".into(),
+                        bot: Some("Estrellita".into()),
+                        bot_id: Some("b-estrellita".into()),
+                        state: CardState::Done,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: None,
+                        at_ms: 300,
+                    },
+                    WireBoardCard {
+                        id: "k-same".into(),
+                        title: "Same bot task".into(),
+                        bot: Some("Estrellita".into()),
+                        bot_id: Some("b-estrellita".into()),
+                        state: CardState::Done,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: None,
+                        at_ms: 400,
+                    },
+                ],
+            }],
+        };
+
+        let mt_initial = MissionTask {
+            id: "mt-1".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-failed".into()),
+            bot_id: Some("b-javier".into()),
+            bot_name: Some("Javier".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Backend".into(),
+            brief: "Fix race".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Failed,
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 100,
+            updated_at_ms: 150,
+        };
+        let mt_handoff = MissionTask {
+            id: "mt-2".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-handoff".into()),
+            bot_id: Some("b-estrellita".into()),
+            bot_name: Some("Estrellita".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Backend".into(),
+            brief: "Fix race".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 2,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 200,
+            updated_at_ms: 300,
+        };
+        let mt_same = MissionTask {
+            id: "mt-3".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-same".into()),
+            bot_id: Some("b-estrellita".into()),
+            bot_name: Some("Estrellita".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Docs".into(),
+            brief: "Document fix".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 3,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 350,
+            updated_at_ms: 400,
+        };
+
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    monitor_state: MonitorState::Sleeping,
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    missions: vec![TeamMission {
+                        id: "m-1".into(),
+                        team_id: "t1".into(),
+                        room_message_id: None,
+                        title: "Race fix".into(),
+                        goal: "Fix race".into(),
+                        status: MissionStatus::Completed,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Sleeping,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt_initial, mt_handoff, mt_same],
+                        workers: Vec::new(),
+                        created_at_ms: 100,
+                        updated_at_ms: 400,
+                        closed_at_ms: Some(400),
+                    }],
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("swarm");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("board-card-badge").is_some(),
+            "handoff card renders initial -> completing bot badge"
+        );
+
+        let (handoff_id, same_id) = rig.shell.read_with(cx, |shell, _| {
+            let board_view = shell
+                .model()
+                .teams()
+                .board_view(BoardOwner::Team(TeamId(1)))
+                .unwrap();
+            let done_cards = &board_view.columns[3].cards;
+            let handoff = done_cards
+                .iter()
+                .find(|c| c.title == "Reassigned task")
+                .unwrap();
+            let same = done_cards
+                .iter()
+                .find(|c| c.title == "Same bot task")
+                .unwrap();
+            assert_eq!(handoff.initial_bot.as_deref(), Some("Javier"));
+            assert_eq!(handoff.bot.as_deref(), Some("Estrellita"));
+            assert_eq!(same.initial_bot, None);
+            assert_eq!(same.bot.as_deref(), Some("Estrellita"));
+            (handoff.id, same.id)
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.select_board_task(BoardOwner::Team(TeamId(1)), handoff_id, cx);
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("board-task-detail").is_some());
+        assert!(cx.debug_bounds("board-detail-assignee").is_some());
+        rig.shell.read_with(cx, |shell, cx| {
+            let store = shell.store.read(cx).state();
+            let detail = build_task_detail(
+                shell.model().teams(),
+                Some(store),
+                BoardOwner::Team(TeamId(1)),
+                handoff_id,
+            )
+            .unwrap();
+            assert_eq!(detail.initial_bot.as_deref(), Some("Javier"));
+            assert_eq!(detail.assignee.as_deref(), Some("Estrellita"));
+
+            let same_detail = build_task_detail(
+                shell.model().teams(),
+                Some(store),
+                BoardOwner::Team(TeamId(1)),
+                same_id,
+            )
+            .unwrap();
+            assert_eq!(same_detail.initial_bot, None);
+            assert_eq!(same_detail.assignee.as_deref(), Some("Estrellita"));
+        });
     }
 }

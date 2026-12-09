@@ -13,6 +13,8 @@ pub struct CardView {
     pub id: TaskId,
     pub title: String,
     pub bot: Option<String>,
+    /// The initial bot/worker that started this task when a different actor later took over or completed it.
+    pub initial_bot: Option<String>,
     pub bot_character: Option<TeamCharacter>,
     pub time: Option<String>,
     pub note: Option<String>,
@@ -72,6 +74,7 @@ impl TeamsState {
     pub fn pick_task(&mut self, board: BoardOwner, task: TaskId) -> Result<(), TeamError> {
         self.require_connected()?;
         self.set_notice(None);
+        self.clear_highlighted_task();
         let tasks = self.tasks(board).ok_or(TeamError::Missing)?;
         let at = tasks
             .iter()
@@ -170,26 +173,34 @@ impl TeamsState {
         };
         let tasks = self.tasks(board)?;
         let pick = self.pick().filter(|pick| pick.board == board);
-        let card = |task: &Task| CardView {
-            id: task.id,
-            title: task.title.clone(),
-            bot: task
+        let card = |task: &Task| {
+            let bot = task
                 .bot
                 .and_then(|id| team.bot(id))
-                .map(|bot| bot.name.clone()),
-            bot_character: task
-                .bot
-                .and_then(|id| team.bot(id))
-                .map(|bot| bot.character),
-            time: task.time.clone(),
-            note: task.note.clone(),
-            reach: task.reach,
-            kind_unavailable: task
-                .bot
-                .and_then(|id| team.bot(id))
-                .and_then(|bot| bot.kind_unavailable),
-            lifted: pick.is_some_and(|pick| pick.task == task.id),
-            swarm: task.swarm.clone(),
+                .map(|bot| bot.name.clone());
+            let current_actor = bot
+                .as_deref()
+                .or_else(|| task.swarm.as_ref().and_then(|s| s.worker_name.as_deref()));
+            let initial_bot = resolve_initial_bot(team, task, current_actor);
+            CardView {
+                id: task.id,
+                title: task.title.clone(),
+                bot,
+                initial_bot,
+                bot_character: task
+                    .bot
+                    .and_then(|id| team.bot(id))
+                    .map(|bot| bot.character),
+                time: task.time.clone(),
+                note: task.note.clone(),
+                reach: task.reach,
+                kind_unavailable: task
+                    .bot
+                    .and_then(|id| team.bot(id))
+                    .and_then(|bot| bot.kind_unavailable),
+                lifted: pick.is_some_and(|pick| pick.task == task.id),
+                swarm: task.swarm.clone(),
+            }
         };
         let columns = Column::ALL
             .into_iter()
@@ -241,6 +252,78 @@ impl TeamsState {
     pub fn cancel_pick(&mut self) {
         self.set_pick(None);
     }
+
+    /// Returns the initial bot/worker name when `task` was originally assigned to a different actor
+    /// than `current_actor`, or `None` when the same actor started and finished it.
+    pub fn initial_bot_for_task(
+        &self,
+        team: super::types::TeamId,
+        task: &Task,
+        current_actor: Option<&str>,
+    ) -> Option<String> {
+        let team = self.team(team)?;
+        resolve_initial_bot(team, task, current_actor)
+    }
+}
+
+fn mission_task_actor<'a>(
+    mt: &'a massorca_protocol::methods::teams::MissionTask,
+    mission: &'a massorca_protocol::methods::teams::TeamMission,
+    swarm: &'a massorca_protocol::methods::teams::TeamSwarmState,
+) -> Option<&'a str> {
+    mt.bot_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            mt.worker_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            mt.worker_id.as_deref().and_then(|wid| {
+                mission
+                    .workers
+                    .iter()
+                    .chain(swarm.active_workers.iter())
+                    .find(|w| w.id == wid)
+                    .map(|w| w.name.as_str())
+            })
+        })
+}
+
+fn resolve_initial_bot(
+    team: &super::types::Team,
+    task: &Task,
+    current_actor: Option<&str>,
+) -> Option<String> {
+    let current = current_actor.map(str::trim).filter(|s| !s.is_empty())?;
+    let swarm_info = task.swarm.as_ref()?;
+    let swarm = team.swarm.as_ref()?;
+    let mission = swarm
+        .missions
+        .iter()
+        .find(|m| m.id == swarm_info.mission_id)?;
+    let current_mt = mission
+        .tasks
+        .iter()
+        .find(|mt| mt.id == swarm_info.mission_task_id)?;
+    let (_, earliest_mt) = mission
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, mt)| {
+            mt.role == current_mt.role
+                && mt.brief == current_mt.brief
+                && mt.created_at_ms <= current_mt.created_at_ms
+        })
+        .min_by_key(|(idx, mt)| (mt.created_at_ms, *idx))?;
+    let initial = mission_task_actor(earliest_mt, mission, swarm)?;
+    if initial.eq_ignore_ascii_case(current) {
+        return None;
+    }
+    Some(initial.to_owned())
 }
 
 #[cfg(test)]
@@ -409,5 +492,210 @@ mod tests {
 
         state.clear_board_task();
         assert_eq!(state.selected_board_task(board), None);
+    }
+
+    #[test]
+    fn board_view_surfaces_initial_bot_only_when_different_from_completing_bot() {
+        use super::super::types::{Bot, BotId, TaskSwarmInfo};
+        use crate::model::shell::HostReach;
+        use massorca_protocol::methods::teams::{
+            MissionStatus, MissionTask, MissionTaskQueueState, MonitorState, TeamAccess,
+            TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSwarmState,
+        };
+
+        let state = SampleTeamsSource.teams();
+        let javier = BotId(10);
+        let estrellita = BotId(11);
+        let mut team_row = state.team(team()).unwrap().clone();
+        team_row.bots.push(Bot {
+            id: javier,
+            name: "Javier".into(),
+            role: "Backend".into(),
+            kind: "codex".into(),
+            model: None,
+            effort: None,
+            agent: None,
+            kind_unavailable: None,
+            skills: Vec::new(),
+            character: TeamCharacter::Circle,
+        });
+        team_row.bots.push(Bot {
+            id: estrellita,
+            name: "Estrellita".into(),
+            role: "Backend".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            agent: None,
+            kind_unavailable: None,
+            skills: Vec::new(),
+            character: TeamCharacter::Diamond,
+        });
+        let mt_initial = MissionTask {
+            id: "mt-1".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-1".into()),
+            bot_id: Some("b-javier".into()),
+            bot_name: Some("Javier".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Backend".into(),
+            brief: "Fix auth".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Failed,
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        let mt_retry = MissionTask {
+            id: "mt-2".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-2".into()),
+            bot_id: Some("b-estrellita".into()),
+            bot_name: Some("Estrellita".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Backend".into(),
+            brief: "Fix auth".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 2,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 300,
+            updated_at_ms: 400,
+        };
+        let mt_same = MissionTask {
+            id: "mt-3".into(),
+            mission_id: "m-1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k-3".into()),
+            bot_id: Some("b-estrellita".into()),
+            bot_name: Some("Estrellita".into()),
+            worker_id: None,
+            worker_name: None,
+            worker_character: None,
+            role: "Docs".into(),
+            brief: "Write docs".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 3,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 500,
+            updated_at_ms: 600,
+        };
+        team_row.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: Vec::new(),
+            monitor_state: MonitorState::Sleeping,
+            missions: vec![TeamMission {
+                id: "m-1".into(),
+                team_id: "t1".into(),
+                room_message_id: None,
+                title: "Auth".into(),
+                goal: "Fix auth".into(),
+                status: MissionStatus::Active,
+                coordinator_session_id: None,
+                monitor_state: MonitorState::Sleeping,
+                monitor_last_check_at_ms: None,
+                tasks: vec![mt_initial, mt_retry, mt_same],
+                workers: Vec::new(),
+                created_at_ms: 100,
+                updated_at_ms: 600,
+                closed_at_ms: None,
+            }],
+            active_workers: Vec::new(),
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: Vec::new(),
+        });
+        team_row.access = TeamAccess::Full;
+        team_row.tasks = vec![
+            Task {
+                id: TaskId(20),
+                title: "Fix auth".into(),
+                column: Column::Done,
+                bot: Some(estrellita),
+                time: None,
+                reach: HostReach::Connected,
+                note: None,
+                swarm: Some(TaskSwarmInfo {
+                    mission_task_id: "mt-2".into(),
+                    mission_id: "m-1".into(),
+                    role: "Backend".into(),
+                    read_only: false,
+                    worker_id: None,
+                    worker_name: None,
+                    worker_character: None,
+                    worker_status: None,
+                    queue_state: MissionTaskQueueState::Done,
+                    queue_position: 2,
+                    branch: None,
+                    bring_back: None,
+                }),
+            },
+            Task {
+                id: TaskId(21),
+                title: "Write docs".into(),
+                column: Column::Done,
+                bot: Some(estrellita),
+                time: None,
+                reach: HostReach::Connected,
+                note: None,
+                swarm: Some(TaskSwarmInfo {
+                    mission_task_id: "mt-3".into(),
+                    mission_id: "m-1".into(),
+                    role: "Docs".into(),
+                    read_only: false,
+                    worker_id: None,
+                    worker_name: None,
+                    worker_character: None,
+                    worker_status: None,
+                    queue_state: MissionTaskQueueState::Done,
+                    queue_position: 3,
+                    branch: None,
+                    bring_back: None,
+                }),
+            },
+        ];
+
+        let state = TeamsState::connected(Vec::new(), vec![team_row]);
+        let view = state.board_view(BoardOwner::Team(team())).unwrap();
+        let done = &view.columns[3].cards;
+        assert_eq!(done[0].bot.as_deref(), Some("Estrellita"));
+        assert_eq!(done[0].initial_bot.as_deref(), Some("Javier"));
+        assert_eq!(done[1].bot.as_deref(), Some("Estrellita"));
+        assert_eq!(done[1].initial_bot, None);
+    }
+
+    #[test]
+    fn picking_a_card_clears_board_highlight() {
+        let mut state = SampleTeamsSource.teams();
+        state.open_board_task(team(), "1".into());
+        assert_eq!(state.highlighted_task(), Some("1"));
+        state
+            .pick_task(BoardOwner::Team(team()), TaskId(1))
+            .unwrap();
+        assert_eq!(state.highlighted_task(), None);
     }
 }
