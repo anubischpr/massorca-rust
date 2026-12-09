@@ -656,3 +656,69 @@ fn the_temporary_folder_of_this_test_machine_is_on_local_ntfs() {
     layout.secure().expect("created");
     assert!(super::folder_times_are_reliable(&layout.root));
 }
+
+#[test]
+fn desktop_browser_webview_appcontainer_acl_is_skipped_by_secure_root_and_open_desktop_dir() {
+    let layout = Layout::new();
+    layout.secure().expect("created");
+    let cache = layout
+        .root
+        .join("desktop")
+        .join("browser")
+        .join("EBWebView")
+        .join("Default")
+        .join("Cache");
+    fs::create_dir_all(&cache).expect("webview cache dir");
+    let appcontainer_dacl = format!(
+        "D:P(A;OICI;FA;;;{})(A;OICI;0x1301bf;;;S-1-15-3-1024-1-2-3)",
+        user_string()
+    );
+    set_dacl(&cache, &appcontainer_dacl, false).expect("set appcontainer capability ACL");
+
+    assert_eq!(layout.secure().expect("private"), RootAccess::Private);
+
+    let profile = crate::Profile::resolve_with(Some(layout.home.clone()), None, |_| None)
+        .expect("profile resolves");
+    drop(crate::open_desktop_dir(&profile).expect("desktop dir opens despite EBWebView ACL"));
+}
+
+#[test]
+fn desktop_browser_root_and_desktop_state_still_refuse_writable_by_others() {
+    let layout = Layout::new();
+    layout.secure().expect("created");
+    let browser = layout.root.join("desktop").join("browser");
+    fs::create_dir_all(&browser).expect("browser dir");
+    set_dacl(&browser, "D:(A;;FA;;;WD)", false).expect("grant everyone on browser dir");
+
+    assert_eq!(
+        refused_paths(layout.secure()),
+        ("writable", vec![browser.clone()])
+    );
+    let profile = crate::Profile::resolve_with(Some(layout.home.clone()), None, |_| None)
+        .expect("profile resolves");
+    assert!(matches!(
+        crate::open_desktop_dir(&profile),
+        Err(RootAccessError::ReadableByOthers { ref paths })
+            if paths == std::slice::from_ref(&browser)
+    ));
+
+    // Restore browser dir, then verify desktop/state/sub is still strictly scanned.
+    set_dacl(
+        &browser,
+        &format!("D:P(A;OICI;FA;;;{})", user_string()),
+        false,
+    )
+    .expect("restore browser dir");
+    let state_sub = layout.root.join("desktop").join("state").join("sub");
+    fs::create_dir_all(&state_sub).expect("state sub dir");
+    set_dacl(&state_sub, "D:(A;;FA;;;WD)", false).expect("grant everyone on state sub");
+
+    assert_eq!(
+        refused_paths(layout.secure()),
+        ("writable", vec![state_sub])
+    );
+    assert!(matches!(
+        crate::open_desktop_dir(&profile),
+        Err(RootAccessError::ReadableByOthers { .. })
+    ));
+}

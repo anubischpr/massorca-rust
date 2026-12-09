@@ -258,7 +258,7 @@ fn scan_entries(root: &Path, uid: u32, owner: Owner) -> io::Result<Findings> {
                 findings.add_foreign(path);
             } else if !metadata.file_type().is_symlink() && metadata.mode() & OTHER_WRITE != 0 {
                 findings.add_writable(path);
-            } else if metadata.is_dir() {
+            } else if metadata.is_dir() && path != root.join("desktop").join("browser") {
                 pending.push(path);
             }
             if findings.is_full() {

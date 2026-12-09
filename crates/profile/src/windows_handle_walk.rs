@@ -4,7 +4,10 @@
 //! for a link mid-walk cannot redirect it. Any reparse point below is refused. The walk goes depth first and holds only
 //! the folders on the current path open; it refuses a tree deeper than `MAX_DEPTH` or larger than `MAX_ENTRIES`.
 //! Every unsafe call states, in its `SAFETY` comment, the invariant it relies on.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "calls Windows directory handle APIs directly (ADR 0073)"
+)]
 
 use std::fs::File;
 use std::io;
@@ -95,8 +98,28 @@ pub(crate) fn walk_below(
     access: WalkAccess,
     visit: &mut dyn FnMut(Entry<'_>) -> Result<(), RootAccessError>,
 ) -> Result<(), RootAccessError> {
+    walk_below_skipping(dir, dir_path, access, None, visit)
+}
+
+/// Visits every entry below the folder `dir` like [`walk_below`], checking any matching top-level directory itself
+/// without descending into it.
+pub(crate) fn walk_below_skipping(
+    dir: &File,
+    dir_path: &Path,
+    access: WalkAccess,
+    skip_top_level_dir: Option<&str>,
+    visit: &mut dyn FnMut(Entry<'_>) -> Result<(), RootAccessError>,
+) -> Result<(), RootAccessError> {
     let mut visited = 0;
-    walk_folder(dir, dir_path, 1, access, &mut visited, visit)
+    walk_folder(
+        dir,
+        dir_path,
+        1,
+        access,
+        skip_top_level_dir,
+        &mut visited,
+        visit,
+    )
 }
 
 fn walk_folder(
@@ -104,11 +127,13 @@ fn walk_folder(
     folder_path: &Path,
     depth: usize,
     access: WalkAccess,
+    skip_top_level_dir: Option<&str>,
     visited: &mut usize,
     visit: &mut dyn FnMut(Entry<'_>) -> Result<(), RootAccessError>,
 ) -> Result<(), RootAccessError> {
     for (name, listed_attributes) in list_entries(folder)? {
-        let path = folder_path.join(String::from_utf16_lossy(&name));
+        let name_str = String::from_utf16_lossy(&name);
+        let path = folder_path.join(&name_str);
         if depth > MAX_DEPTH {
             return Err(too_large(
                 &path,
@@ -141,8 +166,18 @@ fn walk_folder(
             file: &file,
             is_dir,
         })?;
-        if is_dir {
-            walk_folder(&file, &path, depth + 1, access, visited, visit)?;
+        let skip = depth == 1
+            && skip_top_level_dir.is_some_and(|skip| name_str.eq_ignore_ascii_case(skip));
+        if is_dir && !skip {
+            walk_folder(
+                &file,
+                &path,
+                depth + 1,
+                access,
+                skip_top_level_dir,
+                visited,
+                visit,
+            )?;
         }
     }
     Ok(())

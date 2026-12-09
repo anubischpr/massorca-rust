@@ -48,13 +48,22 @@ pub struct PrivateDir {
 /// folder that is only readable by others is set `0700`. Run `secure_root` first, so the folder it sits in is checked.
 pub fn open_private_dir(dir: &Path) -> Result<PrivateDir, RootAccessError> {
     platform_create_private_dir(dir)?;
-    open_existing(dir)
+    open_existing(dir, None)
+}
+
+/// Opens `dir` like [`open_private_dir`], checking any matching top-level directory itself without descending into it.
+pub(crate) fn open_private_dir_skipping_child(
+    dir: &Path,
+    skip_child: &str,
+) -> Result<PrivateDir, RootAccessError> {
+    platform_create_private_dir(dir)?;
+    open_existing(dir, Some(skip_child))
 }
 
 #[cfg(windows)]
-fn open_existing(dir: &Path) -> Result<PrivateDir, RootAccessError> {
+fn open_existing(dir: &Path, skip_child: Option<&str>) -> Result<PrivateDir, RootAccessError> {
     use crate::windows_profile_root::{
-        FolderAccess, check_below, folder_access, make_owner_only_below,
+        FolderAccess, check_below_skipping, folder_access, make_owner_only_below_skipping,
     };
 
     let paths = || vec![dir.to_path_buf()];
@@ -63,7 +72,7 @@ fn open_existing(dir: &Path) -> Result<PrivateDir, RootAccessError> {
         FolderAccess::Private => {}
         // Entries below may have inherited a grant the folder only passed on (inherit-only), so everything below is
         // made owner-only too, through handles and while the folder stays pinned.
-        FolderAccess::OwnersOnly => make_owner_only_below(dir)?,
+        FolderAccess::OwnersOnly => make_owner_only_below_skipping(dir, skip_child)?,
         FolderAccess::WritableByOthers => {
             return Err(RootAccessError::WritableByOthers { paths: paths() });
         }
@@ -73,7 +82,7 @@ fn open_existing(dir: &Path) -> Result<PrivateDir, RootAccessError> {
     }
     // The folder holds secrets, so on every open anything below it that is a link or that others can reach is
     // refused.
-    check_below(dir)?;
+    check_below_skipping(dir, skip_child)?;
     Ok(PrivateDir {
         path: dir.to_path_buf(),
         pin: held,
@@ -111,7 +120,7 @@ fn pin_waiting(dir: &Path) -> Result<crate::windows_dir_access::PinnedDir, RootA
 }
 
 #[cfg(unix)]
-fn open_existing(dir: &Path) -> Result<PrivateDir, RootAccessError> {
+fn open_existing(dir: &Path, _skip_child: Option<&str>) -> Result<PrivateDir, RootAccessError> {
     let file = crate::unix_dir_fd::open_dir(None, dir).map_err(|error| refused_open(dir, error))?;
     Ok(PrivateDir {
         path: dir.to_path_buf(),

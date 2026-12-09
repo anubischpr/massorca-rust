@@ -1,7 +1,10 @@
 //! Windows access of the profile root (ADR 0073): created with a protected owner-only DACL, checked and repaired on start.
 //! Descriptors are read as SDDL and parsed: SIDs are compared as SIDs (`EqualSid`), access masks as numbers.
 //! Every unsafe call states, in its `SAFETY` comment, the invariant it relies on.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "calls Windows security descriptor and ACL APIs directly (ADR 0073)"
+)]
 
 use std::fs;
 use std::io;
@@ -240,24 +243,33 @@ pub(crate) fn folder_access(path: &Path) -> Result<FolderAccess, RootAccessError
 /// reparse point below is refused with `UnsafeLocation`, and an explicit grant to anyone outside the accepted owners
 /// and Administrators with `ReadableByOthers`, before anything changes. Then each entry gets the protected owner-only
 /// DACL through its own handle, and `dir` last. Nothing outside `dir` is opened or changed.
-pub(crate) fn make_owner_only_below(dir: &Path) -> Result<(), RootAccessError> {
+pub(crate) fn make_owner_only_below_skipping(
+    dir: &Path,
+    skip_top_level_dir: Option<&str>,
+) -> Result<(), RootAccessError> {
     use std::os::windows::io::AsRawHandle;
 
-    use crate::windows_handle_walk::{WalkAccess, open_folder, walk_below};
+    use crate::windows_handle_walk::{WalkAccess, open_folder, walk_below_skipping};
 
     let trusted = Trusted::current()?;
     // First pass: refuse before anything changes.
     let folder = open_folder(dir, WalkAccess::Read)?;
     let mut exposed = Vec::new();
-    walk_below(&folder, dir, WalkAccess::Read, &mut |entry| {
-        let descriptor = Descriptor::parse(&sddl_of_handle(entry.file.as_raw_handle())?);
-        if descriptor.grants_explicitly_to_others(&trusted)
-            && exposed.len() < crate::root_access::MAX_LISTED_ENTRIES
-        {
-            exposed.push(entry.path.to_path_buf());
-        }
-        Ok(())
-    })?;
+    walk_below_skipping(
+        &folder,
+        dir,
+        WalkAccess::Read,
+        skip_top_level_dir,
+        &mut |entry| {
+            let descriptor = Descriptor::parse(&sddl_of_handle(entry.file.as_raw_handle())?);
+            if descriptor.grants_explicitly_to_others(&trusted)
+                && exposed.len() < crate::root_access::MAX_LISTED_ENTRIES
+            {
+                exposed.push(entry.path.to_path_buf());
+            }
+            Ok(())
+        },
+    )?;
     if !exposed.is_empty() {
         return Err(RootAccessError::ReadableByOthers { paths: exposed });
     }
@@ -267,17 +279,23 @@ pub(crate) fn make_owner_only_below(dir: &Path) -> Result<(), RootAccessError> {
     let folder_dacl = owner_only_dir_dacl_sddl(user)?;
     let file_dacl = format!("D:P(A;;FA;;;{user})");
     let folder = open_folder(dir, WalkAccess::Change)?;
-    walk_below(&folder, dir, WalkAccess::Change, &mut |entry| {
-        set_dacl_through(
-            entry.file,
-            if entry.is_dir {
-                &folder_dacl
-            } else {
-                &file_dacl
-            },
-        )?;
-        Ok(())
-    })?;
+    walk_below_skipping(
+        &folder,
+        dir,
+        WalkAccess::Change,
+        skip_top_level_dir,
+        &mut |entry| {
+            set_dacl_through(
+                entry.file,
+                if entry.is_dir {
+                    &folder_dacl
+                } else {
+                    &file_dacl
+                },
+            )?;
+            Ok(())
+        },
+    )?;
     set_dacl_through(&folder, &folder_dacl)?;
     Ok(())
 }
@@ -285,23 +303,33 @@ pub(crate) fn make_owner_only_below(dir: &Path) -> Result<(), RootAccessError> {
 /// Checks everything below `dir` the same way, through handles that never follow a link: a reparse point is refused
 /// with `UnsafeLocation`, a tree too deep or too large is refused, and up to `MAX_LISTED_ENTRIES` entries whose DACL
 /// gives anyone outside the accepted owners and Administrators any access are refused with `ReadableByOthers`.
-pub(crate) fn check_below(dir: &Path) -> Result<(), RootAccessError> {
+/// When `skip_top_level_dir` is set, that matching top-level directory itself is checked without descending into it.
+pub(crate) fn check_below_skipping(
+    dir: &Path,
+    skip_top_level_dir: Option<&str>,
+) -> Result<(), RootAccessError> {
     use std::os::windows::io::AsRawHandle;
 
-    use crate::windows_handle_walk::{WalkAccess, open_folder, walk_below};
+    use crate::windows_handle_walk::{WalkAccess, open_folder, walk_below_skipping};
 
     let trusted = Trusted::current()?;
     let folder = open_folder(dir, WalkAccess::Read)?;
     let mut exposed = Vec::new();
-    walk_below(&folder, dir, WalkAccess::Read, &mut |entry| {
-        let descriptor = Descriptor::parse(&sddl_of_handle(entry.file.as_raw_handle())?);
-        if descriptor.grants_any_to_others(&trusted)
-            && exposed.len() < crate::root_access::MAX_LISTED_ENTRIES
-        {
-            exposed.push(entry.path.to_path_buf());
-        }
-        Ok(())
-    })?;
+    walk_below_skipping(
+        &folder,
+        dir,
+        WalkAccess::Read,
+        skip_top_level_dir,
+        &mut |entry| {
+            let descriptor = Descriptor::parse(&sddl_of_handle(entry.file.as_raw_handle())?);
+            if descriptor.grants_any_to_others(&trusted)
+                && exposed.len() < crate::root_access::MAX_LISTED_ENTRIES
+            {
+                exposed.push(entry.path.to_path_buf());
+            }
+            Ok(())
+        },
+    )?;
     if exposed.is_empty() {
         Ok(())
     } else {
@@ -431,7 +459,7 @@ fn scan_entries(
             let path = entry.path();
             let is_dir = entry.file_type()?.is_dir();
             if unchanged {
-                if is_dir {
+                if is_dir && !is_desktop_browser_dir(root, &path) {
                     pending.push(path);
                 }
                 continue;
@@ -451,7 +479,7 @@ fn scan_entries(
                     } else if descriptor.grants_write_to_others(trusted) {
                         clean = false;
                         findings.add_writable(path);
-                    } else if is_dir {
+                    } else if is_dir && !is_desktop_browser_dir(root, &path) {
                         pending.push(path);
                     }
                 }
@@ -471,6 +499,23 @@ fn scan_entries(
         }
     }
     Ok((findings, scanned))
+}
+
+/// Embedded browser internals under `<profile>/desktop/browser` receive sandbox ACLs from WebView2;
+/// `desktop/browser` itself is still checked, while its engine-managed subtree is skipped.
+fn is_desktop_browser_dir(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (
+            Some(std::path::Component::Normal(first)),
+            Some(std::path::Component::Normal(second)),
+            None
+        ) if first.eq_ignore_ascii_case("desktop") && second.eq_ignore_ascii_case("browser")
+    )
 }
 
 /// Creates `dir` with the owner-only descriptor in one call, so it is never reachable by others; false when it existed.

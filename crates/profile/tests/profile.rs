@@ -357,3 +357,28 @@ fn the_socket_file_is_readable_only_by_its_owner() {
         .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[test]
+fn open_desktop_dir_allows_existing_desktop_browser_contents() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let profile = Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        no_env,
+    )
+    .expect("the profile resolves");
+
+    let desktop = massorca_profile::open_desktop_dir(&profile).expect("desktop dir opens");
+    let browser_cache = profile
+        .desktop_dir()
+        .join("browser")
+        .join("EBWebView")
+        .join("Default")
+        .join("Cache");
+    std::fs::create_dir_all(&browser_cache).expect("browser cache created");
+    std::fs::write(browser_cache.join("index"), b"ok").expect("cache file written");
+    drop(desktop);
+
+    ensure_dir(&profile).expect("profile stays valid");
+    drop(massorca_profile::open_desktop_dir(&profile).expect("desktop dir reopens"));
+}
