@@ -30,6 +30,7 @@ mod secrets;
 mod skills;
 mod team_room;
 mod team_routines;
+mod team_swarm;
 mod teams;
 mod terminals;
 mod update;
@@ -87,6 +88,9 @@ pub(crate) use team_room::RoomCommand;
 pub use team_room::{NO_CARDS, NO_ROOM, TeamRoomRead, TeamRooms};
 #[cfg(test)]
 pub(crate) use team_routines::RoutineCommand;
+#[cfg(test)]
+pub(crate) use team_swarm::SwarmCommand;
+pub use team_swarm::{NO_SWARM, TeamSwarmRead, TeamSwarms};
 #[cfg(test)]
 pub(crate) use teams::TeamCommand;
 pub use teams::{ProjectRecord, TeamIds, TeamRecord, TeamsRead};

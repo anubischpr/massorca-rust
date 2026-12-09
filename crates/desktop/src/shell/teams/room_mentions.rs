@@ -7,6 +7,7 @@ use gpui::{
     Window, div, px,
 };
 use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, TeamRoomMentionsParams};
+use massorca_protocol::methods::teams::SwarmWorkerStatus;
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::tokens::SPACE_1;
 use massorca_ui::{IconName, Theme};
@@ -62,7 +63,10 @@ impl Shell {
             return;
         }
         self.room_page.mentions.asked = asked.clone();
+        let swarm_mentions = self.swarm_mention_suggestions(team, &query);
+        self.room_page.mentions.shown = swarm_mentions.clone();
         let (Some(service), Some(key)) = (self.service.clone(), self.team_key(team, cx)) else {
+            cx.notify();
             return;
         };
         let params = TeamRoomMentionsParams {
@@ -75,14 +79,64 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 // An answer for a word no longer typed is dropped.
                 if shell.room_page.mentions.asked == asked {
-                    shell.room_page.mentions.shown =
-                        answer.map(|found| found.mentions).unwrap_or_default();
+                    let server = answer.map(|found| found.mentions).unwrap_or_default();
+                    shell.room_page.mentions.shown = merge_mentions(server, swarm_mentions);
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Swarm participants (`@Coordinator`, `@Monitor`, active ephemeral workers) matching `query`.
+    fn swarm_mention_suggestions(&self, team: TeamId, query: &str) -> Vec<RoomMention> {
+        let teams = self.model.teams();
+        let Some(team_data) = teams.team(team) else {
+            return Vec::new();
+        };
+        if !teams.is_swarm_offered() && team_data.swarm.is_none() {
+            return Vec::new();
+        }
+        let lower = query.to_ascii_lowercase();
+        if lower.starts_with("team:") || lower.starts_with("project:") || lower.starts_with("file:")
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (id, label) in [
+            ("coordinator".to_owned(), "Coordinator".to_owned()),
+            ("monitor".to_owned(), "Monitor".to_owned()),
+        ] {
+            if label.to_ascii_lowercase().contains(&lower) {
+                out.push(RoomMention {
+                    kind: RoomMentionKind::Bot,
+                    id,
+                    label: label.clone(),
+                    insert: format!("@{label}"),
+                    project: None,
+                });
+            }
+        }
+        if let Some(swarm) = &team_data.swarm {
+            for worker in &swarm.active_workers {
+                if matches!(worker.status, SwarmWorkerStatus::Archived) {
+                    continue;
+                }
+                if worker.name.to_ascii_lowercase().contains(&lower)
+                    || worker.role.to_ascii_lowercase().contains(&lower)
+                {
+                    out.push(RoomMention {
+                        kind: RoomMentionKind::Bot,
+                        id: worker.id.clone(),
+                        label: format!("{} ({})", worker.name, worker.role),
+                        insert: format!("@{}", worker.name),
+                        project: None,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Puts `insert` in place of the field's last `@` word.
@@ -112,6 +166,19 @@ impl Shell {
             _ => Vec::new(),
         }
     }
+}
+
+/// Merges server-returned mentions with local Swarm mentions without duplicate inserts.
+fn merge_mentions(mut server: Vec<RoomMention>, swarm: Vec<RoomMention>) -> Vec<RoomMention> {
+    for mention in swarm {
+        if !server
+            .iter()
+            .any(|existing| existing.insert.eq_ignore_ascii_case(&mention.insert))
+        {
+            server.push(mention);
+        }
+    }
+    server
 }
 
 /// The row of suggestions above the composer's field; nothing while there are none.

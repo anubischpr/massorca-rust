@@ -13,7 +13,7 @@ use super::shell::{
     Agent, AgentState, HostGroup, HostReach, PlaceholderRow, ProjectGroup, ServiceNotice,
     ServiceStatus, ServiceTone, ShellSnapshot, StatusBarModel, WorkspaceRow,
 };
-use super::teams::{TeamsState, live_teams};
+use super::teams::{TeamsState, live_teams_with_swarm};
 use super::workspace_flow::NO_PROJECT_LABEL;
 use crate::model::marketplace::DEFAULT_AGENT_KEY;
 use crate::service::{ConnectionState, StoreState};
@@ -306,9 +306,14 @@ pub const NOTICE_TICK: Duration = Duration::from_secs(1);
 /// read has answered on it, there are no teams and nothing can change.
 pub fn teams_view(state: &StoreState) -> TeamsState {
     match &state.teams {
-        Some(records) if state.connection.is_connected() => {
-            live_teams(&state.team_ids, LOCAL_HOST, records, &state.agent_kinds)
-        }
+        Some(records) if state.connection.is_connected() => live_teams_with_swarm(
+            &state.team_ids,
+            LOCAL_HOST,
+            records,
+            &state.agent_kinds,
+            Some(&state.team_swarms),
+            state.team_swarm_offered,
+        ),
         _ => TeamsState::unavailable(),
     }
 }

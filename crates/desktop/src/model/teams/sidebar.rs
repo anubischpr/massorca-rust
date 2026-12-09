@@ -101,8 +101,19 @@ fn team_row(team: &Team, current: Option<TeamPage>) -> TeamRow {
             .iter()
             .flat_map(|project| project.tasks.iter()),
     );
-    let working = all_tasks.clone().any(|task| task.column == Column::Running);
+    let working =
+        all_tasks.clone().any(|task| task.column == Column::Running) || team.has_active_swarm();
     let waiting = all_tasks.any(|task| task.column == Column::Waiting);
+    let conference_hint = {
+        let active = team.swarm_running_count() + team.swarm_queued_count();
+        if active > 0 {
+            format!("{active} active")
+        } else if team.has_active_swarm() {
+            "Active".into()
+        } else {
+            "Nothing open".into()
+        }
+    };
     TeamRow {
         id: team.id,
         name: team.name.clone(),
@@ -113,7 +124,7 @@ fn team_row(team: &Team, current: Option<TeamPage>) -> TeamRow {
         selected: current.is_some_and(|page| page.team() == team.id),
         conference: ChildRow {
             label: "Conference room",
-            hint: "Nothing open".into(),
+            hint: conference_hint,
             page: conference,
             selected: current == Some(conference),
         },

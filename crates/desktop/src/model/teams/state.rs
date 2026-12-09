@@ -108,6 +108,8 @@ pub struct TeamsState {
     hide_finished_projects: bool,
     /// The run history of the routine page that is open, if one is.
     routine_history: Option<RoutineHistory>,
+    /// Whether the connected service offers Bot Teams Swarm Mode (`team-swarm/1`).
+    swarm_offered: bool,
     next_id: u32,
 }
 
@@ -134,8 +136,17 @@ impl TeamsState {
             board_filters: BTreeMap::new(),
             hide_finished_projects: false,
             routine_history: None,
+            swarm_offered: false,
             next_id,
         }
+    }
+
+    pub fn is_swarm_offered(&self) -> bool {
+        self.swarm_offered
+    }
+
+    pub fn set_swarm_offered(&mut self, offered: bool) {
+        self.swarm_offered = offered;
     }
 
     pub fn is_connected(&self) -> bool {
@@ -268,6 +279,7 @@ impl TeamsState {
             addresses: Vec::new(),
             memory: Vec::new(),
             files: Vec::new(),
+            swarm: None,
         });
         self.selected = Some(id);
         Ok(id)

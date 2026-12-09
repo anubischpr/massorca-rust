@@ -194,7 +194,7 @@ pub(super) fn session_delete_dialog(
 
 /// A flow's dialog: its kind picks the style, its copy names what would be lost and gives the action's
 /// words, and its error, when it has one, shows under the body. `extra` sits under the copy.
-pub(super) fn flow_dialog(
+pub(in crate::shell) fn flow_dialog(
     id: &'static str,
     copy: DialogCopy,
     busy: bool,

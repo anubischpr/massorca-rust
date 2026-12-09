@@ -24,6 +24,8 @@ mod routine_menu;
 mod routine_service;
 mod routines;
 mod sidebar;
+mod swarm_panel;
+mod system_role_dialog;
 mod team_bots;
 mod team_switch;
 
@@ -35,7 +37,9 @@ use gpui::{
     App, IntoElement, KeyDownEvent, ParentElement, Role, Styled, WeakEntity, Window, div,
     prelude::*, px,
 };
-use massorca_protocol::methods::teams::TeamCharacter;
+use massorca_protocol::methods::teams::{
+    MissionStatus, MonitorState, SwarmCharacter, SwarmWorkerStatus, TeamCharacter,
+};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::style::FocusRing;
 use massorca_ui::tokens::{
@@ -132,7 +136,64 @@ fn team_shape(character: TeamCharacter) -> TeamShape {
     }
 }
 
-/// Live character state for a team based on host reachability and task columns.
+/// Maps a protocol `SwarmCharacter` to its `TeamShape`.
+pub(super) fn swarm_shape(character: SwarmCharacter) -> TeamShape {
+    match character {
+        SwarmCharacter::Square => TeamShape::Square,
+        SwarmCharacter::Circle => TeamShape::Circle,
+        SwarmCharacter::Triangle | SwarmCharacter::Unknown => TeamShape::Triangle,
+        SwarmCharacter::Hexagon => TeamShape::Hexagon,
+        SwarmCharacter::Diamond => TeamShape::Diamond,
+        SwarmCharacter::Blob => TeamShape::Blob,
+    }
+}
+
+/// Live character state for `Coordinator` on `team`.
+pub(super) fn coordinator_character_state(team: &Team) -> CharacterState {
+    if matches!(team.reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    if team.has_active_swarm() {
+        CharacterState::Working
+    } else {
+        CharacterState::Idle
+    }
+}
+
+/// Live character state for `Monitor` on `team`.
+pub(super) fn monitor_character_state(team: &Team) -> CharacterState {
+    if matches!(team.reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    if team
+        .swarm
+        .as_ref()
+        .is_some_and(|swarm| swarm.monitor_state == MonitorState::Awake)
+    {
+        CharacterState::Working
+    } else {
+        CharacterState::Idle
+    }
+}
+
+/// Live character state for an ephemeral Swarm worker.
+pub(super) fn swarm_worker_character_state(
+    status: SwarmWorkerStatus,
+    reach: HostReach,
+) -> CharacterState {
+    if matches!(reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    match status {
+        SwarmWorkerStatus::Queued => CharacterState::Waiting,
+        SwarmWorkerStatus::Running => CharacterState::Working,
+        SwarmWorkerStatus::Completed => CharacterState::Done,
+        SwarmWorkerStatus::Failed => CharacterState::Stuck,
+        SwarmWorkerStatus::Archived | SwarmWorkerStatus::Unknown => CharacterState::Idle,
+    }
+}
+
+/// Live character state for a team based on host reachability, task columns, and active Swarm work.
 pub(super) fn team_character_state(team: &Team) -> CharacterState {
     if matches!(team.reach, HostReach::Unreachable { .. }) {
         return CharacterState::Unreachable;
@@ -142,7 +203,16 @@ pub(super) fn team_character_state(team: &Team) -> CharacterState {
             .iter()
             .flat_map(|project| project.tasks.iter()),
     );
-    if tasks.clone().any(|task| task.column == Column::Running) {
+    if tasks.clone().any(|task| task.column == Column::Running)
+        || team.swarm.as_ref().is_some_and(|swarm| {
+            swarm.missions.iter().any(|mission| {
+                matches!(
+                    mission.status,
+                    MissionStatus::Planning | MissionStatus::Active
+                )
+            }) || swarm.queue.running_count > 0
+        })
+    {
         CharacterState::Working
     } else if tasks.any(|task| task.column == Column::Waiting) {
         CharacterState::Waiting

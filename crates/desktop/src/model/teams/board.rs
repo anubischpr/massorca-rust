@@ -3,7 +3,7 @@
 
 use super::filters::keeps;
 use super::state::{TeamError, TeamsState};
-use super::types::{BoardOwner, Column, Pick, Task, TaskId};
+use super::types::{BoardOwner, Column, Pick, Task, TaskId, TaskSwarmInfo};
 use crate::model::shell::HostReach;
 use massorca_protocol::methods::teams::TeamCharacter;
 
@@ -21,6 +21,8 @@ pub struct CardView {
     pub kind_unavailable: Option<&'static str>,
     /// The card is picked up for a move and drawn raised.
     pub lifted: bool,
+    /// Linked Swarm mission task metadata (lane queue, ephemeral worker, bring-back status).
+    pub swarm: Option<TaskSwarmInfo>,
 }
 
 /// One column of a Board and its cards, in the order they show.
@@ -187,6 +189,7 @@ impl TeamsState {
                 .and_then(|id| team.bot(id))
                 .and_then(|bot| bot.kind_unavailable),
             lifted: pick.is_some_and(|pick| pick.task == task.id),
+            swarm: task.swarm.clone(),
         };
         let columns = Column::ALL
             .into_iter()

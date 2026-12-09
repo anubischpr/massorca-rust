@@ -17,8 +17,9 @@ use massorca_profile::Profile;
 use massorca_protocol::PeerInfo;
 use massorca_protocol::methods::tasks::{Column, TaskCreateParams};
 use massorca_protocol::methods::teams::{
-    BoardParams, BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, TeamAccess,
-    TeamCreateParams, TeamProjectAddParams, TeamRef, TeamUpdateParams,
+    BoardParams, BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, SwarmCharacter,
+    SystemRoleKind, TeamAccess, TeamCreateParams, TeamProjectAddParams, TeamRef,
+    TeamSwarmConfigUpdateParams, TeamSystemRoleUpdateParams, TeamUpdateParams,
 };
 use massorca_server::{RunningService, Service, ServiceConfig};
 use tempfile::TempDir;
@@ -1561,4 +1562,107 @@ fn base_bot_update_params() -> massorca_protocol::methods::teams::BotUpdateParam
         character: None,
         skills: None,
     }
+}
+
+#[tokio::test]
+async fn swarm_state_system_roles_and_config_sync_across_bridge_and_teams_view() {
+    let home = temp_home();
+    let service = start_service(home.path()).await;
+    let client = client_of(home.path()).await;
+    let created = client
+        .team_create(&TeamCreateParams {
+            name: "SwarmOps".into(),
+            ..base_team_create_params()
+        })
+        .await
+        .expect("team created");
+
+    let (_bridge, handle, mut updates) = bridge_for(home.path());
+    let mut state = StoreState::default();
+    until(
+        &mut updates,
+        &mut state,
+        "initial swarm snapshot to load",
+        |s| {
+            s.connection.is_connected()
+                && s.team_swarm_offered
+                && s.team_swarms.contains_key(&created.id)
+                && s.teams
+                    .as_ref()
+                    .is_some_and(|t| t.iter().any(|r| r.team.id == created.id))
+        },
+    )
+    .await;
+
+    let initial_view = teams_view(&state);
+    assert!(initial_view.is_swarm_offered());
+    let team = initial_view
+        .teams()
+        .iter()
+        .find(|t| t.name == "SwarmOps")
+        .expect("SwarmOps in teams_view");
+    assert!(team.bots.is_empty());
+    let swarm = team.swarm.as_ref().expect("swarm attached");
+    assert_eq!(swarm.config.max_concurrent_workers, 5);
+    assert!(team.system_role(SystemRoleKind::Coordinator).is_some());
+    assert!(team.system_role(SystemRoleKind::Monitor).is_some());
+
+    handle
+        .update_system_role(TeamSystemRoleUpdateParams {
+            team: created.id.clone(),
+            role: SystemRoleKind::Coordinator,
+            character: Some(SwarmCharacter::Blob),
+            kind: None,
+            model: None,
+            effort: None,
+            enabled: None,
+        })
+        .await
+        .expect("coordinator updated");
+    handle
+        .update_swarm_config(TeamSwarmConfigUpdateParams {
+            team: created.id.clone(),
+            max_concurrent_workers: 8,
+        })
+        .await
+        .expect("concurrency cap updated");
+
+    until(
+        &mut updates,
+        &mut state,
+        "swarm updates to sync via events",
+        |s| {
+            s.team_swarms.get(&created.id).is_some_and(|read| {
+                read.state.as_ref().is_ok_and(|sw| {
+                    sw.config.max_concurrent_workers == 8
+                        && sw.system_roles.iter().any(|r| {
+                            r.role == SystemRoleKind::Coordinator
+                                && r.character == SwarmCharacter::Blob
+                        })
+                })
+            })
+        },
+    )
+    .await;
+
+    let updated_view = teams_view(&state);
+    let updated_team = updated_view
+        .teams()
+        .iter()
+        .find(|t| t.name == "SwarmOps")
+        .expect("SwarmOps still present");
+    assert_eq!(
+        updated_team
+            .system_role(SystemRoleKind::Coordinator)
+            .map(|r| r.character),
+        Some(SwarmCharacter::Blob)
+    );
+    assert_eq!(
+        updated_team
+            .swarm
+            .as_ref()
+            .map(|s| s.config.max_concurrent_workers),
+        Some(8)
+    );
+    stop_service(service).await;
 }

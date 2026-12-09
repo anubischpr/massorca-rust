@@ -4,17 +4,18 @@
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::tasks::Column as WireColumn;
 use massorca_protocol::methods::teams::{
-    Board, Bot as WireBot, Routine as WireRoutine, RoutineCadence, RoutineWeekday as WireWeekday,
+    Board, Bot as WireBot, MissionTask, Routine as WireRoutine, RoutineCadence,
+    RoutineWeekday as WireWeekday, TeamSwarmState,
 };
 
 use super::state::TeamsState;
 use super::types::{
     Bot, BotId, Cadence, Column, HostChoice, Project, ProjectId, Routine, RoutineId, Task, TaskId,
-    Team, TeamId, Weekday,
+    TaskSwarmInfo, Team, TeamId, Weekday, swarm_to_team_character,
 };
 use crate::model::agent_kinds::kind_unavailable_reason;
 use crate::model::shell::{Agent, HostReach};
-use crate::service::{ProjectRecord, TeamIds, TeamRecord};
+use crate::service::{ProjectRecord, TeamIds, TeamRecord, TeamSwarms};
 
 /// The teams a read named, on one host. A record or card whose id `ids` does not number is left out. `kinds`
 /// are the service's agent kinds, which say whether a bot's kind runs here.
@@ -24,18 +25,43 @@ pub fn live_teams(
     records: &[TeamRecord],
     kinds: &[AgentKind],
 ) -> TeamsState {
+    live_teams_with_swarm(ids, host, records, kinds, None, false)
+}
+
+/// Like [`live_teams`], also attaching per-team Swarm Mode snapshots when available.
+pub fn live_teams_with_swarm(
+    ids: &TeamIds,
+    host: &str,
+    records: &[TeamRecord],
+    kinds: &[AgentKind],
+    swarms: Option<&TeamSwarms>,
+    swarm_offered: bool,
+) -> TeamsState {
     let hosts = vec![HostChoice {
         name: host.to_owned(),
         reach: HostReach::Connected,
     }];
     let teams = records
         .iter()
-        .filter_map(|record| live_team(ids, host, record, kinds))
+        .filter_map(|record| {
+            let swarm = swarms
+                .and_then(|map| map.get(&record.team.id))
+                .and_then(|read| read.state.as_ref().ok());
+            live_team(ids, host, record, kinds, swarm)
+        })
         .collect();
-    TeamsState::connected(hosts, teams)
+    let mut state = TeamsState::connected(hosts, teams);
+    state.set_swarm_offered(swarm_offered);
+    state
 }
 
-fn live_team(ids: &TeamIds, host: &str, record: &TeamRecord, kinds: &[AgentKind]) -> Option<Team> {
+fn live_team(
+    ids: &TeamIds,
+    host: &str,
+    record: &TeamRecord,
+    kinds: &[AgentKind],
+    swarm: Option<&TeamSwarmState>,
+) -> Option<Team> {
     let bots: Vec<Bot> = record
         .bots
         .iter()
@@ -58,11 +84,11 @@ fn live_team(ids: &TeamIds, host: &str, record: &TeamRecord, kinds: &[AgentKind]
         lead,
         access: record.team.access,
         workspaces: record.team.workspaces,
-        tasks: live_tasks(ids, &record.board),
+        tasks: live_tasks(ids, &record.board, swarm),
         projects: record
             .projects
             .iter()
-            .filter_map(|project| live_project(ids, project))
+            .filter_map(|project| live_project(ids, project, swarm))
             .collect(),
         routines: record
             .routines
@@ -72,6 +98,7 @@ fn live_team(ids: &TeamIds, host: &str, record: &TeamRecord, kinds: &[AgentKind]
         addresses: Vec::new(),
         memory: Vec::new(),
         files: Vec::new(),
+        swarm: swarm.cloned(),
     })
 }
 
@@ -137,7 +164,11 @@ fn weekday_of(day: WireWeekday) -> Option<Weekday> {
 }
 
 /// A project of a team as the page draws it, with the cards of its own Board; `None` when its id is not numbered.
-fn live_project(ids: &TeamIds, record: &ProjectRecord) -> Option<Project> {
+fn live_project(
+    ids: &TeamIds,
+    record: &ProjectRecord,
+    swarm: Option<&TeamSwarmState>,
+) -> Option<Project> {
     Some(Project {
         id: ProjectId(ids.get(&record.project.id)?),
         name: record.project.name.clone(),
@@ -145,12 +176,57 @@ fn live_project(ids: &TeamIds, record: &ProjectRecord) -> Option<Project> {
         link: None,
         link_saved: false,
         code_source: record.project.code_source,
-        tasks: live_tasks(ids, &record.board),
+        tasks: live_tasks(ids, &record.board, swarm),
+    })
+}
+
+/// Matches a Board card id against Swarm mission tasks and active workers.
+fn task_swarm_info(card_id: &str, swarm: Option<&TeamSwarmState>) -> Option<TaskSwarmInfo> {
+    let swarm = swarm?;
+    let mt: &MissionTask = swarm
+        .missions
+        .iter()
+        .flat_map(|m| m.tasks.iter())
+        .chain(swarm.queue.running.iter())
+        .chain(swarm.queue.queued.iter())
+        .find(|mt| mt.task_id.as_deref() == Some(card_id))?;
+    let worker = mt.worker_id.as_deref().and_then(|wid| {
+        swarm
+            .active_workers
+            .iter()
+            .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+            .find(|w| w.id == wid)
+    });
+    Some(TaskSwarmInfo {
+        mission_task_id: mt.id.clone(),
+        mission_id: mt.mission_id.clone(),
+        role: mt.role.clone(),
+        read_only: mt.read_only,
+        worker_id: mt.worker_id.clone(),
+        worker_name: mt
+            .worker_name
+            .clone()
+            .or_else(|| worker.map(|w| w.name.clone())),
+        worker_character: mt
+            .worker_character
+            .or_else(|| worker.map(|w| w.character))
+            .map(swarm_to_team_character),
+        worker_status: worker.map(|w| w.status),
+        queue_state: mt.queue_state,
+        queue_position: mt.queue_position,
+        branch: mt
+            .branch
+            .clone()
+            .or_else(|| worker.and_then(|w| w.branch.clone())),
+        bring_back: mt
+            .bring_back
+            .clone()
+            .or_else(|| worker.and_then(|w| w.bring_back.clone())),
     })
 }
 
 /// The cards of a Board as the page's tasks, in column order.
-fn live_tasks(ids: &TeamIds, board: &Board) -> Vec<Task> {
+fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> Vec<Task> {
     let mut tasks = Vec::new();
     for board_column in &board.columns {
         // A column this build does not know has no page, so its cards are not drawn.
@@ -171,6 +247,7 @@ fn live_tasks(ids: &TeamIds, board: &Board) -> Vec<Task> {
                     time: None,
                     reach: HostReach::Connected,
                     note: card.error.clone(),
+                    swarm: task_swarm_info(&card.id, swarm),
                 });
             }
         }
@@ -601,5 +678,181 @@ mod tests {
 
     fn bot_of_kind(id: &str, kind: &str) -> WireBot {
         wire_bot(id, "Nora", kind)
+    }
+
+    #[test]
+    fn live_teams_with_swarm_links_mission_tasks_without_polluting_permanent_bots() {
+        use massorca_protocol::methods::teams::{
+            BringBackReport, BringBackStatus, MissionStatus, MissionTask, MissionTaskQueueState,
+            MonitorState, SwarmCharacter, SwarmWorker, SwarmWorkerStatus, SystemRoleKind,
+            TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSystemRole,
+        };
+
+        let mut records = [record(
+            "t1",
+            vec![
+                (
+                    WireColumn::Open,
+                    vec![card("k1", "Queued subtask", None, None)],
+                ),
+                (
+                    WireColumn::Done,
+                    vec![card("k2", "Finished subtask", None, None)],
+                ),
+            ],
+        )];
+        records[0].bots = vec![wire_bot("b1", "Mara", "claude")];
+
+        let worker_queued = SwarmWorker {
+            id: "w1".into(),
+            team_id: "t1".into(),
+            mission_id: "m1".into(),
+            name: "parser-worker".into(),
+            role: "Parser".into(),
+            brief: "Parse inputs".into(),
+            character: SwarmCharacter::Diamond,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: SwarmWorkerStatus::Queued,
+            task_id: Some("k1".into()),
+            session_id: None,
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        };
+        let mt_queued = MissionTask {
+            id: "mt1".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k1".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w1".into()),
+            worker_name: Some("parser-worker".into()),
+            worker_character: Some(SwarmCharacter::Diamond),
+            role: "Parser".into(),
+            brief: "Parse inputs".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Queued,
+            queue_position: 1,
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let mt_done = MissionTask {
+            id: "mt2".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k2".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w2".into()),
+            worker_name: Some("writer-worker".into()),
+            worker_character: Some(SwarmCharacter::Blob),
+            role: "Writer".into(),
+            brief: "Write docs".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 2,
+            workspace_id: None,
+            branch: Some("swarm/writer".into()),
+            bring_back: Some(BringBackReport {
+                status: BringBackStatus::Conflict,
+                commit: None,
+                conflicts: vec!["README.md".into()],
+            }),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let mut swarms = TeamSwarms::new();
+        swarms.insert(
+            "t1".into(),
+            crate::service::TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Triangle,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Awake,
+                    missions: vec![TeamMission {
+                        id: "m1".into(),
+                        team_id: "t1".into(),
+                        room_message_id: None,
+                        title: "Ship feature".into(),
+                        goal: "Ship feature end to end".into(),
+                        status: MissionStatus::Active,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Awake,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt_queued.clone(), mt_done],
+                        workers: vec![worker_queued.clone()],
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                        closed_at_ms: None,
+                    }],
+                    active_workers: vec![worker_queued],
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 1,
+                        running: Vec::new(),
+                        queued: vec![mt_queued],
+                    },
+                    room_senders: Vec::new(),
+                }),
+            },
+        );
+
+        let view = live_teams_with_swarm(
+            &numbered(&records),
+            "This PC",
+            &records,
+            &[],
+            Some(&swarms),
+            true,
+        );
+        assert!(view.is_swarm_offered());
+        let team = &view.teams()[0];
+        assert_eq!(
+            team.bots.len(),
+            1,
+            "ephemeral workers never enter permanent bots"
+        );
+        assert_eq!(team.bots[0].name, "Mara");
+        assert!(team.has_active_swarm());
+        assert_eq!(team.swarm_queued_count(), 1);
+        let queued = team.tasks[0].swarm.as_ref().expect("queued swarm task");
+        assert_eq!(queued.worker_name.as_deref(), Some("parser-worker"));
+        assert_eq!(queued.worker_character, Some(TeamCharacter::Diamond));
+        assert_eq!(queued.queue_position, 1);
+        let done = team.tasks[1].swarm.as_ref().expect("done swarm task");
+        assert_eq!(
+            done.bring_back.as_ref().map(|b| b.status),
+            Some(BringBackStatus::Conflict)
+        );
     }
 }

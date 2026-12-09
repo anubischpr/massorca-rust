@@ -6,12 +6,12 @@ use super::super::Shell;
 use super::super::sidebar::row_focus;
 use super::access::access_control;
 use super::filters::board_filter_button;
-use super::{team_character_state, team_pill, team_shape};
+use super::{swarm_worker_character_state, team_character_state, team_pill, team_shape};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{
-    BoardMove, BoardOwner, CardView, Column, PickStep, ProjectFilter, TaskId, TeamError, TeamPage,
-    board_move,
+    BoardMove, BoardOwner, CardView, Column, PickStep, ProjectFilter, TaskId, TeamError, TeamId,
+    TeamPage, board_move,
 };
 use crate::service::{Refusal, ServiceHandle};
 use gpui::{
@@ -19,8 +19,9 @@ use gpui::{
     prelude::*, px,
 };
 use massorca_protocol::methods::tasks::Task;
-use massorca_protocol::methods::teams::TeamCharacter;
+use massorca_protocol::methods::teams::{BringBackStatus, MissionTaskQueueState, TeamCharacter};
 use massorca_ui::components::agent_status::AgentState as GlyphState;
+use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::board_column::{BoardCard, BoardColumn};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::CharacterState;
@@ -94,6 +95,26 @@ pub(in crate::shell) fn board_page(
                 .text_color(theme.palette.text.tertiary)
                 .child("Tasks come from the Conference room"),
         )
+        .children(team_data.and_then(|team| team.swarm.as_ref()).map(|swarm| {
+            let label = if swarm.queue.queued_count > 0 {
+                format!(
+                    "{}/{} lanes · {} queued",
+                    swarm.queue.running_count, swarm.queue.capacity, swarm.queue.queued_count
+                )
+            } else {
+                format!(
+                    "{}/{} lanes",
+                    swarm.queue.running_count, swarm.queue.capacity
+                )
+            };
+            div()
+                .debug_selector(|| "board-swarm-lanes".to_owned())
+                .child(Badge::tag(label).tone(if swarm.queue.running_count > 0 {
+                    BadgeTone::Accent
+                } else {
+                    BadgeTone::Neutral
+                }))
+        }))
         .child(div().flex_1())
         .children(match owner {
             BoardOwner::Team(team) => Some(board_filter_button(
@@ -140,6 +161,9 @@ pub(in crate::shell) fn board_columns(
     let Some(view) = model.teams().board_view(owner) else {
         return note("This Board is gone.", &theme).into_any_element();
     };
+    let team = match owner {
+        BoardOwner::Team(team) | BoardOwner::Project(team, _) => team,
+    };
     let mut columns = div().flex().gap(px(SPACE_3)).h_full().px(px(inset));
     for column in view.columns {
         let mut built = BoardColumn::new(
@@ -148,7 +172,7 @@ pub(in crate::shell) fn board_columns(
         );
         for card in column.cards {
             let focus = row_focus(window, cx, format!("board-card-{}", card.id.0));
-            built = built.card(board_card(&card, column.column, owner, shell, focus));
+            built = built.card(board_card(team, &card, column.column, owner, shell, focus));
         }
         columns = columns.child(built);
     }
@@ -164,8 +188,10 @@ pub(in crate::shell) fn board_columns(
         .into_any_element()
 }
 
-/// One card: its status glyph and word, the bot (or Unassigned), the time, and its key handler.
+/// One card: its status glyph and word, the bot or ephemeral worker (or Unassigned), lane queue & bring-back
+/// badges/actions, the time, and its key handler.
 fn board_card(
+    team: TeamId,
     card: &CardView,
     column: Column,
     owner: BoardOwner,
@@ -184,7 +210,19 @@ fn board_card(
                 None => built,
             }
         }
-        None => built.unassigned(),
+        None => match card.swarm.as_ref().and_then(|s| s.worker_name.as_deref()) {
+            Some(worker_name) => {
+                let mut built = built
+                    .bot(worker_name.to_owned())
+                    .badge("Ephemeral", BadgeTone::Info);
+                if let Some(character) = card.swarm.as_ref().and_then(|s| s.worker_character) {
+                    built = built
+                        .bot_character(team_shape(character), card_character_state(card, column));
+                }
+                built
+            }
+            None => built.unassigned(),
+        },
     };
     if let Some((state, word)) = status_of(column) {
         built = built.status(state, word);
@@ -195,7 +233,72 @@ fn board_card(
     if let Some(time) = &card.time {
         built = built.time(time.clone());
     }
-    if let Some(note) = &card.note {
+    let mut fallback_note = None;
+    if let Some(swarm) = &card.swarm {
+        if column == Column::Open && swarm.queue_state == MissionTaskQueueState::Queued {
+            let label = if swarm.queue_position > 0 {
+                format!("Queued #{}", swarm.queue_position)
+            } else {
+                "Queued".to_owned()
+            };
+            built = built.badge(label, BadgeTone::Warning);
+        }
+        if let Some(bring_back) = &swarm.bring_back {
+            match bring_back.status {
+                BringBackStatus::Merged => {
+                    built = built.badge("Merged", BadgeTone::Success);
+                }
+                BringBackStatus::Conflict => {
+                    built = built.badge("Bring-back conflict", BadgeTone::Danger);
+                    if card.note.is_none() && !bring_back.conflicts.is_empty() {
+                        fallback_note =
+                            Some(format!("Conflicts: {}", bring_back.conflicts.join(", ")));
+                    }
+                    let (bb_shell, mt_id) = (shell.clone(), swarm.mission_task_id.clone());
+                    built = built.action(
+                        format!("board-bring-back-{}", card.id.0),
+                        "Retry bring back",
+                        false,
+                        move |_, cx| {
+                            let _ = bb_shell.update(cx, |shell, cx| {
+                                shell.bring_back_swarm_task(team, mt_id.clone(), cx);
+                            });
+                        },
+                    );
+                }
+                BringBackStatus::Failed => {
+                    built = built.badge("Bring-back deferred", BadgeTone::Warning);
+                    let (bb_shell, mt_id) = (shell.clone(), swarm.mission_task_id.clone());
+                    built = built.action(
+                        format!("board-bring-back-{}", card.id.0),
+                        "Retry bring back",
+                        false,
+                        move |_, cx| {
+                            let _ = bb_shell.update(cx, |shell, cx| {
+                                shell.bring_back_swarm_task(team, mt_id.clone(), cx);
+                            });
+                        },
+                    );
+                }
+                BringBackStatus::Pending if column == Column::Done && swarm.branch.is_some() => {
+                    built = built.badge("Bring-back pending", BadgeTone::Info);
+                    let (bb_shell, mt_id) = (shell.clone(), swarm.mission_task_id.clone());
+                    built = built.action(
+                        format!("board-bring-back-{}", card.id.0),
+                        "Bring back",
+                        false,
+                        move |_, cx| {
+                            let _ = bb_shell.update(cx, |shell, cx| {
+                                shell.bring_back_swarm_task(team, mt_id.clone(), cx);
+                            });
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(note) = card.note.as_ref().or(fallback_note.as_ref()) {
         built = built.note(note.clone());
     }
     if let HostReach::Unreachable { minutes } = card.reach {
@@ -216,10 +319,21 @@ fn board_card(
     })
 }
 
-/// Character state for a Board card's assigned bot.
+/// Character state for a Board card's assigned permanent bot or ephemeral worker.
 fn card_character_state(card: &CardView, column: Column) -> CharacterState {
     if matches!(card.reach, HostReach::Unreachable { .. }) {
         return CharacterState::Unreachable;
+    }
+    if let Some(status) = card.swarm.as_ref().and_then(|s| s.worker_status) {
+        return swarm_worker_character_state(status, card.reach);
+    }
+    if card
+        .swarm
+        .as_ref()
+        .is_some_and(|s| s.queue_state == MissionTaskQueueState::Queued)
+        && column == Column::Open
+    {
+        return CharacterState::Waiting;
     }
     match column {
         Column::Open => CharacterState::Idle,
@@ -467,5 +581,222 @@ mod tests {
             cx.debug_bounds("board-card-bot").is_some(),
             "a card with a bot still names it"
         );
+    }
+
+    #[gpui::test]
+    fn board_syncs_swarm_queued_and_conflict_bring_back_cards(cx: &mut TestAppContext) {
+        use crate::service::fixtures::team;
+        use crate::service::{Command, StoreUpdate, SwarmCommand, TeamSwarmRead, TeamsRead};
+        use crate::shell::service_tests::{click, draw, rig};
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn, TaskOrigin};
+        use massorca_protocol::methods::teams::{
+            Board, BoardCard as WireBoardCard, BoardColumn as WireBoardColumn, BringBackReport,
+            BringBackStatus, MissionStatus, MissionTask, MissionTaskQueueState, MonitorState,
+            SwarmCharacter, SwarmWorker, SwarmWorkerStatus, TeamLaneQueue, TeamMission,
+            TeamSwarmConfig, TeamSwarmState,
+        };
+
+        let (mut rig, cx) = rig(cx, &[]);
+        let mut record = team("t1", "Desarrollo");
+        record.board = Board {
+            team_id: "t1".into(),
+            project_id: None,
+            columns: vec![
+                WireBoardColumn {
+                    column: WireColumn::Open,
+                    cards: vec![WireBoardCard {
+                        id: "k1".into(),
+                        title: "Queued subtask".into(),
+                        bot: None,
+                        bot_id: None,
+                        state: CardState::NotStarted,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: Some("swarm/parser".into()),
+                        at_ms: 1,
+                    }],
+                },
+                WireBoardColumn {
+                    column: WireColumn::Done,
+                    cards: vec![WireBoardCard {
+                        id: "k2".into(),
+                        title: "Conflicted subtask".into(),
+                        bot: None,
+                        bot_id: None,
+                        state: CardState::Done,
+                        last_known: false,
+                        error: None,
+                        error_code: None,
+                        workspace_id: None,
+                        branch: Some("swarm/writer".into()),
+                        at_ms: 2,
+                    }],
+                },
+            ],
+        };
+        let _ = (TaskOrigin::Room,);
+        let worker_q = SwarmWorker {
+            id: "w1".into(),
+            team_id: "t1".into(),
+            mission_id: "m1".into(),
+            name: "parser-worker".into(),
+            role: "Parser".into(),
+            brief: "Parse".into(),
+            character: SwarmCharacter::Circle,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: SwarmWorkerStatus::Queued,
+            task_id: Some("k1".into()),
+            session_id: None,
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        };
+        let mt_q = MissionTask {
+            id: "mt1".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k1".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w1".into()),
+            worker_name: Some("parser-worker".into()),
+            worker_character: Some(SwarmCharacter::Circle),
+            role: "Parser".into(),
+            brief: "Parse".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Queued,
+            queue_position: 1,
+            workspace_id: None,
+            branch: Some("swarm/parser".into()),
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let mt_c = MissionTask {
+            id: "mt2".into(),
+            mission_id: "m1".into(),
+            team_id: "t1".into(),
+            task_id: Some("k2".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w2".into()),
+            worker_name: Some("writer-worker".into()),
+            worker_character: Some(SwarmCharacter::Diamond),
+            role: "Writer".into(),
+            brief: "Write".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Done,
+            queue_position: 2,
+            workspace_id: None,
+            branch: Some("swarm/writer".into()),
+            bring_back: Some(BringBackReport {
+                status: BringBackStatus::Conflict,
+                commit: None,
+                conflicts: vec!["src/lib.rs".into()],
+            }),
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        };
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    monitor_state: MonitorState::Awake,
+                    missions: vec![TeamMission {
+                        id: "m1".into(),
+                        team_id: "t1".into(),
+                        room_message_id: None,
+                        title: "Ship".into(),
+                        goal: "Ship".into(),
+                        status: MissionStatus::Active,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Awake,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt_q.clone(), mt_c],
+                        workers: vec![worker_q.clone()],
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                        closed_at_ms: None,
+                    }],
+                    active_workers: vec![worker_q],
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 1,
+                        running: Vec::new(),
+                        queued: vec![mt_q],
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        assert!(cx.debug_bounds("board-swarm-lanes").is_some());
+        assert!(
+            cx.debug_bounds("board-card-unassigned").is_none(),
+            "ephemeral worker replaces Unassigned chip"
+        );
+        assert!(cx.debug_bounds("board-card-bot").is_some());
+        assert!(cx.debug_bounds("board-card-badge").is_some());
+        assert!(cx.debug_bounds("board-card-action").is_some());
+
+        // Task k2 gets numeric id 2 in TeamIds after k1 (task 1 -> t1, k1 -> 2, k2 -> 3);
+        // find its button id dynamically from the rendered view's action.
+        let task_k2_id = rig.shell.read_with(cx, |shell, _| {
+            shell
+                .model()
+                .teams()
+                .team(TeamId(1))
+                .expect("team")
+                .tasks
+                .iter()
+                .find(|t| t.title == "Conflicted subtask")
+                .expect("conflicted task")
+                .id
+                .0
+        });
+        let button_selector: &'static str =
+            Box::leak(format!("button:board-bring-back-{task_k2_id}").into_boxed_str());
+        click(cx, button_selector);
+        let bring_back = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
+            Command::Swarm(SwarmCommand::BringBack { team, params, .. }) => {
+                Some((team, params.mission_task))
+            }
+            _ => None,
+        });
+        assert_eq!(bring_back, Some(("t1".into(), "mt2".into())));
     }
 }

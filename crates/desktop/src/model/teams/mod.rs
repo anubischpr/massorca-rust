@@ -30,7 +30,7 @@ pub use bot_skills::{
 };
 pub use card_menu::{CardMenuRow, card_menu_rows};
 pub use filters::{BoardFilterRow, ProjectFilter, board_filter_rows};
-pub use live::{agent_of_kind, live_teams};
+pub use live::{agent_of_kind, live_teams, live_teams_with_swarm};
 pub use new_project::{NewProject, ProjectDraft};
 pub use page::TeamPage;
 pub use room::{
@@ -51,6 +51,7 @@ pub use team_edit::{CHARACTER_CHOICES, TeamChange, TeamForm};
 pub use team_switch::{TeamSwitchRow, team_switch_rows};
 pub use types::{
     AddressId, BoardOwner, Bot, BotId, Cadence, Column, FileId, HostChoice, MemoryEntry, MemoryId,
-    MemoryTab, Pick, Project, ProjectId, Routine, RoutineId, RunOutcome, Task, TaskId, Team,
-    TeamFile, TeamId, WebAddress, Weekday,
+    MemoryTab, Pick, Project, ProjectId, Routine, RoutineId, RunOutcome, Task, TaskId,
+    TaskSwarmInfo, Team, TeamFile, TeamId, WebAddress, Weekday, swarm_to_team_character,
+    team_to_swarm_character,
 };

@@ -9,7 +9,8 @@ use super::bot_choice::{BotPickerCatalog, OpenedBotChoice, bot_picker, kind_id, 
 use super::bot_skills::{SkillChips, skills_view};
 use super::character_picker::character_picker;
 use super::new_project::{NewProjectDialog, new_project_view};
-use super::team_bots::bots_section;
+use super::system_role_dialog::{SystemRoleDialog, system_role_dialog_view};
+use super::team_bots::{bots_section, system_roles_section};
 use crate::model::agent_kinds::{
     KindChoice, bot_kind_choices, sample_bot_kind_choices, session_kind_choices,
 };
@@ -29,16 +30,18 @@ use gpui::{
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::teams::{
     BotAddParams, BotRemoveParams, BotUpdateParams, TeamCharacter, TeamCreateParams,
-    TeamUpdateParams,
+    TeamSwarmConfigUpdateParams, TeamUpdateParams,
 };
-use massorca_ui::components::button::{Button, ButtonVariant};
+use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant, DialogWidth};
 use massorca_ui::components::model_picker::ModelPicker;
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
-use massorca_ui::tokens::{SPACE_1, SPACE_3, TYPE_BODY_SM, TYPE_LABEL};
+use massorca_ui::tokens::{
+    SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_LABEL,
+};
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 
 /// Why an Add bot form cannot be sent when the service lists no kind a bot can run on.
@@ -71,19 +74,23 @@ pub(in crate::shell) enum TeamFormMode {
         character: TeamCharacter,
         /// The values the form opened with; the edit sends only what differs from them.
         opened: TeamForm,
+        max_concurrent_workers: u32,
+        opened_max_workers: u32,
     },
 }
 
 impl TeamFormDialog {
-    /// The team an Edit team form changes, the values it opened with and its values now; `None` for a New team form.
-    fn edit_values(&self, cx: &App) -> Option<(TeamId, TeamForm, TeamForm)> {
+    /// The team an Edit team form changes, the values it opened with, its values now, and any changed concurrency cap;
+    /// `None` for a New team form.
+    fn edit_values(&self, cx: &App) -> Option<(TeamId, TeamForm, TeamForm, Option<u32>)> {
         match &self.mode {
             TeamFormMode::New { .. } => None,
             TeamFormMode::Edit {
                 team,
                 character,
                 opened,
-                ..
+                max_concurrent_workers,
+                opened_max_workers,
             } => Some((
                 *team,
                 opened.clone(),
@@ -93,6 +100,7 @@ impl TeamFormDialog {
                     character: *character,
                     workspaces: self.workspaces,
                 },
+                (*max_concurrent_workers != *opened_max_workers).then_some(*max_concurrent_workers),
             )),
         }
     }
@@ -177,6 +185,8 @@ pub(in crate::shell) enum TeamDialog {
     EditBrief(EditBriefDialog),
     /// The New project form of a team.
     NewProject(NewProjectDialog),
+    /// Edit modal for fixed Swarm system roles (`Coordinator`, `Monitor`).
+    SystemRole(Box<SystemRoleDialog>),
 }
 
 /// A confirm before a Bot Teams item is deleted (X-DLG-01, destructive where it loses data).
@@ -488,6 +498,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// Adjusts the Swarm concurrency cap (`1..=64`, default `5`) on the Edit team form.
+    pub(super) fn set_edit_team_max_workers(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::Team(TeamFormDialog {
+            mode:
+                TeamFormMode::Edit {
+                    max_concurrent_workers,
+                    ..
+                },
+            ..
+        })) = &mut self.team_dialog
+        {
+            let next = i64::from(*max_concurrent_workers) + i64::from(delta);
+            *max_concurrent_workers = next.clamp(1, 64) as u32;
+        }
+        cx.notify();
+    }
+
     /// Chooses the character on the Add/Edit bot form.
     pub(super) fn set_bot_character(&mut self, next: TeamCharacter, cx: &mut Context<Self>) {
         if let Some(TeamDialog::AddBot(dialog)) = &mut self.team_dialog {
@@ -505,8 +532,8 @@ impl Shell {
         let dialog = match (dialog, self.service.clone()) {
             (TeamDialog::Team(dialog), Some(service)) => {
                 return match dialog.edit_values(cx) {
-                    Some((team, opened, form)) => {
-                        self.send_edit_team(service, dialog, team, &opened, &form, cx)
+                    Some((team, opened, form, cap)) => {
+                        self.send_edit_team(service, dialog, team, &opened, &form, cap, cx)
                     }
                     None => self.send_new_team(service, dialog, cx),
                 };
@@ -519,6 +546,9 @@ impl Shell {
             }
             (TeamDialog::NewProject(dialog), Some(service)) => {
                 return self.send_new_project(service, dialog, cx);
+            }
+            (TeamDialog::SystemRole(dialog), Some(service)) => {
+                return self.send_system_role_update(service, *dialog, cx);
             }
             (dialog, _) => dialog,
         };
@@ -558,6 +588,7 @@ impl Shell {
                     Some(TeamDialog::AddBot(dialog))
                 }
             },
+            TeamDialog::SystemRole(_) => None,
         };
         cx.notify();
     }
@@ -576,7 +607,7 @@ impl Shell {
                 })
                 .map(|_| ()),
             TeamFormMode::Edit { .. } => {
-                let Some((team, opened, form)) = dialog.edit_values(cx) else {
+                let Some((team, opened, form, _)) = dialog.edit_values(cx) else {
                     return Ok(());
                 };
                 let change = self.team_change(team, &opened, &form)?;
@@ -596,8 +627,12 @@ impl Shell {
         TeamChange::between(opened, form)
     }
 
-    /// Sends the Edit team form: `team.update` carries only the fields it changed, and a form that changed nothing
-    /// sends nothing. A refusal reopens the form with its message.
+    /// Sends the Edit team form: `team.update` carries only the fields it changed, `team.swarm_config_update`
+    /// runs if the concurrency cap changed, and an unchanged form sends nothing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects team form state, diff, and optional Swarm concurrency cap update"
+    )]
     fn send_edit_team(
         &mut self,
         service: ServiceHandle,
@@ -605,6 +640,7 @@ impl Shell {
         team: TeamId,
         opened: &TeamForm,
         form: &TeamForm,
+        max_concurrent_workers: Option<u32>,
         cx: &mut Context<Self>,
     ) {
         cx.notify();
@@ -615,27 +651,41 @@ impl Shell {
                 return self.finish_team_dialog(TeamDialog::Team(dialog), Some(message), cx);
             }
         };
-        if change.is_empty() {
+        if change.is_empty() && max_concurrent_workers.is_none() {
             return cx.notify();
         }
         let Some(key) = self.team_key(team, cx) else {
             let message = TeamError::Missing.message().into();
             return self.finish_team_dialog(TeamDialog::Team(dialog), Some(message), cx);
         };
-        let params = TeamUpdateParams {
-            team: key,
+        let params = (!change.is_empty()).then(|| TeamUpdateParams {
+            team: key.clone(),
             name: change.name,
             purpose: change.purpose,
             character: change.character,
             access: None,
             workspaces: change.workspaces,
-        };
+        });
+        let config_params = max_concurrent_workers.map(|cap| TeamSwarmConfigUpdateParams {
+            team: key,
+            max_concurrent_workers: cap,
+        });
         let form = TeamDialog::Team(dialog);
         cx.spawn(async move |this, cx| {
-            let answer = service.update_team(params).await;
+            let mut err = None;
+            if let Some(params) = params
+                && let Err(refusal) = service.update_team(params).await
+            {
+                err = Some(refusal.message().into());
+            }
+            if err.is_none()
+                && let Some(cfg) = config_params
+                && let Err(refusal) = service.update_swarm_config(cfg).await
+            {
+                err = Some(refusal.message().into());
+            }
             this.update(cx, |shell, cx| {
-                let message = answer.err().map(|refusal| refusal.message().into());
-                shell.finish_team_dialog(form, message, cx);
+                shell.finish_team_dialog(form, err, cx);
             })
             .ok();
         })
@@ -997,6 +1047,7 @@ impl Shell {
             TeamDialog::AddBot(dialog) => dialog.error = Some(message),
             TeamDialog::EditBrief(dialog) => dialog.error = Some(message),
             TeamDialog::NewProject(dialog) => dialog.error = Some(message),
+            TeamDialog::SystemRole(dialog) => dialog.error = Some(message),
         }
         self.team_dialog = Some(form);
         cx.notify();
@@ -1078,6 +1129,16 @@ impl Shell {
         let Some(current) = self.model.teams().team(team).cloned() else {
             return;
         };
+        if (self.model.teams().is_swarm_offered() || current.swarm.is_some())
+            && current.swarm.is_none()
+            && let (Some(service), Some(key)) = (self.service.clone(), self.team_key(team, cx))
+        {
+            service.read_team_swarm(key);
+        }
+        let max_concurrent_workers = current
+            .swarm
+            .as_ref()
+            .map_or(5, |swarm| swarm.config.max_concurrent_workers);
         let (name, name_events) = watched_field("Name", "Team name", window, cx);
         name.update(cx, |field, cx| field.set_text(&current.name, window, cx));
         let (purpose, purpose_events) =
@@ -1090,6 +1151,8 @@ impl Shell {
                 team,
                 character: current.character,
                 opened: TeamForm::of(&current),
+                max_concurrent_workers,
+                opened_max_workers: max_concurrent_workers,
             },
             workspaces: current.workspaces,
             error: None,
@@ -1184,6 +1247,7 @@ pub(in crate::shell) fn team_dialog_view(
         TeamDialog::AddBot(form) => add_bot_view(form, shell, cx),
         TeamDialog::EditBrief(form) => edit_brief_view(form, shell, cx),
         TeamDialog::NewProject(form) => new_project_view(form, shell, cx),
+        TeamDialog::SystemRole(form) => system_role_dialog_view(form, shell, cx),
     }
 }
 
@@ -1221,20 +1285,35 @@ fn team_form_view(
             .child(labeled_field("Lead bot", lead.clone(), &theme))
             .child(labeled_field("Host", host_select.clone(), &theme)),
         TeamFormMode::Edit {
-            team, character, ..
+            team,
+            character,
+            max_concurrent_workers,
+            ..
         } => {
             let pick_shell = shell.clone();
-            body.child(character_picker(
-                "edit-team",
-                *character,
-                move |next, cx| {
-                    let _ = pick_shell.update(cx, |shell, cx| {
-                        shell.set_edit_team_character(next, cx);
-                    });
-                },
-                cx,
-            ))
-            .child(bots_section(*team, teams, shell, cx))
+            let swarm_visible =
+                teams.is_swarm_offered() || teams.team(*team).is_some_and(|t| t.swarm.is_some());
+            body = body
+                .child(character_picker(
+                    "edit-team",
+                    *character,
+                    move |next, cx| {
+                        let _ = pick_shell.update(cx, |shell, cx| {
+                            shell.set_edit_team_character(next, cx);
+                        });
+                    },
+                    cx,
+                ))
+                .children(system_roles_section(*team, teams, shell, cx))
+                .child(bots_section(*team, teams, shell, cx));
+            if swarm_visible {
+                body = body.child(swarm_concurrency_control(
+                    *max_concurrent_workers,
+                    shell,
+                    &theme,
+                ));
+            }
+            body
         }
     };
     body = body.child(
@@ -1275,6 +1354,67 @@ fn team_form_view(
         dialog = dialog.error(error);
     }
     dialog
+}
+
+fn swarm_concurrency_control(
+    cap: u32,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let dec = shell.clone();
+    let inc = shell.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .debug_selector(|| "team-swarm-concurrency".to_owned())
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(theme.palette.text.secondary)
+                .child("Swarm concurrency"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(
+                    Button::new("team-swarm-cap-dec", "-")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .disabled(cap <= 1)
+                        .on_click(move |_, cx| {
+                            let _ = dec.update(cx, |shell, cx| {
+                                shell.set_edit_team_max_workers(-1, cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(theme.palette.text.primary)
+                        .debug_selector(|| "team-swarm-cap-value".to_owned())
+                        .child(format!("{cap} max concurrent workers")),
+                )
+                .child(
+                    Button::new("team-swarm-cap-inc", "+")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .disabled(cap >= 64)
+                        .on_click(move |_, cx| {
+                            let _ = inc.update(cx, |shell, cx| {
+                                shell.set_edit_team_max_workers(1, cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(theme.palette.text.tertiary)
+                        .child("(default 5)"),
+                ),
+        )
 }
 
 fn labeled_field(
@@ -2668,5 +2808,134 @@ mod tests {
             panic!("the edit goes to the service");
         };
         assert_eq!(params.character, Some(TeamCharacter::Diamond));
+    }
+
+    #[gpui::test]
+    fn edit_team_separates_system_roles_updates_coordinator_and_updates_concurrency_cap(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::{SwarmCommand, TeamSwarmRead};
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, SystemRoleKind, TeamLaneQueue, TeamSwarmConfig,
+            TeamSwarmState, TeamSystemRole,
+        };
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let record = team_with_nora();
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![
+                        TeamSystemRole {
+                            id: "t1:coordinator".into(),
+                            team_id: "t1".into(),
+                            role: SystemRoleKind::Coordinator,
+                            character: SwarmCharacter::Triangle,
+                            kind: "claude".into(),
+                            model: None,
+                            effort: None,
+                            enabled: true,
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                        TeamSystemRole {
+                            id: "t1:monitor".into(),
+                            team_id: "t1".into(),
+                            role: SystemRoleKind::Monitor,
+                            character: SwarmCharacter::Diamond,
+                            kind: "claude".into(),
+                            model: Some("haiku".into()),
+                            effort: None,
+                            enabled: true,
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                    ],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        connect(&rig, vec![claude_options()], record, cx);
+
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(cx.debug_bounds("team-system-roles").is_some());
+        assert!(cx.debug_bounds("team-system-role-coordinator").is_some());
+        assert!(cx.debug_bounds("team-system-role-monitor").is_some());
+        assert!(
+            cx.debug_bounds("icon-button:team-form-system-role-remove-coordinator")
+                .is_none()
+                && cx
+                    .debug_bounds("button:team-form-system-role-remove-coordinator")
+                    .is_none(),
+            "system roles have no delete button"
+        );
+        assert!(cx.debug_bounds("team-swarm-concurrency").is_some());
+
+        // Adjust concurrency cap from 5 -> 6 and save.
+        click(cx, "button:team-swarm-cap-inc");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Swarm(SwarmCommand::UpdateConfig { params, reply })) =
+            next_call(&mut rig)
+        else {
+            panic!("saving concurrency cap sends team.swarm_config_update");
+        };
+        assert_eq!(
+            (params.team.as_str(), params.max_concurrent_workers),
+            ("t1", 6)
+        );
+        let _ = reply.send(Ok(TeamSwarmConfig {
+            team_id: "t1".into(),
+            max_concurrent_workers: 6,
+            updated_at_ms: 2,
+        }));
+        cx.run_until_parked();
+
+        // Re-open Edit Team, open Coordinator edit dialog, pick Blob character, and save.
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "icon-button:team-form-system-role-edit-coordinator");
+        draw(cx);
+        click(cx, "char-option-blob");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Swarm(SwarmCommand::UpdateSystemRole { params, .. })) =
+            next_call(&mut rig)
+        else {
+            panic!("editing Coordinator sends team.system_role_update");
+        };
+        assert_eq!(params.role, SystemRoleKind::Coordinator);
+        assert_eq!(params.character, Some(SwarmCharacter::Blob));
     }
 }
