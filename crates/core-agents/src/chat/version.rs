@@ -139,11 +139,33 @@ pub(crate) fn kind_chat_with(
     Some((support(chat, Some(&probed.run)), probed.timed_out))
 }
 
-/// Whether a test build may run `program`: only a program [`TEST_PROBE_ALLOW_ENV`] lists.
+#[cfg(any(test, feature = "test-hooks"))]
+fn test_probe_allowlist() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>
+{
+    static ALLOW: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    ALLOW.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Registers `program` in this test process's version-probe allowlist without mutating env vars.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn allow_test_version_probe(program: &Path) {
+    test_probe_allowlist()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(program.to_path_buf());
+}
+
+/// Whether a test build may run `program`: only a program [`TEST_PROBE_ALLOW_ENV`] or the test allowlist names.
 #[cfg(any(test, feature = "test-hooks"))]
 fn probe_allowed(program: &Path) -> bool {
-    std::env::var_os(TEST_PROBE_ALLOW_ENV)
-        .is_some_and(|allowed| std::env::split_paths(&allowed).any(|path| path == program))
+    test_probe_allowlist()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(program)
+        || std::env::var_os(TEST_PROBE_ALLOW_ENV)
+            .is_some_and(|allowed| std::env::split_paths(&allowed).any(|path| path == program))
 }
 
 /// A release build probes every program it resolves.

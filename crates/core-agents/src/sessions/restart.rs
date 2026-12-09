@@ -394,4 +394,185 @@ mod tests {
         );
         terminals.shutdown();
     }
+
+    #[test]
+    fn chat_session_delegation_token_persists_across_service_restart_and_resume() {
+        let vault: VaultState = Arc::new(Mutex::new(Ok(Vec::new())));
+        let calls = Arc::new(Mutex::new(0_usize));
+        let (agents, terminals, workspace, _probe_log, profile) = setup(vault, calls);
+
+        let chat_log = profile.path().join("chat-restart.log");
+        #[cfg(windows)]
+        let chat_prog = {
+            let ps_path = profile.path().join("restart-chat.ps1");
+            let log_ps = chat_log.display().to_string().replace('\'', "''");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "if ($args -contains '--version') {{ Write-Output '2.1.300'; exit 0 }}; if ($args -contains '--help') {{ exit 0 }}; [IO.File]::AppendAllText('{log_ps}', ('TOKEN:' + $env:MASSORCA_AGENT_TOKEN) + \"`n\"); while (($l = [Console]::In.ReadLine()) -ne $null) {{}}"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("restart-chat.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let chat_prog = {
+            let sh_path = profile.path().join("restart-chat.sh");
+            let log_sh = chat_log.display().to_string().replace('\'', "'\\''");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '2.1.300'; exit 0; fi\n  if [ \"$a\" = \"--help\" ]; then exit 0; fi\ndone\nprintf 'TOKEN:%s\\n' \"$MASSORCA_AGENT_TOKEN\" >> '{log_sh}'\nwhile IFS= read -r _; do :; done\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        crate::chat::version::allow_test_version_probe(&chat_prog);
+        std::fs::write(
+            kinds_dir.join("chat-restart.json"),
+            serde_json::json!({
+                "id": "chat-restart",
+                "name": "Chat Restart",
+                "program": [chat_prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+                "resume": ["--resume", "{ref}"],
+                "chat": { "adapter": "claude-stream-json", "min_version": "0.0.0", "max_major": 99 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let parent = agents
+            .start_chat_session(
+                AgentStartParams {
+                    workspace: Some(workspace),
+                    kind: "chat-restart".to_owned(),
+                    prompt: None,
+                    title: None,
+                    read_only: false,
+                    request_id: None,
+                    cols: None,
+                    rows: None,
+                    args: Vec::new(),
+                    env: std::collections::BTreeMap::new(),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("start chat-restart");
+        wait_for_log_line(&chat_log, "TOKEN:");
+        let initial_token = fs::read_to_string(&chat_log)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("TOKEN:"))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Simulate unclean shutdown / service restart marking chat session as service_stopped.
+        let run_id = agents
+            .chat_run(&parent.id)
+            .expect("live chat run")
+            .run_id
+            .clone();
+        assert!(
+            agents
+                .store()
+                .set_agent_session_chat_exit(
+                    &parent.id,
+                    &run_id,
+                    &massorca_core_store::RunExit {
+                        code: None,
+                        signal: None,
+                        reason: RunExitReason::ServiceStopped,
+                        at: now_ms(),
+                    },
+                )
+                .unwrap()
+        );
+        agents.stop_chat_runs();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while agents.chat_run(&parent.id).is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            agents
+                .sessions_to_resume_after_restart()
+                .unwrap()
+                .contains(&parent.id)
+        );
+        agents.resume_after_restart(&parent.id).unwrap();
+
+        let child = agents
+            .delegate(
+                AgentDelegateParams {
+                    parent: parent.id.clone(),
+                    kind: Some("fake".to_owned()),
+                    prompt: "inspect restart".to_owned(),
+                    name: None,
+                    title: None,
+                    read_only: true,
+                    same_workspace: false,
+                    token: Some(initial_token),
+                    request_id: Some(new_id()),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    auto: false,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("delegation succeeds after restart+resume using persisted token");
+
+        let refused = agents
+            .delegate(
+                AgentDelegateParams {
+                    parent: parent.id.clone(),
+                    kind: Some("fake".to_owned()),
+                    prompt: "bad token".to_owned(),
+                    name: None,
+                    title: None,
+                    read_only: true,
+                    same_workspace: false,
+                    token: Some("wrong-token".to_owned()),
+                    request_id: Some(new_id()),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    auto: false,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, codes::AGENT_HOOK_REFUSED);
+
+        agents.stop(&child.session.id, true).unwrap();
+        agents.stop(&parent.id, true).unwrap();
+        terminals.shutdown();
+    }
 }

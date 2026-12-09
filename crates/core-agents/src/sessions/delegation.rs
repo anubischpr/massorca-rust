@@ -327,6 +327,29 @@ impl Agents {
             .config
             .workspaces
             .show_workspace(&parent.workspace_id)?;
+        let candidates = self
+            .collect_startable_kinds(Some(&parent_workspace.project_id), |decl| {
+                self.kind_matches_delegate_params(decl, params)
+            })?;
+        Ok(DelegationPool {
+            parent_kind: parent.kind,
+            candidates,
+        })
+    }
+
+    /// Lists every startable, enabled, valid kind with a usable account (or needing none) for `project_id`.
+    pub fn routable_kinds(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<DelegableKind>, AgentError> {
+        self.collect_startable_kinds(project_id, |_| true)
+    }
+
+    fn collect_startable_kinds(
+        &self,
+        project_id: Option<&str>,
+        predicate: impl Fn(&KindDecl) -> bool,
+    ) -> Result<Vec<DelegableKind>, AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let mut seen = HashSet::new();
         let mut candidates = Vec::new();
@@ -337,12 +360,10 @@ impl Agents {
             let Ok((decl, _, _)) = self.installed_kind_with(&entry.id, true) else {
                 continue;
             };
-            if !self.kind_matches_delegate_params(&decl, params) {
+            if !predicate(&decl) {
                 continue;
             }
-            let Some(account) =
-                self.usable_account_for_project(&decl, Some(&parent_workspace.project_id))?
-            else {
+            let Some(account) = self.usable_account_for_project(&decl, project_id)? else {
                 continue;
             };
             candidates.push(DelegableKind {
@@ -350,10 +371,24 @@ impl Agents {
                 account,
             });
         }
-        Ok(DelegationPool {
-            parent_kind: parent.kind,
-            candidates,
-        })
+        Ok(candidates)
+    }
+
+    /// Counts currently live sessions per kind (terminal and chat) for load-distribution routing.
+    pub fn live_kind_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut live_ids: HashSet<String> = lock(&self.inner.status).keys().cloned().collect();
+        for (id, run) in lock(&self.inner.chat_runs).iter() {
+            if run.is_live() {
+                live_ids.insert(id.clone());
+            }
+        }
+        let mut counts = std::collections::HashMap::new();
+        for id in live_ids {
+            if let Ok(Some(row)) = self.store().get_agent_session(&id) {
+                *counts.entry(row.kind).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// Checks whether `kind` is startable and has a usable account for `project_id`; returns `Ok(None)` when ineligible
@@ -2263,5 +2298,267 @@ then report"
         }
         assert!(!agents.run_token_matches(&parent_id, "chat-parent-token"));
         let _ = profile;
+    }
+
+    #[test]
+    fn chat_run_token_stays_valid_across_resume_and_rejects_after_exit() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = super::super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let token_log = profile.path().join("chat-tokens.log");
+        let log_str = token_log.display().to_string();
+        #[cfg(windows)]
+        let wrapper = {
+            let ps_path = profile.path().join("fake-chat-parent.ps1");
+            let log_ps = log_str.replace('\'', "''");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "if ($args -contains '--version') {{ Write-Output '2.1.300'; exit 0 }}; if ($args -contains '--help') {{ exit 0 }}; [IO.File]::AppendAllText('{log_ps}', ('TOKEN:' + $env:MASSORCA_AGENT_TOKEN) + \"`n\"); while (($l = [Console]::In.ReadLine()) -ne $null) {{}}"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("fake-chat-parent.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let wrapper = {
+            let sh_path = profile.path().join("fake-chat-parent.sh");
+            let log_sh = log_str.replace('\'', "'\\''");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '2.1.300'; exit 0; fi\n  if [ \"$a\" = \"--help\" ]; then exit 0; fi\ndone\nprintf 'TOKEN:%s\\n' \"$MASSORCA_AGENT_TOKEN\" >> '{log_sh}'\nwhile IFS= read -r _; do :; done\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let child_log = profile.path().join("fake-child.log");
+        #[cfg(windows)]
+        let child_prog = {
+            let ps_path = profile.path().join("fake-child.ps1");
+            let log_ps = child_log.display().to_string().replace('\'', "''");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "[IO.File]::AppendAllText('{log_ps}', ('CHILD:' + ($args -join ' ')) + \"`n\"); Start-Sleep -Seconds 30"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("fake-child.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let child_prog = {
+            let sh_path = profile.path().join("fake-child.sh");
+            let log_sh = child_log.display().to_string().replace('\'', "'\\''");
+            std::fs::write(
+                &sh_path,
+                format!("#!/bin/sh\nprintf 'CHILD:%s\\n' \"$*\" >> '{log_sh}'\nsleep 30\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        crate::chat::version::allow_test_version_probe(&wrapper);
+        std::fs::write(
+            kinds_dir.join("claude.json"),
+            serde_json::json!({
+                "id": "claude",
+                "name": "Claude",
+                "program": [wrapper.to_string_lossy()],
+                "args": [],
+                "prompt": { "mode": "argv" },
+                "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+                "resume": ["--resume", "{ref}"],
+                "chat": { "adapter": "claude-stream-json", "min_version": "0.0.0", "max_major": 99 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            kinds_dir.join("fake-worker.json"),
+            serde_json::json!({
+                "id": "fake-worker",
+                "name": "Fake Worker",
+                "program": [child_prog.to_string_lossy()],
+                "prompt": { "mode": "argv" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let parent = agents
+            .start_chat_session(
+                AgentStartParams {
+                    workspace: Some(workspace_id),
+                    kind: "claude".to_owned(),
+                    prompt: None,
+                    title: None,
+                    read_only: false,
+                    request_id: None,
+                    cols: None,
+                    rows: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("start parent chat");
+
+        let read_tokens = || -> Vec<String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&token_log) {
+                    let tokens: Vec<String> = text
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("TOKEN:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if !tokens.is_empty() {
+                        return tokens;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out reading parent MASSORCA_AGENT_TOKEN"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        };
+        let initial_token = read_tokens().into_iter().next().unwrap();
+
+        // Delegating while initial run is live succeeds.
+        let child1 = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("fake-worker".to_owned()),
+                    token: Some(initial_token.clone()),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("initial delegation succeeds");
+        agents.stop(&child1.session.id, true).unwrap();
+
+        // Once stopped and exited, the initial token is refused (`agent.hook_refused`).
+        agents.stop(&parent.id, true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agents.run_token_matches(&parent.id, &initial_token)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stopped_err = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("fake-worker".to_owned()),
+                    token: Some(initial_token.clone()),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .unwrap_err();
+        assert_eq!(stopped_err.code, codes::AGENT_HOOK_REFUSED);
+
+        // Resuming rotates the run token, yet both the original process's token and new token work while live.
+        agents
+            .resume(&parent.id, None, SecretGrant::Withhold("test"))
+            .expect("resume parent chat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let tokens = loop {
+            let list = read_tokens();
+            if list.len() >= 2 {
+                break list;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for resumed MASSORCA_AGENT_TOKEN"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let resumed_token = tokens.last().unwrap().clone();
+        assert_ne!(initial_token, resumed_token);
+
+        let child2 = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("fake-worker".to_owned()),
+                    token: Some(initial_token.clone()),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("delegation after resume with original token succeeds");
+        agents.stop(&child2.session.id, true).unwrap();
+
+        let child3 = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("fake-worker".to_owned()),
+                    token: Some(resumed_token),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("delegation after resume with rotated token succeeds");
+        agents.stop(&child3.session.id, true).unwrap();
+
+        let wrong_err = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("fake-worker".to_owned()),
+                    token: Some("forged-token".to_owned()),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .unwrap_err();
+        assert_eq!(wrong_err.code, codes::AGENT_HOOK_REFUSED);
+
+        agents.stop(&parent.id, true).unwrap();
     }
 }

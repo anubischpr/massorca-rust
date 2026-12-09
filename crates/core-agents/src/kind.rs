@@ -1419,7 +1419,7 @@ impl KindDecl {
     /// 0094, 0096). An option the kind declares nothing for is `agent.option_unsupported`, naming the kind. A value that
     /// could be read as a flag, or is empty, too long or has a space, is `request.invalid_params`, and so is an effort
     /// that the declared levels, or the named model's own efforts, do not list.
-    pub(crate) fn option_args(
+    pub fn option_args(
         &self,
         model: Option<&str>,
         effort: Option<&str>,

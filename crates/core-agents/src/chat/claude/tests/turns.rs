@@ -169,11 +169,20 @@ fn set_mode_emits_control_request_and_error_response_warns() {
             "type": "control_response",
             "response": { "subtype": "success", "request_id": "massorca-mode-1", "response": { "mode": "auto" } }
         }))),
-        []
+        [JournalOp::ModeConfirmed {
+            mode: "auto".to_owned()
+        }]
     );
     let err = adapter.translate(&frame(json!({
         "type": "control_response",
         "response": { "subtype": "error", "request_id": "massorca-mode-2", "error": "auto mode is disabled" }
     })));
     assert_eq!(notice_level(&err), [NoticeLevel::Warning]);
+    assert_eq!(
+        err.get(1),
+        Some(&JournalOp::ModeRefused {
+            mode: "default".to_owned(),
+            reason: "auto mode is disabled".to_owned(),
+        })
+    );
 }

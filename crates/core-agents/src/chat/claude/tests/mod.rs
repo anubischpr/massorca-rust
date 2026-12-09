@@ -153,3 +153,81 @@ fn an_image_prompt_is_one_user_message_with_the_text_then_one_image_block_each()
         "no text block for an empty text"
     );
 }
+
+#[test]
+fn for_cli_controls_allow_dangerously_skip_permissions_and_live_bypass_switch() {
+    let args_with_allow = ClaudeAdapter::for_cli(true).launch_args(vec![
+        "--permission-mode".to_owned(),
+        "auto".to_owned(),
+        "--session-id".to_owned(),
+        "r-1".to_owned(),
+    ]);
+    assert!(
+        args_with_allow
+            .iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions"),
+        "expected --allow-dangerously-skip-permissions in {args_with_allow:?}"
+    );
+    assert!(
+        args_with_allow
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "auto"]),
+        "initial safe --permission-mode must remain preserved: {args_with_allow:?}"
+    );
+
+    let args_already_bypass = ClaudeAdapter::for_cli(true).launch_args(vec![
+        "--dangerously-skip-permissions".to_owned(),
+        "--session-id".to_owned(),
+        "r-2".to_owned(),
+    ]);
+    assert_eq!(
+        args_already_bypass
+            .iter()
+            .filter(|arg| arg.as_str() == "--allow-dangerously-skip-permissions")
+            .count(),
+        0,
+        "do not add --allow-dangerously-skip-permissions when launching directly in bypass"
+    );
+
+    let args_without_allow = ClaudeAdapter::for_cli(false)
+        .launch_args(vec!["--permission-mode".to_owned(), "auto".to_owned()]);
+    assert!(
+        !args_without_allow
+            .iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions"),
+        "older CLIs without --allow-dangerously-skip-permissions must not receive it: {args_without_allow:?}"
+    );
+
+    let bypass_decl = crate::kind::PermissionModeDecl {
+        id: "bypassPermissions".to_owned(),
+        label: "Bypass".to_owned(),
+        description: None,
+        args: vec![
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+        ],
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: true,
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+    let plan_decl = crate::kind::PermissionModeDecl {
+        id: "plan".to_owned(),
+        label: "Plan".to_owned(),
+        description: None,
+        args: vec!["--permission-mode".to_owned(), "plan".to_owned()],
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: false,
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+    assert!(ClaudeAdapter::for_cli(true).can_switch_mode_live(&bypass_decl));
+    assert!(!ClaudeAdapter::for_cli(false).can_switch_mode_live(&bypass_decl));
+    assert!(ClaudeAdapter::for_cli(false).can_switch_mode_live(&plan_decl));
+}

@@ -19,13 +19,29 @@ pub const STREAM_JSON_ARGS: &[&str] = &[
     "stdio",
 ];
 
-/// [`STREAM_JSON_ARGS`], then the arguments the kind's launch plan built.
-pub(super) fn launch_args(planned: Vec<String>) -> Vec<String> {
-    STREAM_JSON_ARGS
-        .iter()
-        .map(|&arg| arg.to_owned())
-        .chain(planned)
-        .collect()
+/// [`STREAM_JSON_ARGS`], optionally `--allow-dangerously-skip-permissions` so runtime mode switching to
+/// `bypassPermissions` is permitted without enabling bypass on startup, then the arguments the kind's launch plan built.
+pub(super) fn launch_args(planned: Vec<String>, allow_bypass_flag: bool) -> Vec<String> {
+    let already_allows_bypass = planned.iter().any(|arg| {
+        arg == "--allow-dangerously-skip-permissions" || arg == "--dangerously-skip-permissions"
+    });
+    let extra = usize::from(allow_bypass_flag && !already_allows_bypass);
+    let mut args = Vec::with_capacity(STREAM_JSON_ARGS.len() + extra + planned.len());
+    args.extend(STREAM_JSON_ARGS.iter().map(|&arg| arg.to_owned()));
+    if allow_bypass_flag && !already_allows_bypass {
+        args.push("--allow-dangerously-skip-permissions".to_owned());
+    }
+    args.extend(planned);
+    args
+}
+
+pub(super) fn planned_starts_with_bypass(planned: &[String]) -> bool {
+    planned
+        .windows(2)
+        .any(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions")
+        || planned.iter().any(|arg| {
+            arg == "--dangerously-skip-permissions" || arg == "--allow-dangerously-skip-permissions"
+        })
 }
 
 /// The person's `text` as one stream-json user message line.

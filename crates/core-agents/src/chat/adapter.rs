@@ -39,6 +39,11 @@ pub enum JournalOp {
     /// requires one for and the adapter answers itself (a refusal of a permission request it cannot read). Never an
     /// authorization.
     Send { bytes: Vec<u8> },
+    /// A live permission-mode switch was confirmed by the CLI; updates the session's `mode_confirmed`.
+    ModeConfirmed { mode: String },
+    /// A live permission-mode switch was refused by the CLI; reverts the optimistic mode change and optionally
+    /// triggers a clean relaunch if bypass requires a restart.
+    ModeRefused { mode: String, reason: String },
 }
 
 /// The key under which an adapter adds the approval item of the permission request `request_id`, so the service finds
@@ -126,6 +131,14 @@ pub trait ChatAdapter: Send {
     fn encode_set_mode(&mut self, _mode: &PermissionModeDecl) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether the running chat session can switch to `mode` live without relaunching the process.
+    fn can_switch_mode_live(&self, _mode: &PermissionModeDecl) -> bool {
+        true
+    }
+
+    /// Supplies MassOrca launch/delegation instructions directly to adapters whose CLI has no command-line channel.
+    fn set_instructions(&mut self, _instructions: String) {}
 
     /// Extra environment variables this dialect requires on the spawned child process.
     fn launch_env(&self) -> Vec<(String, String)> {

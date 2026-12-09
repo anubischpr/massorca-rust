@@ -514,8 +514,11 @@ impl<'a> JournalWriter<'a> {
             }
             JournalOp::EndTurn { state, outcome } => self.end_turn(state, outcome),
             JournalOp::Usage { usage } => self.set_turn_usage(usage),
-            // Bytes for the run and a learned ref, which the service handles; nothing for the journal.
-            JournalOp::Send { .. } | JournalOp::LearnRef { .. } => Ok(()),
+            // Bytes for the run, learned refs, and mode switch outcomes handled outside the journal.
+            JournalOp::Send { .. }
+            | JournalOp::LearnRef { .. }
+            | JournalOp::ModeConfirmed { .. }
+            | JournalOp::ModeRefused { .. } => Ok(()),
         }
     }
 

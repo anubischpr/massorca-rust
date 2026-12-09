@@ -361,3 +361,74 @@ fn permissions_live_mode_switch_and_interrupt_work() {
         }]
     ));
 }
+
+#[test]
+fn instructions_are_injected_once_into_first_session_prompt() {
+    let mut adapter = AntigravityAdapter::new();
+    adapter.set_instructions(crate::instructions::DELEGATION_INSTRUCTIONS.to_owned());
+    adapter.launch_args(Vec::new());
+    let init = parse_lines(adapter.opening());
+    let ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init[0]["id"],
+            "result": { "protocolVersion": 1 }
+        })
+        .to_string(),
+    );
+    let [JournalOp::Send { bytes }] = ops.as_slice() else {
+        panic!("expected session/new: {ops:?}");
+    };
+    let new_req = parse_lines(bytes.clone());
+    adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": new_req[0]["id"],
+            "result": { "sessionId": "agy-inst" }
+        })
+        .to_string(),
+    );
+
+    let first =
+        parse_lines(adapter.encode_prompt("en una sesión hija manda con @claude a explorar"));
+    assert_eq!(first[0]["method"], "session/prompt");
+    let first_text = first[0]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("prompt text");
+    assert!(
+        first_text.contains("[MassOrca system instructions:")
+            && first_text.contains("massorca agent delegate")
+            && first_text.contains("--kind"),
+        "expected delegation instructions in first prompt: {first_text}"
+    );
+    assert!(
+        first_text.ends_with("en una sesión hija manda con @claude a explorar"),
+        "user prompt should follow instructions: {first_text}"
+    );
+
+    // Queued follow-up runs after the first turn completes without repeating instructions.
+    assert!(adapter.encode_prompt("follow-up task").is_empty());
+    let turn_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": first[0]["id"],
+            "result": { "stopReason": "end_turn" }
+        })
+        .to_string(),
+    );
+    let second_bytes = turn_ops
+        .into_iter()
+        .find_map(|op| match op {
+            JournalOp::Send { bytes } => Some(bytes),
+            _ => None,
+        })
+        .expect("follow-up session/prompt send");
+    let second = parse_lines(second_bytes);
+    let second_text = second[0]["params"]["prompt"][0]["text"]
+        .as_str()
+        .expect("follow-up text");
+    assert_eq!(
+        second_text, "follow-up task",
+        "instructions must only be injected once per live run"
+    );
+}

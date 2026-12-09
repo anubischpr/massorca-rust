@@ -124,14 +124,15 @@ pub(crate) fn withheld(run_dir: &Path) -> Option<String> {
 /// it as one argument unchanged, and Codex's quoted TOML string (`developer_instructions="..."`) holds it as is. It names
 /// the commands the CLI takes, and leaves the agent's own subagents allowed.
 pub const DELEGATION_INSTRUCTIONS: &str = "MassOrca. The massorca command is on your PATH: massorca agent-context \
-lists every command it takes, and the massorca skill says how to use them. When the person asks for a child session, \
-a delegated session, or work in its own session or worktree, use massorca agent delegate \
-as the section Starting a child session of the massorca skill says. Your session id is in MASSORCA_AGENT_SESSION: \
-massorca agent tree with that id lists the children; massorca agent status CHILD --until done waits for a child, and \
-for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS; \
-massorca agent status CHILD --json shows its result; massorca agent stop CHILD stops it; massorca agent bring-back \
-CHILD merges a finished writing child. Your own subagents are a different thing: you may still use them, but the \
-person cannot see them in the Sidebar.";
+lists every command it takes, and the massorca skill says how to use them. When asked for a child session, a \
+delegated session, or work in its own session or worktree, use massorca agent delegate as the section Starting a \
+child session of the massorca skill says; when an agent is named (e.g. @claude, @codex, @gemini, @gentle-shell), \
+pass --kind AGENT to honor it and never substitute internal subagents. MASSORCA_AGENT_SESSION and \
+MASSORCA_AGENT_TOKEN are set: massorca agent tree lists children; massorca agent status CHILD --until done waits, \
+and for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS; \
+massorca agent status CHILD --json shows results; massorca agent stop CHILD stops; massorca agent bring-back CHILD \
+merges a writing child. Your own subagents are separate: you may still use them locally, but the person cannot see \
+them in the Sidebar.";
 
 /// Normalizes extension markdown/text into a single safe line free of `.cmd` shim metacharacters and TOML quotes.
 #[must_use]
@@ -238,7 +239,7 @@ mod tests {
     #[test]
     fn the_text_is_one_short_line_a_cmd_shim_passes_unchanged() {
         assert!(
-            DELEGATION_INSTRUCTIONS.len() < 900,
+            DELEGATION_INSTRUCTIONS.len() < 1024,
             "{}",
             DELEGATION_INSTRUCTIONS.len()
         );
@@ -368,13 +369,14 @@ mod tests {
     }
 
     #[test]
-    fn the_text_points_to_the_skill_for_a_child_and_names_no_delegate_flag() {
+    fn the_text_points_to_the_skill_for_a_child_and_names_kind_for_explicit_agents() {
         assert!(DELEGATION_INSTRUCTIONS.contains("massorca agent delegate as the section"));
+        assert!(DELEGATION_INSTRUCTIONS.contains("--kind AGENT"));
+        assert!(DELEGATION_INSTRUCTIONS.contains("MASSORCA_AGENT_TOKEN"));
         for flag in [
             "--prompt",
             "--title",
             "--read-only",
-            "--kind",
             "--mode",
             "--model",
             "--effort",
@@ -395,7 +397,7 @@ mod tests {
             assert!(DELEGATION_INSTRUCTIONS.contains(command), "{command}");
         }
         assert!(DELEGATION_INSTRUCTIONS.contains("you may still use them"));
-        assert!(!DELEGATION_INSTRUCTIONS.to_lowercase().contains("never use"));
+        assert!(DELEGATION_INSTRUCTIONS.contains("never substitute internal subagents"));
     }
 
     #[test]

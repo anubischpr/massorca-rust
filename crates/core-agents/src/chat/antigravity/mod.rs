@@ -83,6 +83,8 @@ pub struct AntigravityAdapter {
     requests: HashMap<String, Request>,
     available_modes: HashSet<String>,
     warned: HashSet<String>,
+    instructions: Option<String>,
+    instructions_sent: bool,
 }
 
 impl Default for AntigravityAdapter {
@@ -112,6 +114,23 @@ impl AntigravityAdapter {
             requests: HashMap::new(),
             available_modes: HashSet::new(),
             warned: HashSet::new(),
+            instructions: None,
+            instructions_sent: false,
+        }
+    }
+
+    fn apply_instructions(&mut self, text: &str) -> String {
+        if self.instructions_sent {
+            return text.to_owned();
+        }
+        self.instructions_sent = true;
+        let Some(instructions) = self.instructions.take() else {
+            return text.to_owned();
+        };
+        if text.is_empty() {
+            format!("[MassOrca system instructions: {instructions}]")
+        } else {
+            format!("[MassOrca system instructions: {instructions}]\n\n{text}")
         }
     }
 
@@ -152,13 +171,14 @@ impl AntigravityAdapter {
             return Vec::new();
         };
         let session_id = session_id.clone();
+        let prompt_text = self.apply_instructions(&queued.text);
         self.turn_seq += 1;
         self.prompt_in_flight = true;
         self.interrupted = false;
         let bytes = self.send(
             Sent::Prompt,
             "session/prompt",
-            launch::prompt_params(&session_id, &queued.text, &queued.images),
+            launch::prompt_params(&session_id, &prompt_text, &queued.images),
         );
         vec![JournalOp::Send { bytes }]
     }
@@ -344,13 +364,14 @@ impl AntigravityAdapter {
             return Vec::new();
         };
         let session_id = session_id.clone();
+        let prompt_text = self.apply_instructions(text);
         self.turn_seq += 1;
         self.prompt_in_flight = true;
         self.interrupted = false;
         self.send(
             Sent::Prompt,
             "session/prompt",
-            launch::prompt_params(&session_id, text, images),
+            launch::prompt_params(&session_id, &prompt_text, images),
         )
     }
 }
@@ -399,8 +420,18 @@ fn line_of(value: &Value) -> Vec<u8> {
 impl ChatAdapter for AntigravityAdapter {
     fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
         let (args, plan) = launch::plan(planned);
+        if self.instructions.is_none() {
+            self.instructions = plan.instructions.clone();
+        }
         self.plan = plan;
         args
+    }
+
+    fn set_instructions(&mut self, instructions: String) {
+        if !instructions.is_empty() {
+            self.instructions = Some(instructions);
+            self.instructions_sent = false;
+        }
     }
 
     fn opening(&mut self) -> Vec<u8> {

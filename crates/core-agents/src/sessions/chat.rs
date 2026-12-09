@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use massorca_core_store::{RunExit, RunExitReason, StoreError, StoredActivity, now_ms};
+use massorca_core_store::{RunExit, RunExitReason, RunMode, StoreError, StoredActivity, now_ms};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     Activity, AgentSession, AgentStartParams, Execution, PromptReceipt, ReceiptKind,
@@ -51,6 +51,12 @@ pub(super) enum Started {
     Chat(Arc<ChatRun>),
 }
 
+/// Outcome of trying to switch a live chat session's permission mode.
+pub(super) enum ChatModeSwitch {
+    Sent,
+    NeedsRelaunch,
+}
+
 /// A live chat run of a session.
 pub(crate) struct ChatRun {
     /// Names the run in the session row, as a terminal id names a terminal run (decision 0058).
@@ -63,6 +69,14 @@ pub(crate) struct ChatRun {
     pub(crate) delivering: AtomicBool,
     /// How the run's kind names an attached file, `{path}` for its path (decision 0172).
     mention: Option<String>,
+    /// Mode held before an in-flight live switch, restored if the CLI refuses the switch.
+    previous_mode: Mutex<Option<RunMode>>,
+}
+
+impl ChatRun {
+    pub(super) fn is_live(&self) -> bool {
+        !self.pipe.has_exited()
+    }
 }
 
 /// Everything [`Agents::spawn_chat_run`] needs to start a live chat process.
@@ -189,7 +203,8 @@ impl Agents {
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
         let (decl, program) = self.startable_kind(&params.kind)?;
-        // No gate is held yet, so a pending version probe is waited for.
+        // No gate is held yet, so pending version and help probes are waited for.
+        let _ = crate::instructions::help_output(&decl, &program);
         let adapter = chat_adapter_for(self, &decl, &program, true)?;
         self.start_chat(params, grant, adapter)
     }
@@ -255,6 +270,10 @@ impl Agents {
             )
         };
         let pipe = pipe::spawn(&spec, on_line, on_exit)?;
+        let _ = super::record_session_token(
+            &crate::paths::run_dir(self.profile_dir(), session),
+            &token,
+        );
         let run = Arc::new(ChatRun {
             run_id,
             token,
@@ -262,6 +281,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             mention,
+            previous_mode: Mutex::new(None),
         });
         lock(&self.inner.chat_runs).insert(session.to_owned(), Arc::clone(&run));
         Ok(run)
@@ -670,19 +690,47 @@ impl Agents {
         &self,
         session: &str,
         mode: &PermissionModeDecl,
-    ) -> Result<Option<()>, AgentError> {
+        previous: RunMode,
+    ) -> Result<Option<ChatModeSwitch>, AgentError> {
         let Some(run) = self.chat_run(session).filter(|run| !run.pipe.has_exited()) else {
             return Ok(None);
         };
-        let Some(bytes) = lock(&run.adapter).encode_set_mode(mode) else {
-            return Ok(None);
+        let bytes = {
+            let mut adapter = lock(&run.adapter);
+            if !adapter.can_switch_mode_live(mode) {
+                return Ok(Some(ChatModeSwitch::NeedsRelaunch));
+            }
+            let Some(bytes) = adapter.encode_set_mode(mode) else {
+                return Ok(None);
+            };
+            bytes
         };
+        *lock(&run.previous_mode) = Some(previous);
         if !bytes.is_empty() {
-            run.pipe.write(&bytes).map_err(|_| not_live(session))?;
+            if let Err(error) = run.pipe.write(&bytes) {
+                *lock(&run.previous_mode) = None;
+                let _ = error;
+                return Err(not_live(session));
+            }
         } else if run.pipe.has_exited() {
+            *lock(&run.previous_mode) = None;
             return Err(not_live(session));
         }
-        Ok(Some(()))
+        Ok(Some(ChatModeSwitch::Sent))
+    }
+
+    /// Whether a chat session currently has an open turn in its journal.
+    pub(super) fn chat_is_busy(&self, session: &str) -> bool {
+        let mut journals = lock(&self.inner.journals);
+        if !journals.contains_key(session) {
+            let Ok(state) = JournalState::open(self.store(), session) else {
+                return false;
+            };
+            journals.insert(session.to_owned(), state);
+        }
+        journals
+            .get_mut(session)
+            .is_some_and(|state| JournalWriter::new(self.store(), session, state).busy())
     }
 
     /// One line of a chat run's standard output, into the journal through the run's adapter.
@@ -703,11 +751,16 @@ impl Agents {
         };
         let mut sends = Vec::new();
         let mut learned = None;
+        let mut mode_outcomes = Vec::new();
         let applied = self.change_journal(session, |writer| {
             for op in ops {
                 match op {
                     JournalOp::Send { bytes } => sends.push(bytes),
                     JournalOp::LearnRef { agent_ref } => learned = Some(agent_ref),
+                    JournalOp::ModeConfirmed { mode } => mode_outcomes.push(Ok(mode)),
+                    JournalOp::ModeRefused { mode, reason } => {
+                        mode_outcomes.push(Err((mode, reason)))
+                    }
                     op => writer.apply(op)?,
                 }
             }
@@ -721,10 +774,102 @@ impl Agents {
         {
             tracing::warn!(session = %session, code = error.code, "a chat run's conversation id could not be kept");
         }
+        for outcome in mode_outcomes {
+            match outcome {
+                Ok(mode) => self.confirm_chat_mode(session, &run, &mode),
+                Err((mode, reason)) => self.refuse_chat_mode(session, &run, &mode, &reason),
+            }
+        }
         for bytes in sends {
             if run.pipe.write(&bytes).is_err() {
                 tracing::warn!(session = %session, "a chat run did not take an answer the adapter wrote");
             }
+        }
+    }
+
+    fn confirm_chat_mode(&self, session: &str, run: &ChatRun, mode: &str) {
+        *lock(&run.previous_mode) = None;
+        let Ok(Some(row)) = self.store().get_agent_session(session) else {
+            return;
+        };
+        if row.mode.permission_mode.as_deref() != Some(mode) || row.mode.confirmed {
+            return;
+        }
+        let confirmed = massorca_core_store::RunMode {
+            permission_mode: row.mode.permission_mode,
+            source: row.mode.source,
+            confirmed: true,
+        };
+        if self
+            .store()
+            .set_agent_session_mode(session, &confirmed)
+            .is_ok()
+        {
+            let mut live = lock(&self.inner.status);
+            if let Ok(fresh) = self.reload(session)
+                && let Ok(shown) = self.view_with(&mut live, fresh)
+            {
+                drop(live);
+                self.notify(Change::Updated(Box::new(shown)));
+            }
+        }
+    }
+
+    fn refuse_chat_mode(&self, session: &str, run: &ChatRun, mode: &str, reason: &str) {
+        let prev = lock(&run.previous_mode).take();
+        if let Ok(Some(row)) = self.store().get_agent_session(session)
+            && (mode.is_empty() || row.mode.permission_mode.as_deref() == Some(mode))
+            && !row.mode.confirmed
+            && let Some(prev_mode) = prev
+            && self
+                .store()
+                .set_agent_session_mode(session, &prev_mode)
+                .is_ok()
+        {
+            let mut live = lock(&self.inner.status);
+            if let Ok(fresh) = self.reload(session)
+                && let Ok(shown) = self.view_with(&mut live, fresh)
+            {
+                drop(live);
+                self.notify(Change::Updated(Box::new(shown)));
+            }
+        }
+        if !mode.is_empty()
+            && reason.contains("--dangerously-skip-permissions")
+            && !self.chat_is_busy(session)
+            && let Ok(Some(row)) = self.store().get_agent_session(session)
+            && row.agent_ref.is_some()
+            && self
+                .declared_kind(&row.kind)
+                .is_ok_and(|decl| decl.resumable())
+        {
+            let agents = self.clone();
+            let session_id = session.to_owned();
+            let target_mode = mode.to_owned();
+            let run_id = run.run_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("chat-mode-relaunch".to_owned())
+                .spawn(move || {
+                    if agents
+                        .chat_run(&session_id)
+                        .is_none_or(|live| live.run_id != run_id)
+                    {
+                        return;
+                    }
+                    let starts_as_admin = agents
+                        .store()
+                        .agent_session_starts_as_admin(&session_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                    let grant = if starts_as_admin {
+                        SecretGrant::Provide
+                    } else {
+                        SecretGrant::Withhold("chat mode relaunch preserves original secret grant")
+                    };
+                    agents.stop_chat_run(&session_id, false);
+                    let _ = agents.resume(&session_id, Some(&target_mode), grant);
+                });
         }
     }
 
@@ -835,6 +980,7 @@ impl Agents {
             && let Ok((decl, program)) = self.resumable_kind(&row)
         {
             let _ = self.chat_support(&decl, &program);
+            let _ = crate::instructions::help_output(&decl, &program);
         }
     }
 
@@ -1046,7 +1192,11 @@ fn chat_adapter_for(
     }
     match decl.chat.as_ref().map(|chat| chat.adapter.as_str()) {
         Some(antigravity::ADAPTER_NAME) => Ok(Box::new(AntigravityAdapter::new())),
-        Some(claude::ADAPTER_NAME) => Ok(Box::new(ClaudeAdapter::new())),
+        Some(claude::ADAPTER_NAME) => {
+            let allow_bypass = crate::instructions::help_output(decl, program)
+                .is_some_and(|help| help.contains("--allow-dangerously-skip-permissions"));
+            Ok(Box::new(ClaudeAdapter::for_cli(allow_bypass)))
+        }
         Some(codex::ADAPTER_NAME) => Ok(Box::new(CodexAdapter::new())),
         Some(gentle_shell::ADAPTER_NAME) => Ok(Box::new(GentleShellAdapter::new())),
         _ => Err(chat_unsupported(decl, Some(&chat))),
@@ -1103,6 +1253,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             mention: None,
+            previous_mode: Mutex::new(None),
         });
         lock(&self.inner.chat_runs).insert(session.to_owned(), Arc::clone(&run));
         run.pipe.release();

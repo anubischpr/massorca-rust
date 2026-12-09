@@ -966,6 +966,11 @@ impl Agents {
         let launch_extensions = self.launch_extensions_for(&workspace.project_id, grant)?;
         let (instructions, instructions_withheld) =
             self.instructions_for(&decl, &program, depth, launch_extensions.as_ref())?;
+        let chat_instructions = if chat && instructions.is_none() {
+            self.composed_instructions(depth, launch_extensions.as_ref())?
+        } else {
+            None
+        };
         let inherited_path = std::env::var("PATH").ok();
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
@@ -1045,6 +1050,7 @@ impl Agents {
         // What the resume state reads later (decision 0160): the account this run uses, and no resume to classify.
         resume_state::record_probe(&run_dir, &decl, None)
             .and_then(|()| resume_state::record_run_account(&run_dir, access.account.as_deref()))
+            .and_then(|()| record_session_token(&run_dir, &token))
             .and_then(|()| {
                 if chat {
                     Ok(())
@@ -1099,8 +1105,11 @@ impl Agents {
             RunStart::Terminal => self
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
-            RunStart::Chat(adapter) => self
-                .spawn_chat_run(ChatLaunch {
+            RunStart::Chat(mut adapter) => {
+                if let Some(inst) = chat_instructions {
+                    adapter.set_instructions(inst);
+                }
+                self.spawn_chat_run(ChatLaunch {
                     session: &session_id,
                     token,
                     plan,
@@ -1109,7 +1118,8 @@ impl Agents {
                     adapter,
                     mention: decl.prompt.mention.clone(),
                 })
-                .map(Started::Chat),
+                .map(Started::Chat)
+            }
         }
         .inspect_err(|_| {
             live.remove(&session_id);
@@ -1382,6 +1392,11 @@ impl Agents {
         let launch_extensions = self.launch_extensions_for(&workspace.project_id, grant)?;
         let (instructions, instructions_withheld) =
             self.instructions_for(&decl, &program, depth, launch_extensions.as_ref())?;
+        let chat_instructions = if chat && instructions.is_none() {
+            self.composed_instructions(depth, launch_extensions.as_ref())?
+        } else {
+            None
+        };
         let inherited_path = std::env::var("PATH").ok();
         // Before the homes gate and the status lock, as in `start`.
         let provided = self.provided_env(&workspace.project_id, grant)?;
@@ -1470,6 +1485,7 @@ impl Agents {
         // directory holds the earlier run's files, so it is kept on a failure here.
         resume_state::record_probe(&run_dir, &decl, Some(&agent_ref))?;
         resume_state::record_run_account(&run_dir, access.account.as_deref())?;
+        record_session_token(&run_dir, &token)?;
         if adapter.is_none() {
             write_hook_token(&run_dir, &token)?;
         }
@@ -1511,8 +1527,11 @@ impl Agents {
             None => self
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
-            Some(adapter) => self
-                .spawn_chat_run(ChatLaunch {
+            Some(mut adapter) => {
+                if let Some(inst) = chat_instructions {
+                    adapter.set_instructions(inst);
+                }
+                self.spawn_chat_run(ChatLaunch {
                     session: &row.id,
                     token,
                     plan,
@@ -1521,7 +1540,8 @@ impl Agents {
                     adapter,
                     mention: decl.prompt.mention.clone(),
                 })
-                .map(Started::Chat),
+                .map(Started::Chat)
+            }
         }
         .inspect_err(|_| {
             live.remove(&row.id);
@@ -1685,20 +1705,37 @@ impl Agents {
     }
 
     /// Whether `token` is the run token of a live run of `session`, compared in constant time.
-    /// Keeps `status` and `chat_runs` locks disjoint.
+    /// Keeps `status` and `chat_runs` locks disjoint. Also accepts prior tokens issued to earlier runs of
+    /// `session` (recorded in `session-tokens`) while `session` currently has a live run, so a process or
+    /// subshell that retained an earlier run's token across restart or rotation remains authorized while live.
     pub fn run_token_matches(&self, session: &str, token: &str) -> bool {
         if token.is_empty() {
             return false;
         }
-        let in_status = lock(&self.inner.status)
-            .get(session)
-            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token));
-        if in_status {
+        let (status_live, status_matched) = match lock(&self.inner.status).get(session) {
+            Some(run) => (
+                true,
+                !run.token.is_empty() && tokens_match(&run.token, token),
+            ),
+            None => (false, false),
+        };
+        if status_matched {
             return true;
         }
-        lock(&self.inner.chat_runs)
-            .get(session)
-            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token))
+        let (chat_live, chat_matched) = match lock(&self.inner.chat_runs).get(session) {
+            Some(run) if run.is_live() => (
+                true,
+                !run.token.is_empty() && tokens_match(&run.token, token),
+            ),
+            _ => (false, false),
+        };
+        if chat_matched {
+            return true;
+        }
+        if status_live || chat_live {
+            return session_token_matches(&paths::run_dir(self.profile_dir(), session), token);
+        }
+        false
     }
 
     /// Applies one hook report (0053). An unknown session, a run that has ended, or a wrong token is refused with
@@ -2005,25 +2042,63 @@ impl Agents {
         force: bool,
     ) -> Result<AgentModeSet, AgentError> {
         let row = self.resolve(selector)?;
+        let starts_as_admin = self
+            .store()
+            .agent_session_starts_as_admin(&row.id)?
+            .unwrap_or(false);
+        let grant = if starts_as_admin {
+            SecretGrant::Provide
+        } else {
+            SecretGrant::Withhold("mode relaunch preserves original secret grant")
+        };
+        self.set_mode_with_grant(&row.id, mode, force, grant)
+    }
+
+    /// Switches a session's permission mode with an explicit `SecretGrant` for clean chat relaunch when
+    /// switching into a mode that requires a relaunch with `--resume`.
+    pub fn set_mode_with_grant(
+        &self,
+        selector: &str,
+        mode: &str,
+        force: bool,
+        grant: SecretGrant,
+    ) -> Result<AgentModeSet, AgentError> {
+        let row = self.resolve(selector)?;
         let decl = self.declared_kind(&row.kind)?;
         let declared = modes::declared(&decl, mode)?;
-        if self.run_type_of(&row.id)? == RunType::Chat
-            && self.set_chat_mode(&row.id, declared)?.is_some()
-        {
-            let switched = RunMode {
-                permission_mode: Some(mode.to_owned()),
-                source: Some(modes::SOURCE_CHOSEN.to_owned()),
-                confirmed: false,
-            };
-            self.store().set_agent_session_mode(&row.id, &switched)?;
-            let mut live = lock(&self.inner.status);
-            let session = self.view_with(&mut live, self.reload(&row.id)?)?;
-            drop(live);
-            self.notify(Change::Updated(Box::new(session.clone())));
-            return Ok(AgentModeSet {
-                applied: ModeApplied::Live,
-                session,
-            });
+        if self.run_type_of(&row.id)? == RunType::Chat {
+            match self.set_chat_mode(&row.id, declared, row.mode.clone())? {
+                Some(chat::ChatModeSwitch::Sent) => {
+                    let switched = RunMode {
+                        permission_mode: Some(mode.to_owned()),
+                        source: Some(modes::SOURCE_CHOSEN.to_owned()),
+                        confirmed: false,
+                    };
+                    self.store().set_agent_session_mode(&row.id, &switched)?;
+                    let mut live = lock(&self.inner.status);
+                    let session = self.view_with(&mut live, self.reload(&row.id)?)?;
+                    drop(live);
+                    self.notify(Change::Updated(Box::new(session.clone())));
+                    return Ok(AgentModeSet {
+                        applied: ModeApplied::Live,
+                        session,
+                    });
+                }
+                Some(chat::ChatModeSwitch::NeedsRelaunch)
+                    if row.agent_ref.is_some()
+                        && decl.resumable()
+                        && !self.chat_is_busy(&row.id) =>
+                {
+                    self.prepare_chat_resume(&row.id);
+                    self.stop_chat_run(&row.id, false);
+                    let session = self.resume_at(&row.id, Some(mode), grant, None, None)?;
+                    return Ok(AgentModeSet {
+                        applied: ModeApplied::Live,
+                        session,
+                    });
+                }
+                _ => {}
+            }
         }
         let live_text = declared
             .live_switch
@@ -2312,7 +2387,7 @@ impl Agents {
     }
 
     /// The declaration of `id`: declared and valid, whether or not its program is installed now.
-    fn declared_kind(&self, id: &str) -> Result<KindDecl, AgentError> {
+    pub fn declared_kind(&self, id: &str) -> Result<KindDecl, AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(id).ok_or_else(|| {
             AgentError::new(codes::AGENT_KIND_NOT_FOUND, format!("no agent kind {id}"))
@@ -3188,6 +3263,37 @@ impl Agents {
     /// The instructions a run of `decl` at `depth` gets, combining delegation instructions (while the session
     /// may still delegate) and enabled extension instructions/output styles/subagents, and the note its session
     /// records when its CLI fails the channel's support probe (decision 0161).
+    fn composed_instructions(
+        &self,
+        depth: i64,
+        extensions: Option<&AgentLaunchExtensions>,
+    ) -> Result<Option<String>, AgentError> {
+        let may_delegate = self.may_delegate_at(depth)?;
+        let has_ext = extensions.is_some_and(|ext| {
+            !ext.instructions.is_empty()
+                || !ext.output_styles.is_empty()
+                || !ext.subagents.is_empty()
+        });
+        if !may_delegate && !has_ext {
+            return Ok(None);
+        }
+        let delegation = may_delegate.then_some(DELEGATION_INSTRUCTIONS);
+        let (ext_inst, ext_styles, ext_subagents) = match extensions {
+            Some(ext) => (
+                ext.instructions.as_slice(),
+                ext.output_styles.as_slice(),
+                ext.subagents.as_slice(),
+            ),
+            None => (&[][..], &[][..], &[][..]),
+        };
+        Ok(instructions::compose_instructions(
+            delegation,
+            ext_inst,
+            ext_styles,
+            ext_subagents,
+        ))
+    }
+
     fn instructions_for(
         &self,
         decl: &KindDecl,
@@ -3211,19 +3317,7 @@ impl Agents {
             let note = may_delegate.then(|| instructions::withheld_note(decl));
             return Ok((None, note));
         }
-        let delegation = may_delegate.then_some(DELEGATION_INSTRUCTIONS);
-        let (ext_inst, ext_styles, ext_subagents) = match extensions {
-            Some(ext) => (
-                ext.instructions.as_slice(),
-                ext.output_styles.as_slice(),
-                ext.subagents.as_slice(),
-            ),
-            None => (&[][..], &[][..], &[][..]),
-        };
-        Ok((
-            instructions::compose_instructions(delegation, ext_inst, ext_styles, ext_subagents),
-            None,
-        ))
+        Ok((self.composed_instructions(depth, extensions)?, None))
     }
 
     fn launch_extensions_for(
@@ -4111,6 +4205,8 @@ fn remove_dir(dir: &Path) {
 const STARTING_MARK: &str = "starting";
 const STARTING_TERMINAL_MARK: &str = "starting-terminal";
 const HOOK_TOKEN_FILE: &str = "hook-token";
+const SESSION_TOKENS_FILE: &str = "session-tokens";
+const MAX_RECORDED_SESSION_TOKENS: usize = 32;
 
 fn mark_starting(run_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(run_dir)?;
@@ -4168,6 +4264,62 @@ fn read_hook_token(run_dir: &Path) -> Option<String> {
 
 fn remove_hook_token(run_dir: &Path) {
     let _ = std::fs::remove_file(run_dir.join(HOOK_TOKEN_FILE));
+}
+
+pub(super) fn record_session_token(run_dir: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if token.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(run_dir)?;
+    let path = run_dir.join(SESSION_TOKENS_FILE);
+    let mut tokens = read_session_tokens(&path);
+    if tokens.iter().any(|existing| tokens_match(existing, token)) {
+        return Ok(());
+    }
+    tokens.push(token.to_owned());
+    if tokens.len() > MAX_RECORDED_SESSION_TOKENS {
+        let drop_count = tokens.len() - MAX_RECORDED_SESSION_TOKENS;
+        tokens.drain(..drop_count);
+    }
+    let body = format!("{}\n", tokens.join("\n"));
+    let _ = std::fs::remove_file(&path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(body.as_bytes())
+}
+
+fn read_session_tokens(path: &Path) -> Vec<String> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if crate::credentials::is_link(&meta) || !meta.is_file() || meta.len() > 16 * 1024 {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn session_token_matches(run_dir: &Path, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let tokens = read_session_tokens(&run_dir.join(SESSION_TOKENS_FILE));
+    tokens.iter().any(|recorded| tokens_match(recorded, token))
 }
 
 /// Test-only: names a point where the service exits at once, as a crash there would. Compiled in only with the
@@ -6245,5 +6397,398 @@ mod extension_runtime_tests {
         assert_eq!(res.session.permission_mode, None);
         assert_eq!(res.session.pending_permission_mode.as_deref(), Some("plan"));
         agents.stop(&fallback_session, true).unwrap();
+    }
+
+    fn spawn_claude_mode_responder(
+        log_path: &Path,
+        refuse_reason: Option<&str>,
+    ) -> (PathBuf, Vec<String>) {
+        let log = log_path.display().to_string();
+        #[cfg(windows)]
+        {
+            let log_ps = log.replace('\'', "''");
+            let reply_ps = match refuse_reason {
+                None => r#"@{ type = 'control_response'; response = @{ subtype = 'success'; request_id = $j.request_id; response = @{ mode = $j.request.mode } } } | ConvertTo-Json -Compress -Depth 6"#.to_owned(),
+                Some(reason) => format!(
+                    "@{{ type = 'control_response'; response = @{{ subtype = 'error'; request_id = $j.request_id; error = '{}' }} }} | ConvertTo-Json -Compress -Depth 6",
+                    reason.replace('\'', "''")
+                ),
+            };
+            let script = format!(
+                "while (($l = [Console]::In.ReadLine()) -ne $null) {{ [IO.File]::AppendAllText('{log_ps}', $l + \"`n\"); try {{ $j = $l | ConvertFrom-Json }} catch {{ $j = $null }}; if ($j -and $j.type -eq 'control_request' -and $j.request.subtype -eq 'set_permission_mode') {{ $resp = ({reply_ps}); [Console]::Out.WriteLine($resp); [Console]::Out.Flush() }} }}"
+            );
+            (
+                PathBuf::from("powershell.exe"),
+                vec!["-NoProfile".to_owned(), "-Command".to_owned(), script],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let log_sh = log.replace('\'', "'\\''");
+            let reply_sh = match refuse_reason {
+                None => r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mode":"ok"}}}\n' "$rid""#.to_owned(),
+                Some(reason) => format!(
+                    "printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"%s\",\"error\":\"{}\"}}}}\\n' \"$rid\"",
+                    reason.replace('\'', "'\\''").replace('"', "\\\"")
+                ),
+            };
+            let script = format!(
+                "while IFS= read -r l; do printf '%s\\n' \"$l\" >> '{log_sh}'; case \"$l\" in *set_permission_mode*) rid=$(printf '%s' \"$l\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p'); {reply_sh} ;; esac; done"
+            );
+            (PathBuf::from("sh"), vec!["-c".to_owned(), script])
+        }
+    }
+
+    fn write_legacy_claude_wrapper(dir: &Path, log_path: &Path) -> PathBuf {
+        let log = log_path.display().to_string();
+        #[cfg(windows)]
+        {
+            let log_ps = log.replace('\'', "''");
+            let ps_path = dir.join("fake-claude.ps1");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "if ($args -contains '--version') {{ Write-Output '2.1.300 (Fake Claude)'; exit 0 }}; if ($args -contains '--help') {{ Write-Output 'usage: claude --permission-mode --append-system-prompt'; exit 0 }}; [IO.File]::AppendAllText('{log_ps}', ('ARGS:' + ($args -join ' ')) + \"`n\"); while (($l = [Console]::In.ReadLine()) -ne $null) {{ [IO.File]::AppendAllText('{log_ps}', ('STDIN:' + $l) + \"`n\") }}"
+                ),
+            )
+            .unwrap();
+            let cmd_path = dir.join("fake-claude.cmd");
+            std::fs::write(
+                &cmd_path,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd_path
+        }
+        #[cfg(not(windows))]
+        {
+            let log_sh = log.replace('\'', "'\\''");
+            let sh_path = dir.join("fake-claude.sh");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '2.1.300 (Fake Claude)'; exit 0; fi\n  if [ \"$a\" = \"--help\" ]; then echo 'usage: claude --permission-mode --append-system-prompt'; exit 0; fi\ndone\nprintf 'ARGS:%s\\n' \"$*\" >> '{log_sh}'\nwhile IFS= read -r l; do printf 'STDIN:%s\\n' \"$l\" >> '{log_sh}'; done\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        }
+    }
+
+    fn wait_for_session_state(
+        agents: &Agents,
+        session: &str,
+        pred: impl Fn(&AgentSession) -> bool,
+    ) -> AgentSession {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(shown) = agents.show(session)
+                && pred(&shown)
+            {
+                return shown;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for session state on {session}; last: {:?}",
+            agents.show(session)
+        );
+    }
+
+    #[test]
+    fn claude_chat_mode_switch_confirms_reverts_on_refusal_and_relaunches_when_bypass_requires_resume()
+     {
+        let (agents, workspace_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(crate::BuiltInPackages),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+
+        // 1. Live confirmation and bidirectional switching when `allow_bypass_flag` is enabled.
+        let ok_log = profile.path().join("claude-ok.log");
+        let (prog_ok, args_ok) = spawn_claude_mode_responder(&ok_log, None);
+        let ok_session = insert_live_chat_row(&agents, &workspace_id, "claude");
+        let _ok_run = agents.spawn_test_chat_run(
+            &ok_session,
+            prog_ok,
+            args_ok,
+            profile.path().to_path_buf(),
+            Box::new(crate::chat::ClaudeAdapter::for_cli(true)),
+        );
+        let escalated = agents
+            .set_mode(&ok_session, "bypassPermissions", false)
+            .expect("live escalation starts");
+        assert_eq!(escalated.applied, ModeApplied::Live);
+        let confirmed = wait_for_session_state(&agents, &ok_session, |s| {
+            s.mode_confirmed && s.permission_mode.as_deref() == Some("bypassPermissions")
+        });
+        assert!(confirmed.mode_confirmed);
+
+        let downgraded = agents
+            .set_mode(&ok_session, "auto", false)
+            .expect("return from bypass starts");
+        assert_eq!(downgraded.applied, ModeApplied::Live);
+        wait_for_session_state(&agents, &ok_session, |s| {
+            s.mode_confirmed && s.permission_mode.as_deref() == Some("auto")
+        });
+        agents.stop(&ok_session, true).unwrap();
+
+        // 2. Refusal from CLI emits warning notice and reverts mode_confirmed / permission_mode (never stuck Requested).
+        let err_log = profile.path().join("claude-err.log");
+        let (prog_err, args_err) = spawn_claude_mode_responder(
+            &err_log,
+            Some("Cannot set permission mode to bypassPermissions"),
+        );
+        let err_session = insert_live_chat_row(&agents, &workspace_id, "claude");
+        let _err_run = agents.spawn_test_chat_run(
+            &err_session,
+            prog_err,
+            args_err,
+            profile.path().to_path_buf(),
+            Box::new(crate::chat::ClaudeAdapter::for_cli(true)),
+        );
+        let initial_mode = agents.show(&err_session).unwrap().permission_mode;
+        let _ = agents
+            .set_mode(&err_session, "bypassPermissions", false)
+            .expect("live switch sent");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_warning = false;
+        while Instant::now() < deadline {
+            let history = agents
+                .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                    session: err_session.clone(),
+                    before: None,
+                    limit: Some(50),
+                })
+                .unwrap();
+            let has_warn = history.items.iter().any(|item| {
+                matches!(
+                    &item.body,
+                    massorca_protocol::methods::chat::ChatItemBody::Notice {
+                        level: massorca_protocol::methods::chat::NoticeLevel::Warning,
+                        text,
+                    } if text.contains("Cannot set permission mode")
+                )
+            });
+            let shown = agents.show(&err_session).unwrap();
+            if has_warn && shown.permission_mode == initial_mode {
+                saw_warning = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_warning,
+            "expected refusal warning notice and mode revert"
+        );
+        agents.stop(&err_session, true).unwrap();
+
+        // 3. Legacy Claude CLI lacking --allow-dangerously-skip-permissions cleanly relaunches with --resume.
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (legacy_agents, legacy_workspace, legacy_profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let legacy_log = legacy_profile.path().join("claude-legacy.log");
+        let wrapper = write_legacy_claude_wrapper(legacy_profile.path(), &legacy_log);
+        crate::chat::version::allow_test_version_probe(&wrapper);
+        let kinds_dir = legacy_profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        let legacy_kind = serde_json::json!({
+            "id": "claude",
+            "name": "Claude",
+            "program": [wrapper.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"],
+            "instructions": {
+                "args": ["--append-system-prompt", "{text}"],
+                "supported_when": { "args": ["--help"], "contains": "--append-system-prompt" }
+            },
+            "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+            "permission_modes": [
+                { "id": "auto", "label": "Auto", "args": ["--permission-mode", "auto"] },
+                { "id": "bypassPermissions", "label": "Bypass", "args": ["--permission-mode", "bypassPermissions"], "bypass": true }
+            ],
+            "default_permission_mode": "auto"
+        });
+        std::fs::write(kinds_dir.join("claude.json"), legacy_kind.to_string()).unwrap();
+
+        let started = legacy_agents
+            .start_chat_session(
+                AgentStartParams {
+                    workspace: Some(legacy_workspace),
+                    kind: "claude".to_owned(),
+                    prompt: None,
+                    title: None,
+                    read_only: false,
+                    request_id: None,
+                    cols: None,
+                    rows: None,
+                    args: Vec::new(),
+                    env: std::collections::BTreeMap::new(),
+                    permission_mode: Some("auto".to_owned()),
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("legacy claude chat start");
+        let epoch_before = legacy_agents
+            .store()
+            .chat_journal_head(&started.id)
+            .unwrap()
+            .expect("journal before")
+            .epoch;
+        let _ = wait_for_log_match(&legacy_log, "--permission-mode auto");
+
+        let relaunched = legacy_agents
+            .set_mode_with_grant(
+                &started.id,
+                "bypassPermissions",
+                false,
+                SecretGrant::Withhold("test"),
+            )
+            .expect("clean resume relaunch to bypassPermissions");
+        assert_eq!(relaunched.applied, ModeApplied::Live);
+        assert_eq!(
+            relaunched.session.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+        assert!(relaunched.session.mode_confirmed);
+        let resume_log = wait_for_log_match(&legacy_log, "--permission-mode bypassPermissions");
+        assert!(
+            resume_log.contains("--resume "),
+            "relaunch should use --resume: {resume_log}"
+        );
+        let epoch_after = legacy_agents
+            .store()
+            .chat_journal_head(&started.id)
+            .unwrap()
+            .expect("journal after")
+            .epoch;
+        assert_eq!(
+            epoch_before, epoch_after,
+            "clean mode relaunch must preserve the chat journal epoch"
+        );
+        legacy_agents.stop(&started.id, true).unwrap();
+    }
+
+    #[test]
+    fn antigravity_chat_session_receives_delegation_instructions_on_first_prompt() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let agy_log = profile.path().join("agy-acp.log");
+        let log_str = agy_log.display().to_string();
+        #[cfg(windows)]
+        let wrapper = {
+            let ps_path = profile.path().join("fake-agy.ps1");
+            let log_ps = log_str.replace('\'', "''");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "$lines = @(); if ($args -contains '--version') {{ Write-Output '1.5.30'; exit 0 }}; while (($l = [Console]::In.ReadLine()) -ne $null) {{ [IO.File]::AppendAllText('{log_ps}', $l + \"`n\"); $j = $l | ConvertFrom-Json; if ($j.method -eq 'initialize') {{ $r = @{{ jsonrpc='2.0'; id=$j.id; result=@{{ protocolVersion=1 }} }} | ConvertTo-Json -Compress; [Console]::Out.WriteLine($r); [Console]::Out.Flush() }} elseif ($j.method -eq 'session/new') {{ $r = @{{ jsonrpc='2.0'; id=$j.id; result=@{{ sessionId='agy-conv-1' }} }} | ConvertTo-Json -Compress; [Console]::Out.WriteLine($r); [Console]::Out.Flush() }} elseif ($j.method -eq 'session/prompt') {{ $r = @{{ jsonrpc='2.0'; id=$j.id; result=@{{ stopReason='end_turn' }} }} | ConvertTo-Json -Compress; [Console]::Out.WriteLine($r); [Console]::Out.Flush() }} }}"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("fake-agy.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let wrapper = {
+            let sh_path = profile.path().join("fake-agy.sh");
+            let log_sh = log_str.replace('\'', "'\\''");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '1.5.30'; exit 0; fi\ndone\nwhile IFS= read -r l; do\n  printf '%s\\n' \"$l\" >> '{log_sh}'\n  id=$(printf '%s' \"$l\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  case \"$l\" in\n    *\"initialize\"*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\" ;;\n    *\"session/new\"*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"agy-conv-1\"}}}}\\n' \"$id\" ;;\n    *\"session/prompt\"*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n' \"$id\" ;;\n  esac\ndone\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        let agy_kind = serde_json::json!({
+            "id": "antigravity",
+            "name": "Antigravity",
+            "program": [wrapper.to_string_lossy()],
+            "args": ["acp"],
+            "chat": { "adapter": "antigravity-acp", "min_version": "0.0.0", "max_major": 99 },
+            "prompt": { "mode": "none" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "conversationId" },
+            "resume": ["--resume", "{ref}"]
+        });
+        std::fs::write(kinds_dir.join("antigravity.json"), agy_kind.to_string()).unwrap();
+        crate::chat::version::allow_test_version_probe(&wrapper);
+
+        let started = agents
+            .start_chat_session(
+                AgentStartParams {
+                    workspace: Some(workspace_id),
+                    kind: "antigravity".to_owned(),
+                    prompt: Some("en una sesion hija manda con @claude a explorar".to_owned()),
+                    title: None,
+                    read_only: false,
+                    request_id: None,
+                    cols: None,
+                    rows: None,
+                    args: Vec::new(),
+                    env: std::collections::BTreeMap::new(),
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("antigravity chat starts");
+
+        let log_text = wait_for_log_match(&agy_log, "session/prompt");
+        assert!(
+            log_text.contains("massorca agent delegate")
+                && log_text.contains("--kind")
+                && log_text.contains("en una sesion hija manda con @claude a explorar"),
+            "expected delegation instructions injected into first antigravity session/prompt: {log_text}"
+        );
+        agents.stop(&started.id, true).unwrap();
     }
 }

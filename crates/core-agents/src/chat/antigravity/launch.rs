@@ -17,6 +17,7 @@ pub(super) struct SessionPlan {
     pub mode: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub instructions: Option<String>,
 }
 
 /// Converts `planned` launch arguments into `agy acp` flags plus a [`SessionPlan`] applied over JSON-RPC.
@@ -43,6 +44,7 @@ pub(super) fn plan(planned: Vec<String>) -> (Vec<String>, SessionPlan) {
             }
             "--model" => session.model = value(),
             "--effort" => session.effort = value(),
+            "--instructions" | "--append-system-prompt" => session.instructions = value(),
             "--sandbox" => args.push(name),
             "--add-dir" | "--agent" | "--app-data-dir" | "--app_data_dir" => {
                 if let Some(val) = value() {

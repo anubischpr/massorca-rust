@@ -71,7 +71,7 @@ struct Request {
 }
 
 /// Claude Code's stream-json adapter. One per run: it follows the run's tool calls, partial messages and requests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ClaudeAdapter {
     calls: HashMap<String, Call>,
     requests: HashMap<String, Request>,
@@ -84,11 +84,43 @@ pub struct ClaudeAdapter {
     /// Interrupts sent whose `result` has not come yet.
     interrupts_pending: u32,
     next_request: u64,
+    /// Pass `--allow-dangerously-skip-permissions` at launch so live escalation to `bypassPermissions` works.
+    allow_bypass_flag: bool,
+    /// Whether this run can switch live to a bypass mode via `set_permission_mode`.
+    can_switch_bypass_live: bool,
+    /// Mode switch requests awaiting a `control_response`, keyed by `request_id`.
+    pending_mode_requests: HashMap<String, String>,
+}
+
+impl Default for ClaudeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ClaudeAdapter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            calls: HashMap::new(),
+            requests: HashMap::new(),
+            streamed: HashMap::new(),
+            streaming: HashMap::new(),
+            blocks_seen: HashMap::new(),
+            interrupts_pending: 0,
+            next_request: 0,
+            allow_bypass_flag: false,
+            can_switch_bypass_live: true,
+            pending_mode_requests: HashMap::new(),
+        }
+    }
+
+    /// Creates an adapter configured from the resolved Claude CLI's capabilities.
+    pub fn for_cli(allow_bypass_flag: bool) -> Self {
+        Self {
+            allow_bypass_flag,
+            can_switch_bypass_live: allow_bypass_flag,
+            ..Self::new()
+        }
     }
 
     /// Forgets what the adapter follows within a turn: its partial messages and its unfinished calls.
@@ -165,7 +197,10 @@ const SKIPPED_TYPES: &[&str] = &[
 
 impl ChatAdapter for ClaudeAdapter {
     fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
-        launch::launch_args(planned)
+        self.can_switch_bypass_live = self.can_switch_bypass_live
+            || self.allow_bypass_flag
+            || launch::planned_starts_with_bypass(&planned);
+        launch::launch_args(planned, self.allow_bypass_flag)
     }
 
     fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
@@ -236,6 +271,10 @@ impl ChatAdapter for ClaudeAdapter {
 
     fn encode_set_mode(&mut self, mode: &PermissionModeDecl) -> Option<Vec<u8>> {
         (!mode.id.is_empty()).then(|| self.set_mode_line(&mode.id))
+    }
+
+    fn can_switch_mode_live(&self, mode: &PermissionModeDecl) -> bool {
+        !(mode.bypass && !self.can_switch_bypass_live)
     }
 }
 
