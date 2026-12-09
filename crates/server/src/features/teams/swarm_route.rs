@@ -29,7 +29,7 @@ use super::room_quote::cut;
 use super::room_quote::{LINE_CHARS, excerpt, speaker};
 use super::room_reply_end::{MAX_REPLY_CHARS, ReplyEnd, reply_end, stop_run};
 use super::swarm::{ensure_defaults, insert_swarm_room_line};
-use super::swarm_dispatch::{PlannedSubtask, launch_mission};
+use super::swarm_dispatch::{PlannedSubtask, launch_mission, launch_mission_with_usage};
 use super::task_start::{Changes, RoomRun, publish_changes, start_room_run};
 use super::task_state::{self, Session};
 use super::team_delegate::read_only_mode_of;
@@ -570,7 +570,8 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         }
     };
     let answer = answer_of(&end).map(str::to_owned);
-    let usage = state.usage.cached_snapshots(now_ms());
+    let now = now_ms();
+    let usage = state.usage.cached_snapshots(now);
     let settled = blocking_state(state, move |store, agents| {
         let Some(claimed) = store
             .claim_team_room_swarm_route(&route.message_id)
@@ -698,7 +699,7 @@ fn apply_coordinator_decision(
             Ok((vec![msg], false))
         }
         CoordinatorDecision::Work { subtasks } => {
-            let launched = launch_mission(
+            let launched = launch_mission_with_usage(
                 store,
                 agents,
                 workspaces,
@@ -710,6 +711,7 @@ fn apply_coordinator_decision(
                 route.start,
                 grant,
                 usage_snapshots,
+                now_ms(),
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))

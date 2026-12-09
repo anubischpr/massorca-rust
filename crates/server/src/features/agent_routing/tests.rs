@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use massorca_core_agents::KindDecl;
 use massorca_core_store::BotRow;
 use massorca_protocol::codes;
 use massorca_protocol::methods::usage::{
@@ -5,8 +8,9 @@ use massorca_protocol::methods::usage::{
 };
 
 use super::{
-    BotCandidate, KEPT_MS, KindCandidate, STALE_FALLBACK_UTILIZATION_PCT, decide_for_bots,
-    decide_for_kinds,
+    BotCandidate, KEPT_MS, KindCandidate, STALE_FALLBACK_UTILIZATION_PCT, TaskLevel, TaskProfile,
+    TaskTier, decide_for_bots, decide_for_kinds, decide_for_kinds_with_loads,
+    select_model_and_effort,
 };
 
 const NOW: i64 = 1_000_000_000;
@@ -233,4 +237,101 @@ fn team_bots_route_by_quota_then_kind_tie_break_then_competence_and_name() {
     assert_eq!(chosen.name, "Mara");
     assert_eq!(decision.chosen_kind, "claude");
     assert_eq!(decision.tie_break_used.as_deref(), Some("competence"));
+}
+
+#[test]
+fn task_profile_and_model_selection_adapt_to_complexity_impact_and_ambiguity() {
+    let decl: KindDecl = serde_json::from_value(serde_json::json!({
+        "id": "claude",
+        "name": "Claude",
+        "program": ["claude"],
+        "model": {
+            "flag": "--model",
+            "choices": [
+                { "id": "sonnet", "label": "Sonnet", "default": true },
+                { "id": "opus", "label": "Opus" },
+                { "id": "haiku", "label": "Haiku", "efforts": [] }
+            ]
+        },
+        "effort": {
+            "flag": "--effort",
+            "levels": [
+                { "id": "low", "label": "Low" },
+                { "id": "medium", "label": "Medium" },
+                { "id": "high", "label": "High" },
+                { "id": "xhigh", "label": "Extra high" }
+            ]
+        }
+    }))
+    .expect("valid kind");
+
+    // 1. Lightweight, clear, reversible task selects haiku with no effort.
+    let light = TaskProfile::assess("summarize crates/cli/README.md", Some("helper"), true);
+    assert_eq!(light.tier(), TaskTier::Lightweight);
+    let (model, effort) = select_model_and_effort(&decl, light, None, None);
+    assert_eq!(model.as_deref(), Some("haiku"));
+    assert_eq!(effort, None);
+
+    // 2. High-impact architectural / security change selects opus + xhigh.
+    let heavy = TaskProfile::assess(
+        "Refactor auth protocol migration and fix race condition in database security layer",
+        Some("architect"),
+        false,
+    );
+    assert_eq!(heavy.complexity, TaskLevel::High);
+    assert_eq!(heavy.error_impact, TaskLevel::High);
+    assert_eq!(heavy.tier(), TaskTier::Heavy);
+    let (model, effort) = select_model_and_effort(&decl, heavy, None, None);
+    assert_eq!(model.as_deref(), Some("opus"));
+    assert_eq!(effort.as_deref(), Some("xhigh"));
+
+    // 3. Balanced read-only exploration picks balanced default model + high/medium effort depending on ambiguity.
+    let balanced_vague = TaskProfile::assess("explora por qué falla esto?", None, true);
+    assert_eq!(balanced_vague.ambiguity, TaskLevel::High);
+    let (model, effort) = select_model_and_effort(&decl, balanced_vague, None, None);
+    assert_eq!(model.as_deref(), Some("sonnet"));
+    assert_eq!(effort.as_deref(), Some("high"));
+
+    // 4. Explicit caller model/effort are preserved when valid.
+    let (explicit_m, explicit_e) =
+        select_model_and_effort(&decl, heavy, Some("sonnet"), Some("medium"));
+    assert_eq!(explicit_m.as_deref(), Some("sonnet"));
+    assert_eq!(explicit_e.as_deref(), Some("medium"));
+}
+
+#[test]
+fn routing_prefers_sooner_reset_and_distributes_batch_load_across_subscriptions() {
+    let mut win_sooner = win(WindowKind::Session, 40.0);
+    win_sooner.resets_at_ms = Some(NOW + 10 * 60 * 1000);
+    let mut win_later = win(WindowKind::Session, 40.0);
+    win_later.resets_at_ms = Some(NOW + 4 * 60 * 60 * 1000);
+
+    let snapshots = vec![
+        usage_ok("claude", "a1", vec![win_later]),
+        usage_ok("codex", "a2", vec![win_sooner]),
+    ];
+    let candidates = vec![
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+    ];
+
+    // Equal raw utilization -> sooner reset horizon gets lower effective pressure and wins.
+    let (first, _decision) = decide_for_kinds_with_loads(
+        &candidates,
+        "claude",
+        "claude",
+        &snapshots,
+        NOW,
+        &HashMap::new(),
+    )
+    .expect("first pick");
+    assert_eq!(first.kind, "codex");
+
+    // Once codex already carries an active/queued load in the batch, pressure shifts to claude instead of exhausting codex.
+    let mut loads = HashMap::new();
+    loads.insert("codex".to_owned(), 1);
+    let (second, _decision) =
+        decide_for_kinds_with_loads(&candidates, "claude", "claude", &snapshots, NOW, &loads)
+            .expect("second pick distributes");
+    assert_eq!(second.kind, "claude");
 }

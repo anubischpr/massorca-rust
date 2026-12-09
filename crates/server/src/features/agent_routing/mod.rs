@@ -1,17 +1,21 @@
-//! Automatic quota-headroom routing (`auto-route/1`, decision 0247) for `agent.delegate` and opt-in `team.delegate`.
+//! Shared quota-headroom, reset-horizon, and task-profile routing (`auto-route/1`, decision 0247) for
+//! `agent.delegate`, opt-in `team.delegate`, and Bot Teams Swarm ephemeral workers.
 //!
-//! Routes strictly by cached `usage/1` remaining quota headroom without triggering extra polling or bypassing rate
-//! limits: worst of `5h` (`Session`) and `weekly` (`Weekly`) windows, falling back to `30d` (`Monthly`) when neither
-//! exists; stale, absent, or unusable readings score 60% with `stale_fallback: true`; candidates at `>= 90%` utilized
-//! are ineligible (`agent.no_eligible_agent` when none remain); ties break by parent kind, `agents.default_kind`, then
-//! alphabetical kind id (and bot competence/name for `team.delegate`).
+//! Routes by cached `usage/1` remaining quota headroom, estimated reset time (`resets_at_ms`), active batch load
+//! distribution, and task profile (complexity, error impact, verifiability, ambiguity) to choose the best installed
+//! agent kind, model, and effort without triggering extra polling or bypassing rate limits:
+//! - worst of `5h` (`Session`) and `weekly` (`Weekly`) windows, falling back to `30d` (`Monthly`) when neither exists;
+//! - stale, absent, or unusable readings score 60% with `stale_fallback: true`;
+//! - candidates at `>= 90%` utilized are ineligible (`agent.no_eligible_agent` when none remain);
+//! - ties break by parent/fallback kind, `agents.default_kind`, then alphabetical kind id (and bot competence/name).
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
-use massorca_core_agents::Agents;
+use massorca_core_agents::{Agents, KindDecl};
 use massorca_core_store::{BotRow, Store};
 use massorca_protocol::methods::agents::{
-    AgentDelegateParams, AutoRouteCandidate, AutoRouteDecision,
+    AgentDelegateParams, AgentKind, AutoRouteCandidate, AutoRouteDecision, PackageState,
 };
 use massorca_protocol::methods::usage::{
     AccountUsage, HOST_ACCOUNT, UsageState, UsageWindow, WindowKind,
@@ -24,10 +28,317 @@ use super::usage::{KEPT_LIMITED_MS, KEPT_MS};
 pub(super) const CUTOFF_UTILIZATION_PCT: f64 = 90.0;
 /// Utilization percentage assigned to stale, absent, or unusable readings.
 pub(super) const STALE_FALLBACK_UTILIZATION_PCT: f64 = 60.0;
+/// Maximum pressure shift (percentage points) applied from window reset horizon (`-5.0..=+5.0`).
+const RESET_HORIZON_WEIGHT_PCT: f64 = 10.0;
+/// Per-task pressure penalty (percentage points) to spread concurrent Swarm workers across subscriptions.
+const BATCH_LOAD_PENALTY_PCT: f64 = 8.0;
+
+const MINUTE_MS: i64 = 60_000;
+const SESSION_WINDOW_MS: i64 = 300 * MINUTE_MS;
+const WEEKLY_WINDOW_MS: i64 = 7 * 24 * 60 * MINUTE_MS;
+const MONTHLY_WINDOW_MS: i64 = 30 * 24 * 60 * MINUTE_MS;
 
 const KIND_SETTING: &str = "agents.default_kind";
 const LEGACY_KIND_SETTING: &str = "agents.default";
 const DEFAULT_KIND: &str = "claude";
+
+/// Qualitative level across task-profile dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+/// Overall model/effort tier derived from a [`TaskProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskTier {
+    Lightweight,
+    Balanced,
+    Heavy,
+}
+
+/// Assessed profile of a delegated prompt or Swarm subtask across the four routing dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TaskProfile {
+    pub(super) complexity: TaskLevel,
+    pub(super) error_impact: TaskLevel,
+    pub(super) verifiability: TaskLevel,
+    pub(super) ambiguity: TaskLevel,
+}
+
+impl TaskProfile {
+    /// Classifies a prompt/brief (plus optional Swarm role and `read_only` flag) into a [`TaskProfile`].
+    pub(super) fn assess(prompt: &str, role: Option<&str>, read_only: bool) -> Self {
+        let combined = match role {
+            Some(role) if !role.trim().is_empty() => format!("{role} {prompt}"),
+            _ => prompt.to_owned(),
+        };
+        let lower = combined.to_ascii_lowercase();
+        let tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has_any = |needles: &[&str]| tokens.iter().any(|t| needles.contains(t));
+        let contains_any = |phrases: &[&str]| phrases.iter().any(|p| lower.contains(p));
+
+        let high_impact_cues = [
+            "migration",
+            "migrate",
+            "schema",
+            "delete",
+            "drop",
+            "truncate",
+            "auth",
+            "oauth",
+            "token",
+            "credential",
+            "credentials",
+            "secret",
+            "secrets",
+            "permission",
+            "permissions",
+            "security",
+            "deploy",
+            "production",
+            "release",
+            "merge",
+            "rebase",
+            "concurrency",
+            "lock",
+            "locks",
+            "race",
+            "deadlock",
+            "billing",
+            "payment",
+            "sql",
+            "encrypt",
+            "sandbox",
+            "guard",
+            "seguridad",
+            "migracion",
+            "migración",
+            "produccion",
+            "producción",
+        ];
+        let read_only_cues = [
+            "read-only",
+            "inspect",
+            "explore",
+            "explorar",
+            "revisa",
+            "revisar",
+            "review",
+            "audit",
+            "auditar",
+            "list",
+            "status",
+            "search",
+            "explain",
+            "explica",
+            "check",
+            "verifica",
+            "verificar",
+        ];
+        let error_impact = if has_any(&high_impact_cues) && !read_only {
+            TaskLevel::High
+        } else if read_only
+            || (has_any(&read_only_cues)
+                && !contains_any(&["fix", "implement", "edit", "write", "refactor"]))
+        {
+            TaskLevel::Low
+        } else {
+            TaskLevel::Medium
+        };
+
+        let verifiable_cues = [
+            "test",
+            "tests",
+            "unit",
+            "integration",
+            "cargo",
+            "clippy",
+            "lint",
+            "fmt",
+            "typecheck",
+            "compile",
+            "reproduce",
+            "regression",
+            "assert",
+            "spec",
+            "verify",
+            "verificar",
+            "prueba",
+            "pruebas",
+        ];
+        let open_ended_cues = [
+            "design",
+            "architecture",
+            "arquitectura",
+            "brainstorm",
+            "tradeoff",
+            "tradeoffs",
+            "ux",
+            "recommend",
+            "strategy",
+            "plan",
+            "diseñar",
+            "explore",
+            "explorar",
+            "investigate",
+            "investigar",
+        ];
+        let verifiability = if has_any(&verifiable_cues) {
+            TaskLevel::High
+        } else if has_any(&open_ended_cues) {
+            TaskLevel::Low
+        } else {
+            TaskLevel::Medium
+        };
+
+        let has_concrete_anchor = lower.contains('/')
+            || lower.contains('\\')
+            || lower.contains("--")
+            || [".rs", ".ts", ".tsx", ".js", ".json", ".sql", ".md", ".toml"]
+                .iter()
+                .any(|ext| lower.contains(ext));
+        let vague_cues = [
+            "explore",
+            "explora",
+            "investigate",
+            "investiga",
+            "improve",
+            "mejora",
+            "why",
+            "figure out",
+            "what is wrong",
+        ];
+        let concrete_doc_cues = ["readme", "docs", "typo", "changelog", "status", "summary"];
+        let ambiguity = if has_concrete_anchor
+            || (verifiability == TaskLevel::High && !has_any(&vague_cues) && !lower.contains('?'))
+            || (has_any(&concrete_doc_cues) && !has_any(&vague_cues) && !lower.contains('?'))
+        {
+            TaskLevel::Low
+        } else if has_any(&vague_cues)
+            || contains_any(&["figure out", "what is wrong", "por qué", "como mejorar"])
+            || lower.contains('?')
+            || tokens.len() <= 3
+        {
+            TaskLevel::High
+        } else {
+            TaskLevel::Medium
+        };
+
+        let high_complexity_cues = [
+            "architecture",
+            "arquitectura",
+            "refactor",
+            "refactoriza",
+            "orchestrate",
+            "distributed",
+            "concurrency",
+            "concurrencia",
+            "protocol",
+            "migration",
+            "root cause",
+            "end-to-end",
+            "e2e",
+            "multi-file",
+            "unify",
+            "unificar",
+            "extract",
+            "integrate",
+            "integrar",
+            "security",
+            "deadlock",
+            "race",
+        ];
+        let multi_clause = prompt.contains('\n') || prompt.contains(';') || prompt.len() >= 350;
+        let complexity = if has_any(&high_complexity_cues)
+            || contains_any(&["root cause", "end-to-end", "state machine"])
+            || multi_clause
+        {
+            TaskLevel::High
+        } else if prompt.len() <= 120 && error_impact == TaskLevel::Low && !multi_clause {
+            TaskLevel::Low
+        } else {
+            TaskLevel::Medium
+        };
+
+        Self {
+            complexity,
+            error_impact,
+            verifiability,
+            ambiguity,
+        }
+    }
+
+    pub(super) fn tier(self) -> TaskTier {
+        if self.complexity == TaskLevel::High
+            || self.error_impact == TaskLevel::High
+            || (self.ambiguity == TaskLevel::High && self.verifiability == TaskLevel::Low)
+        {
+            TaskTier::Heavy
+        } else if self.complexity == TaskLevel::Low
+            && self.error_impact == TaskLevel::Low
+            && self.ambiguity != TaskLevel::High
+        {
+            TaskTier::Lightweight
+        } else {
+            TaskTier::Balanced
+        }
+    }
+
+    pub(super) fn desired_effort(self) -> &'static str {
+        match self.tier() {
+            TaskTier::Heavy => {
+                if self.complexity == TaskLevel::High
+                    && (self.error_impact == TaskLevel::High || self.ambiguity == TaskLevel::High)
+                {
+                    "xhigh"
+                } else {
+                    "high"
+                }
+            }
+            TaskTier::Balanced => {
+                if self.error_impact == TaskLevel::High
+                    || self.ambiguity == TaskLevel::High
+                    || self.verifiability == TaskLevel::Low
+                {
+                    "high"
+                } else {
+                    "medium"
+                }
+            }
+            TaskTier::Lightweight => "low",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self.tier() {
+            TaskTier::Lightweight => "lightweight",
+            TaskTier::Balanced => "balanced",
+            TaskTier::Heavy => "heavy",
+        }
+    }
+}
+
+/// Complete smart-routing result for `agent.delegate`.
+#[derive(Debug, Clone)]
+pub(super) struct DelegatedSelection {
+    pub(super) decision: AutoRouteDecision,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+}
+
+/// Complete smart-routing result for an ephemeral Swarm worker.
+#[derive(Debug, Clone)]
+pub(super) struct SwarmWorkerSelection {
+    pub(super) kind: String,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) tier: TaskTier,
+}
 
 /// An eligible startable kind and the resolved account id `start_session` uses for it (`None` when host/no-account).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +358,7 @@ pub(super) struct BotCandidate {
 #[derive(Debug, Clone)]
 struct Score {
     utilization_pct: f64,
+    effective_pressure: f64,
     window: Option<String>,
     stale_fallback: bool,
     detail: String,
@@ -59,6 +371,7 @@ struct ScoredCandidate {
     bot_row: Option<BotRow>,
     competence_matches: usize,
     utilization_pct: f64,
+    effective_pressure: f64,
     window: Option<String>,
     stale_fallback: bool,
     eligible: bool,
@@ -97,14 +410,15 @@ pub(super) fn default_kind(store: &Store) -> Result<String, ErrorBody> {
     Ok(DEFAULT_KIND.to_owned())
 }
 
-/// Computes the automatic routing decision for `agent.delegate --auto` from cached `UsageBook` snapshots.
-pub(super) fn route_agent_delegate(
+/// Computes the smart routing decision (kind, model, effort) for `agent.delegate` using cached `UsageBook` snapshots
+/// and the prompt's [`TaskProfile`].
+pub(super) fn route_agent_delegate_smart(
     agents: &Agents,
     store: &Store,
     params: &AgentDelegateParams,
     snapshots: &[AccountUsage],
     now_ms: i64,
-) -> Result<AutoRouteDecision, ErrorBody> {
+) -> Result<DelegatedSelection, ErrorBody> {
     let pool = agents.delegable_kinds(params).map_err(ErrorBody::from)?;
     let default = default_kind(store)?;
     let candidates: Vec<KindCandidate> = pool
@@ -115,7 +429,185 @@ pub(super) fn route_agent_delegate(
             account: entry.account,
         })
         .collect();
-    decide_for_kinds(&candidates, &pool.parent_kind, &default, snapshots, now_ms)
+    let empty_loads = HashMap::new();
+    let (_, mut decision) = decide_for_kinds_with_loads(
+        &candidates,
+        &pool.parent_kind,
+        &default,
+        snapshots,
+        now_ms,
+        &empty_loads,
+    )?;
+    let profile = TaskProfile::assess(&params.prompt, None, params.read_only);
+    let (model, effort) = match agents.declared_kind(&decision.chosen_kind) {
+        Ok(decl) => select_model_and_effort(
+            &decl,
+            profile,
+            params.model.as_deref(),
+            params.effort.as_deref(),
+        ),
+        Err(_) => (params.model.clone(), params.effort.clone()),
+    };
+    enrich_decision_reason(&mut decision, profile, model.as_deref(), effort.as_deref());
+    Ok(DelegatedSelection {
+        decision,
+        model,
+        effort,
+    })
+}
+
+/// Selects the best installed agent kind, model, and effort for a Bot Teams Swarm ephemeral worker, reusing the exact
+/// same quota, reset-horizon, active-load, and task-profile logic as `agent.delegate`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared swarm worker selector across store, agents, subtask context, usage snapshots, batch load, and exclusions"
+)]
+pub(super) fn route_swarm_worker(
+    agents: &Agents,
+    store: &Store,
+    project_id: Option<&str>,
+    role: &str,
+    brief: &str,
+    read_only: bool,
+    fallback_kind: &str,
+    fallback_model: Option<&str>,
+    fallback_effort: Option<&str>,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    exclude_kinds: &[&str],
+) -> Result<SwarmWorkerSelection, ErrorBody> {
+    let profile = TaskProfile::assess(brief, Some(role), read_only);
+    let tier = profile.tier();
+    let pool = agents.routable_kinds(project_id).map_err(ErrorBody::from)?;
+    let candidates: Vec<KindCandidate> = pool
+        .into_iter()
+        .filter(|entry| {
+            !exclude_kinds
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&entry.kind))
+        })
+        .map(|entry| KindCandidate {
+            kind: entry.kind,
+            account: entry.account,
+        })
+        .collect();
+    let default = default_kind(store)?;
+    if !candidates.is_empty()
+        && let Ok((winner, _decision)) = decide_for_kinds_with_loads(
+            &candidates,
+            fallback_kind,
+            &default,
+            snapshots,
+            now_ms,
+            batch_loads,
+        )
+    {
+        let (model, effort) = match agents.declared_kind(&winner.kind) {
+            Ok(decl) => select_model_and_effort(&decl, profile, None, None),
+            Err(_) => (None, None),
+        };
+        return Ok(SwarmWorkerSelection {
+            kind: winner.kind,
+            model,
+            effort,
+            tier,
+        });
+    }
+    let (model, effort) = match agents.declared_kind(fallback_kind) {
+        Ok(decl) => select_model_and_effort(&decl, profile, fallback_model, fallback_effort),
+        Err(_) => (
+            fallback_model.map(str::to_owned),
+            fallback_effort.map(str::to_owned),
+        ),
+    };
+    Ok(SwarmWorkerSelection {
+        kind: fallback_kind.to_owned(),
+        model,
+        effort,
+        tier,
+    })
+}
+
+/// Shared selector over already-materialized [`AgentKind`] views (used by Swarm routing tests & diagnostics).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared selector over AgentKind views for Swarm routing without duplicated logic"
+)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn route_swarm_worker_views(
+    available_kinds: &[AgentKind],
+    role: Option<&str>,
+    brief: &str,
+    read_only: bool,
+    fallback_kind: &str,
+    fallback_model: Option<&str>,
+    fallback_effort: Option<&str>,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    exclude_kinds: &[&str],
+) -> SwarmWorkerSelection {
+    let profile = TaskProfile::assess(brief, role, read_only);
+    let tier = profile.tier();
+    let enabled: Vec<&AgentKind> = available_kinds
+        .iter()
+        .filter(|k| {
+            k.package.state == PackageState::Enabled
+                && k.problems.is_empty()
+                && !exclude_kinds
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&k.id))
+        })
+        .collect();
+    let installed: Vec<&AgentKind> = enabled.iter().copied().filter(|k| k.installed).collect();
+    let pool = if !installed.is_empty() {
+        installed
+    } else {
+        enabled
+    };
+    let candidates: Vec<KindCandidate> = pool
+        .iter()
+        .map(|k| KindCandidate {
+            kind: k.id.clone(),
+            account: None,
+        })
+        .collect();
+    if !candidates.is_empty()
+        && let Ok((winner, _)) = decide_for_kinds_with_loads(
+            &candidates,
+            fallback_kind,
+            fallback_kind,
+            snapshots,
+            now_ms,
+            batch_loads,
+        )
+        && let Some(kind_view) = pool.iter().find(|k| k.id == winner.kind)
+    {
+        let (model, effort) = select_model_and_effort_for_view(kind_view, profile);
+        return SwarmWorkerSelection {
+            kind: kind_view.id.clone(),
+            model,
+            effort,
+            tier,
+        };
+    }
+    let resolved_fallback = available_kinds
+        .iter()
+        .find(|k| {
+            !exclude_kinds
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&k.id))
+        })
+        .map_or_else(|| fallback_kind.to_owned(), |k| k.id.clone());
+    SwarmWorkerSelection {
+        kind: resolved_fallback,
+        model: fallback_model.map(str::to_owned),
+        effort: fallback_effort
+            .map(str::to_owned)
+            .or_else(|| Some(profile.desired_effort().to_owned())),
+        tier,
+    }
 }
 
 /// Computes the automatic routing decision for `team.delegate --auto` among startable teammate bots.
@@ -137,7 +629,212 @@ pub(super) fn decision_note(decision: &AutoRouteDecision) -> String {
     )
 }
 
+/// Selects a valid `(model, effort)` pair for `decl` matching `profile`, preserving any caller-supplied explicit values.
+pub(super) fn select_model_and_effort(
+    decl: &KindDecl,
+    profile: TaskProfile,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let model = match explicit_model {
+        Some(m) => Some(m.to_owned()),
+        None => choose_model_for_tier(decl, profile.tier()),
+    };
+    let effort = match explicit_effort {
+        Some(e) => Some(e.to_owned()),
+        None => choose_effort_for_profile(decl, model.as_deref(), profile),
+    };
+    if decl
+        .option_args(model.as_deref(), effort.as_deref())
+        .is_ok()
+    {
+        return (model, effort);
+    }
+    if decl.option_args(model.as_deref(), None).is_ok() {
+        return (model, None);
+    }
+    (None, None)
+}
+
+fn is_lightweight_model(id: &str, label: &str, efforts: Option<&[String]>) -> bool {
+    if efforts.is_some_and(|list| list.is_empty()) {
+        return true;
+    }
+    let key = format!("{} {}", id.to_ascii_lowercase(), label.to_ascii_lowercase());
+    [
+        "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast",
+    ]
+    .iter()
+    .any(|kw| key.contains(kw))
+}
+
+fn is_heavy_model(id: &str, label: &str) -> bool {
+    let key = format!("{} {}", id.to_ascii_lowercase(), label.to_ascii_lowercase());
+    ["opus", "astra", "ultra", "pro", "fable"]
+        .iter()
+        .any(|kw| key.contains(kw))
+}
+
+fn choose_model_from_choices<T>(
+    choices: &[T],
+    tier: TaskTier,
+    id: impl Fn(&T) -> &str,
+    label: impl Fn(&T) -> &str,
+    default: impl Fn(&T) -> bool,
+    efforts: impl Fn(&T) -> Option<&[String]>,
+) -> Option<&T> {
+    if choices.is_empty() {
+        return None;
+    }
+    let default_choice = choices.iter().find(|c| default(c));
+    match tier {
+        TaskTier::Lightweight => choices
+            .iter()
+            .find(|c| is_lightweight_model(id(c), label(c), efforts(c)))
+            .or(default_choice)
+            .or_else(|| choices.last()),
+        TaskTier::Balanced => default_choice
+            .or_else(|| {
+                choices.iter().find(|c| {
+                    !is_lightweight_model(id(c), label(c), efforts(c))
+                        && !is_heavy_model(id(c), label(c))
+                })
+            })
+            .or_else(|| choices.first()),
+        TaskTier::Heavy => choices
+            .iter()
+            .find(|c| is_heavy_model(id(c), label(c)) && id(c) != "fable")
+            .or_else(|| choices.iter().find(|c| is_heavy_model(id(c), label(c))))
+            .or(default_choice)
+            .or_else(|| choices.first()),
+    }
+}
+
+fn pick_effort_from_levels(
+    allowed_levels: &[&str],
+    model_efforts: Option<&[String]>,
+    default_effort: Option<&str>,
+    profile: TaskProfile,
+) -> Option<String> {
+    if model_efforts.is_some_and(|allowed| allowed.is_empty()) || allowed_levels.is_empty() {
+        return None;
+    }
+    let filtered: Vec<&str> = allowed_levels
+        .iter()
+        .copied()
+        .filter(|id| model_efforts.is_none_or(|allowed| allowed.iter().any(|a| a == id)))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let preference: &[&str] = match profile.desired_effort() {
+        "xhigh" => &["xhigh", "high", "max", "medium"],
+        "high" => &["high", "xhigh", "medium", "max"],
+        "medium" => &["medium", "high", "low"],
+        _ => &["low", "minimal", "medium"],
+    };
+    preference
+        .iter()
+        .find(|&&wanted| filtered.contains(&wanted))
+        .map(|&id| id.to_owned())
+        .or_else(|| {
+            default_effort
+                .filter(|d| filtered.contains(d))
+                .map(str::to_owned)
+        })
+        .or_else(|| filtered.first().map(|&id| id.to_owned()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_model_and_effort_for_view(
+    kind: &AgentKind,
+    profile: TaskProfile,
+) -> (Option<String>, Option<String>) {
+    let choices = kind
+        .model
+        .as_ref()
+        .map(|m| m.choices.as_slice())
+        .unwrap_or(&[]);
+    let chosen = choose_model_from_choices(
+        choices,
+        profile.tier(),
+        |c| c.id.as_str(),
+        |c| c.label.as_str(),
+        |c| c.default,
+        |c| c.efforts.as_deref(),
+    );
+    let model = chosen.map(|c| c.id.clone());
+    let model_efforts = chosen.and_then(|c| c.efforts.as_deref());
+    let levels: Vec<&str> = match model_efforts {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => kind
+            .effort
+            .as_ref()
+            .map(|e| e.levels.iter().map(|l| l.id.as_str()).collect())
+            .unwrap_or_default(),
+    };
+    let default_effort = chosen
+        .and_then(|c| c.default_effort.as_deref())
+        .or_else(|| kind.effort.as_ref().and_then(|e| e.default.as_deref()));
+    let effort = pick_effort_from_levels(&levels, model_efforts, default_effort, profile);
+    (model, effort)
+}
+
+fn choose_model_for_tier(decl: &KindDecl, tier: TaskTier) -> Option<String> {
+    let model_decl = decl.model.as_ref()?;
+    choose_model_from_choices(
+        &model_decl.choices,
+        tier,
+        |c| c.id.as_str(),
+        |c| c.label.as_str(),
+        |c| c.default,
+        |c| c.efforts.as_deref(),
+    )
+    .map(|c| c.id.clone())
+}
+
+fn choose_effort_for_profile(
+    decl: &KindDecl,
+    selected_model: Option<&str>,
+    profile: TaskProfile,
+) -> Option<String> {
+    let effort_decl = decl.effort.as_ref()?;
+    let model_efforts = selected_model.and_then(|model_id| {
+        decl.model
+            .as_ref()
+            .and_then(|m| m.choices.iter().find(|c| c.id == model_id))
+            .and_then(|c| c.efforts.as_deref())
+    });
+    let allowed_levels: Vec<&str> = effort_decl.levels.iter().map(|l| l.id.as_str()).collect();
+    pick_effort_from_levels(
+        &allowed_levels,
+        model_efforts,
+        effort_decl.default.as_deref(),
+        profile,
+    )
+}
+
+fn enrich_decision_reason(
+    decision: &mut AutoRouteDecision,
+    profile: TaskProfile,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    let mut extras = Vec::new();
+    if let Some(model) = model {
+        extras.push(format!("model={model}"));
+    }
+    if let Some(effort) = effort {
+        extras.push(format!("effort={effort}"));
+    }
+    extras.push(format!("profile={}", profile.label()));
+    if !extras.is_empty() {
+        decision.reason = format!("{}; {}", decision.reason, extras.join(", "));
+    }
+}
+
 /// Pure routing decision over candidate agent kinds.
+#[cfg(test)]
 pub(super) fn decide_for_kinds(
     candidates: &[KindCandidate],
     parent_kind: &str,
@@ -145,23 +842,42 @@ pub(super) fn decide_for_kinds(
     snapshots: &[AccountUsage],
     now_ms: i64,
 ) -> Result<AutoRouteDecision, ErrorBody> {
+    let empty_loads = HashMap::new();
+    let (_, decision) = decide_for_kinds_with_loads(
+        candidates,
+        parent_kind,
+        default_kind,
+        snapshots,
+        now_ms,
+        &empty_loads,
+    )?;
+    Ok(decision)
+}
+
+fn decide_for_kinds_with_loads(
+    candidates: &[KindCandidate],
+    parent_kind: &str,
+    default_kind: &str,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
     let scored: Vec<ScoredCandidate> = candidates
         .iter()
         .map(|candidate| {
             let usage =
                 lookup_account_usage(snapshots, &candidate.kind, candidate.account.as_deref());
+            let load = batch_loads.get(&candidate.kind).copied().unwrap_or(0);
             build_scored(
                 candidate.kind.clone(),
                 None,
                 None,
                 0,
-                score_usage(usage, now_ms),
+                score_usage(usage, now_ms, load),
             )
         })
         .collect();
-    let (winner, decision) = select_winner(scored, parent_kind, default_kind, false)?;
-    let _ = winner;
-    Ok(decision)
+    select_winner(scored, parent_kind, default_kind, false)
 }
 
 /// Pure routing decision over candidate teammate bots.
@@ -182,7 +898,7 @@ pub(super) fn decide_for_bots(
                 Some(candidate.bot.name.clone()),
                 Some(candidate.bot.clone()),
                 candidate.competence_matches,
-                score_usage(usage, now_ms),
+                score_usage(usage, now_ms, 0),
             )
         })
         .collect();
@@ -213,6 +929,7 @@ fn build_scored(
         bot_row,
         competence_matches,
         utilization_pct: score.utilization_pct,
+        effective_pressure: score.effective_pressure,
         window: score.window,
         stale_fallback: score.stale_fallback,
         eligible,
@@ -272,8 +989,8 @@ fn cmp_candidates(
     parent_kind: &str,
     default_kind: &str,
 ) -> Ordering {
-    a.utilization_pct
-        .total_cmp(&b.utilization_pct)
+    a.effective_pressure
+        .total_cmp(&b.effective_pressure)
         .then_with(|| (a.kind != parent_kind).cmp(&(b.kind != parent_kind)))
         .then_with(|| (a.kind != default_kind).cmp(&(b.kind != default_kind)))
         .then_with(|| a.kind.cmp(&b.kind))
@@ -291,7 +1008,12 @@ fn detect_tie_break(
     let tied: Vec<&ScoredCandidate> = sorted_eligible
         .iter()
         .skip(1)
-        .filter(|other| other.utilization_pct.total_cmp(&winner.utilization_pct) == Ordering::Equal)
+        .filter(|other| {
+            other
+                .effective_pressure
+                .total_cmp(&winner.effective_pressure)
+                == Ordering::Equal
+        })
         .collect();
     if tied.is_empty() {
         return None;
@@ -359,25 +1081,48 @@ pub(super) fn lookup_account_usage<'a>(
         .find(|usage| usage.kind == kind && usage.account == target)
 }
 
-/// Scores a single cached `AccountUsage` according to Q5 rules.
-fn score_usage(usage: Option<&AccountUsage>, now_ms: i64) -> Score {
+/// Scores a single cached `AccountUsage` using remaining quota, reset horizon, and active batch load.
+fn score_usage(usage: Option<&AccountUsage>, now_ms: i64, batch_load: usize) -> Score {
+    let load_penalty = (batch_load as f64) * BATCH_LOAD_PENALTY_PCT;
     let Some(usage) = usage else {
-        return fallback_score("no cached usage reading; using 60.0% absent fallback");
+        return fallback_score(
+            "no cached usage reading; using 60.0% absent fallback",
+            load_penalty,
+        );
     };
     match usage.state {
         UsageState::Ok => {
             if is_stale(usage, now_ms) {
-                return fallback_score("cached usage reading is stale; using 60.0% fallback");
+                return fallback_score(
+                    "cached usage reading is stale; using 60.0% fallback",
+                    load_penalty,
+                );
             }
-            match extract_window_pct(&usage.windows) {
-                Some((pct, window)) => Score {
-                    utilization_pct: pct,
-                    window: Some(window.to_owned()),
-                    stale_fallback: false,
-                    detail: format!("{pct:.1}% {window} utilized"),
-                },
+            match extract_window(&usage.windows) {
+                Some(picked) => {
+                    let reset_adj =
+                        reset_adjustment(picked.resets_at_ms, picked.duration_ms, now_ms);
+                    let detail = match picked.resets_at_ms {
+                        Some(resets_at) if resets_at > now_ms => {
+                            let mins = (resets_at - now_ms) / MINUTE_MS;
+                            format!(
+                                "{:.1}% {} utilized (resets in {mins}m)",
+                                picked.pct, picked.label
+                            )
+                        }
+                        _ => format!("{:.1}% {} utilized", picked.pct, picked.label),
+                    };
+                    Score {
+                        utilization_pct: picked.pct,
+                        effective_pressure: picked.pct + reset_adj + load_penalty,
+                        window: Some(picked.label.to_owned()),
+                        stale_fallback: false,
+                        detail,
+                    }
+                }
                 None => fallback_score(
                     "cached usage reading has no 5h, weekly, or 30d window; using 60.0% fallback",
+                    load_penalty,
                 ),
             }
         }
@@ -385,16 +1130,22 @@ fn score_usage(usage: Option<&AccountUsage>, now_ms: i64) -> Score {
             let recent = usage
                 .windows_read_at_ms
                 .is_some_and(|read| now_ms - read <= kept_limit_ms(usage));
-            if recent && let Some((pct, window)) = extract_window_pct(&usage.windows) {
+            if recent && let Some(picked) = extract_window(&usage.windows) {
+                let reset_adj = reset_adjustment(picked.resets_at_ms, picked.duration_ms, now_ms);
                 return Score {
-                    utilization_pct: pct,
-                    window: Some(window.to_owned()),
+                    utilization_pct: picked.pct,
+                    effective_pressure: picked.pct + reset_adj + load_penalty,
+                    window: Some(picked.label.to_owned()),
                     stale_fallback: false,
-                    detail: format!("{pct:.1}% {window} utilized (recent kept reading)"),
+                    detail: format!(
+                        "{:.1}% {} utilized (recent kept reading)",
+                        picked.pct, picked.label
+                    ),
                 };
             }
             fallback_score(
                 "usage reading is in error without a usable recent reading; using 60.0% fallback",
+                load_penalty,
             )
         }
         UsageState::Pending
@@ -402,16 +1153,32 @@ fn score_usage(usage: Option<&AccountUsage>, now_ms: i64) -> Score {
         | UsageState::SignedOut
         | UsageState::UpdateRequired
         | UsageState::KeyRefused
-        | UsageState::Unknown => fallback_score(format!(
-            "usage reading is {}; using 60.0% fallback",
-            state_label(usage.state)
-        )),
+        | UsageState::Unknown => fallback_score(
+            format!(
+                "usage reading is {}; using 60.0% fallback",
+                state_label(usage.state)
+            ),
+            load_penalty,
+        ),
     }
 }
 
-fn fallback_score(detail: impl Into<String>) -> Score {
+fn reset_adjustment(resets_at_ms: Option<i64>, duration_ms: i64, now_ms: i64) -> f64 {
+    let Some(resets_at) = resets_at_ms else {
+        return 0.0;
+    };
+    if duration_ms <= 0 {
+        return 0.0;
+    }
+    let remaining_ms = (resets_at - now_ms).clamp(0, duration_ms);
+    let remaining_fraction = (remaining_ms as f64) / (duration_ms as f64);
+    (remaining_fraction - 0.5) * RESET_HORIZON_WEIGHT_PCT
+}
+
+fn fallback_score(detail: impl Into<String>, load_penalty: f64) -> Score {
     Score {
         utilization_pct: STALE_FALLBACK_UTILIZATION_PCT,
+        effective_pressure: STALE_FALLBACK_UTILIZATION_PCT + load_penalty,
         window: None,
         stale_fallback: true,
         detail: detail.into(),
@@ -447,20 +1214,37 @@ fn state_label(state: UsageState) -> &'static str {
     }
 }
 
+struct PickedWindow {
+    pct: f64,
+    label: &'static str,
+    resets_at_ms: Option<i64>,
+    duration_ms: i64,
+}
+
 /// Extracts worst utilization from `5h` (`Session`) and `weekly` (`Weekly`); if neither exists, falls back to `30d`
 /// (`Monthly`).
-fn extract_window_pct(windows: &[UsageWindow]) -> Option<(f64, &'static str)> {
+fn extract_window(windows: &[UsageWindow]) -> Option<PickedWindow> {
     let short_or_weekly = windows
         .iter()
         .filter_map(|window| {
-            let label = match window.window {
-                WindowKind::Session => "5h",
-                WindowKind::Weekly => "weekly",
+            let (label, default_dur) = match window.window {
+                WindowKind::Session => ("5h", SESSION_WINDOW_MS),
+                WindowKind::Weekly => ("weekly", WEEKLY_WINDOW_MS),
                 WindowKind::Monthly | WindowKind::Unknown => return None,
             };
-            window_pct(window).map(|pct| (pct, label))
+            let duration_ms = window
+                .window_minutes
+                .map(|m| i64::from(m) * MINUTE_MS)
+                .filter(|&d| d > 0)
+                .unwrap_or(default_dur);
+            window_pct(window).map(|pct| PickedWindow {
+                pct,
+                label,
+                resets_at_ms: window.resets_at_ms,
+                duration_ms,
+            })
         })
-        .max_by(|(a, _), (b, _)| a.total_cmp(b));
+        .max_by(|a, b| a.pct.total_cmp(&b.pct));
     if short_or_weekly.is_some() {
         return short_or_weekly;
     }
@@ -470,9 +1254,19 @@ fn extract_window_pct(windows: &[UsageWindow]) -> Option<(f64, &'static str)> {
             if window.window != WindowKind::Monthly {
                 return None;
             }
-            window_pct(window).map(|pct| (pct, "30d"))
+            let duration_ms = window
+                .window_minutes
+                .map(|m| i64::from(m) * MINUTE_MS)
+                .filter(|&d| d > 0)
+                .unwrap_or(MONTHLY_WINDOW_MS);
+            window_pct(window).map(|pct| PickedWindow {
+                pct,
+                label: "30d",
+                resets_at_ms: window.resets_at_ms,
+                duration_ms,
+            })
         })
-        .max_by(|(a, _), (b, _)| a.total_cmp(b))
+        .max_by(|a, b| a.pct.total_cmp(&b.pct))
 }
 
 fn window_pct(window: &UsageWindow) -> Option<f64> {

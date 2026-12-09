@@ -1,13 +1,19 @@
 //! The chat methods (decision 0101), served under `agent-chat/1`, which the service offers. Each test writes a chat
 //! session and its journal to the store directly (no agent is started), and reads it back through the methods.
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
 use massorca_core_store::{
     AgentSessionRow, NewChatItem, ProjectKind, ProjectRow, RunExit, RunExitReason, RunMode,
     SessionOrigin, Store, WorkspaceKind, WorkspaceRow, WorkspaceState, new_id, now_ms,
 };
 use massorca_protocol::capabilities::AGENT_CHAT;
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::{self, AgentSession, AgentSessionRef};
+use massorca_protocol::methods::agents::{
+    self, AgentDelegateParams, AgentDelegated, AgentModeSet, AgentResumeParams, AgentSession,
+    AgentSessionRef, AgentSetModeParams, ModeApplied,
+};
 use massorca_protocol::methods::chat::{
     self, ChatCursor, ChatEvent, ChatHistoryPage, ChatHistoryParams, ChatItemBody,
     ChatSubscribeParams, EndReason, ResetReason, RunType,
@@ -434,4 +440,427 @@ async fn next_event(stream: &mut massorca_client::Subscription) -> ChatEvent {
         .expect("a chat event in time")
         .expect("the stream is open")
         .expect("a chat event")
+}
+
+fn seed_workspace(store: &Store, root: &Path) -> String {
+    let ws_dir = root.join("ws");
+    std::fs::create_dir_all(&ws_dir).expect("workspace dir");
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+    let project_id = new_id();
+    store
+        .insert_project(&ProjectRow {
+            id: project_id.clone(),
+            kind: ProjectKind::Folder,
+            path: ws_str.clone(),
+            path_key: ws_str.clone(),
+            name: "app".to_owned(),
+            workspaces_root: root.join("ws-root").to_string_lossy().into_owned(),
+            base_ref: None,
+            icon: None,
+            added_at: now_ms(),
+        })
+        .expect("project");
+    let workspace_id = new_id();
+    store
+        .insert_workspace(&WorkspaceRow {
+            in_place: false,
+            id: workspace_id.clone(),
+            project_id,
+            kind: WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: ws_str.clone(),
+            path_key: ws_str,
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        })
+        .expect("workspace");
+    workspace_id
+}
+
+fn write_fake_claude_rpc_binary(
+    dir: &Path,
+    log_path: &Path,
+    allow_bypass_in_help: bool,
+) -> PathBuf {
+    let log = log_path.display().to_string();
+    let help_flags = if allow_bypass_in_help {
+        "--permission-mode --allow-dangerously-skip-permissions --append-system-prompt"
+    } else {
+        "--permission-mode --append-system-prompt"
+    };
+    #[cfg(windows)]
+    {
+        let log_ps = log.replace('\'', "''");
+        let ps_path = dir.join(format!("fake-claude-{allow_bypass_in_help}.ps1"));
+        std::fs::write(
+            &ps_path,
+            format!(
+                "if ($args -contains '--version') {{ Write-Output '2.1.300 (Fake Claude)'; exit 0 }}\n\
+                 if ($args -contains '--help') {{ Write-Output 'usage: claude {help_flags}'; exit 0 }}\n\
+                 [IO.File]::AppendAllText('{log_ps}', ('ARGS:' + ($args -join ' ')) + \"`n\")\n\
+                 [IO.File]::AppendAllText('{log_ps}', ('TOKEN:' + $env:MASSORCA_AGENT_TOKEN) + \"`n\")\n\
+                 while (($l = [Console]::In.ReadLine()) -ne $null) {{\n\
+                   [IO.File]::AppendAllText('{log_ps}', ('STDIN:' + $l) + \"`n\")\n\
+                   try {{ $j = $l | ConvertFrom-Json }} catch {{ $j = $null }}\n\
+                   if ($j -and $j.type -eq 'control_request' -and $j.request.subtype -eq 'set_permission_mode') {{\n\
+                     $r = @{{ type = 'control_response'; response = @{{ subtype = 'success'; request_id = $j.request_id; response = @{{ mode = $j.request.mode }} }} }} | ConvertTo-Json -Compress -Depth 6\n\
+                     [Console]::Out.WriteLine($r)\n\
+                     [Console]::Out.Flush()\n\
+                   }}\n\
+                 }}"
+            ),
+        )
+        .unwrap();
+        let cmd_path = dir.join(format!("fake-claude-{allow_bypass_in_help}.cmd"));
+        std::fs::write(
+            &cmd_path,
+            format!(
+                "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps_path.display()
+            ),
+        )
+        .unwrap();
+        cmd_path
+    }
+    #[cfg(not(windows))]
+    {
+        let log_sh = log.replace('\'', "'\\''");
+        let sh_path = dir.join(format!("fake-claude-{allow_bypass_in_help}.sh"));
+        std::fs::write(
+            &sh_path,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '2.1.300 (Fake Claude)'; exit 0; fi\n  if [ \"$a\" = \"--help\" ]; then echo 'usage: claude {help_flags}'; exit 0; fi\ndone\nprintf 'ARGS:%s\\n' \"$*\" >> '{log_sh}'\nprintf 'TOKEN:%s\\n' \"$MASSORCA_AGENT_TOKEN\" >> '{log_sh}'\nwhile IFS= read -r l; do\n  printf 'STDIN:%s\\n' \"$l\" >> '{log_sh}'\n  case \"$l\" in\n    *set_permission_mode*)\n      rid=$(printf '%s' \"$l\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n      printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{{\"mode\":\"ok\"}}}}}}\\n' \"$rid\"\n      ;;\n  esac\ndone\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh_path, perms).unwrap();
+        sh_path
+    }
+}
+
+async fn wait_for_file_needle(path: &Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.contains(needle)
+        {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for `{needle}` in {}", path.display());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_chat_live_mode_switch_supports_allow_bypass_and_resume_fallback_via_rpc() {
+    let home = temp_home();
+    let running = start(home.path(), "server").await;
+    let prof = profile(home.path(), "server");
+    let store = Store::open(prof.store_path()).expect("store");
+    let workspace_id = seed_workspace(&store, home.path());
+    drop(store);
+
+    let log_path = home.path().join("claude-rpc.log");
+    let prog = write_fake_claude_rpc_binary(home.path(), &log_path, true);
+    massorca_core_agents::chat::version::allow_test_version_probe(&prog);
+    let kinds_dir = prof
+        .store_path()
+        .parent()
+        .expect("profile dir")
+        .join("agents")
+        .join("kinds");
+    std::fs::create_dir_all(&kinds_dir).unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-claude-chat.json"),
+        serde_json::json!({
+            "id": "fake-claude-chat",
+            "name": "Fake Claude Chat",
+            "program": [prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"],
+            "instructions": {
+                "args": ["--append-system-prompt", "{text}"],
+                "supported_when": { "args": ["--help"], "contains": "--append-system-prompt" }
+            },
+            "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+            "permission_modes": [
+                { "id": "auto", "label": "Auto", "args": ["--permission-mode", "auto"] },
+                { "id": "bypassPermissions", "label": "Bypass", "args": ["--permission-mode", "bypassPermissions"], "bypass": true }
+            ],
+            "default_permission_mode": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let client = connect(home.path(), "server").await;
+
+    let started: AgentSession = client
+        .call(
+            chat::START,
+            &serde_json::json!({
+                "workspace": workspace_id,
+                "kind": "fake-claude-chat",
+                "permission_mode": "auto"
+            }),
+        )
+        .await
+        .expect("agent.chat.start");
+
+    let launch_log = wait_for_file_needle(&log_path, "--allow-dangerously-skip-permissions").await;
+    assert!(
+        launch_log.contains("--permission-mode auto"),
+        "safe initial permission mode must stay in launch args: {launch_log}"
+    );
+
+    let set_bypass: AgentModeSet = client
+        .call(
+            agents::SET_MODE,
+            &AgentSetModeParams {
+                session: started.id.clone(),
+                permission_mode: "bypassPermissions".to_owned(),
+                force: false,
+            },
+        )
+        .await
+        .expect("agent.set_mode bypass");
+    assert_eq!(set_bypass.applied, ModeApplied::Live);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let shown: AgentSession = client
+            .call(
+                agents::SHOW,
+                &AgentSessionRef {
+                    session: started.id.clone(),
+                },
+            )
+            .await
+            .expect("agent.show");
+        if shown.mode_confirmed && shown.permission_mode.as_deref() == Some("bypassPermissions") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bypass confirmation: {shown:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let set_auto: AgentModeSet = client
+        .call(
+            agents::SET_MODE,
+            &AgentSetModeParams {
+                session: started.id.clone(),
+                permission_mode: "auto".to_owned(),
+                force: false,
+            },
+        )
+        .await
+        .expect("agent.set_mode back to auto");
+    assert_eq!(set_auto.applied, ModeApplied::Live);
+
+    let _ = client
+        .call::<_, AgentSession>(
+            agents::STOP,
+            &serde_json::json!({ "session": started.id, "force": true }),
+        )
+        .await;
+    drop(client);
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_delegate_honors_explicit_kind_persists_token_on_resume_and_smart_routes_when_omitted()
+ {
+    let home = temp_home();
+    let running = start(home.path(), "server").await;
+    let prof = profile(home.path(), "server");
+    let store = Store::open(prof.store_path()).expect("store");
+    let workspace_id = seed_workspace(&store, home.path());
+    drop(store);
+
+    let agy_log = home.path().join("agy-parent.log");
+    let agy_prog = write_fake_claude_rpc_binary(home.path(), &agy_log, true);
+    let claude_log = home.path().join("claude-child.log");
+    let claude_prog = write_fake_claude_rpc_binary(home.path(), &claude_log, false);
+    massorca_core_agents::chat::version::allow_test_version_probe(&agy_prog);
+    massorca_core_agents::chat::version::allow_test_version_probe(&claude_prog);
+
+    let kinds_dir = prof
+        .store_path()
+        .parent()
+        .expect("profile dir")
+        .join("agents")
+        .join("kinds");
+    std::fs::create_dir_all(&kinds_dir).unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-agy-chat.json"),
+        serde_json::json!({
+            "id": "fake-agy-chat",
+            "name": "Fake Antigravity Chat",
+            "program": [agy_prog.to_string_lossy()],
+            "args": ["acp"],
+            "chat": { "adapter": "antigravity-acp", "min_version": "0.0.0", "max_major": 99 },
+            "prompt": { "mode": "none" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "conversationId" },
+            "resume": ["--resume", "{ref}"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        kinds_dir.join("fake-claude-chat.json"),
+        serde_json::json!({
+            "id": "fake-claude-chat",
+            "name": "Fake Claude Chat",
+            "program": [claude_prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"],
+            "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+            "model": {
+                "flag": "--model",
+                "choices": [
+                    { "id": "sonnet", "label": "Sonnet", "default": true },
+                    { "id": "opus", "label": "Opus" },
+                    { "id": "haiku", "label": "Haiku", "efforts": [] }
+                ]
+            },
+            "effort": {
+                "flag": "--effort",
+                "levels": [
+                    { "id": "low", "label": "Low" },
+                    { "id": "medium", "label": "Medium" },
+                    { "id": "high", "label": "High" },
+                    { "id": "xhigh", "label": "Extra high" }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let client = connect(home.path(), "server").await;
+
+    let parent: AgentSession = client
+        .call(
+            chat::START,
+            &serde_json::json!({
+                "workspace": workspace_id,
+                "kind": "fake-agy-chat"
+            }),
+        )
+        .await
+        .expect("start antigravity parent");
+
+    let token_log = wait_for_file_needle(&agy_log, "TOKEN:").await;
+    let initial_token = token_log
+        .lines()
+        .find_map(|line| line.strip_prefix("TOKEN:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    // Stop and resume parent chat session: run token rotates in memory, yet initial token stays accepted while live.
+    let _: AgentSession = client
+        .call(
+            agents::STOP,
+            &serde_json::json!({ "session": parent.id, "force": true }),
+        )
+        .await
+        .expect("stop parent");
+    let _: AgentSession = client
+        .call(
+            agents::RESUME,
+            &AgentResumeParams {
+                session: parent.id.clone(),
+                permission_mode: None,
+                cols: None,
+                rows: None,
+            },
+        )
+        .await
+        .expect("resume parent");
+
+    // 1. Explicit `--kind fake-claude-chat` honors requested kind with the persisted pre-resume token (no agent.hook_refused).
+    let explicit: AgentDelegated = client
+        .call(
+            agents::DELEGATE,
+            &AgentDelegateParams {
+                parent: parent.id.clone(),
+                kind: Some("fake-claude-chat".to_owned()),
+                prompt: "explora el modulo de auth".to_owned(),
+                name: None,
+                title: None,
+                read_only: true,
+                same_workspace: false,
+                token: Some(initial_token.clone()),
+                request_id: Some(new_id()),
+                permission_mode: None,
+                model: None,
+                effort: None,
+                fast: None,
+                auto: false,
+            },
+        )
+        .await
+        .expect("explicit claude delegation after resume succeeds");
+    assert_eq!(explicit.session.kind, "fake-claude-chat");
+    assert!(explicit.routing.is_none());
+
+    // 2. Omitted `kind` routes automatically via shared smart routing (`routing` populated).
+    let smart: AgentDelegated = client
+        .call(
+            agents::DELEGATE,
+            &AgentDelegateParams {
+                parent: parent.id.clone(),
+                kind: None,
+                prompt: "Refactor auth protocol migration and security race condition".to_owned(),
+                name: None,
+                title: None,
+                read_only: true,
+                same_workspace: false,
+                token: Some(initial_token),
+                request_id: Some(new_id()),
+                permission_mode: None,
+                model: None,
+                effort: None,
+                fast: None,
+                auto: false,
+            },
+        )
+        .await
+        .expect("smart delegation without kind succeeds");
+    assert!(
+        smart.routing.is_some(),
+        "smart routing should attach its decision when kind is omitted"
+    );
+    if smart.session.kind == "fake-claude-chat" {
+        assert_eq!(smart.session.meta.model.as_deref(), Some("opus"));
+        assert_eq!(smart.session.meta.effort.as_deref(), Some("high"));
+    }
+
+    for sid in [explicit.session.id, smart.session.id, parent.id] {
+        let _ = client
+            .call::<_, AgentSession>(
+                agents::STOP,
+                &serde_json::json!({ "session": sid, "force": true }),
+            )
+            .await;
+    }
+    drop(client);
+    stop(running).await;
 }

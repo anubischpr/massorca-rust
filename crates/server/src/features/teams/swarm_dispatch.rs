@@ -2,7 +2,7 @@
 //! enforcement & auto-dispatch, git worktree isolation vs non-Git 1-writer serialization, and conflict-checked
 //! `bring-back` via `massorca_core_git` (`massorca_process`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -21,7 +21,7 @@ use massorca_protocol::methods::teams::{
     self, MissionTask, SwarmSenderKind, TeamMission, TeamSwarmBringBackParams,
     TeamSwarmEscalateParams,
 };
-use massorca_protocol::methods::usage::{AccountUsage, UsageState, WindowKind};
+use massorca_protocol::methods::usage::AccountUsage;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{AppState, Registries, RequestCtx};
@@ -45,10 +45,6 @@ use super::task_state;
 use super::team_delegate::{bot_run, profile_words, words_of};
 use super::{blocking, non_blank, selectors, store_error};
 
-/// Utilization cutoff at or above which an agent kind is treated as exhausted for Swarm worker routing.
-const SWARM_QUOTA_CUTOFF_PCT: f64 = 90.0;
-/// Fallback utilization when no live usage reading exists for a candidate kind.
-const SWARM_STALE_USAGE_PCT: f64 = 60.0;
 /// Maximum automatic retry/reassignment attempts per `(role, brief)` within a mission.
 const MAX_SUBTASK_ATTEMPTS: usize = 2;
 /// Maximum direct peer-to-peer handoff hops in a mission or recent room window to prevent loops.
@@ -104,7 +100,8 @@ async fn escalate_handler(
 ) -> Result<TeamMission, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     let grant = secret_grant(&ctx);
-    let usage = ctx.state.usage.cached_snapshots(now_ms());
+    let now = now_ms();
+    let usage = ctx.state.usage.cached_snapshots(now);
     let (mission, changes, wake_monitor) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
         let result = escalate_from_bot(
@@ -114,6 +111,7 @@ async fn escalate_handler(
             params,
             grant,
             &usage,
+            now,
             &mut changes,
         )?;
         Ok((result, changes, true))
@@ -159,13 +157,18 @@ async fn bring_back_handler(
     Ok(task)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "escalates a bot task into a Swarm mission with cached usage snapshots"
+)]
 fn escalate_from_bot(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     params: TeamSwarmEscalateParams,
     _grant: SecretGrant,
-    usage_snapshots: &[AccountUsage],
+    snapshots: &[AccountUsage],
+    now: i64,
     changes: &mut Changes,
 ) -> Result<TeamMission, ErrorBody> {
     let text = non_blank(&params.text, "the escalation text")?;
@@ -194,7 +197,7 @@ fn escalate_from_bot(
     changes.room = Some(team.id.clone());
 
     let subtasks = super::swarm_route::decompose_work_request(&text);
-    let launched = launch_mission(
+    let launched = launch_mission_with_usage(
         store,
         agents,
         workspaces,
@@ -205,7 +208,8 @@ fn escalate_from_bot(
         subtasks,
         true,
         SecretGrant::Withhold("bot escalation runs without host-admin vault secrets"),
-        usage_snapshots,
+        snapshots,
+        now,
         changes,
     )?;
     build_mission_view(store, &bots, launched.mission)
@@ -230,7 +234,43 @@ pub(super) fn launch_mission(
     usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<LaunchedMission, ErrorBody> {
-    let now = now_ms();
+    launch_mission_with_usage(
+        store,
+        agents,
+        workspaces,
+        team,
+        room_message_id,
+        project_id,
+        goal,
+        subtasks,
+        at_once,
+        grant,
+        usage_snapshots,
+        now_ms(),
+        changes,
+    )
+}
+
+/// Launches a Swarm mission using cached usage snapshots for smart ephemeral worker routing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates mission creation across store, agents, workspaces, team, usage, and event deltas"
+)]
+pub(super) fn launch_mission_with_usage(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    room_message_id: Option<String>,
+    project_id: Option<&str>,
+    goal: &str,
+    subtasks: Vec<PlannedSubtask>,
+    at_once: bool,
+    grant: SecretGrant,
+    snapshots: &[AccountUsage],
+    now: i64,
+    changes: &mut Changes,
+) -> Result<LaunchedMission, ErrorBody> {
     ensure_defaults(store, &team.id, now)?;
     let coordinator = store
         .get_team_system_role(&team.id, "coordinator")
@@ -304,9 +344,11 @@ pub(super) fn launch_mission(
         }
     };
 
-    let available_kinds = agents.kinds().kinds;
+    let mut batch_loads: HashMap<String, usize> = agents.live_kind_counts();
 
     for subtask in subtasks {
+        let subtask_project = project_id_for_brief(&subtask.brief, &team_projects)
+            .or_else(|| project_selector.clone());
         let matched_bot = pick_free_matching_bot(&bot_profiles, &busy_bots, &subtask);
         let (assigned_bot_id, worker_row) = match matched_bot {
             Some(bot) => {
@@ -318,14 +360,28 @@ pub(super) fn launch_mission(
                     unique_worker_name(&subtask.role, worker_idx, &mut used_worker_names);
                 let character = next_worker_character(worker_idx).to_owned();
                 worker_idx += 1;
-                let route = choose_worker_route(
-                    &available_kinds,
-                    &coordinator,
-                    usage_snapshots,
-                    &subtask,
-                    &[],
+                let source_project_id = subtask_project.as_deref().and_then(|tp_id| {
+                    team_projects
+                        .iter()
+                        .find(|tp| tp.id == tp_id)
+                        .and_then(|tp| tp.source_project_id.as_deref())
+                });
+                let routed = crate::features::agent_routing::route_swarm_worker(
+                    agents,
+                    store,
+                    source_project_id,
+                    &subtask.role,
+                    &subtask.brief,
+                    subtask.read_only,
+                    &coordinator.kind,
+                    coordinator.model.as_deref(),
+                    coordinator.effort.as_deref(),
+                    snapshots,
                     now,
-                );
+                    &batch_loads,
+                    &[],
+                )?;
+                *batch_loads.entry(routed.kind.clone()).or_insert(0) += 1;
                 let worker = TeamSwarmWorkerRow {
                     id: new_id(),
                     team_id: team.id.clone(),
@@ -334,9 +390,9 @@ pub(super) fn launch_mission(
                     role: subtask.role.clone(),
                     brief: subtask.brief.clone(),
                     character,
-                    kind: route.kind,
-                    model: route.model,
-                    effort: route.effort,
+                    kind: routed.kind,
+                    model: routed.model,
+                    effort: routed.effort,
                     read_only: subtask.read_only,
                     status: "queued".to_owned(),
                     task_id: None,
@@ -354,8 +410,6 @@ pub(super) fn launch_mission(
             }
         };
 
-        let subtask_project = project_id_for_brief(&subtask.brief, &team_projects)
-            .or_else(|| project_selector.clone());
         let task_title = task_title_from_subtask(&subtask.role, &subtask.brief);
         let task_row = new_task_row(
             store,
@@ -446,13 +500,7 @@ pub(super) fn launch_mission(
 
     if at_once {
         dispatch_team_lanes(
-            store,
-            agents,
-            workspaces,
-            &team.id,
-            grant,
-            usage_snapshots,
-            changes,
+            store, agents, workspaces, &team.id, grant, snapshots, changes,
         )?;
     }
 
@@ -1365,117 +1413,8 @@ pub(super) struct WorkerRouteChoice {
     pub(super) tier: SubtaskTier,
 }
 
-/// Evaluates explicit complexity, error impact, verifiability, and ambiguity of `subtask` to pick a reasoning tier.
-pub(super) fn classify_subtask_tier(subtask: &PlannedSubtask) -> SubtaskTier {
-    let lower = subtask.brief.to_ascii_lowercase();
-    let word_count = lower.split_whitespace().count();
-
-    let high_complexity_or_impact = [
-        "architect",
-        "arquitect",
-        "security",
-        "seguridad",
-        "auth",
-        "migration",
-        "migraci",
-        "refactor",
-        "concurrency",
-        "deadlock",
-        "race",
-        "database",
-        "schema",
-        "production",
-        "producci",
-        "deploy",
-        "debug",
-        "design",
-        "diseñ",
-        "protocol",
-        "kernel",
-        "multi-file",
-        "cross-cutting",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-
-    let low_complexity_verifiable = [
-        "typo", "readme", "docs", "document", "lint", "format", "fmt", "status", "list", "check",
-        "revisa", "resume", "summar", "quick", "simple", "rápid", "rapido", "ping", "verify",
-        "verifica", "test", "prueba",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-
-    if high_complexity_or_impact || (!subtask.read_only && word_count >= 18) {
-        SubtaskTier::Complex
-    } else if subtask.read_only || (low_complexity_verifiable && word_count <= 14) {
-        SubtaskTier::Simple
-    } else {
-        SubtaskTier::Balanced
-    }
-}
-
-fn kind_usage_metrics(
-    kind: &str,
-    usage_snapshots: &[AccountUsage],
-    now_ms: i64,
-) -> (bool, f64, i64) {
-    let matching: Vec<&AccountUsage> = usage_snapshots
-        .iter()
-        .filter(|u| u.kind.eq_ignore_ascii_case(kind))
-        .collect();
-    if matching.is_empty() {
-        return (false, SWARM_STALE_USAGE_PCT, i64::MAX);
-    }
-
-    let mut best: Option<(bool, f64, i64)> = None;
-    for snap in matching {
-        let (exhausted, pct, reset_ms) = match snap.state {
-            UsageState::Ok | UsageState::Refreshing => {
-                let mut worst_pct: Option<f64> = None;
-                let mut any_limited = false;
-                let mut earliest_reset = i64::MAX;
-                for w in &snap.windows {
-                    if !matches!(
-                        w.window,
-                        WindowKind::Session | WindowKind::Weekly | WindowKind::Monthly
-                    ) {
-                        continue;
-                    }
-                    if w.limited {
-                        any_limited = true;
-                    }
-                    if let Some(p) = w.used_percent.filter(|p| p.is_finite()) {
-                        worst_pct = Some(worst_pct.map_or(p.max(0.0), |cur| cur.max(p.max(0.0))));
-                    }
-                    if let Some(r) = w.resets_at_ms.filter(|&r| r >= now_ms) {
-                        earliest_reset = earliest_reset.min(r);
-                    }
-                }
-                let pct = if any_limited {
-                    worst_pct.unwrap_or(100.0).max(100.0)
-                } else {
-                    worst_pct.unwrap_or(SWARM_STALE_USAGE_PCT)
-                };
-                let exhausted = any_limited || pct >= SWARM_QUOTA_CUTOFF_PCT;
-                (exhausted, pct, earliest_reset)
-            }
-            UsageState::SignedOut | UsageState::KeyRefused => (true, 100.0, i64::MAX),
-            _ => (false, SWARM_STALE_USAGE_PCT, i64::MAX),
-        };
-        let replace = match best {
-            None => true,
-            Some((b_ex, b_pct, b_rst)) => (exhausted, pct, reset_ms) < (b_ex, b_pct, b_rst),
-        };
-        if replace {
-            best = Some((exhausted, pct, reset_ms));
-        }
-    }
-    best.unwrap_or((false, SWARM_STALE_USAGE_PCT, i64::MAX))
-}
-
-/// Chooses the `(kind, model, effort)` for an ephemeral worker using installed kinds, live `UsageBook` telemetry,
-/// and the subtask's complexity/impact/verifiability/ambiguity tier.
+/// Chooses `(kind, model, effort)` for an ephemeral worker using the shared `agent_routing` selector.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn choose_worker_route(
     available_kinds: &[AgentKind],
     coordinator: &TeamSystemRoleRow,
@@ -1484,168 +1423,31 @@ pub(super) fn choose_worker_route(
     exclude_kinds: &[&str],
     now: i64,
 ) -> WorkerRouteChoice {
-    let tier = classify_subtask_tier(subtask);
-    let enabled_kinds: Vec<&AgentKind> = available_kinds
-        .iter()
-        .filter(|k| {
-            k.package.state == PackageState::Enabled
-                && k.problems.is_empty()
-                && !exclude_kinds
-                    .iter()
-                    .any(|ex| ex.eq_ignore_ascii_case(&k.id))
-        })
-        .collect();
-    let installed_pool: Vec<&AgentKind> = enabled_kinds
-        .iter()
-        .copied()
-        .filter(|k| k.installed)
-        .collect();
-    let pool = if !installed_pool.is_empty() {
-        installed_pool
-    } else {
-        enabled_kinds
+    let empty_loads = HashMap::new();
+    let routed = crate::features::agent_routing::route_swarm_worker_views(
+        available_kinds,
+        Some(&subtask.role),
+        &subtask.brief,
+        subtask.read_only,
+        &coordinator.kind,
+        coordinator.model.as_deref(),
+        coordinator.effort.as_deref(),
+        usage_snapshots,
+        now,
+        &empty_loads,
+        exclude_kinds,
+    );
+    let tier = match routed.tier {
+        crate::features::agent_routing::TaskTier::Lightweight => SubtaskTier::Simple,
+        crate::features::agent_routing::TaskTier::Balanced => SubtaskTier::Balanced,
+        crate::features::agent_routing::TaskTier::Heavy => SubtaskTier::Complex,
     };
-
-    let selected_kind: Option<&AgentKind> = if !pool.is_empty() {
-        let mut ranked: Vec<(&AgentKind, bool, f64, i64)> = pool
-            .into_iter()
-            .map(|k| {
-                let (ex, pct, rst) = kind_usage_metrics(&k.id, usage_snapshots, now);
-                (k, ex, pct, rst)
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| (a.0.id != coordinator.kind).cmp(&(b.0.id != coordinator.kind)))
-                .then_with(|| a.0.id.cmp(&b.0.id))
-        });
-        Some(ranked[0].0)
-    } else {
-        None
-    };
-
-    let Some(kind) = selected_kind else {
-        let fallback_effort = match tier {
-            SubtaskTier::Simple => Some("low".to_owned()),
-            SubtaskTier::Balanced => Some("medium".to_owned()),
-            SubtaskTier::Complex => coordinator
-                .effort
-                .clone()
-                .or_else(|| Some("high".to_owned())),
-        };
-        let fallback_kind = available_kinds
-            .iter()
-            .find(|k| {
-                !exclude_kinds
-                    .iter()
-                    .any(|ex| ex.eq_ignore_ascii_case(&k.id))
-            })
-            .map_or_else(|| coordinator.kind.clone(), |k| k.id.clone());
-        return WorkerRouteChoice {
-            kind: fallback_kind,
-            model: coordinator.model.clone(),
-            effort: fallback_effort,
-            tier,
-        };
-    };
-
-    let (model, effort) = pick_model_and_effort_for_kind(kind, tier);
     WorkerRouteChoice {
-        kind: kind.id.clone(),
-        model,
-        effort,
+        kind: routed.kind,
+        model: routed.model,
+        effort: routed.effort,
         tier,
     }
-}
-
-fn pick_model_and_effort_for_kind(
-    kind: &AgentKind,
-    tier: SubtaskTier,
-) -> (Option<String>, Option<String>) {
-    let choices = kind
-        .model
-        .as_ref()
-        .map(|m| m.choices.as_slice())
-        .unwrap_or(&[]);
-    let chosen_choice = if choices.is_empty() {
-        None
-    } else {
-        match tier {
-            SubtaskTier::Simple => choices
-                .iter()
-                .find(|c| {
-                    let id = c.id.to_ascii_lowercase();
-                    id.contains("haiku")
-                        || id.contains("flash")
-                        || id.contains("mini")
-                        || id.contains("luna")
-                        || id.contains("sol")
-                })
-                .or_else(|| choices.last()),
-            SubtaskTier::Balanced => choices
-                .iter()
-                .find(|c| {
-                    let id = c.id.to_ascii_lowercase();
-                    id.contains("sonnet")
-                        || id.contains("terra")
-                        || id.contains("sol")
-                        || id.contains("pro")
-                })
-                .or_else(|| choices.iter().find(|c| c.default))
-                .or_else(|| choices.get(choices.len() / 2)),
-            SubtaskTier::Complex => choices
-                .iter()
-                .find(|c| {
-                    let id = c.id.to_ascii_lowercase();
-                    id.contains("opus")
-                        || id.contains("astra")
-                        || id.contains("ultra")
-                        || id.contains("max")
-                })
-                .or_else(|| choices.first()),
-        }
-    };
-
-    let model_id = chosen_choice.map(|c| c.id.clone());
-    let desired_efforts: &[&str] = match tier {
-        SubtaskTier::Simple => &["low", "minimal", "medium"],
-        SubtaskTier::Balanced => &["medium", "high", "low"],
-        SubtaskTier::Complex => &["high", "xhigh", "medium"],
-    };
-
-    let supported_efforts: Vec<&str> = match chosen_choice.and_then(|c| c.efforts.as_ref()) {
-        Some(list) => list.iter().map(String::as_str).collect(),
-        None => kind
-            .effort
-            .as_ref()
-            .map(|e| e.levels.iter().map(|l| l.id.as_str()).collect())
-            .unwrap_or_default(),
-    };
-
-    let effort = if supported_efforts.is_empty() {
-        desired_efforts.first().map(|s| (*s).to_owned())
-    } else {
-        desired_efforts
-            .iter()
-            .find(|want| {
-                supported_efforts
-                    .iter()
-                    .any(|avail| avail.eq_ignore_ascii_case(want))
-            })
-            .map(|want| {
-                supported_efforts
-                    .iter()
-                    .find(|avail| avail.eq_ignore_ascii_case(want))
-                    .copied()
-                    .unwrap_or(want)
-                    .to_owned()
-            })
-            .or_else(|| supported_efforts.first().map(|s| (*s).to_owned()))
-    };
-
-    (model_id, effort)
 }
 
 /// Attempts one Coordinator retry/reassignment onto an alternative healthy worker/bot when a task fails.
@@ -1745,14 +1547,29 @@ fn maybe_retry_or_reassign_task(
     let (assigned_bot_id, worker_row, replacement_mention) = match free_alt_bot {
         Some(bot) => (Some(bot.id.clone()), None, format!("@{}", bot.name)),
         None => {
-            let route = choose_worker_route(
-                &available_kinds,
-                &coordinator,
+            let team_projects = store.list_team_projects(&team.id).map_err(store_error)?;
+            let source_project_id = failed_task.project_id.as_deref().and_then(|tp_id| {
+                team_projects
+                    .iter()
+                    .find(|tp| tp.id == tp_id)
+                    .and_then(|tp| tp.source_project_id.as_deref())
+            });
+            let batch_loads = agents.live_kind_counts();
+            let route = crate::features::agent_routing::route_swarm_worker(
+                agents,
+                store,
+                source_project_id,
+                &failed_mt.role,
+                &failed_mt.brief,
+                failed_mt.read_only,
+                &coordinator.kind,
+                coordinator.model.as_deref(),
+                coordinator.effort.as_deref(),
                 usage_snapshots,
-                &subtask,
-                &exclude,
                 now,
-            );
+                &batch_loads,
+                &exclude,
+            )?;
             let idx = existing_workers.len();
             let worker_name = unique_worker_name(&failed_mt.role, idx, &mut used_worker_names);
             let character = next_worker_character(idx).to_owned();
@@ -2331,7 +2148,9 @@ mod tests {
     }
 
     fn fake_usage(kind: &str, pct: f64, limited: bool, resets_at_ms: i64) -> AccountUsage {
-        use massorca_protocol::methods::usage::{HOST_ACCOUNT, UsageWindow};
+        use massorca_protocol::methods::usage::{
+            HOST_ACCOUNT, UsageState, UsageWindow, WindowKind,
+        };
         AccountUsage {
             kind: kind.to_owned(),
             account: HOST_ACCOUNT.to_owned(),
@@ -2757,5 +2576,188 @@ mod tests {
             .session_id
             .expect("retry task should have started a session");
         let _ = agents.stop(&retry_session, true);
+    }
+
+    #[test]
+    fn launch_mission_with_usage_routes_ephemeral_workers_by_quota_and_complexity() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            Agents, AgentsConfig, BuiltInPackages, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::TeamRow;
+        use massorca_core_terminal::shell::EnvSnapshot;
+        use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
+        use massorca_core_workspace::Workspaces;
+        use massorca_protocol::methods::usage::{
+            HOST_ACCOUNT, UsageState, UsageWindow, WindowKind,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let workspaces = Arc::new(Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            profile.path().join("workspaces"),
+        ));
+
+        #[cfg(windows)]
+        let fake_prog = {
+            let cmd = profile.path().join("noop-agent.cmd");
+            std::fs::write(&cmd, "@echo off\r\nexit /b 0\r\n").unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let fake_prog = {
+            let sh = profile.path().join("noop-agent.sh");
+            std::fs::write(&sh, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh, perms).unwrap();
+            sh
+        };
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        for id in ["alpha-kind", "beta-kind"] {
+            std::fs::write(
+                kinds_dir.join(format!("{id}.json")),
+                serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "program": [fake_prog.to_string_lossy()],
+                    "prompt": { "mode": "argv" },
+                    "model": {
+                        "flag": "--model",
+                        "choices": [
+                            { "id": "balanced-model", "label": "Balanced", "default": true },
+                            { "id": "opus-pro", "label": "Opus Pro" },
+                            { "id": "haiku-fast", "label": "Haiku Fast", "efforts": [] }
+                        ]
+                    },
+                    "effort": {
+                        "flag": "--effort",
+                        "levels": [
+                            { "id": "low", "label": "Low" },
+                            { "id": "medium", "label": "Medium" },
+                            { "id": "high", "label": "High" },
+                            { "id": "xhigh", "label": "Extra high" }
+                        ]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        struct OnlyTwoKinds;
+        impl massorca_core_agents::KindPackages for OnlyTwoKinds {
+            fn kinds(&self) -> Vec<massorca_core_agents::PackageKind> {
+                Vec::new()
+            }
+        }
+        let _ = BuiltInPackages;
+
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces: workspaces.clone(),
+            profile_dir: profile.path().to_path_buf(),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: profile.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(OnlyTwoKinds),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::default()),
+            kind_settings: None,
+        });
+
+        let now = 2_000_000_000;
+        let team = TeamRow {
+            id: "team-smart".to_owned(),
+            name: "smart".to_owned(),
+            purpose: String::new(),
+            character: "orbit".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: now,
+        };
+        store.insert_team(&team).unwrap();
+        ensure_defaults(&store, &team.id, now).unwrap();
+        let mut coordinator = store
+            .get_team_system_role(&team.id, "coordinator")
+            .unwrap()
+            .unwrap();
+        coordinator.kind = "alpha-kind".to_owned();
+        store.update_team_system_role(&coordinator).unwrap();
+
+        let snap = |kind: &str, pct: f64| AccountUsage {
+            kind: kind.to_owned(),
+            account: HOST_ACCOUNT.to_owned(),
+            state: UsageState::Ok,
+            windows: vec![UsageWindow {
+                used_percent: Some(pct),
+                limited: false,
+                ..UsageWindow::new(WindowKind::Session)
+            }],
+            windows_read_at_ms: Some(now - 500),
+            fetched_at_ms: Some(now - 500),
+            ..AccountUsage::default()
+        };
+        let snapshots = vec![snap("alpha-kind", 15.0), snap("beta-kind", 20.0)];
+
+        let subtasks = vec![
+            PlannedSubtask {
+                role: "architect".to_owned(),
+                brief: "Refactor auth protocol migration and security race condition".to_owned(),
+                read_only: false,
+            },
+            PlannedSubtask {
+                role: "helper".to_owned(),
+                brief: "summarize crates/cli/README.md".to_owned(),
+                read_only: true,
+            },
+        ];
+
+        let mut changes = Changes::default();
+        let launched = launch_mission_with_usage(
+            &store,
+            &agents,
+            &workspaces,
+            &team,
+            None,
+            None,
+            "Split heavy security work and quick summary",
+            subtasks,
+            false,
+            SecretGrant::Withhold("test"),
+            &snapshots,
+            now,
+            &mut changes,
+        )
+        .expect("mission launches");
+
+        let workers = store
+            .list_team_swarm_workers(&team.id, Some(&launched.mission.id), true)
+            .unwrap();
+        assert_eq!(workers.len(), 2);
+
+        let arch = workers.iter().find(|w| w.role == "architect").unwrap();
+        assert_eq!(arch.kind, "alpha-kind");
+        assert_eq!(arch.model.as_deref(), Some("opus-pro"));
+        assert_eq!(arch.effort.as_deref(), Some("xhigh"));
+
+        let helper = workers.iter().find(|w| w.role == "helper").unwrap();
+        assert_eq!(
+            helper.kind, "beta-kind",
+            "second worker distributes load to beta-kind rather than exhausting alpha-kind"
+        );
+        assert_eq!(helper.model.as_deref(), Some("haiku-fast"));
+        assert_eq!(helper.effort, None);
     }
 }

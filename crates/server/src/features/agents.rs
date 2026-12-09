@@ -674,9 +674,16 @@ async fn fork(ctx: RequestCtx, params: AgentForkParams) -> Result<AgentSession, 
 /// the method's own permission.
 async fn set_mode(ctx: RequestCtx, params: AgentSetModeParams) -> Result<AgentModeSet, ErrorBody> {
     require_admin_for_session(&ctx, params.session.clone()).await?;
+    let grant = secret_grant(&ctx);
     let mut set = on_agents(&ctx, move |agents| {
         agents.refuse_requested_bypass_of(&params.session, Some(&params.permission_mode))?;
-        agents.set_mode(&params.session, &params.permission_mode, params.force)
+        agents.prepare_chat_resume(&params.session);
+        agents.set_mode_with_grant(
+            &params.session,
+            &params.permission_mode,
+            params.force,
+            grant,
+        )
     })
     .await?;
     set.session = for_caller(&ctx, set.session);
@@ -804,7 +811,8 @@ async fn delegate(
     require_run_worktree_pick(&ctx, &params).await?;
     require_admin_for_session(&ctx, params.parent.clone()).await?;
     let grant = secret_grant(&ctx);
-    let mut delegated = if params.auto {
+    let explicit_auto = params.auto;
+    let mut delegated = if explicit_auto || params.kind.is_none() {
         let now = massorca_core_store::now_ms();
         let snapshots = ctx.state.usage.cached_snapshots(now);
         let agents = agents_for(&ctx);
@@ -817,15 +825,23 @@ async fn delegate(
             {
                 return Ok(repeated);
             }
-            let decision = super::agent_routing::route_agent_delegate(
+            let selection = super::agent_routing::route_agent_delegate_smart(
                 &agents, &store, &params, &snapshots, now,
             )?;
-            params.kind = Some(decision.chosen_kind.clone());
+            params.kind = Some(selection.decision.chosen_kind.clone());
+            if params.model.is_none() {
+                params.model = selection.model;
+            }
+            if params.effort.is_none() {
+                params.effort = selection.effort;
+            }
             let mut delegated = agents.delegate(params, grant).map_err(ErrorBody::from)?;
-            let note = super::agent_routing::decision_note(&decision);
-            agents.record_run_note(&delegated.session.id, &note);
-            delegated.session.notes.push(note);
-            delegated.routing = Some(decision);
+            if explicit_auto {
+                let note = super::agent_routing::decision_note(&selection.decision);
+                agents.record_run_note(&delegated.session.id, &note);
+                delegated.session.notes.push(note);
+            }
+            delegated.routing = Some(selection.decision);
             Ok(delegated)
         })
         .await
