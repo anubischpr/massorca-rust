@@ -123,9 +123,6 @@ pub(super) struct ComposerTerms {
     pub reason: Option<&'static str>,
     /// An ended session of a kind that can resume offers Resume beside its reason.
     pub resume: bool,
-    /// The run is live but nothing says the agent works, as with a kind without status hooks: Send stays the
-    /// primary button and the header keeps a Stop, so a live run can always be stopped.
-    pub stop_aside: bool,
 }
 
 /// The composer's terms for `session`, given whether its kind can resume and the call it has in flight.
@@ -139,7 +136,6 @@ pub(super) fn composer_terms(
         AgentState::Running | AgentState::Waiting
     );
     let ended = session.execution.state == TerminalState::Exited;
-    let live = is_live(session);
     let (reason, resume) = match call {
         Some(SessionCall::Sending) => (Some(SENDING), false),
         Some(SessionCall::Queueing) => (Some(QUEUEING), false),
@@ -153,7 +149,6 @@ pub(super) fn composer_terms(
         busy,
         reason,
         resume,
-        stop_aside: live && !busy,
     }
 }
 
@@ -641,12 +636,8 @@ impl Shell {
             ),
             _ => (None, None),
         };
-        // A terminal-arm run has no composer to stop it, so its header keeps Stop for any live run.
-        let stop_aside = if terminal_arm {
-            is_live(&session)
-        } else {
-            terms.stop_aside
-        };
+        // A terminal-arm run has no composer, so only terminal-arm sessions show header Stop and Delegate.
+        let stop_aside = terminal_arm && is_live(&session);
         let queue = queue.and_then(|prompts| {
             let dock = self.session_composers.get(&id)?.dock.clone();
             let runs = session.execution.state != TerminalState::Exited;
@@ -701,7 +692,8 @@ impl Shell {
             queue,
             shell: cx.entity().downgrade(),
             session: id.clone(),
-            can_delegate: self.service.is_some()
+            can_delegate: terminal_arm
+                && self.service.is_some()
                 && session.execution.state != TerminalState::Exited,
             host_unreachable: self.service.is_none(),
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
@@ -816,7 +808,7 @@ impl Shell {
         let queueing = self.store.read(cx).state().agent_queues.is_some();
         let draft = match self.session_composers.get(session) {
             Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
-            Some(kept) => Some(kept.entity.read(cx).draft(cx)),
+            Some(kept) => Some(kept.entity.read(cx).composed_draft(cx)),
             None => None,
         };
         let built = self.build_session_composer(session, queueing, cx);
@@ -862,7 +854,7 @@ impl Shell {
                     shell.queue_prompt(&id, text.clone(), composer.clone(), cx);
                 }
                 ComposerEvent::RetrySend => {
-                    let text = composer.read(cx).draft(cx);
+                    let text = composer.read(cx).composed_draft(cx);
                     shell.send_prompt(&id, text, composer.clone(), cx);
                 }
                 ComposerEvent::Stop => shell.stop_session(&id, cx),
@@ -871,6 +863,16 @@ impl Shell {
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),
+                ComposerEvent::MentionQuery(query) => {
+                    let target =
+                        super::composer_mentions::ComposerMentionTarget::Session(id.clone());
+                    shell.handle_composer_mention_query(
+                        &target,
+                        composer.clone(),
+                        query.clone(),
+                        cx,
+                    );
+                }
                 _ => {}
             },
         );
@@ -1519,13 +1521,12 @@ mod tests {
                 busy: false,
                 reason: None,
                 resume: false,
-                stop_aside: true,
             }
         );
     }
 
     #[test]
-    fn a_live_run_without_status_reports_keeps_a_stop_beside_send() {
+    fn a_live_run_without_status_reports_keeps_send_as_the_primary_button() {
         let hookless = agent("s", "w1", 1);
         assert!(
             hookless.activity.is_none(),
@@ -1533,16 +1534,11 @@ mod tests {
         );
         let terms = composer_terms(&hookless, false, None);
         assert!(!terms.busy, "Send stays the primary button");
-        assert!(terms.stop_aside, "the run can still be stopped");
-        let mut unverifiable = agent("s", "w1", 1);
-        unverifiable.execution.state = TerminalState::Unverifiable;
-        assert!(composer_terms(&unverifiable, false, None).stop_aside);
-        assert!(!composer_terms(&ended("s"), true, None).stop_aside);
         let mut working = agent("s", "w1", 1);
         working.activity = Some(activity(ActivityState::Working));
         assert!(
-            !composer_terms(&working, false, None).stop_aside,
-            "the composer's primary button stops it"
+            composer_terms(&working, false, None).busy,
+            "the composer's primary button stops a working run"
         );
     }
 

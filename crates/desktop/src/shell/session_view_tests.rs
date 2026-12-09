@@ -1350,3 +1350,83 @@ fn live_chat_mode_switch_updates_composer_chip_immediately_without_pending_resum
     assert_eq!(modes, vec!["Plan", "Bypass permissions"]);
     assert_eq!(selected, 1);
 }
+
+#[gpui::test]
+fn a_chat_session_omits_header_delegate_and_stop_buttons(cx: &mut TestAppContext) {
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    assert!(cx.debug_bounds("button:session-delegate").is_none());
+    assert!(cx.debug_bounds("button:session-stop").is_none());
+
+    let mut working = chat_s1(false);
+    working.activity = Some(massorca_protocol::methods::agents::Activity {
+        state: ActivityState::Working,
+        ..crate::service::fixtures::base_activity()
+    });
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![working]);
+    assert!(cx.debug_bounds("button:session-delegate").is_none());
+    assert!(cx.debug_bounds("button:session-stop").is_none());
+}
+
+#[gpui::test]
+fn chat_session_composer_at_mention_menu_suggests_and_sends_chip(cx: &mut TestAppContext) {
+    let mut s_other = agent("s2", "w1", 5);
+    s_other.title = Some("Past bugfix".to_owned());
+    let (mut rig, cx) = session_rig(
+        cx,
+        vec![
+            kind(false),
+            agent_kind("codex", "Codex", PackageState::Enabled),
+        ],
+        vec![chat_s1(false), s_other],
+    );
+    rig.updates
+        .send(StoreUpdate::FilesOffered(true))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::FileSearchOffered(true))
+        .expect("store listens");
+    cx.run_until_parked();
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.session_composer("s1", cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    cx.simulate_input("delegate to @");
+    cx.run_until_parked();
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Files(crate::service::FileCommand::List { reply, .. }) = cmd {
+            let _ = reply.send(Ok(massorca_protocol::methods::files::FileList {
+                path: String::new(),
+                entries: vec![massorca_protocol::methods::files::FileEntry {
+                    name: "src/lib.rs".to_owned(),
+                    name_lossy: false,
+                    kind: massorca_protocol::methods::files::FileKind::File,
+                    size: Some(42),
+                    modified_ms: None,
+                }],
+                truncated: false,
+            }));
+        }
+    }
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("composer-mention-menu").is_some());
+    assert!(
+        cx.debug_bounds("composer-mention-empty").is_none(),
+        "typing @ in a chat session must populate suggestions rather than showing empty state"
+    );
+    assert!(cx.debug_bounds("composer-mention-row-0").is_some());
+
+    // Pick first suggestion (Claude Code agent) with Enter -> inserts chip, then send.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let (params, _reply) = prompt_call(&mut rig.script).expect("prompt sent with mention chip");
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "delegate to @agent:claude");
+}

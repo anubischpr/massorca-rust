@@ -67,6 +67,7 @@ use super::connection::{
     check_local_welcome, check_sibling_binary_freshness,
 };
 use super::extensions::{self, ExtensionCommand};
+use super::files::{self, FileCommand};
 use super::git::{self, Freshness, Watches};
 use super::history::{self, HistoryCommand};
 use super::model_listings::{self, ModelListingCommand};
@@ -201,6 +202,8 @@ pub(crate) enum Command {
     Calendar(CalendarCommand),
     /// A local conversation history call (`history/1`, `history-import/1`), answered on its oneshot.
     History(HistoryCommand),
+    /// A workspace file list/search call (`files/1`, `file-search/1`), answered on its oneshot.
+    Files(FileCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
@@ -1319,6 +1322,12 @@ impl Link {
         self.emit(StoreUpdate::HistoryImportOffered(
             client.has_capability(massorca_protocol::capabilities::HISTORY_IMPORT),
         ));
+        self.emit(StoreUpdate::FilesOffered(
+            client.has_capability(massorca_protocol::capabilities::FILES),
+        ));
+        self.emit(StoreUpdate::FileSearchOffered(
+            client.has_capability(massorca_protocol::capabilities::FILE_SEARCH),
+        ));
         self.emit(StoreUpdate::UsageOffered(
             client.has_capability(massorca_protocol::capabilities::USAGE),
         ));
@@ -1480,6 +1489,9 @@ impl Link {
                             }
                             Some(Command::History(command)) => {
                                 history::spawn_call(client, command, &self.updates);
+                            }
+                            Some(Command::Files(command)) => {
+                                files::spawn_call(client, command);
                             }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
@@ -2091,6 +2103,7 @@ fn spawn_call(
         | Command::Automation(_)
         | Command::Calendar(_)
         | Command::History(_)
+        | Command::Files(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
@@ -2169,6 +2182,7 @@ fn refuse_while_down(command: Command) {
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
         Command::History(command) => history::refuse(command, refusal),
+        Command::Files(command) => files::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
         Command::HostAgentStop { reply, .. } => {

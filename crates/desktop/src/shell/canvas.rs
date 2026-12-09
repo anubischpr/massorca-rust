@@ -49,6 +49,8 @@ pub(super) struct PageFrames<'a> {
     pub work_panel: Option<WorkFrame>,
     /// The body of the Project sidebar, when it is on screen.
     pub project: Option<AnyElement>,
+    /// The body of the Session summary region, when it is on screen.
+    pub session_summary: Option<AnyElement>,
     /// The diff of the file open from Source control, which takes the Canvas over the start page.
     pub diff: Option<AnyElement>,
     /// The Marketplace page's frame, while a Marketplace view or item page is on screen.
@@ -82,6 +84,7 @@ pub(super) fn canvas(
     let shell = cx.entity().downgrade();
     let mut work = pages.work_panel.take();
     let mut project = pages.project.take();
+    let mut session_summary = pages.session_summary.take();
     let surface = div()
         .debug_selector(|| "canvas".to_owned())
         .track_focus(zones.get(Zone::Conversation))
@@ -105,7 +108,7 @@ pub(super) fn canvas(
             &theme,
         ))
         .children(model.inline_regions().into_iter().map(|region| {
-            let body = region_body(region, &mut work, &mut project, cx);
+            let body = region_body(region, &mut work, &mut project, &mut session_summary, cx);
             region_column(
                 region,
                 zones.get(Zone::of_region(region)).clone(),
@@ -114,7 +117,7 @@ pub(super) fn canvas(
             )
         }));
     surface.children(overlay.map(|region| {
-        let body = region_body(region, &mut work, &mut project, cx);
+        let body = region_body(region, &mut work, &mut project, &mut session_summary, cx);
         overlay_panel(
             region,
             zones.get(Zone::of_region(region)).clone(),
@@ -124,18 +127,20 @@ pub(super) fn canvas(
     }))
 }
 
-/// The body of a region, taken once: the Work panel's pane or the Project sidebar's body, and
-/// nothing for the other regions.
+/// The body of a region, taken once: the Work panel's pane, the Project sidebar's body, or the
+/// Session summary column.
 fn region_body(
     region: Region,
     work: &mut Option<WorkFrame>,
     project: &mut Option<AnyElement>,
+    session_summary: &mut Option<AnyElement>,
     cx: &mut App,
 ) -> Option<AnyElement> {
     match region {
         Region::WorkPanel => work.take().map(|frame| work_panel::work_panel(frame, cx)),
         Region::ProjectSidebar => project.take(),
-        _ => None,
+        Region::SessionSummary => session_summary.take(),
+        Region::Sidebar => None,
     }
 }
 
@@ -379,7 +384,9 @@ fn region_column_div(
         .when(region != Region::SessionSummary, |el| {
             el.border_l_1().border_color(theme.palette.border.subtle)
         })
-        .child(region_header(region, theme))
+        .when(region != Region::SessionSummary, |el| {
+            el.child(region_header(region, theme))
+        })
         .children(body)
 }
 
@@ -408,7 +415,9 @@ fn overlay_panel(
         .rounded_l(px(RADIUS_LG))
         .shadow(box_shadows(theme.shadows.e2))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(region_header(region, theme))
+        .when(region != Region::SessionSummary, |el| {
+            el.child(region_header(region, theme))
+        })
         .children(body)
 }
 
@@ -489,14 +498,18 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
+        assert!(
+            cx.debug_bounds("region-header-Session summary").is_none(),
+            "Session summary omits the region header row so only cards render"
+        );
         let summary_bounds = cx
             .debug_bounds("region-column-Session summary")
             .expect("Session summary inline column is drawn");
-        let summary_header_bounds = cx
-            .debug_bounds("region-header-Session summary")
-            .expect("Session summary header is drawn");
+        let summary_body_bounds = cx
+            .debug_bounds("session-summary-body")
+            .expect("Session summary body is drawn");
         assert_eq!(
-            summary_header_bounds.origin.x, summary_bounds.origin.x,
+            summary_body_bounds.origin.x, summary_bounds.origin.x,
             "Session summary has no 1px left border inset"
         );
 

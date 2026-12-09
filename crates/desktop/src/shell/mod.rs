@@ -8,6 +8,7 @@ mod bring_back;
 mod calendar;
 mod canvas;
 mod close_confirm;
+mod composer_mentions;
 mod debug_focus;
 mod debug_page;
 mod delegate;
@@ -41,6 +42,7 @@ mod session_child_wait;
 mod session_grid;
 mod session_options;
 mod session_rename;
+mod session_summary;
 mod session_tooltip;
 mod session_view;
 mod sessions_tab;
@@ -122,6 +124,8 @@ mod app_theme_tests;
 mod bring_back_tests;
 #[cfg(test)]
 mod close_confirm_tests;
+#[cfg(test)]
+mod composer_mentions_tests;
 #[cfg(test)]
 mod debug_focus_tests;
 #[cfg(test)]
@@ -279,6 +283,9 @@ pub struct Shell {
     debug_page: Option<DebugPage>,
     /// Each workspace's start page composer, kept so its draft survives redraws.
     start_composers: HashMap<String, start_page::StartComposer>,
+    /// Active `@` mention lookup sequence per composer entity to drop stale async file results.
+    mention_requests: HashMap<gpui::EntityId, (u64, String)>,
+    mention_seq: u64,
     /// The session a start is asking the service for, until the service answers.
     start_pending: Option<crate::model::start_page::StartingSession>,
     /// The start heading's project icon popover, while it is open (decision 0091).
@@ -301,6 +308,8 @@ pub struct Shell {
     session_notices: HashMap<String, String>,
     /// Each session's model chip changes in flight and the notes their answers left (decision 0171).
     session_live_options: session_options::LiveOptions,
+    /// Which cards in the Session summary panel are currently expanded.
+    session_summary_expanded: HashSet<massorca_ui::components::session_summary_card::CardKind>,
     /// The session row whose title is being edited in place (A97 Rename).
     session_rename: Option<session_rename::SessionRename>,
     /// Chat sessions' transcripts. Only a fixture fills this until the chat arm turns on with `AgentSession.run`.
@@ -781,6 +790,8 @@ impl Shell {
             debug_focus: None,
             debug_page: None,
             start_composers: HashMap::new(),
+            mention_requests: HashMap::new(),
+            mention_seq: 0,
             start_pending: None,
             project_icon: None,
             home_project: None,
@@ -792,6 +803,7 @@ impl Shell {
             session_calls: HashMap::new(),
             session_notices: HashMap::new(),
             session_live_options: session_options::LiveOptions::default(),
+            session_summary_expanded: HashSet::new(),
             session_rename: None,
             chat_transcripts: HashMap::new(),
             chat_watched: None,
@@ -1208,6 +1220,10 @@ impl Render for Shell {
             .model
             .region_visible(Region::ProjectSidebar)
             .then(|| project_sidebar::project_body(self, &shell, cx));
+        let session_summary = self
+            .model
+            .region_visible(Region::SessionSummary)
+            .then(|| session_summary::session_summary_body(self, &shell, cx));
         let marketplace = match self.model.canvas() {
             Canvas::Page(Page::Marketplace(page)) => {
                 Some(marketplace::frame(self, page, shell.clone(), cx))
@@ -1228,6 +1244,7 @@ impl Render for Shell {
                 setup_rows,
                 work_panel,
                 project,
+                session_summary,
                 diff,
                 marketplace,
                 pairing,
