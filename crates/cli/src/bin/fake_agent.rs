@@ -152,6 +152,10 @@ fn main() -> ExitCode {
         Some("hang-child") => return hang_child(),
         Some("chat") => return chat(),
         Some("gentle-shell") => return gentle_shell(),
+        Some("acp") => return antigravity_acp(),
+        Some("--") if env::args().skip(2).take(2).eq(["--mode", "rpc"]) => {
+            return gentle_shell_rpc();
+        }
         Some("app-server") => return codex_app_server(),
         Some("models") => return models(),
         Some("--list-models") => return pi_models(),
@@ -1518,6 +1522,279 @@ fn codex_app_server() -> ExitCode {
     while let Some(message) = next() {
         codex.serve(&message);
     }
+    ExitCode::SUCCESS
+}
+
+const ACP_SCRIPT_ENV: &str = "FAKE_ACP_SCRIPT";
+const ACP_RESUME_SCRIPT_ENV: &str = "FAKE_ACP_RESUME_SCRIPT";
+const ACP_STDIN_LOG_ENV: &str = "FAKE_ACP_STDIN_LOG";
+const ACP_ARGS_LOG_ENV: &str = "FAKE_ACP_ARGS_LOG";
+const ACP_SESSION_ENV: &str = "FAKE_ACP_SESSION";
+
+const GS_SCRIPT_ENV: &str = "FAKE_GS_SCRIPT";
+const GS_RESUME_SCRIPT_ENV: &str = "FAKE_GS_RESUME_SCRIPT";
+const GS_STDIN_LOG_ENV: &str = "FAKE_GS_STDIN_LOG";
+const GS_ARGS_LOG_ENV: &str = "FAKE_GS_ARGS_LOG";
+const GS_ENV_LOG_ENV: &str = "FAKE_GS_ENV_LOG";
+const GS_SESSION_ENV: &str = "FAKE_GS_SESSION";
+
+trait JsonScriptHost {
+    fn serve(&mut self, message: &Value);
+    fn awaited(&self, wanted: &str, message: &Value) -> bool;
+    fn fill(&self, step: &str) -> String;
+}
+
+fn spawn_json_reader(stdin_log_env: &'static str) -> std::sync::mpsc::Receiver<Value> {
+    let (lines, input) = std::sync::mpsc::channel::<Value>();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            append_to(stdin_log_env, &line);
+            let message = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if lines.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    input
+}
+
+fn log_launch_args(args_log_env: &'static str) {
+    let args: Vec<Value> = env::args().skip(1).map(Value::from).collect();
+    append_to(args_log_env, &Value::from(args).to_string());
+}
+
+fn run_json_script(
+    script: &str,
+    host: &mut dyn JsonScriptHost,
+    input: &std::sync::mpsc::Receiver<Value>,
+) {
+    for step in script.lines().filter(|line| !line.trim().is_empty()) {
+        let parsed: Value = serde_json::from_str(step).unwrap_or(Value::Null);
+        if let Some(wanted) = parsed["await"].as_str() {
+            loop {
+                let Ok(message) = input.recv() else { return };
+                host.serve(&message);
+                if host.awaited(wanted, &message) {
+                    break;
+                }
+            }
+        } else if let Some(wait) = parsed["sleep_ms"].as_u64() {
+            thread::sleep(Duration::from_millis(wait));
+        } else {
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(stdout, "{}", host.fill(step));
+            let _ = stdout.flush();
+        }
+    }
+    while let Ok(message) = input.recv() {
+        host.serve(&message);
+    }
+}
+
+#[derive(Default)]
+struct FakeAcp {
+    session: String,
+    resumed: bool,
+    prompt_id: Option<Value>,
+}
+
+impl JsonScriptHost for FakeAcp {
+    fn serve(&mut self, message: &Value) {
+        let id = &message["id"];
+        let result = match message["method"].as_str() {
+            Some("initialize") => serde_json::json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "loadSession": true, "promptCapabilities": { "image": true } },
+                "agentInfo": { "name": "agy", "version": "1.5.25" }
+            }),
+            Some("session/new") => {
+                self.session =
+                    env::var(ACP_SESSION_ENV).unwrap_or_else(|_| "agy-fake-1".to_owned());
+                self.resumed = false;
+                acp_session_result(&self.session)
+            }
+            Some("session/resume") => {
+                self.resumed = true;
+                self.session = message["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                acp_session_result(&self.session)
+            }
+            Some("session/prompt") => {
+                self.prompt_id = Some(id.clone());
+                return;
+            }
+            Some("session/set_mode" | "session/set_model" | "session/set_config_option") => {
+                serde_json::json!({})
+            }
+            _ => return,
+        };
+        if !id.is_null() {
+            emit(&serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        }
+    }
+
+    fn awaited(&self, wanted: &str, message: &Value) -> bool {
+        codex_awaited(wanted, message)
+    }
+
+    fn fill(&self, step: &str) -> String {
+        let prompt_id = self
+            .prompt_id
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), ToString::to_string);
+        step.replace("$SESSION", &self.session)
+            .replace("\"$PROMPT_ID\"", &prompt_id)
+    }
+}
+
+fn acp_session_result(session_id: &str) -> Value {
+    serde_json::json!({
+        "sessionId": session_id,
+        "modes": {
+            "availableModes": [
+                { "id": "auto", "name": "auto" },
+                { "id": "accept-edits", "name": "accept-edits" },
+                { "id": "plan", "name": "plan" },
+                { "id": "default", "name": "default" }
+            ]
+        }
+    })
+}
+
+/// Stand-in for `agy acp` (ACP JSON-RPC 2.0 stdio server).
+fn antigravity_acp() -> ExitCode {
+    log_launch_args(ACP_ARGS_LOG_ENV);
+    let input = spawn_json_reader(ACP_STDIN_LOG_ENV);
+    let mut host = FakeAcp::default();
+    while host.session.is_empty() {
+        let Ok(message) = input.recv() else {
+            return ExitCode::SUCCESS;
+        };
+        host.serve(&message);
+    }
+    let script = host
+        .resumed
+        .then(|| env::var_os(ACP_RESUME_SCRIPT_ENV))
+        .flatten()
+        .or_else(|| env::var_os(ACP_SCRIPT_ENV));
+    let Some(script) = script.and_then(|path| fs::read_to_string(path).ok()) else {
+        let _ = writeln!(io::stderr(), "fake-antigravity: no script");
+        return ExitCode::from(2);
+    };
+    run_json_script(&script, &mut host, &input);
+    ExitCode::SUCCESS
+}
+
+struct FakeGentleShell {
+    session_id: String,
+    session_file: String,
+}
+
+impl JsonScriptHost for FakeGentleShell {
+    fn serve(&mut self, message: &Value) {
+        let id = message["id"].as_str().unwrap_or_default();
+        let response = match message["type"].as_str() {
+            Some("get_state") => serde_json::json!({
+                "id": id,
+                "type": "response",
+                "command": "get_state",
+                "success": true,
+                "data": {
+                    "sessionId": self.session_id,
+                    "sessionFile": self.session_file
+                }
+            }),
+            Some("prompt") => {
+                let is_mode = message["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("/gentle:mode "));
+                if is_mode {
+                    serde_json::json!({
+                        "id": id,
+                        "type": "response",
+                        "command": "prompt",
+                        "success": true,
+                        "data": { "disposition": "handled" }
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": id,
+                        "type": "response",
+                        "command": "prompt",
+                        "success": true
+                    })
+                }
+            }
+            Some("abort") => serde_json::json!({
+                "id": id,
+                "type": "response",
+                "command": "abort",
+                "success": true
+            }),
+            _ => return,
+        };
+        emit(&response);
+    }
+
+    fn awaited(&self, wanted: &str, message: &Value) -> bool {
+        let msg_type = message["type"].as_str();
+        match wanted {
+            "mode" => {
+                msg_type == Some("prompt")
+                    && message["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("/gentle:mode "))
+            }
+            "prompt" => {
+                msg_type == Some("prompt")
+                    && !message["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("/gentle:mode "))
+            }
+            other => msg_type == Some(other),
+        }
+    }
+
+    fn fill(&self, step: &str) -> String {
+        step.replace("$SESSION", &self.session_id)
+    }
+}
+
+/// Stand-in for `gentle-shell -- --mode rpc` (Pi RPC stdio server).
+fn gentle_shell_rpc() -> ExitCode {
+    log_launch_args(GS_ARGS_LOG_ENV);
+    let interactive = env::var("GENTLE_SHELL_INTERACTIVE_HOST").unwrap_or_default();
+    append_to(
+        GS_ENV_LOG_ENV,
+        &format!("GENTLE_SHELL_INTERACTIVE_HOST={interactive}"),
+    );
+    let input = spawn_json_reader(GS_STDIN_LOG_ENV);
+    let resumed_ref = env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--session").then(|| pair[1].clone()));
+    let session_id = resumed_ref
+        .clone()
+        .or_else(|| env::var(GS_SESSION_ENV).ok())
+        .unwrap_or_else(|| "gs-fake-1".to_owned());
+    let mut host = FakeGentleShell {
+        session_file: format!("{session_id}.jsonl"),
+        session_id,
+    };
+    let script = resumed_ref
+        .is_some()
+        .then(|| env::var_os(GS_RESUME_SCRIPT_ENV))
+        .flatten()
+        .or_else(|| env::var_os(GS_SCRIPT_ENV));
+    let Some(script) = script.and_then(|path| fs::read_to_string(path).ok()) else {
+        let _ = writeln!(io::stderr(), "fake-gentle-shell: no script");
+        return ExitCode::from(2);
+    };
+    run_json_script(&script, &mut host, &input);
     ExitCode::SUCCESS
 }
 
