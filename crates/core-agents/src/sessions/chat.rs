@@ -31,8 +31,9 @@ use crate::chat::journal::{self, ChatActivity, JournalState, JournalWriter};
 use crate::chat::pipe::{self, Line, PipeSpec};
 use crate::chat::recorded_writes;
 use crate::chat::{
-    ApprovalAnswer, ChatAdapter, ChatChanged, ClaudeAdapter, CodexAdapter, JournalOp, KILL_GRACE,
-    approval_key, claude, codex,
+    AntigravityAdapter, ApprovalAnswer, ChatAdapter, ChatChanged, ClaudeAdapter, CodexAdapter,
+    GentleShellAdapter, JournalOp, KILL_GRACE, antigravity, approval_key, claude, codex,
+    gentle_shell,
 };
 use crate::kind::KindDecl;
 use crate::launch::LaunchPlan;
@@ -217,6 +218,17 @@ impl Agents {
             "MASSORCA_WORKSPACE_ID".to_owned(),
             massorca_core_terminal::EnvValue::new(workspace_id.to_owned()),
         ));
+        for (key, value) in adapter.launch_env() {
+            let val = massorca_core_terminal::EnvValue::new(value);
+            if let Some((_, existing)) = env
+                .iter_mut()
+                .find(|(existing_key, _)| existing_key.eq_ignore_ascii_case(&key))
+            {
+                *existing = val;
+            } else {
+                env.push((key, val));
+            }
+        }
         let spec = PipeSpec {
             program: plan.program,
             args: adapter.launch_args(plan.args),
@@ -992,8 +1004,10 @@ fn chat_adapter_for(
         return Err(chat_unsupported(decl, Some(&chat)));
     }
     match decl.chat.as_ref().map(|chat| chat.adapter.as_str()) {
+        Some(antigravity::ADAPTER_NAME) => Ok(Box::new(AntigravityAdapter::new())),
         Some(claude::ADAPTER_NAME) => Ok(Box::new(ClaudeAdapter::new())),
         Some(codex::ADAPTER_NAME) => Ok(Box::new(CodexAdapter::new())),
+        Some(gentle_shell::ADAPTER_NAME) => Ok(Box::new(GentleShellAdapter::new())),
         _ => Err(chat_unsupported(decl, Some(&chat))),
     }
 }

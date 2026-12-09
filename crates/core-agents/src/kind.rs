@@ -147,8 +147,10 @@ pub struct UsageRefreshDecl {
 
 /// The structured dialects MassOrca speaks, by the name a kind's `chat.adapter` gives.
 pub const CHAT_ADAPTERS: &[&str] = &[
+    crate::chat::antigravity::ADAPTER_NAME,
     crate::chat::claude::ADAPTER_NAME,
     crate::chat::codex::ADAPTER_NAME,
+    crate::chat::gentle_shell::ADAPTER_NAME,
 ];
 
 /// A kind's structured chat support (decision 0101, D10): the dialect its CLI speaks, and the CLI versions whose
@@ -2349,7 +2351,7 @@ mod tests {
         for (chat, expected) in [
             (
                 serde_json::json!({ "adapter": "acp", "min_version": "1.0.0", "max_major": 1 }),
-                "chat.adapter \"acp\" must be one of claude-stream-json, codex-app-server",
+                "chat.adapter \"acp\" must be one of antigravity-acp, claude-stream-json, codex-app-server, gentle-shell-rpc",
             ),
             (
                 serde_json::json!({ "adapter": "claude-stream-json", "min_version": "2.1", "max_major": 2 }),

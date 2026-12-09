@@ -634,7 +634,8 @@ mod tests {
             "PI_CODING_AGENT_DIR"
         );
         assert!(!gentle.credentials_supported());
-        assert!(!gentle.resumable());
+        // Its ref is learned from `get_state` in RPC chat mode (`sessionId`), so it can resume.
+        assert!(gentle.resumable());
     }
 
     #[test]

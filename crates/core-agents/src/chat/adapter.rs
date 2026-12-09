@@ -117,4 +117,16 @@ pub trait ChatAdapter: Send {
     /// The bytes that interrupt the running turn and keep the run; `None` when the dialect has no interrupt. Every
     /// request the adapter holds is forgotten: an interrupt cancels it, and nothing answers it afterwards.
     fn encode_interrupt(&mut self) -> Option<Vec<u8>>;
+
+    /// Encodes a live permission mode switch for this dialect, or `None` when unsupported (falls back to
+    /// `ModeApplied::NextResume`). Returning `Some(Vec::new())` means the change was stored in adapter state for
+    /// subsequent turns (`ModeApplied::Live`).
+    fn encode_set_mode(&mut self, _mode: &crate::kind::PermissionModeDecl) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Extra environment variables this dialect requires on the spawned child process.
+    fn launch_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
