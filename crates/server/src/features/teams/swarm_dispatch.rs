@@ -489,191 +489,200 @@ pub(super) fn dispatch_team_lanes(
         .map_err(store_error)?
         .map_or(5, |cfg| cfg.max_concurrent_workers);
 
-    let queue = store.list_team_queue_tasks(&team.id).map_err(store_error)?;
-    let mut running_count: u32 = 0;
-    let mut active_non_git_writer_folders: HashSet<String> = HashSet::new();
+    for _pass in 0..MAX_SUBTASK_ATTEMPTS {
+        let queue = store.list_team_queue_tasks(&team.id).map_err(store_error)?;
+        let mut running_count: u32 = 0;
+        let mut active_non_git_writer_folders: HashSet<String> = HashSet::new();
+        let mut retry_queued = false;
 
-    for mt in &queue {
-        if mt.queue_state == "running" {
-            running_count = running_count.saturating_add(1);
-            if !mt.read_only
-                && let Some(task_id) = mt.task_id.as_deref()
-                && let Some(task) = store.get_task(task_id).map_err(store_error)?
-                && let Some(folder_key) =
-                    non_git_writer_folder_key(store, workspaces, &team, &task)?
-            {
-                active_non_git_writer_folders.insert(folder_key);
-            }
-        }
-    }
-
-    for mt in queue {
-        if mt.queue_state != "queued" {
-            continue;
-        }
-        if running_count >= cap {
-            break;
-        }
-        let Some(task_id) = mt.task_id.as_deref() else {
-            continue;
-        };
-        let Some(task) = store.get_task(task_id).map_err(store_error)? else {
-            continue;
-        };
-
-        // In non-Git folders, serialize writers 1 at a time.
-        let non_git_folder = if !mt.read_only {
-            non_git_writer_folder_key(store, workspaces, &team, &task)?
-        } else {
-            None
-        };
-        if let Some(folder_key) = &non_git_folder
-            && active_non_git_writer_folders.contains(folder_key)
-        {
-            continue;
-        }
-
-        let actor_bot = mt
-            .bot_id
-            .as_deref()
-            .and_then(|id| store.get_bot(id).ok().flatten());
-        let actor_worker = mt
-            .worker_id
-            .as_deref()
-            .and_then(|id| store.get_team_swarm_worker(id).ok().flatten());
-
-        let actor = match (&actor_bot, &actor_worker) {
-            (Some(bot), _) => TaskActor::Bot(bot),
-            (None, Some(worker)) => TaskActor::Worker(worker),
-            (None, None) => {
-                store
-                    .update_team_mission_task_queue(&mt.id, "failed", None, None, now)
-                    .map_err(store_error)?;
-                continue;
-            }
-        };
-
-        match start_swarm_task(
-            store,
-            agents,
-            workspaces,
-            &task.id,
-            actor,
-            mt.read_only,
-            grant,
-            changes,
-        ) {
-            Ok((started_task, latched_outcome)) => {
+        for mt in &queue {
+            if mt.queue_state == "running" {
                 running_count = running_count.saturating_add(1);
-                if let Some(folder_key) = non_git_folder {
+                if !mt.read_only
+                    && let Some(task_id) = mt.task_id.as_deref()
+                    && let Some(task) = store.get_task(task_id).map_err(store_error)?
+                    && let Some(folder_key) =
+                        non_git_writer_folder_key(store, workspaces, &team, &task)?
+                {
                     active_non_git_writer_folders.insert(folder_key);
                 }
-                let bring_back = if !mt.read_only && started_task.branch.is_some() {
-                    Some("pending")
-                } else {
-                    None
-                };
-                store
-                    .update_team_mission_task_queue(
-                        &mt.id,
-                        "running",
-                        started_task.workspace_id.as_deref(),
-                        started_task.branch.as_deref(),
-                        now_ms(),
-                    )
-                    .map_err(store_error)?;
-                if let Some(status) = bring_back {
+            }
+        }
+
+        for mt in queue {
+            if mt.queue_state != "queued" {
+                continue;
+            }
+            if running_count >= cap {
+                break;
+            }
+            let Some(task_id) = mt.task_id.as_deref() else {
+                continue;
+            };
+            let Some(task) = store.get_task(task_id).map_err(store_error)? else {
+                continue;
+            };
+
+            // In non-Git folders, serialize writers 1 at a time.
+            let non_git_folder = if !mt.read_only {
+                non_git_writer_folder_key(store, workspaces, &team, &task)?
+            } else {
+                None
+            };
+            if let Some(folder_key) = &non_git_folder
+                && active_non_git_writer_folders.contains(folder_key)
+            {
+                continue;
+            }
+
+            let actor_bot = mt
+                .bot_id
+                .as_deref()
+                .and_then(|id| store.get_bot(id).ok().flatten());
+            let actor_worker = mt
+                .worker_id
+                .as_deref()
+                .and_then(|id| store.get_team_swarm_worker(id).ok().flatten());
+
+            let actor = match (&actor_bot, &actor_worker) {
+                (Some(bot), _) => TaskActor::Bot(bot),
+                (None, Some(worker)) => TaskActor::Worker(worker),
+                (None, None) => {
                     store
-                        .set_team_mission_task_bring_back(&mt.id, status, None, None, now_ms())
+                        .update_team_mission_task_queue(&mt.id, "failed", None, None, now)
                         .map_err(store_error)?;
+                    continue;
                 }
-                if let Some(worker) = &actor_worker {
+            };
+
+            match start_swarm_task(
+                store,
+                agents,
+                workspaces,
+                &task.id,
+                actor,
+                mt.read_only,
+                grant,
+                changes,
+            ) {
+                Ok((started_task, latched_outcome)) => {
+                    running_count = running_count.saturating_add(1);
+                    if let Some(folder_key) = non_git_folder {
+                        active_non_git_writer_folders.insert(folder_key);
+                    }
+                    let bring_back = if !mt.read_only && started_task.branch.is_some() {
+                        Some("pending")
+                    } else {
+                        None
+                    };
                     store
-                        .update_team_swarm_worker_state(
-                            &worker.id,
+                        .update_team_mission_task_queue(
+                            &mt.id,
                             "running",
-                            started_task.session_id.as_deref(),
                             started_task.workspace_id.as_deref(),
                             started_task.branch.as_deref(),
                             now_ms(),
-                            None,
                         )
                         .map_err(store_error)?;
                     if let Some(status) = bring_back {
                         store
-                            .set_team_swarm_worker_bring_back(
+                            .set_team_mission_task_bring_back(&mt.id, status, None, None, now_ms())
+                            .map_err(store_error)?;
+                    }
+                    if let Some(worker) = &actor_worker {
+                        store
+                            .update_team_swarm_worker_state(
                                 &worker.id,
-                                status,
-                                None,
-                                None,
+                                "running",
+                                started_task.session_id.as_deref(),
+                                started_task.workspace_id.as_deref(),
+                                started_task.branch.as_deref(),
                                 now_ms(),
+                                None,
+                            )
+                            .map_err(store_error)?;
+                        if let Some(status) = bring_back {
+                            store
+                                .set_team_swarm_worker_bring_back(
+                                    &worker.id,
+                                    status,
+                                    None,
+                                    None,
+                                    now_ms(),
+                                )
+                                .map_err(store_error)?;
+                        }
+                    }
+                    if let Some(outcome) = latched_outcome {
+                        on_task_settled(
+                            store,
+                            agents,
+                            workspaces,
+                            &task.id,
+                            outcome,
+                            usage_snapshots,
+                            changes,
+                        )?;
+                    }
+                }
+                Err(err) => {
+                    // Failed to start (e.g. agent.not_installed): mark failed, attempt Coordinator retry onto a healthy alternative if available, and keep lane free so queue doesn't wedge.
+                    let failed_at = now_ms();
+                    store
+                        .update_team_mission_task_queue(&mt.id, "failed", None, None, failed_at)
+                        .map_err(store_error)?;
+                    if let Some(worker) = &actor_worker {
+                        store
+                            .update_team_swarm_worker_state(
+                                &worker.id,
+                                "archived",
+                                None,
+                                None,
+                                None,
+                                failed_at,
+                                Some(failed_at),
                             )
                             .map_err(store_error)?;
                     }
-                }
-                if let Some(outcome) = latched_outcome {
-                    on_task_settled(
+                    let lang =
+                        mission_room_language(store, &team.id, &mt.mission_id, Some(&task.title));
+                    let actor_label = actor_bot
+                        .as_ref()
+                        .map(|b| format!("@{}", b.name))
+                        .or_else(|| actor_worker.as_ref().map(|w| format!("@{}", w.name)))
+                        .unwrap_or_else(|| mt.role.clone());
+                    let failed_kind = actor_bot
+                        .as_ref()
+                        .map(|b| b.kind.as_str())
+                        .or_else(|| actor_worker.as_ref().map(|w| w.kind.as_str()));
+                    let retried = maybe_retry_or_reassign_task(
                         store,
                         agents,
                         workspaces,
-                        &task.id,
-                        outcome,
+                        &team,
+                        &mt,
+                        &task,
+                        &actor_label,
+                        failed_kind,
+                        &err.message,
                         usage_snapshots,
+                        grant,
+                        lang,
                         changes,
                     )?;
+                    if retried {
+                        retry_queued = true;
+                    } else {
+                        let note =
+                            format_start_failure(lang, &actor_label, &task.title, &err.message);
+                        post_bring_back_note(store, &team, note, Some(task.id.clone()), changes)?;
+                        maybe_close_mission(store, agents, &team, &mt.mission_id, changes)?;
+                    }
                 }
             }
-            Err(err) => {
-                // Failed to start (e.g. agent.not_installed): mark failed, attempt Coordinator retry onto a healthy alternative if available, and keep lane free so queue doesn't wedge.
-                let failed_at = now_ms();
-                store
-                    .update_team_mission_task_queue(&mt.id, "failed", None, None, failed_at)
-                    .map_err(store_error)?;
-                if let Some(worker) = &actor_worker {
-                    store
-                        .update_team_swarm_worker_state(
-                            &worker.id,
-                            "archived",
-                            None,
-                            None,
-                            None,
-                            failed_at,
-                            Some(failed_at),
-                        )
-                        .map_err(store_error)?;
-                }
-                let lang =
-                    mission_room_language(store, &team.id, &mt.mission_id, Some(&task.title));
-                let actor_label = actor_bot
-                    .as_ref()
-                    .map(|b| format!("@{}", b.name))
-                    .or_else(|| actor_worker.as_ref().map(|w| format!("@{}", w.name)))
-                    .unwrap_or_else(|| mt.role.clone());
-                let failed_kind = actor_bot
-                    .as_ref()
-                    .map(|b| b.kind.as_str())
-                    .or_else(|| actor_worker.as_ref().map(|w| w.kind.as_str()));
-                let retried = maybe_retry_or_reassign_task(
-                    store,
-                    agents,
-                    workspaces,
-                    &team,
-                    &mt,
-                    &task,
-                    &actor_label,
-                    failed_kind,
-                    &err.message,
-                    usage_snapshots,
-                    grant,
-                    lang,
-                    changes,
-                )?;
-                if !retried {
-                    let note = format_start_failure(lang, &actor_label, &task.title, &err.message);
-                    post_bring_back_note(store, &team, note, Some(task.id.clone()), changes)?;
-                    maybe_close_mission(store, agents, &team, &mt.mission_id, changes)?;
-                }
-            }
+        }
+        if !retry_queued {
+            break;
         }
     }
     Ok(())
@@ -2191,6 +2200,8 @@ pub(super) fn project_id_for_brief(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use massorca_core_store::TeamProjectRow;
 
     use super::*;
@@ -2566,5 +2577,185 @@ mod tests {
             !senders.iter().any(|s| s.sender_kind == "coordinator"),
             "peer handoff must NOT route through Coordinator"
         );
+    }
+
+    #[test]
+    fn dispatch_team_lanes_immediately_dispatches_start_error_retry_without_stranding_queued() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                bin_dir.join("claude.cmd"),
+                "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n",
+            )
+            .expect("claude.cmd");
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = bin_dir.join("claude");
+            std::fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("claude.sh");
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let store = Store::open_in_memory().expect("store");
+        let workspaces = Arc::new(Workspaces::new(
+            store.clone(),
+            massorca_core_git::Git::with_binary("git"),
+            dir.path().join("workspaces"),
+        ));
+        let agents = Agents::new(massorca_core_agents::AgentsConfig {
+            store: store.clone(),
+            terminals: massorca_core_terminal::TerminalBackend::Embedded(
+                massorca_core_terminal::TerminalManager::new(
+                    massorca_core_terminal::ManagerConfig::new(
+                        massorca_core_terminal::shell::EnvSnapshot::current(),
+                        "test",
+                    ),
+                ),
+            ),
+            workspaces: Arc::clone(&workspaces),
+            profile_dir: dir.path().join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: dir.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(massorca_core_agents::BuiltInPackages),
+            vendor_env: None,
+            vendor_search: massorca_core_agents::VendorSearch::fixed(
+                massorca_core_agents::SearchEnv {
+                    path: Some(bin_dir.into_os_string()),
+                    pathext: Some(".CMD;.BAT;.EXE;.COM".to_owned()),
+                },
+            ),
+            kind_settings: Some(massorca_core_agents::KindSettingsStore::in_memory()),
+        });
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "retry-team".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1_000,
+        };
+        store.insert_team(&team).unwrap();
+        ensure_defaults(&store, &team.id, 1_000).unwrap();
+
+        let broken_bot = BotRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            name: "broken-codex".to_owned(),
+            job: "Review changes".to_owned(),
+            kind: "codex".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 1_000,
+        };
+        let healthy_bot = BotRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            name: "healthy-claude".to_owned(),
+            job: "Review changes".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at: 1_001,
+        };
+        store.insert_bot(&broken_bot).unwrap();
+        store.insert_bot(&healthy_bot).unwrap();
+
+        let mission = TeamMissionRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Retry on start error".to_owned(),
+            goal: "Verify error retry dispatch".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let initial_task = new_task_row(
+            &store,
+            TaskCreateParams {
+                team: team.id.clone(),
+                title: "Review PR".to_owned(),
+                body: Some("Check status".to_owned()),
+                bot: Some(broken_bot.id.clone()),
+                project: None,
+                origin: Some(ProtocolTaskOrigin::Room),
+            },
+        )
+        .unwrap();
+        store.insert_task(&initial_task).unwrap();
+
+        let initial_mt = TeamMissionTaskRow {
+            id: new_id(),
+            mission_id: mission.id.clone(),
+            team_id: team.id.clone(),
+            task_id: Some(initial_task.id.clone()),
+            bot_id: Some(broken_bot.id.clone()),
+            worker_id: None,
+            role: "Reviewer".to_owned(),
+            brief: "Review PR diff".to_owned(),
+            read_only: true,
+            queue_state: "queued".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.insert_team_mission_task(&initial_mt).unwrap();
+
+        let mut changes = Changes::default();
+        dispatch_team_lanes(
+            &store,
+            &agents,
+            &workspaces,
+            &team.id,
+            SecretGrant::Withhold("test"),
+            &[],
+            &mut changes,
+        )
+        .unwrap();
+
+        let tasks = store.list_team_mission_tasks(&mission.id).unwrap();
+        assert_eq!(
+            tasks.len(),
+            2,
+            "expected initial failed + retry task: {tasks:?}"
+        );
+        let first = tasks.iter().find(|t| t.id == initial_mt.id).unwrap();
+        assert_eq!(first.queue_state, "failed");
+        let retry = tasks.iter().find(|t| t.id != initial_mt.id).unwrap();
+        assert_eq!(retry.bot_id.as_deref(), Some(healthy_bot.id.as_str()));
+        assert_ne!(
+            retry.queue_state, "queued",
+            "retry task must not remain stranded in queued after start-error retry: {retry:?}"
+        );
+        let retry_task = store
+            .get_task(retry.task_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        let retry_session = retry_task
+            .session_id
+            .expect("retry task should have started a session");
+        let _ = agents.stop(&retry_session, true);
     }
 }
