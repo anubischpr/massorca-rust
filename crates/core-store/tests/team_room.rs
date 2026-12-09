@@ -55,6 +55,9 @@ fn line(team_id: &str, bot_id: Option<&str>, text: &str, created_at: i64) -> Tea
         reply_state: None,
         origin_team_id: None,
         source_team_name: None,
+        channel: "conference".to_owned(),
+        truncated: false,
+        session_id: None,
         created_at,
     }
 }
@@ -246,4 +249,24 @@ fn a_reply_is_found_by_its_run_and_moves_once_from_each_state() {
     let kept = store.get_team_room_message(&question.id).unwrap().unwrap();
     assert_eq!(kept.reply_bot_id, None, "a removed bot leaves the line");
     assert_eq!(kept.reply_to.as_deref(), Some(quoted.id.as_str()));
+}
+
+#[test]
+fn channel_and_truncation_metadata_persist_and_enforce_valid_channels() {
+    let store = store();
+    let alpha = team(&store, "alpha");
+    let mut board = line(&alpha.id, None, "Worker assigned…", 1);
+    board.channel = "swarm_board".to_owned();
+    board.truncated = true;
+    board.session_id = Some("sess-42".to_owned());
+    store.insert_team_room_message(&board).unwrap();
+
+    let fetched = store.get_team_room_message(&board.id).unwrap().unwrap();
+    assert_eq!(fetched.channel, "swarm_board");
+    assert!(fetched.truncated);
+    assert_eq!(fetched.session_id.as_deref(), Some("sess-42"));
+
+    let mut invalid = line(&alpha.id, None, "bad channel", 2);
+    invalid.channel = "other".to_owned();
+    assert!(store.insert_team_room_message(&invalid).is_err());
 }

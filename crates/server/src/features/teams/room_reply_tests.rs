@@ -119,6 +119,8 @@ fn a_turns_end_posts_its_result_once_as_the_bot_cut_to_1200_characters() {
     assert_eq!(posted.reply_to.as_deref(), Some(question.id.as_str()));
     assert_eq!(posted.text.chars().count(), MAX_REPLY_CHARS);
     assert!(posted.text.ends_with('…'));
+    assert!(posted.truncated);
+    assert_eq!(posted.session_id.as_deref(), Some("session-1"));
     assert_eq!(
         settled.stop.as_deref(),
         Some("session-1"),
@@ -134,18 +136,27 @@ fn a_turns_end_posts_its_result_once_as_the_bot_cut_to_1200_characters() {
 #[test]
 fn a_bot_answers_once_as_itself_and_its_turns_end_then_only_closes_the_reply() {
     let (store, team, _, question) = room();
-    let other = bot_answer(&store, &team, "session-1", Some("Bruno"), "I am Bruno")
-        .expect_err("another bot is refused");
+    let other = bot_answer(
+        &store,
+        &team,
+        "session-1",
+        Some("Bruno"),
+        "I am Bruno",
+        false,
+    )
+    .expect_err("another bot is refused");
     assert_eq!(other.code, codes::PERMISSION_DENIED);
-    let posted = bot_answer(&store, &team, "session-1", None, "Network was slow")
+    let posted = bot_answer(&store, &team, "session-1", None, "Network was slow", false)
         .unwrap()
         .expect("the run answers its conversation");
     assert_eq!(posted.bot_id.as_deref(), Some("mara"));
-    let second =
-        bot_answer(&store, &team, "session-1", Some("Mara"), "And also").expect_err("one answer");
+    assert!(!posted.truncated);
+    assert_eq!(posted.session_id.as_deref(), Some("session-1"));
+    let second = bot_answer(&store, &team, "session-1", Some("Mara"), "And also", false)
+        .expect_err("one answer");
     assert_eq!(second.code, codes::PERMISSION_DENIED);
     assert!(
-        bot_answer(&store, &team, "session-9", None, "hi")
+        bot_answer(&store, &team, "session-9", None, "hi", false)
             .unwrap()
             .is_none(),
         "a run with no conversation"

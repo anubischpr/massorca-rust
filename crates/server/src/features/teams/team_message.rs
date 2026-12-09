@@ -448,6 +448,9 @@ fn tell_room(
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: super::room::CHANNEL_SWARM_BOARD.to_owned(),
+            truncated: false,
+            session_id: from.task.session_id.clone(),
             created_at: now_ms(),
         })
         .map_err(store_error)?;

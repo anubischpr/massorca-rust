@@ -31,10 +31,16 @@ pub struct TeamRoomMessageRow {
     pub origin_team_id: Option<String>,
     /// Sibling team display name when a cross-team answer is posted back into the origin room.
     pub source_team_name: Option<String>,
+    /// Channel (`conference` or `swarm_board`).
+    pub channel: String,
+    /// Whether `text` was truncated with an ellipsis.
+    pub truncated: bool,
+    /// Session associated with this message when not already carried by `task_id`.
+    pub session_id: Option<String>,
     pub created_at: i64,
 }
 
-const SELECT_ROOM: &str = "SELECT id, team_id, author, bot_id, text, task_id, routine_id, card, card_answer, reply_to, reply_bot_id, reply_session, reply_state, origin_team_id, source_team_name, created_at FROM team_room_messages";
+const SELECT_ROOM: &str = "SELECT id, team_id, author, bot_id, text, task_id, routine_id, card, card_answer, reply_to, reply_bot_id, reply_session, reply_state, origin_team_id, source_team_name, channel, truncated, session_id, created_at FROM team_room_messages";
 
 fn room_from_row(row: &Row<'_>) -> rusqlite::Result<TeamRoomMessageRow> {
     Ok(TeamRoomMessageRow {
@@ -53,6 +59,9 @@ fn room_from_row(row: &Row<'_>) -> rusqlite::Result<TeamRoomMessageRow> {
         reply_state: row.get("reply_state")?,
         origin_team_id: row.get("origin_team_id")?,
         source_team_name: row.get("source_team_name")?,
+        channel: row.get("channel")?,
+        truncated: row.get::<_, i64>("truncated")? != 0,
+        session_id: row.get("session_id")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -61,7 +70,7 @@ impl Store {
     /// Inserts a room line. An unknown team or bot is `StoreError::Constraint`.
     pub fn insert_team_room_message(&self, row: &TeamRoomMessageRow) -> Result<(), StoreError> {
         self.lock().execute(
-            "INSERT INTO team_room_messages (id, team_id, author, bot_id, text, task_id, routine_id, card, card_answer, reply_to, reply_bot_id, reply_session, reply_state, origin_team_id, source_team_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO team_room_messages (id, team_id, author, bot_id, text, task_id, routine_id, card, card_answer, reply_to, reply_bot_id, reply_session, reply_state, origin_team_id, source_team_name, channel, truncated, session_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 row.id,
                 row.team_id,
@@ -78,6 +87,9 @@ impl Store {
                 row.reply_state,
                 row.origin_team_id,
                 row.source_team_name,
+                row.channel,
+                i64::from(row.truncated),
+                row.session_id,
                 row.created_at
             ],
         )?;

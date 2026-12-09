@@ -14,7 +14,7 @@ use massorca_core_workspace::Workspaces;
 use massorca_protocol::ErrorBody;
 use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody, RunType};
 use massorca_protocol::methods::events::{
-    ChangeEvent, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
+    ChangeEvent, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
 };
 use massorca_protocol::methods::tasks::Column;
 use massorca_protocol::methods::teams::SwarmSenderKind;
@@ -23,12 +23,12 @@ use massorca_protocol::methods::usage::AccountUsage;
 use crate::context::AppState;
 use crate::features::workspace_domain::for_mutation_in;
 
-use super::room::{Start, insert_row, new_line};
+use super::room::{CHANNEL_CONFERENCE, Start, insert_row, new_line};
 use super::room_mention::Mentions;
 use super::room_quote::{QUOTE_CHARS, cut, excerpt, speaker_with_senders};
 use super::room_reply_end::{MAX_REPLY_CHARS, ReplyEnd, reply_end, stop_run};
 use super::swarm::{
-    ensure_defaults, insert_swarm_room_line, insert_swarm_room_line_with_origin,
+    SwarmRoomLineMeta, ensure_defaults, insert_swarm_room_line, insert_swarm_room_line_with_meta,
     sender_names_for_room,
 };
 use super::swarm_dispatch::{PlannedSubtask, launch_mission, launch_mission_with_origin};
@@ -305,6 +305,7 @@ pub(super) enum Intent {
 enum CoordinatorDecision {
     Conversation {
         reply: String,
+        truncated: bool,
     },
     Work {
         subtasks: Vec<PlannedSubtask>,
@@ -468,6 +469,7 @@ pub(super) fn route_to_coordinator(
                             answer_of(&end).map(str::to_owned),
                         );
                         stop_run(agents, Some(&session));
+                        let _ = agents.release(&session);
                         let (extra, wake) = apply_coordinator_decision(
                             store,
                             agents,
@@ -532,6 +534,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         return;
     };
     let route_team_id = route.team_id.clone();
+    let route_origin_team_id = route.origin_team_id.clone();
     let workspaces = match for_mutation_in(state).await {
         Ok(w) => w,
         Err(error) => {
@@ -595,6 +598,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         };
         let resolved_answer = resolve_coordinator_answer(agents, &session, answer);
         stop_run(agents, Some(&session));
+        let _ = agents.release(&session);
         let team = selectors::team(store, &claimed.team_id)?;
         ensure_defaults(store, &team.id, now_ms())?;
         let coordinator = store
@@ -637,19 +641,27 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
     match settled {
         Ok(Some((team_id, changes, wake))) => {
             publish_changes(state, &changes);
-            if changes.room.as_deref() != Some(team_id.as_str())
-                && !changes.extra_rooms.iter().any(|id| id == &team_id)
-            {
-                state.events.publish(ChangeEvent {
-                    topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
-                    id: team_id.clone(),
-                });
-            }
-            if !changes.extra_swarms.iter().any(|id| id == &team_id) {
-                state.events.publish(ChangeEvent {
-                    topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
-                    id: team_id,
-                });
+            for target_id in std::iter::once(&team_id).chain(route_origin_team_id.iter()) {
+                if changes.room.as_deref() != Some(target_id.as_str())
+                    && !changes.extra_rooms.iter().any(|id| id == target_id)
+                {
+                    state.events.publish(ChangeEvent {
+                        topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+                        id: target_id.clone(),
+                    });
+                }
+                if !changes.extra_swarms.iter().any(|id| id == target_id) {
+                    state.events.publish(ChangeEvent {
+                        topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
+                        id: target_id.clone(),
+                    });
+                }
+                if !changes.extra_teams.iter().any(|id| id == target_id) {
+                    state.events.publish(ChangeEvent {
+                        topic: TOPIC_TEAM_CHANGED.to_owned(),
+                        id: target_id.clone(),
+                    });
+                }
             }
             if wake {
                 state.swarm_wakeup.notify_one();
@@ -721,8 +733,8 @@ fn apply_coordinator_decision(
     };
 
     match decision {
-        CoordinatorDecision::Conversation { reply } => {
-            let msg = insert_swarm_room_line(
+        CoordinatorDecision::Conversation { reply, truncated } => {
+            let msg = insert_swarm_room_line_with_meta(
                 store,
                 team,
                 SwarmSenderKind::Coordinator,
@@ -731,12 +743,20 @@ fn apply_coordinator_decision(
                 &coordinator.character,
                 reply.clone(),
                 None,
+                SwarmRoomLineMeta {
+                    channel: CHANNEL_CONFERENCE,
+                    truncated: truncated && route.session_id.is_some(),
+                    session_id: route.session_id.clone(),
+                    ..SwarmRoomLineMeta::default()
+                },
             )?;
             changes.add_room(team.id.clone());
+            changes.add_team(team.id.clone());
+            changes.add_swarm(team.id.clone());
             if let Some(origin_team_id) = route.origin_team_id.as_deref()
                 && let Some(origin_team) = store.get_team(origin_team_id).map_err(store_error)?
             {
-                insert_swarm_room_line_with_origin(
+                insert_swarm_room_line_with_meta(
                     store,
                     &origin_team,
                     SwarmSenderKind::Coordinator,
@@ -745,11 +765,18 @@ fn apply_coordinator_decision(
                     &coordinator.character,
                     reply,
                     None,
-                    route.origin_room_message_id.clone(),
-                    Some(team.id.clone()),
-                    Some(team.name.clone()),
+                    SwarmRoomLineMeta {
+                        channel: CHANNEL_CONFERENCE,
+                        truncated: truncated && route.session_id.is_some(),
+                        session_id: route.session_id.clone(),
+                        reply_to: route.origin_room_message_id.clone(),
+                        origin_team_id: Some(team.id.clone()),
+                        source_team_name: Some(team.name.clone()),
+                    },
                 )?;
-                changes.add_room(origin_team.id);
+                changes.add_room(origin_team.id.clone());
+                changes.add_team(origin_team.id.clone());
+                changes.add_swarm(origin_team.id);
             }
             Ok((vec![msg], false))
         }
@@ -800,6 +827,7 @@ fn apply_coordinator_decision(
                 usage_snapshots,
                 now_ms(),
                 origin,
+                route.session_id.clone(),
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
@@ -824,6 +852,7 @@ fn apply_coordinator_decision(
                 usage_snapshots,
                 now_ms(),
                 origin,
+                route.session_id.clone(),
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
@@ -860,7 +889,7 @@ fn resolve_locally(
         ask,
         allow_delegation,
     ) {
-        CoordinatorDecision::Conversation { reply } => {
+        CoordinatorDecision::Conversation { reply, .. } => {
             let msg = insert_swarm_room_line(
                 store,
                 team,
@@ -1001,6 +1030,8 @@ fn execute_cross_team_delegation(
         None,
     )?;
     changes.add_room(team_a.id.clone());
+    changes.add_swarm(team_a.id.clone());
+    changes.add_team(team_a.id.clone());
 
     let now = now_ms();
     ensure_defaults(store, &team_b.id, now)?;
@@ -1020,6 +1051,7 @@ fn execute_cross_team_delegation(
     insert_row(store, &sibling_line)?;
     changes.add_room(team_b.id.clone());
     changes.add_swarm(team_b.id.clone());
+    changes.add_team(team_b.id.clone());
 
     if at_once
         && planned_subtasks.is_empty()
@@ -1085,6 +1117,7 @@ fn execute_cross_team_delegation(
                             answer_of(&end).map(str::to_owned),
                         );
                         stop_run(agents, Some(&session));
+                        let _ = agents.release(&session);
                         let (_b_lines, wake) = apply_coordinator_decision(
                             store,
                             agents,
@@ -1118,7 +1151,7 @@ fn execute_cross_team_delegation(
         }
     };
     match decision {
-        CoordinatorDecision::Conversation { reply } => {
+        CoordinatorDecision::Conversation { reply, .. } => {
             insert_swarm_room_line(
                 store,
                 team_b,
@@ -1129,7 +1162,7 @@ fn execute_cross_team_delegation(
                 reply.clone(),
                 None,
             )?;
-            insert_swarm_room_line_with_origin(
+            insert_swarm_room_line_with_meta(
                 store,
                 team_a,
                 SwarmSenderKind::Coordinator,
@@ -1138,9 +1171,13 @@ fn execute_cross_team_delegation(
                 &coord_b.character,
                 reply,
                 None,
-                Some(origin_line.id.clone()),
-                Some(team_b.id.clone()),
-                Some(team_b.name.clone()),
+                SwarmRoomLineMeta {
+                    channel: CHANNEL_CONFERENCE,
+                    reply_to: Some(origin_line.id.clone()),
+                    origin_team_id: Some(team_b.id.clone()),
+                    source_team_name: Some(team_b.name.clone()),
+                    ..SwarmRoomLineMeta::default()
+                },
             )?;
             Ok((vec![ack_msg], false))
         }
@@ -1165,6 +1202,7 @@ fn execute_cross_team_delegation(
                 usage_snapshots,
                 now_ms(),
                 Some((team_a.id.clone(), origin_line.id.clone())),
+                None,
                 changes,
             )?;
             Ok((vec![ack_msg], launched.wake_monitor))
@@ -1439,6 +1477,7 @@ fn deterministic_decision(
             CoordinatorDecision::Conversation {
                 reply: synthesize_status_reply(store, agents, team, bots, text)
                     .unwrap_or_else(|_| fallback.to_owned()),
+                truncated: false,
             }
         }
         Intent::Work => {
@@ -1972,13 +2011,16 @@ fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<Coordinato
         };
         match value.get("intent").and_then(|v| v.as_str()) {
             Some("conversation") => {
-                let reply = value
+                let raw_reply = value
                     .get("reply")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_owned();
-                return Some(CoordinatorDecision::Conversation { reply });
+                    .filter(|s| !s.is_empty())?;
+                let truncated = raw_reply.chars().count() > MAX_REPLY_CHARS;
+                return Some(CoordinatorDecision::Conversation {
+                    reply: cut(raw_reply, MAX_REPLY_CHARS),
+                    truncated,
+                });
             }
             Some("delegate_team") => {
                 let target_team = value
@@ -2013,8 +2055,10 @@ fn parse_coordinator_output(raw: &str, original_text: &str) -> Option<Coordinato
     }
     let trimmed_tail = tail.trim();
     if !trimmed_tail.is_empty() {
+        let truncated = trimmed_tail.chars().count() > MAX_REPLY_CHARS;
         return Some(CoordinatorDecision::Conversation {
             reply: cut(trimmed_tail, MAX_REPLY_CHARS),
+            truncated,
         });
     }
     None
@@ -2356,7 +2400,10 @@ mod tests {
             "{prompt}SWARM_DECISION:{{\"intent\":\"conversation\",\"reply\":\"Hi there!\"}}"
         );
         match parse_coordinator_output(&with_reply, "hello") {
-            Some(CoordinatorDecision::Conversation { reply }) => assert_eq!(reply, "Hi there!"),
+            Some(CoordinatorDecision::Conversation { reply, truncated }) => {
+                assert_eq!(reply, "Hi there!");
+                assert!(!truncated);
+            }
             other => panic!("unexpected: {other:?}"),
         }
     }
@@ -2424,7 +2471,7 @@ mod tests {
         let prompt = "instructions\nUser request:\nhola\nEnd of the user request.\n";
         let output = format!("{prompt}¡Hola! El equipo está listo y sin tareas bloqueadas.");
         match parse_coordinator_output(&output, "hola") {
-            Some(CoordinatorDecision::Conversation { reply }) => {
+            Some(CoordinatorDecision::Conversation { reply, .. }) => {
                 assert_eq!(
                     reply,
                     "¡Hola! El equipo está listo y sin tareas bloqueadas."
@@ -2601,6 +2648,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: CHANNEL_CONFERENCE.to_owned(),
+            truncated: false,
+            session_id: None,
             created_at: 2,
         };
         store.insert_team_room_message(&person_msg).expect("msg");
@@ -2672,6 +2722,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: CHANNEL_CONFERENCE.to_owned(),
+            truncated: false,
+            session_id: None,
             created_at: 10,
         };
         store.insert_team_room_message(&parent_msg).unwrap();

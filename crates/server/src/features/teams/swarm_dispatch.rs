@@ -34,14 +34,14 @@ use crate::registry::RegistrationHandle;
 
 use super::room_reply_end::stop_run;
 use super::swarm::{
-    build_mission_view, ensure_defaults, insert_swarm_room_line,
-    insert_swarm_room_line_with_origin, mission_task_view, next_worker_character,
+    SwarmRoomLineMeta, build_mission_view, ensure_defaults, insert_swarm_board_line,
+    insert_swarm_room_line_with_meta, mission_task_view, next_worker_character,
 };
 use super::swarm_route::{RoomLanguage, infer_subtask_role};
 use super::task::new_task_row;
-use super::task_outcome::extract_task_outcome_detail;
+use super::task_outcome::{extract_task_outcome_detail, extract_task_outcome_summary};
 use super::task_start::{Changes, TaskActor, publish_changes, start_reply_run, start_swarm_task};
-use super::task_state;
+use super::task_state::{self, Session};
 use super::team_delegate::{bot_run, profile_words, words_of};
 use super::{blocking, non_blank, selectors, store_error};
 
@@ -191,14 +191,17 @@ fn escalate_from_bot(
     let team = selectors::team(store, &parent_task.team_id)?;
     ensure_defaults(store, &team.id, now_ms())?;
     let bots = store.list_bots(&team.id).map_err(store_error)?;
-    let escalation_msg = super::room::insert_line(
-        store,
+    let mut escalation_row = super::room::new_line(
         &team,
         Some(&caller_bot),
         format!("@Coordinator Escalating to Swarm: {text}"),
         Some(parent_task.id.clone()),
-    )?;
-    changes.room = Some(team.id.clone());
+    );
+    escalation_row.channel = super::room::CHANNEL_SWARM_BOARD.to_owned();
+    escalation_row.session_id = parent_task.session_id.clone();
+    super::room::insert_row(store, &escalation_row)?;
+    let escalation_msg = escalation_row;
+    changes.add_room(team.id.clone());
 
     let subtasks = super::swarm_route::decompose_work_request(&text);
     let launched = launch_mission_with_usage(
@@ -289,14 +292,16 @@ pub(super) fn launch_mission_with_usage(
         snapshots,
         now,
         None,
+        None,
         changes,
     )
 }
 
-/// Launches a Swarm mission with optional cross-team origin traceability (`(origin_team_id, origin_room_message_id)`).
+/// Launches a Swarm mission with optional cross-team origin traceability (`(origin_team_id, origin_room_message_id)`)
+/// and optional `coordinator_session_id`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "orchestrates mission creation across store, agents, workspaces, team, usage, cross-team origin, and event deltas"
+    reason = "orchestrates mission creation across store, agents, workspaces, team, usage, cross-team origin, coordinator session, and event deltas"
 )]
 pub(super) fn launch_mission_with_origin(
     store: &Store,
@@ -312,6 +317,7 @@ pub(super) fn launch_mission_with_origin(
     snapshots: &[AccountUsage],
     now: i64,
     origin: Option<(String, String)>,
+    coordinator_session_id: Option<String>,
     changes: &mut Changes,
 ) -> Result<LaunchedMission, ErrorBody> {
     ensure_defaults(store, &team.id, now)?;
@@ -336,10 +342,10 @@ pub(super) fn launch_mission_with_origin(
         title: title.clone(),
         goal: goal.to_owned(),
         status: "active".to_owned(),
-        coordinator_session_id: None,
+        coordinator_session_id: coordinator_session_id.clone(),
         monitor_state: if wake_monitor { "awake" } else { "sleeping" }.to_owned(),
         monitor_last_check_at: None,
-        origin_team_id,
+        origin_team_id: origin_team_id.clone(),
         origin_room_message_id,
         created_at: now,
         updated_at: now,
@@ -480,7 +486,7 @@ pub(super) fn launch_mission_with_origin(
             },
         )?;
         store.insert_task(&task_row).map_err(store_error)?;
-        changes.task = Some(task_row.id.clone());
+        changes.add_task(task_row.id.clone());
 
         let worker_id = if let Some(mut worker) = worker_row {
             worker.task_id = Some(task_row.id.clone());
@@ -543,7 +549,7 @@ pub(super) fn launch_mission_with_origin(
     }
 
     let summary = format_mission_started(lang, &title, &created_assignments);
-    let room_msg = insert_swarm_room_line(
+    let room_msg = insert_swarm_board_line(
         store,
         team,
         SwarmSenderKind::Coordinator,
@@ -552,9 +558,17 @@ pub(super) fn launch_mission_with_origin(
         &coordinator.character,
         summary,
         None,
+        false,
+        coordinator_session_id,
     )?;
     changes.add_room(team.id.clone());
     changes.add_swarm(team.id.clone());
+    changes.add_team(team.id.clone());
+    if let Some(origin_id) = origin_team_id {
+        changes.add_room(origin_id.clone());
+        changes.add_swarm(origin_id.clone());
+        changes.add_team(origin_id);
+    }
 
     if at_once {
         dispatch_team_lanes(
@@ -729,6 +743,18 @@ pub(super) fn dispatch_team_lanes(
                             usage_snapshots,
                             changes,
                         )?;
+                    } else if let Some(sid) = started_task.session_id.as_deref()
+                        && let Ok(Session::Known(started_session)) =
+                            task_state::load_id(agents, sid)
+                        && super::task_outcome::maybe_tell_waiting_approval(
+                            store,
+                            agents,
+                            &started_session,
+                        )?
+                        .is_some()
+                    {
+                        changes.add_room(team.id.clone());
+                        changes.add_swarm(team.id.clone());
                     }
                 }
                 Err(err) => {
@@ -870,10 +896,11 @@ pub(super) fn on_task_settled(
             .flatten()
             .and_then(|t| t.session_id);
         let worker_session = worker_row.and_then(|w| w.session_id);
-        stop_run(
-            agents,
-            task_session.as_deref().or(worker_session.as_deref()),
-        );
+        let session_ref = task_session.as_deref().or(worker_session.as_deref());
+        stop_run(agents, session_ref);
+        if let Some(sid) = session_ref {
+            let _ = agents.release(sid);
+        }
         store
             .set_team_swarm_worker_bring_back(
                 worker_id,
@@ -930,6 +957,16 @@ pub(super) fn on_task_settled(
         usage_snapshots,
         changes,
     )?;
+    changes.add_task(task_id.to_owned());
+    changes.add_team(team.id.clone());
+    changes.add_swarm(team.id.clone());
+    if let Ok(Some(mission)) = store.get_team_mission(&mt.mission_id)
+        && let Some(origin_team_id) = mission.origin_team_id
+    {
+        changes.add_team(origin_team_id.clone());
+        changes.add_swarm(origin_team_id.clone());
+        changes.add_room(origin_team_id);
+    }
     Ok(Some(team.id))
 }
 
@@ -964,12 +1001,14 @@ pub(crate) async fn handle_task_outcome_settled(
     match result {
         Ok((Some(team_id), changes)) => {
             publish_changes(state, &changes);
-            state
-                .events
-                .publish(massorca_protocol::methods::events::ChangeEvent {
-                    topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
-                    id: team_id,
-                });
+            if !changes.extra_swarms.iter().any(|id| id == &team_id) {
+                state
+                    .events
+                    .publish(massorca_protocol::methods::events::ChangeEvent {
+                        topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
+                        id: team_id,
+                    });
+            }
         }
         Ok((None, _)) => {}
         Err(error) => {
@@ -1110,7 +1149,11 @@ fn post_bring_back_note(
     let (id, character) = coordinator
         .map(|role| (Some(role.id), role.character))
         .unwrap_or((None, "hexagon".to_owned()));
-    insert_swarm_room_line(
+    let session_id = task_id
+        .as_deref()
+        .and_then(|tid| store.get_task(tid).ok().flatten())
+        .and_then(|t| t.session_id);
+    insert_swarm_board_line(
         store,
         team,
         SwarmSenderKind::Coordinator,
@@ -1119,6 +1162,8 @@ fn post_bring_back_note(
         &character,
         text,
         task_id,
+        false,
+        session_id,
     )?;
     changes.add_room(team.id.clone());
     Ok(())
@@ -1160,7 +1205,7 @@ fn maybe_close_mission(
             mission.room_message_id.as_deref(),
             Some(&mission.goal),
         );
-        let summary =
+        let (summary, summary_truncated, summary_session) =
             synthesize_mission_closure(store, agents, lang, status, &mission.title, &tasks);
         let coordinator = store
             .get_team_system_role(&team.id, "coordinator")
@@ -1168,7 +1213,8 @@ fn maybe_close_mission(
         let (id, character) = coordinator
             .map(|role| (Some(role.id), role.character))
             .unwrap_or((None, "hexagon".to_owned()));
-        insert_swarm_room_line(
+        let closure_session = summary_session.or_else(|| mission.coordinator_session_id.clone());
+        insert_swarm_room_line_with_meta(
             store,
             team,
             SwarmSenderKind::Coordinator,
@@ -1177,13 +1223,26 @@ fn maybe_close_mission(
             &character,
             summary,
             None,
+            SwarmRoomLineMeta {
+                channel: super::room::CHANNEL_CONFERENCE,
+                truncated: summary_truncated && closure_session.is_some(),
+                session_id: closure_session,
+                ..SwarmRoomLineMeta::default()
+            },
         )?;
         changes.add_room(team.id.clone());
+        changes.add_swarm(team.id.clone());
+        changes.add_team(team.id.clone());
+        for mt in &tasks {
+            if let Some(tid) = mt.task_id.as_ref() {
+                changes.add_task(tid.clone());
+            }
+        }
 
         if let Some(origin_team_id) = mission.origin_team_id.as_deref()
             && let Some(origin_team) = store.get_team(origin_team_id).map_err(store_error)?
         {
-            let return_text = format_cross_team_return_summary(
+            let (return_text, return_truncated, return_session) = format_cross_team_return_summary(
                 store,
                 agents,
                 lang,
@@ -1192,7 +1251,8 @@ fn maybe_close_mission(
                 &mission.title,
                 &tasks,
             );
-            insert_swarm_room_line_with_origin(
+            let return_sid = return_session.or(mission.coordinator_session_id);
+            insert_swarm_room_line_with_meta(
                 store,
                 &origin_team,
                 SwarmSenderKind::Coordinator,
@@ -1201,12 +1261,18 @@ fn maybe_close_mission(
                 &character,
                 return_text,
                 None,
-                mission.origin_room_message_id.clone(),
-                Some(team.id.clone()),
-                Some(team.name.clone()),
+                SwarmRoomLineMeta {
+                    channel: super::room::CHANNEL_CONFERENCE,
+                    truncated: return_truncated && return_sid.is_some(),
+                    session_id: return_sid,
+                    reply_to: mission.origin_room_message_id.clone(),
+                    origin_team_id: Some(team.id.clone()),
+                    source_team_name: Some(team.name.clone()),
+                },
             )?;
             changes.add_room(origin_team.id.clone());
-            changes.add_swarm(origin_team.id);
+            changes.add_swarm(origin_team.id.clone());
+            changes.add_team(origin_team.id);
         }
     }
     Ok(())
@@ -1580,7 +1646,7 @@ fn format_cross_team_return_summary(
     status: &str,
     title: &str,
     tasks: &[TeamMissionTaskRow],
-) -> String {
+) -> (String, bool, Option<String>) {
     let representative = tasks
         .iter()
         .rev()
@@ -1589,23 +1655,27 @@ fn format_cross_team_return_summary(
         .and_then(|mt| mt.task_id.as_deref())
         .and_then(|tid| store.get_task(tid).ok().flatten());
 
+    let mut detail_truncated = false;
     let detail = representative.as_ref().and_then(|task| {
         let outcome = task.outcome.unwrap_or(if status == "completed" {
             TaskOutcome::Success
         } else {
             TaskOutcome::Failure
         });
-        extract_task_outcome_detail(Some(agents), task, None, outcome, lang)
-            .or_else(|| task.error.clone())
+        if let Some((text, was_cut)) =
+            extract_task_outcome_summary(Some(agents), task, None, outcome, lang)
+        {
+            detail_truncated |= was_cut;
+            Some(text)
+        } else {
+            task.error.clone()
+        }
     });
 
-    let link_ref = representative
-        .as_ref()
-        .and_then(|task| {
-            task.session_id
-                .as_deref()
-                .map(|sid| format!(" (session `{sid}`)"))
-        })
+    let rep_session = representative.as_ref().and_then(|t| t.session_id.clone());
+    let link_ref = rep_session
+        .as_deref()
+        .map(|sid| format!(" (session `{sid}`)"))
         .unwrap_or_default();
 
     let header = match (lang, status) {
@@ -1624,8 +1694,15 @@ fn format_cross_team_return_summary(
     };
 
     match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(excerpt) => format!("{header}\n\n{}", cut_brief(excerpt, 360)),
-        None => header,
+        Some(excerpt) => {
+            let (brief, was_cut) = cut_brief_with_flag(excerpt, 360);
+            (
+                format!("{header}\n\n{brief}"),
+                detail_truncated || was_cut,
+                rep_session,
+            )
+        }
+        None => (header, false, rep_session),
     }
 }
 
@@ -1644,7 +1721,7 @@ fn synthesize_mission_closure(
     status: &str,
     title: &str,
     tasks: &[TeamMissionTaskRow],
-) -> String {
+) -> (String, bool, Option<String>) {
     // Group retries of the same logical `(role, brief)` subtask in chronological order so Coordinator reports
     // one concise entry per subtask with `initial → completing` attribution and its `session_id` reference.
     let mut groups: Vec<Vec<&TeamMissionTaskRow>> = Vec::new();
@@ -1670,6 +1747,9 @@ fn synthesize_mission_closure(
         done_count,
         groups.len(),
     )];
+    let mut any_truncated = false;
+    let mut truncated_session: Option<String> = None;
+    let mut fallback_session: Option<String> = None;
 
     for group in groups {
         let Some(&mt) = group.last() else {
@@ -1681,6 +1761,9 @@ fn synthesize_mission_closure(
         let Ok(Some(task)) = store.get_task(task_id) else {
             continue;
         };
+        if fallback_session.is_none() {
+            fallback_session = task.session_id.clone();
+        }
         let actors = subtask_actor_chain(store, tasks, &mt.role, &mt.brief, Some(&mt.id));
         let actor_part = format_actor_chain(&actors)
             .map(|a| format!("{a}, "))
@@ -1690,8 +1773,15 @@ fn synthesize_mission_closure(
         } else {
             TaskOutcome::Failure
         });
-        let detail = extract_task_outcome_detail(Some(agents), &task, None, outcome, lang)
-            .or_else(|| task.error.clone());
+        let mut detail_truncated = false;
+        let detail = if let Some((text, was_cut)) =
+            extract_task_outcome_summary(Some(agents), &task, None, outcome, lang)
+        {
+            detail_truncated |= was_cut;
+            Some(text)
+        } else {
+            task.error.clone()
+        };
         let status_label = match (lang, mt.queue_state.as_str()) {
             (RoomLanguage::Spanish, "done") => "completada",
             (RoomLanguage::Spanish, "failed") => "fallida",
@@ -1707,10 +1797,17 @@ fn synthesize_mission_closure(
         };
         match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(excerpt) => {
+                let (brief, was_cut) = cut_brief_with_flag(excerpt, 180);
+                let line_truncated = detail_truncated || was_cut;
+                if line_truncated {
+                    any_truncated = true;
+                    if truncated_session.is_none() {
+                        truncated_session = task.session_id.clone();
+                    }
+                }
                 lines.push(format!(
-                    "- [{}] ({actor_part}{status_label}{session_ref}): {}",
-                    mt.role,
-                    cut_brief(excerpt, 180)
+                    "- [{}] ({actor_part}{status_label}{session_ref}): {brief}",
+                    mt.role
                 ));
             }
             None => lines.push(format!(
@@ -1719,7 +1816,21 @@ fn synthesize_mission_closure(
             )),
         }
     }
-    lines.join("\n")
+    (
+        lines.join("\n"),
+        any_truncated,
+        truncated_session.or(fallback_session),
+    )
+}
+
+fn cut_brief_with_flag(text: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        (trimmed, false)
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        (format!("{prefix}…"), true)
+    }
 }
 
 /// Complexity, error-impact, verifiability, and ambiguity profile used to route ephemeral Swarm workers.
@@ -1968,7 +2079,7 @@ fn maybe_retry_or_reassign_task(
         },
     )?;
     store.insert_task(&task_row).map_err(store_error)?;
-    changes.task = Some(task_row.id.clone());
+    changes.add_task(task_row.id.clone());
 
     let worker_id = if let Some(mut worker) = worker_row {
         worker.task_id = Some(task_row.id.clone());
@@ -2007,19 +2118,18 @@ fn maybe_retry_or_reassign_task(
         .insert_team_mission_task(&retry_mt)
         .map_err(store_error)?;
 
+    let (brief, notice_truncated) = cut_brief_with_flag(failure_detail, 180);
     let notice = match lang {
         RoomLanguage::English => format!(
-            "{replacement_mention} Reassigning `{}` after {failed_actor_label} failed ({}).",
-            failed_mt.role,
-            cut_brief(failure_detail, 180)
+            "{replacement_mention} Reassigning `{}` after {failed_actor_label} failed ({brief}).",
+            failed_mt.role
         ),
         RoomLanguage::Spanish => format!(
-            "{replacement_mention} Reasignando `{}` tras el fallo de {failed_actor_label} ({}).",
-            failed_mt.role,
-            cut_brief(failure_detail, 180)
+            "{replacement_mention} Reasignando `{}` tras el fallo de {failed_actor_label} ({brief}).",
+            failed_mt.role
         ),
     };
-    insert_swarm_room_line(
+    insert_swarm_board_line(
         store,
         team,
         SwarmSenderKind::Coordinator,
@@ -2028,6 +2138,8 @@ fn maybe_retry_or_reassign_task(
         &coordinator.character,
         notice,
         None,
+        notice_truncated && failed_task.session_id.is_some(),
+        failed_task.session_id.clone(),
     )?;
     changes.add_room(team.id.clone());
 
@@ -2126,7 +2238,7 @@ pub(super) fn dispatch_peer_handoff(
                     },
                 )?;
                 store.insert_task(&task_row).map_err(store_error)?;
-                changes.task = Some(task_row.id.clone());
+                changes.add_task(task_row.id.clone());
                 let queue_position = store
                     .next_team_queue_position(&team.id)
                     .map_err(store_error)?;
@@ -2204,7 +2316,7 @@ pub(super) fn dispatch_peer_handoff(
                     },
                 )?;
                 store.insert_task(&task_row).map_err(store_error)?;
-                changes.task = Some(task_row.id.clone());
+                changes.add_task(task_row.id.clone());
                 let queue_position = store
                     .next_team_queue_position(&team.id)
                     .map_err(store_error)?;
@@ -2236,6 +2348,8 @@ pub(super) fn dispatch_peer_handoff(
 
     if wake_monitor {
         dispatch_team_lanes(store, agents, workspaces, &team.id, grant, &[], changes)?;
+        changes.add_team(team.id.clone());
+        changes.add_swarm(team.id.clone());
     }
 
     // 2. Escalation to @Coordinator on [blocked]: acknowledge cleanly in the room language.
@@ -2246,17 +2360,16 @@ pub(super) fn dispatch_peer_handoff(
             .map_err(store_error)?
         {
             let lang = RoomLanguage::from_text(&posted_line.text);
+            let (brief, truncated) = cut_brief_with_flag(&posted_line.text, 180);
             let reply = match lang {
                 RoomLanguage::English => format!(
-                    "{sender_label} Blocker logged by Coordinator; reviewing escalation: {}",
-                    cut_brief(&posted_line.text, 180)
+                    "{sender_label} Blocker logged by Coordinator; reviewing escalation: {brief}"
                 ),
                 RoomLanguage::Spanish => format!(
-                    "{sender_label} Bloqueo registrado por Coordinator; revisando escalación: {}",
-                    cut_brief(&posted_line.text, 180)
+                    "{sender_label} Bloqueo registrado por Coordinator; revisando escalación: {brief}"
                 ),
             };
-            insert_swarm_room_line(
+            insert_swarm_board_line(
                 store,
                 team,
                 SwarmSenderKind::Coordinator,
@@ -2265,8 +2378,10 @@ pub(super) fn dispatch_peer_handoff(
                 &coordinator.character,
                 reply,
                 posted_line.task_id.clone(),
+                truncated,
+                Some(sender_session.to_owned()),
             )?;
-            changes.room = Some(team.id.clone());
+            changes.add_room(team.id.clone());
         }
     }
 
@@ -2745,6 +2860,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: super::super::room::CHANNEL_SWARM_BOARD.to_owned(),
+            truncated: false,
+            session_id: Some("sess-impl".to_owned()),
             created_at: 2_000,
         };
         store.insert_team_room_message(&posted_line).unwrap();
@@ -3281,7 +3399,7 @@ mod tests {
         store.insert_team_mission_task(&mt1).unwrap();
         store.insert_team_mission_task(&mt2).unwrap();
 
-        let summary = synthesize_mission_closure(
+        let (summary, _, _) = synthesize_mission_closure(
             &store,
             &agents,
             RoomLanguage::English,
@@ -3313,6 +3431,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: super::super::room::CHANNEL_SWARM_BOARD.to_owned(),
+            truncated: false,
+            session_id: None,
             created_at: 1,
         };
         let prompt = format_peer_handoff_prompt("@worker-a", "sess-a", &long_msg);
@@ -3452,6 +3573,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: super::super::room::CHANNEL_CONFERENCE.to_owned(),
+            truncated: false,
+            session_id: None,
             created_at: 10,
         };
         store.insert_team_room_message(&origin_msg).unwrap();
@@ -3522,9 +3646,14 @@ mod tests {
             "{:?}",
             changes.extra_rooms
         );
+        assert!(changes.extra_teams.contains(&team_a.id));
+        assert!(changes.extra_teams.contains(&team_b.id));
+        assert!(changes.extra_swarms.contains(&team_a.id));
+        assert!(changes.extra_swarms.contains(&team_b.id));
 
         let room_b = store.list_team_room(&team_b.id, Some(20)).unwrap();
         assert_eq!(room_b.len(), 1);
+        assert_eq!(room_b[0].channel, super::super::room::CHANNEL_CONFERENCE);
         assert_eq!(room_b[0].source_team_name, None);
         assert_eq!(room_b[0].origin_team_id, None);
         let senders_b = store.list_team_room_swarm_senders(&team_b.id).unwrap();

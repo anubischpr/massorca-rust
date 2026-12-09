@@ -14,8 +14,8 @@ use massorca_core_store::{
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::AgentStartParams;
 use massorca_protocol::methods::events::{
-    ChangeEvent, TOPIC_PROJECT_ADDED, TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED,
+    ChangeEvent, TOPIC_PROJECT_ADDED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED,
+    TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED,
 };
 use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
 use massorca_protocol::methods::tasks::{self, Task, TaskRef};
@@ -67,15 +67,30 @@ pub(super) struct Changes {
     pub(super) project: Option<String>,
     pub(super) workspace: Option<String>,
     pub(super) task: Option<String>,
+    /// Additional task ids created or settled in a batch (e.g. Swarm missions and cross-team delegation).
+    pub(super) extra_tasks: Vec<String>,
     /// The team whose Conference room heard a task's outcome.
     pub(super) room: Option<String>,
     /// Additional teams whose rooms changed (e.g. cross-team delegation return).
     pub(super) extra_rooms: Vec<String>,
     /// Additional teams whose Swarm state changed (e.g. target team of cross-team delegation).
     pub(super) extra_swarms: Vec<String>,
+    /// Teams whose overall metadata/board state changed (e.g. cross-team delegation launch/completion).
+    pub(super) extra_teams: Vec<String>,
 }
 
 impl Changes {
+    pub(super) fn add_task(&mut self, task_id: String) {
+        if self.task.as_deref() == Some(task_id.as_str()) {
+            return;
+        }
+        if self.task.is_none() {
+            self.task = Some(task_id);
+        } else if !self.extra_tasks.contains(&task_id) {
+            self.extra_tasks.push(task_id);
+        }
+    }
+
     pub(super) fn add_room(&mut self, team_id: String) {
         if self.room.as_deref() == Some(team_id.as_str()) {
             return;
@@ -90,6 +105,12 @@ impl Changes {
     pub(super) fn add_swarm(&mut self, team_id: String) {
         if !self.extra_swarms.contains(&team_id) {
             self.extra_swarms.push(team_id);
+        }
+    }
+
+    pub(super) fn add_team(&mut self, team_id: String) {
+        if !self.extra_teams.contains(&team_id) {
+            self.extra_teams.push(team_id);
         }
     }
 }
@@ -109,6 +130,18 @@ pub(super) fn publish_changes(state: &AppState, changes: &Changes) {
                 id: id.clone(),
             });
         }
+    }
+    for id in &changes.extra_tasks {
+        state.events.publish(ChangeEvent {
+            topic: TOPIC_TASK_CHANGED.to_owned(),
+            id: id.clone(),
+        });
+    }
+    for id in &changes.extra_teams {
+        state.events.publish(ChangeEvent {
+            topic: TOPIC_TEAM_CHANGED.to_owned(),
+            id: id.clone(),
+        });
     }
     for id in &changes.extra_rooms {
         state.events.publish(ChangeEvent {
@@ -340,7 +373,7 @@ fn start_task_inner(
             now_ms(),
         )
         .map_err(store_error)?;
-    changes.task = Some(row.id.clone());
+    changes.add_task(row.id.clone());
     let request = request_id(&row.id, &attempt);
     let project = match row.project_id.as_deref() {
         Some(id) => store.get_team_project(id).map_err(store_error)?,
@@ -1080,7 +1113,7 @@ fn record_failure(
         .set_task_start_error(&row.id, &error.code, &error.message, now_ms())
         .map_err(store_error)?
     {
-        changes.task = Some(row.id.clone());
+        changes.add_task(row.id.clone());
     }
     Ok(error)
 }

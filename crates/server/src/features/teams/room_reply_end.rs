@@ -73,17 +73,28 @@ pub(super) fn settle_line(
     question: &TeamRoomMessageRow,
     end: &ReplyEnd,
 ) -> Result<Settled, ErrorBody> {
-    let answer = match end {
+    let (answer, truncated) = match end {
         ReplyEnd::Finished(Some(result)) if !result.trim().is_empty() => {
-            cut(result.trim(), MAX_REPLY_CHARS)
+            let trimmed = result.trim();
+            (
+                cut(trimmed, MAX_REPLY_CHARS),
+                trimmed.chars().count() > MAX_REPLY_CHARS,
+            )
         }
-        _ => NO_ANSWER.to_owned(),
+        _ => (NO_ANSWER.to_owned(), false),
     };
     let run = match end {
         ReplyEnd::Finished(_) => question.reply_session.clone(),
         ReplyEnd::Forgotten => None,
     };
-    if let Some(posted) = close(store, question, OPEN, &answer)? {
+    if let Some(posted) = close_with_meta(
+        store,
+        question,
+        OPEN,
+        &answer,
+        truncated,
+        question.reply_session.clone(),
+    )? {
         return Ok(Settled {
             posted: Some(posted),
             changed: true,
@@ -107,13 +118,30 @@ pub(super) fn close(
     from: &str,
     answer: &str,
 ) -> Result<Option<TeamRoomMessageRow>, ErrorBody> {
+    close_with_meta(store, question, from, answer, false, None)
+}
+
+fn close_with_meta(
+    store: &Store,
+    question: &TeamRoomMessageRow,
+    from: &str,
+    answer: &str,
+    truncated: bool,
+    session_id: Option<String>,
+) -> Result<Option<TeamRoomMessageRow>, ErrorBody> {
     if !store
         .move_team_room_reply(&question.id, from, CLOSED)
         .map_err(store_error)?
     {
         return Ok(None);
     }
-    Ok(Some(answer_line(store, question, answer.to_owned())?))
+    Ok(Some(answer_line(
+        store,
+        question,
+        answer.to_owned(),
+        truncated,
+        session_id,
+    )?))
 }
 
 /// Ends a reply run whose turn is over, so no idle run is left per question. A failure is only logged.
@@ -134,6 +162,8 @@ fn answer_line(
     store: &Store,
     question: &TeamRoomMessageRow,
     text: String,
+    truncated: bool,
+    session_id: Option<String>,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
     let line = TeamRoomMessageRow {
         id: new_id(),
@@ -151,6 +181,9 @@ fn answer_line(
         reply_state: None,
         origin_team_id: None,
         source_team_name: None,
+        channel: super::room::CHANNEL_CONFERENCE.to_owned(),
+        truncated,
+        session_id,
         created_at: now_ms(),
     };
     insert_row(store, &line)?;
@@ -165,6 +198,7 @@ pub(super) fn bot_answer(
     session: &str,
     named: Option<&str>,
     text: &str,
+    already_truncated: bool,
 ) -> Result<Option<TeamRoomMessageRow>, ErrorBody> {
     let Some(question) = store
         .find_team_room_reply(session)
@@ -198,9 +232,12 @@ pub(super) fn bot_answer(
             "this conversation already has its answer",
         ));
     }
+    let truncated = already_truncated || text.chars().count() > MAX_REPLY_CHARS;
     Ok(Some(answer_line(
         store,
         &question,
         cut(text, MAX_REPLY_CHARS),
+        truncated,
+        Some(session.to_owned()),
     )?))
 }

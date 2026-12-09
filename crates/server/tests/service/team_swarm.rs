@@ -1,10 +1,13 @@
 //! Bot Teams Swarm Mode integration tests over the wire (`team-swarm/1`, decision 0250).
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::events::TOPIC_TEAM_SWARM_CHANGED;
+use massorca_protocol::methods::events::{
+    ChangeEvent, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
+    TOPIC_TEAM_SWARM_CHANGED,
+};
 use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
 use massorca_protocol::methods::tasks::{Column, TaskListParams};
-use massorca_protocol::methods::team_room::{TeamRoomListParams, TeamRoomPostParams};
+use massorca_protocol::methods::team_room::{RoomChannel, TeamRoomListParams, TeamRoomPostParams};
 use massorca_protocol::methods::teams::{
     BotAddParams, BotRemoveParams, MissionStatus, MissionTaskQueueState, MonitorState,
     SwarmCharacter, SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamCreateParams,
@@ -1105,6 +1108,205 @@ async fn failed_bot_reassignment_preserves_attribution_and_session_ref_over_wire
         "expected Coordinator reassignment notice naming both bots: {:?}",
         room.messages
     );
+
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn cross_team_delegation_publishes_live_events_for_both_teams_and_routes_channels() {
+    let home = temp_home();
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    std::fs::create_dir_all(&profile_dir).expect("profile dir");
+
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("mkt_worker.cmd");
+        std::fs::write(&script, "@echo off\r\necho marketing-output-ok\r\n").expect("script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("mkt_worker.sh");
+        std::fs::write(&script, "#!/bin/sh\necho marketing-output-ok\n").expect("script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    write_fake_kind(
+        &profile_dir,
+        "mkt-worker-cli",
+        program,
+        args,
+        serde_json::json!([{ "id": "fast-model", "label": "Fast", "efforts": ["low"] }]),
+        serde_json::json!([{ "id": "low", "label": "Low" }]),
+    );
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let team_a = client
+        .team_create(&TeamCreateParams {
+            name: "Product".to_owned(),
+            purpose: Some("Core app features".to_owned()),
+            character: None,
+            access: Some(massorca_protocol::methods::teams::TeamAccess::Full),
+            workspaces: None,
+        })
+        .await
+        .expect("create Product");
+    let team_b = client
+        .team_create(&TeamCreateParams {
+            name: "Marketing".to_owned(),
+            purpose: Some("Marketing campaigns, social copy, and launch messaging".to_owned()),
+            character: None,
+            access: Some(massorca_protocol::methods::teams::TeamAccess::Full),
+            workspaces: None,
+        })
+        .await
+        .expect("create Marketing");
+    for team_name in ["Product", "Marketing"] {
+        client
+            .team_system_role_update(&TeamSystemRoleUpdateParams {
+                team: team_name.to_owned(),
+                role: SystemRoleKind::Coordinator,
+                character: None,
+                kind: Some("mkt-worker-cli".to_owned()),
+                model: Some("fast-model".to_owned()),
+                effort: Some("low".to_owned()),
+                enabled: Some(false),
+            })
+            .await
+            .expect("configure deterministic routing with mkt-worker-cli workers");
+    }
+
+    let mut events = client.subscribe_events().await.expect("subscribe events");
+    client
+        .team_room_post(&room_post(
+            "Product",
+            "Create Marketing campaign launch checklist",
+            Some(true),
+        ))
+        .await
+        .expect("cross-team delegation post");
+
+    let mut seen: Vec<ChangeEvent> = Vec::new();
+    let mut returned_to_product = false;
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(ev))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.next_as()).await
+        {
+            seen.push(ev);
+        }
+        let room_a = client
+            .team_room_list(&TeamRoomListParams {
+                team: "Product".to_owned(),
+                limit: None,
+            })
+            .await
+            .expect("Product room");
+        if room_a
+            .messages
+            .iter()
+            .any(|m| m.source_team_name.as_deref() == Some("Marketing"))
+        {
+            returned_to_product = true;
+            // Drain any immediately queued completion events.
+            while let Ok(Some(Ok(ev))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events.next_as()).await
+            {
+                seen.push(ev);
+            }
+            break;
+        }
+    }
+    assert!(
+        returned_to_product,
+        "expected cross-team return message in Product room"
+    );
+
+    let has_event = |topic: &str, id: &str| seen.iter().any(|e| e.topic == topic && e.id == id);
+    assert!(has_event(TOPIC_TEAM_CHANGED, &team_a.id), "seen={seen:?}");
+    assert!(has_event(TOPIC_TEAM_CHANGED, &team_b.id), "seen={seen:?}");
+    assert!(
+        has_event(TOPIC_TEAM_SWARM_CHANGED, &team_a.id),
+        "seen={seen:?}"
+    );
+    assert!(
+        has_event(TOPIC_TEAM_SWARM_CHANGED, &team_b.id),
+        "seen={seen:?}"
+    );
+    assert!(
+        has_event(TOPIC_TEAM_ROOM_CHANGED, &team_a.id),
+        "seen={seen:?}"
+    );
+    assert!(
+        has_event(TOPIC_TEAM_ROOM_CHANGED, &team_b.id),
+        "seen={seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| e.topic == TOPIC_TASK_CHANGED),
+        "expected TOPIC_TASK_CHANGED for Marketing task: {seen:?}"
+    );
+
+    let room_a = client
+        .team_room_list(&TeamRoomListParams {
+            team: "Product".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("final Product room");
+    let ack = room_a
+        .messages
+        .iter()
+        .find(|m| m.text.contains("Delegating to team Marketing"))
+        .expect("delegation ack");
+    assert_eq!(ack.channel, RoomChannel::Conference);
+    let ret = room_a
+        .messages
+        .iter()
+        .find(|m| m.source_team_name.as_deref() == Some("Marketing"))
+        .expect("return message");
+    assert_eq!(ret.channel, RoomChannel::Conference);
+    assert!(!ret.truncated);
+
+    let room_b = client
+        .team_room_list(&TeamRoomListParams {
+            team: "Marketing".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("final Marketing room");
+    let started = room_b
+        .messages
+        .iter()
+        .find(|m| m.text.contains("Swarm mission started"))
+        .expect("mission started line");
+    assert_eq!(started.channel, RoomChannel::SwarmBoard);
+    let closed = room_b
+        .messages
+        .iter()
+        .find(|m| {
+            m.text.starts_with("Swarm mission completed:")
+                || m.text.starts_with("Swarm mission failed:")
+        })
+        .unwrap_or_else(|| panic!("mission closure summary; room_b={:?}", room_b.messages));
+    assert_eq!(closed.channel, RoomChannel::Conference);
+    for msg in room_b
+        .messages
+        .iter()
+        .filter(|m| m.text.contains("[blocked]") || m.text.contains("Reassigning"))
+    {
+        assert_eq!(msg.channel, RoomChannel::SwarmBoard);
+    }
 
     stop(running).await;
 }

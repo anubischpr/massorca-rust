@@ -32,12 +32,27 @@ pub enum RoomAuthor {
     Unknown,
 }
 
+/// Which surface of a team's space a room line belongs to. A value this build does not know decodes as `Unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomChannel {
+    #[default]
+    Conference,
+    SwarmBoard,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One line of a team's room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamRoomMessage {
     pub id: String,
     pub team_id: String,
     pub author: RoomAuthor,
+    /// Which channel this line belongs to (`conference` or `swarm_board`); older hosts default to `conference`.
+    #[serde(default)]
+    pub channel: RoomChannel,
     /// The bot that posted a bot line; absent once that bot was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
@@ -45,6 +60,12 @@ pub struct TeamRoomMessage {
     pub bot_name: Option<String>,
     /// At most 4000 characters.
     pub text: String,
+    /// True only when `text` was truncated with an ellipsis and fuller session output is available.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Resolvable agent session id for this message when not already carried by `task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// The task the line is about, as the Board shows it now; absent once the task was removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Task>,
@@ -518,6 +539,9 @@ mod tests {
         .unwrap();
         assert_eq!(line.card, None);
         assert_eq!(line.source_team_name, None);
+        assert_eq!(line.channel, RoomChannel::Conference);
+        assert!(!line.truncated);
+        assert_eq!(line.session_id, None);
         assert_eq!((line.reply_to, line.quoted), (None, None));
         let list: TeamRoomList =
             serde_json::from_value(serde_json::json!({"messages": []})).unwrap();
@@ -567,5 +591,41 @@ mod tests {
         let params: TeamRoomMentionsParams =
             serde_json::from_value(serde_json::json!({"team": "alpha"})).unwrap();
         assert_eq!((params.query.as_str(), params.limit), ("", None));
+    }
+
+    #[test]
+    fn room_channel_and_truncation_metadata_roundtrip() {
+        let board_msg: TeamRoomMessage = serde_json::from_value(serde_json::json!({
+            "id": "m2",
+            "team_id": "t1",
+            "author": "bot",
+            "channel": "swarm_board",
+            "bot_name": "Coordinator",
+            "text": "Assigned @worker…",
+            "truncated": true,
+            "session_id": "sess-coord-9",
+            "created_at_ms": 2
+        }))
+        .unwrap();
+        assert_eq!(board_msg.channel, RoomChannel::SwarmBoard);
+        assert!(board_msg.truncated);
+        assert_eq!(board_msg.session_id.as_deref(), Some("sess-coord-9"));
+
+        let wire = serde_json::to_value(&board_msg).unwrap();
+        assert_eq!(wire["channel"], "swarm_board");
+        assert_eq!(wire["truncated"], true);
+        assert_eq!(wire["session_id"], "sess-coord-9");
+
+        let unknown_channel: RoomChannel = serde_json::from_str("\"audit_log\"").unwrap();
+        assert_eq!(unknown_channel, RoomChannel::Unknown);
+
+        let complete_msg = TeamRoomMessage {
+            truncated: false,
+            session_id: None,
+            ..board_msg
+        };
+        let complete_wire = serde_json::to_value(&complete_msg).unwrap();
+        assert!(complete_wire.get("truncated").is_none());
+        assert!(complete_wire.get("session_id").is_none());
     }
 }

@@ -8,7 +8,8 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::events::{TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED};
 use massorca_protocol::methods::tasks::{Column, Task, TaskListParams};
 use massorca_protocol::methods::team_room::{
-    RoomAuthor, RoomTyping, TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
+    RoomAuthor, RoomChannel, RoomTyping, TeamRoomAnswerParams, TeamRoomListParams,
+    TeamRoomPostParams,
 };
 use massorca_protocol::methods::teams::{
     BotAddParams, RoutineCadence, SystemRoleKind, TeamCreateParams, TeamRef,
@@ -1077,6 +1078,223 @@ async fn reply_to_coordinator_and_long_messages_preserves_id_and_bounds_quote() 
         room.messages
             .iter()
             .any(|m| m.id == person_reply.id && m.reply_to.as_deref() == Some(long_id.as_str()))
+    );
+
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn truncated_coordinator_reply_sets_truncated_flag_with_session_id_and_archive_fallback() {
+    use massorca_protocol::methods::agents::{
+        self, AgentArchive, AgentHookParams, AgentSessionRef,
+    };
+
+    let home = temp_home();
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    let kinds_dir = profile_dir.join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+
+    let long_reply = format!(
+        "Full coordinator analysis start:\n{}",
+        "Detail segment line with useful findings for the team.\n".repeat(30)
+    );
+    let decision_json = serde_json::json!({
+        "intent": "conversation",
+        "reply": long_reply,
+    })
+    .to_string();
+    let payload_file = profile_dir.join("long_coord_reply.txt");
+    std::fs::write(&payload_file, &long_reply).expect("payload file");
+    let token_file = profile_dir.join("coord_hook_token.txt");
+    let gate_file = profile_dir.join("coord_hook_gate.txt");
+    let (program, args) = if cfg!(windows) {
+        let ps_payload = payload_file.to_string_lossy().replace('\'', "''");
+        let ps_token = token_file.to_string_lossy().replace('\'', "''");
+        let ps_gate = gate_file.to_string_lossy().replace('\'', "''");
+        let script = profile_dir.join("long_coord.ps1");
+        std::fs::write(
+            &script,
+            format!(
+                "Get-Content -Raw -LiteralPath '{ps_payload}'\r\n\
+                 Set-Content -NoNewline -LiteralPath '{ps_token}' ($env:MASSORCA_AGENT_SESSION + '|' + $env:MASSORCA_AGENT_TOKEN)\r\n\
+                 while (-not (Test-Path -LiteralPath '{ps_gate}')) {{ Start-Sleep -Milliseconds 25 }}\r\n"
+            ),
+        )
+        .expect("ps1 script");
+        (
+            serde_json::json!(["powershell"]),
+            serde_json::json!(["-NoProfile", "-File", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("long_coord.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat \"{}\"\nprintf '%s|%s' \"$MASSORCA_AGENT_SESSION\" \"$MASSORCA_AGENT_TOKEN\" > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.025; done\n",
+                payload_file.to_string_lossy(),
+                token_file.to_string_lossy(),
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    let kind = serde_json::json!({
+        "id": "coord-long-fake",
+        "name": "Coord Long Fake",
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "status": {
+            "mechanism": "env-command",
+            "events": { "stop": "done" },
+            "result_field": "result"
+        },
+        "permission_modes": [
+            { "id": "plan", "label": "Plan", "args": [] }
+        ],
+        "default_permission_mode": "plan"
+    });
+    std::fs::write(kinds_dir.join("coord-long-fake.json"), kind.to_string()).expect("kind json");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    let coord_kind = kinds
+        .kinds
+        .iter()
+        .find(|k| k.id == "coord-long-fake")
+        .expect("coord-long-fake kind registered");
+    assert!(
+        coord_kind.installed,
+        "coord-long-fake problems: {coord_kind:?}"
+    );
+    let team = client
+        .team_create(&TeamCreateParams {
+            name: "coord-long".to_owned(),
+            purpose: None,
+            character: None,
+            access: None,
+            workspaces: None,
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: team.id.clone(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("coord-long-fake".to_owned()),
+            model: None,
+            effort: None,
+            enabled: Some(true),
+        })
+        .await
+        .expect("set coordinator kind");
+
+    let mut events = client.subscribe_events().await.expect("events");
+    let mut ask = post("Please share the full coordinator analysis?", None);
+    ask.team = team.id.clone();
+    ask.ask = Some(true);
+    ask.start = Some(true);
+    client.team_room_post(&ask).await.expect("post ask");
+
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    let (hook_session, hook_token) = loop {
+        if let Ok(raw) = std::fs::read_to_string(&token_file)
+            && let Some((sid, tok)) = raw.split_once('|')
+            && !sid.is_empty()
+            && !tok.is_empty()
+        {
+            break (sid.to_owned(), tok.to_owned());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for coord-long-fake session token"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    let _: serde_json::Value = client
+        .call(
+            agents::HOOK,
+            &AgentHookParams {
+                session: hook_session,
+                token: hook_token,
+                event: "stop".to_owned(),
+                payload: Some(
+                    serde_json::json!({
+                        "result": format!("SWARM_DECISION:{decision_json}")
+                    })
+                    .to_string(),
+                ),
+            },
+        )
+        .await
+        .expect("agent.hook stop");
+    std::fs::write(&gate_file, "go").expect("release gate");
+
+    let mut coord_msg = None;
+    while tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+        )
+        .await;
+        let room = client
+            .team_room_list(&TeamRoomListParams {
+                team: team.id.clone(),
+                limit: None,
+            })
+            .await
+            .expect("room list");
+        if let Some(found) = room
+            .messages
+            .into_iter()
+            .find(|m| m.bot_name.as_deref() == Some("Coordinator"))
+        {
+            coord_msg = Some(found);
+            break;
+        }
+    }
+
+    let coord_msg = coord_msg.expect("expected Coordinator reply");
+    assert_eq!(coord_msg.channel, RoomChannel::Conference);
+    let sid = coord_msg
+        .session_id
+        .clone()
+        .expect("truncated Coordinator message must carry session_id");
+
+    let archive: AgentArchive = client
+        .call(agents::ARCHIVE, &AgentSessionRef { session: sid })
+        .await
+        .expect("agent.archive");
+    assert!(
+        coord_msg.truncated,
+        "expected truncated=true on >1200-char reply, got coord_msg={coord_msg:?}, archive={archive:?}"
+    );
+    assert!(coord_msg.text.ends_with('…'), "{}", coord_msg.text);
+    assert!(
+        archive.released,
+        "Coordinator terminal session must be archived"
+    );
+    assert!(
+        archive
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Full coordinator analysis start")),
+        "expected full text in agent.archive: {:?}",
+        archive.text
     );
 
     stop(running).await;

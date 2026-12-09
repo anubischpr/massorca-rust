@@ -4,6 +4,7 @@
 use massorca_core_agents::Agents;
 use massorca_core_store::{TaskOutcome, TaskRow};
 use massorca_protocol::methods::agents::{ActivityState, AgentSession, Outcome};
+use massorca_protocol::methods::chat::{ApprovalState, ChatHistoryParams, ChatItemBody, RunType};
 use massorca_protocol::methods::tasks::{CardState, Column};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, codes};
@@ -42,6 +43,44 @@ pub(crate) fn load_id(agents: &Agents, session_id: &str) -> Result<Session, Erro
         Err(error) if error.code == codes::AGENT_NOT_FOUND => Ok(Session::Forgotten),
         Err(error) => Err(ErrorBody::from(error)),
     }
+}
+
+/// Pending tool/user approval request found on a live chat session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingApproval {
+    pub(crate) request_id: String,
+    pub(crate) tool: String,
+    pub(crate) input_summary: String,
+}
+
+/// Returns the newest pending tool approval when `session` is live and waiting on user approval.
+pub(crate) fn pending_approval(agents: &Agents, session: &AgentSession) -> Option<PendingApproval> {
+    if session.run != RunType::Chat
+        || session.execution.state == TerminalState::Exited
+        || !matches!(
+            session.activity.as_ref().map(|a| a.state),
+            Some(ActivityState::Waiting)
+        )
+    {
+        return None;
+    }
+    let page = agents
+        .chat_history(&ChatHistoryParams {
+            session: session.id.clone(),
+            before: None,
+            limit: Some(25),
+        })
+        .ok()?;
+    page.items.iter().rev().find_map(|item| match &item.body {
+        ChatItemBody::Approval(approval) if approval.state == ApprovalState::Pending => {
+            Some(PendingApproval {
+                request_id: approval.request_id.clone(),
+                tool: approval.tool.clone(),
+                input_summary: approval.input_summary.clone(),
+            })
+        }
+        _ => None,
+    })
 }
 
 /// Whether the task's agent session still runs. An unverifiable run counts as running: it cannot be told from a live one.

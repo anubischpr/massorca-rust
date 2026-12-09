@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use massorca_client::{Client, ClientError};
+use massorca_protocol::methods::agents::AgentArchive;
 use massorca_protocol::methods::team_room::{
     RoomMentions, TeamRoomAnswerParams, TeamRoomAnswered, TeamRoomListParams,
     TeamRoomMentionsParams, TeamRoomMessage, TeamRoomPostParams, TeamRoomPosted,
@@ -85,6 +86,11 @@ pub(crate) enum RoomCommand {
         params: TeamRoomMentionsParams,
         reply: oneshot::Sender<Result<RoomMentions, Refusal>>,
     },
+    /// Reads the archived terminal output of a released session (`agent.archive`).
+    SessionArchive {
+        session: String,
+        reply: oneshot::Sender<Result<AgentArchive, Refusal>>,
+    },
 }
 
 impl ServiceHandle {
@@ -105,6 +111,15 @@ impl ServiceHandle {
         params: TeamRoomMentionsParams,
     ) -> Result<RoomMentions, Refusal> {
         self.ask(|reply| Command::Room(RoomCommand::Mentions { params, reply }))
+            .await
+    }
+
+    /// `agent.archive`: reads the archived terminal output of a released session for full-response fallback.
+    pub async fn team_room_session_archive(
+        &self,
+        session: String,
+    ) -> Result<AgentArchive, Refusal> {
+        self.ask(|reply| Command::Room(RoomCommand::SessionArchive { session, reply }))
             .await
     }
 }
@@ -241,6 +256,22 @@ pub(super) fn spawn_call(
                 let _ = reply.send(answer);
                 team
             }
+            RoomCommand::SessionArchive { session, reply } => {
+                let answer = if client.has_capability(capabilities::AGENT_RELEASE) {
+                    client
+                        .agent_archive(&session)
+                        .await
+                        .map_err(|error| Refusal::from(&error))
+                } else {
+                    Err(Refusal::Failed {
+                        code: codes::SERVICE_CAPABILITY_MISSING.to_owned(),
+                        message: "This host's service does not support archived session output."
+                            .to_owned(),
+                    })
+                };
+                let _ = reply.send(answer);
+                return;
+            }
         };
         if let Ok(read) = read(&client, &sequence, team).await {
             let _ = updates.send(StoreUpdate::TeamRoom(read));
@@ -259,6 +290,9 @@ pub(super) fn refuse(command: RoomCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         RoomCommand::Mentions { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        RoomCommand::SessionArchive { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }

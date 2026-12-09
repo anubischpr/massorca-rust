@@ -198,6 +198,17 @@ pub(super) fn next_worker_character(index: usize) -> &'static str {
     SWARM_CHARACTERS[index % SWARM_CHARACTERS.len()].1
 }
 
+/// Metadata describing channel, truncation, session, and cross-team origin for a Swarm room line.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SwarmRoomLineMeta {
+    pub(super) channel: &'static str,
+    pub(super) truncated: bool,
+    pub(super) session_id: Option<String>,
+    pub(super) reply_to: Option<String>,
+    pub(super) origin_team_id: Option<String>,
+    pub(super) source_team_name: Option<String>,
+}
+
 /// Inserts a Conference Room message attributed to a Swarm sender (Coordinator, Monitor, or ephemeral worker).
 #[expect(
     clippy::too_many_arguments,
@@ -213,7 +224,7 @@ pub(super) fn insert_swarm_room_line(
     text: String,
     task_id: Option<String>,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
-    insert_swarm_room_line_with_origin(
+    insert_swarm_room_line_with_meta(
         store,
         team,
         kind,
@@ -222,19 +233,19 @@ pub(super) fn insert_swarm_room_line(
         character,
         text,
         task_id,
-        None,
-        None,
-        None,
+        SwarmRoomLineMeta {
+            channel: super::room::CHANNEL_CONFERENCE,
+            ..SwarmRoomLineMeta::default()
+        },
     )
 }
 
-/// Inserts a Conference Room message attributed to a Swarm sender, optionally carrying cross-team delegation
-/// traceability (`origin_team_id`, `source_team_name`, `reply_to`).
+/// Inserts a Swarm Board (`RoomChannel::SwarmBoard`) message attributed to a Swarm sender.
 #[expect(
     clippy::too_many_arguments,
-    reason = "records a complete swarm room message row across sender, character, task links, and cross-team origin"
+    reason = "records a complete swarm board message row across sender, character, and task links"
 )]
-pub(super) fn insert_swarm_room_line_with_origin(
+pub(super) fn insert_swarm_board_line(
     store: &Store,
     team: &TeamRow,
     kind: SwarmSenderKind,
@@ -243,10 +254,48 @@ pub(super) fn insert_swarm_room_line_with_origin(
     character: &str,
     text: String,
     task_id: Option<String>,
-    reply_to: Option<String>,
-    origin_team_id: Option<String>,
-    source_team_name: Option<String>,
+    truncated: bool,
+    session_id: Option<String>,
 ) -> Result<TeamRoomMessageRow, ErrorBody> {
+    insert_swarm_room_line_with_meta(
+        store,
+        team,
+        kind,
+        sender_id,
+        sender_name,
+        character,
+        text,
+        task_id,
+        SwarmRoomLineMeta {
+            channel: super::room::CHANNEL_SWARM_BOARD,
+            truncated,
+            session_id,
+            ..SwarmRoomLineMeta::default()
+        },
+    )
+}
+
+/// Inserts a Conference Room or Swarm Board message attributed to a Swarm sender with full metadata.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records a complete swarm room message row across sender, character, task links, channel, truncation, and cross-team origin"
+)]
+pub(super) fn insert_swarm_room_line_with_meta(
+    store: &Store,
+    team: &TeamRow,
+    kind: SwarmSenderKind,
+    sender_id: Option<String>,
+    sender_name: &str,
+    character: &str,
+    text: String,
+    task_id: Option<String>,
+    meta: SwarmRoomLineMeta,
+) -> Result<TeamRoomMessageRow, ErrorBody> {
+    let channel = if meta.channel.is_empty() {
+        super::room::CHANNEL_CONFERENCE
+    } else {
+        meta.channel
+    };
     let row = TeamRoomMessageRow {
         id: new_id(),
         team_id: team.id.clone(),
@@ -257,12 +306,15 @@ pub(super) fn insert_swarm_room_line_with_origin(
         routine_id: None,
         card: None,
         card_answer: None,
-        reply_to,
+        reply_to: meta.reply_to,
         reply_bot_id: None,
         reply_session: None,
         reply_state: None,
-        origin_team_id,
-        source_team_name,
+        origin_team_id: meta.origin_team_id,
+        source_team_name: meta.source_team_name,
+        channel: channel.to_owned(),
+        truncated: meta.truncated,
+        session_id: meta.session_id,
         created_at: now_ms(),
     };
     store.insert_team_room_message(&row).map_err(store_error)?;

@@ -72,6 +72,9 @@ fn missions_workers_queue_and_senders_round_trip_and_cascade_on_team_delete() {
         reply_state: None,
         origin_team_id: None,
         source_team_name: None,
+        channel: "conference".to_owned(),
+        truncated: false,
+        session_id: None,
         created_at: now,
     };
     store.insert_team_room_message(&msg).unwrap();

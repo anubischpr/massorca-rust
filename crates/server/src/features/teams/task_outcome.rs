@@ -10,12 +10,12 @@ use massorca_core_store::{
     Store, StoreError, TaskOrigin, TaskOutcome, TaskRow, TeamRoomMessageRow, new_id, now_ms,
 };
 use massorca_protocol::ErrorBody;
-use massorca_protocol::methods::agents::{ActivityState, AgentSession};
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::chat::{
-    ApprovalState, ChatHistoryParams, ChatItemBody, NoticeLevel, RunType,
+    ApprovalState, ChatHistoryParams, ChatItemBody, ChatUpdate, NoticeLevel,
 };
 use massorca_protocol::methods::events::{
-    ChangeEvent, TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
+    ChangeEvent, TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
 };
 use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
@@ -74,7 +74,42 @@ async fn react(state: &Arc<AppState>, change: Change) {
             Some(ReplyEnd::Forgotten),
             Some(ReplyEnd::Forgotten),
         ),
-        Change::Account(_) | Change::Models(_) | Change::Queue(_) | Change::Chat(_) => return,
+        Change::Chat(chat) => {
+            let has_pending_approval = chat.batch.updates.iter().any(|update| {
+                matches!(
+                    update,
+                    ChatUpdate::Item { item }
+                        if matches!(&item.body, ChatItemBody::Approval(a) if a.state == ApprovalState::Pending)
+                )
+            });
+            if !has_pending_approval {
+                return;
+            }
+            let session_id = chat.session;
+            let posted = blocking_state(state, move |store, agents| {
+                let Ok(session) = agents.show(&session_id) else {
+                    return Ok(None);
+                };
+                let Some(team) = maybe_tell_waiting_approval(store, agents, &session)? else {
+                    return Ok(None);
+                };
+                let task_id = store
+                    .find_task_by_session(&session.id)
+                    .map_err(store_error)?
+                    .map(|t| t.id);
+                Ok(Some((team, task_id)))
+            })
+            .await;
+            if let Ok(Some((team, task_id))) = posted {
+                if let Some(tid) = task_id {
+                    publish_task(state, &tid);
+                }
+                publish_room(state, team.clone());
+                publish_swarm(state, team);
+            }
+            return;
+        }
+        Change::Account(_) | Change::Models(_) | Change::Queue(_) => return,
     };
     let route_session = session_id.clone();
     let linked = blocking_state(state, move |store, agents| {
@@ -102,7 +137,14 @@ async fn react(state: &Arc<AppState>, change: Change) {
             && let Some(team) = maybe_tell_waiting_approval(store, agents, session)?
         {
             match linked.as_mut() {
-                Some(entry) if entry.room_team.is_none() => entry.room_team = Some(team),
+                Some(entry) => {
+                    if entry.room_team.is_none() {
+                        entry.room_team = Some(team.clone());
+                    }
+                    if entry.swarm_team.is_none() {
+                        entry.swarm_team = Some(team);
+                    }
+                }
                 None => {
                     if let Some(task) = store
                         .find_task_by_session(&session_id)
@@ -110,12 +152,12 @@ async fn react(state: &Arc<AppState>, change: Change) {
                     {
                         linked = Some(Linked {
                             task_id: task.id,
-                            room_team: Some(team),
+                            room_team: Some(team.clone()),
+                            swarm_team: Some(team),
                             latched_outcome: None,
                         });
                     }
                 }
-                _ => {}
             }
         }
         Ok((linked, replied))
@@ -154,16 +196,23 @@ async fn resync(state: &Arc<AppState>) {
             if let Some(end) = reply_end(session) {
                 replied.extend(settle_reply(store, agents, &session.id, &end)?);
             }
-            linked.extend(
-                latch_linked_with(
-                    store,
-                    Some(agents),
-                    &session.id,
-                    Some(session),
-                    session_outcome(session),
-                )
-                .map_err(store_error)?,
-            );
+            let outcome = session_outcome(session);
+            if let Some(mut entry) =
+                latch_linked_with(store, Some(agents), &session.id, Some(session), outcome)
+                    .map_err(store_error)?
+            {
+                if outcome.is_none()
+                    && let Some(team) = maybe_tell_waiting_approval(store, agents, session)?
+                {
+                    if entry.room_team.is_none() {
+                        entry.room_team = Some(team.clone());
+                    }
+                    if entry.swarm_team.is_none() {
+                        entry.swarm_team = Some(team);
+                    }
+                }
+                linked.push(entry);
+            }
         }
         Ok((linked, replied, routed, stale))
     })
@@ -189,10 +238,11 @@ async fn resync(state: &Arc<AppState>) {
     }
 }
 
-/// The task a session change reached, and the team whose room heard about it.
+/// The task a session change reached, and the team whose room or swarm heard about it.
 struct Linked {
     task_id: String,
     room_team: Option<String>,
+    swarm_team: Option<String>,
     latched_outcome: Option<TaskOutcome>,
 }
 
@@ -243,6 +293,7 @@ fn latch_linked_with(
     Ok(Some(Linked {
         task_id: task.id,
         room_team,
+        swarm_team: None,
         latched_outcome,
     }))
 }
@@ -287,7 +338,16 @@ fn tell_room_with(
         Some((initial, actor)) => format!("{base_header} ({initial} → {actor})"),
         None => base_header,
     };
+    let is_swarm_task = store.find_team_mission_task_by_task(&task.id)?.is_some();
+    let channel = if is_swarm_task {
+        super::room::CHANNEL_SWARM_BOARD
+    } else {
+        super::room::CHANNEL_CONFERENCE
+    };
     let detail = extract_task_outcome_summary(agents, task, session, outcome, lang);
+    let truncated = detail
+        .as_ref()
+        .is_some_and(|(_, was_truncated)| *was_truncated);
     let is_swarm_worker_failure =
         task.bot_id.is_none() && matches!(outcome, TaskOutcome::Failure | TaskOutcome::Interrupted);
     let prefix = if is_swarm_worker_failure {
@@ -296,7 +356,7 @@ fn tell_room_with(
         ""
     };
     let text = match detail {
-        Some((body, _truncated)) if !body.trim().is_empty() => {
+        Some((body, _)) if !body.trim().is_empty() => {
             format!("{prefix}{header}\n\n{}", body.trim())
         }
         _ => format!("{prefix}{header}"),
@@ -318,6 +378,9 @@ fn tell_room_with(
         reply_state: None,
         origin_team_id: None,
         source_team_name: None,
+        channel: channel.to_owned(),
+        truncated,
+        session_id: task.session_id.clone(),
         created_at: now_ms(),
     })?;
     attach_worker_sender(store, task, msg_id)?;
@@ -384,7 +447,7 @@ pub(super) fn extract_task_outcome_detail(
     extract_task_outcome_summary(agents, task, session, outcome, lang).map(|(text, _)| text)
 }
 
-fn extract_task_outcome_summary(
+pub(super) fn extract_task_outcome_summary(
     agents: Option<&Agents>,
     task: &TaskRow,
     session: Option<&AgentSession>,
@@ -606,32 +669,26 @@ fn clean_archive_tail(raw: &str) -> String {
     lines[start..].join("\n")
 }
 
-fn maybe_tell_waiting_approval(
+pub(super) fn maybe_tell_waiting_approval(
     store: &Store,
     agents: &Agents,
     session: &AgentSession,
 ) -> Result<Option<String>, ErrorBody> {
-    if session.run != RunType::Chat
-        || !matches!(
-            session.activity.as_ref().map(|a| a.state),
-            Some(ActivityState::Waiting)
-        )
-    {
+    let Some(approval) = super::task_state::pending_approval(agents, session) else {
         return Ok(None);
-    }
+    };
     let Some(task) = store
         .find_task_by_session(&session.id)
         .map_err(store_error)?
     else {
         return Ok(None);
     };
+    let mission_task = store
+        .find_team_mission_task_by_task(&task.id)
+        .map_err(store_error)?;
     if task.outcome.is_some()
-        || task.bot_id.is_none()
-        || store
-            .find_team_mission_task_by_task(&task.id)
-            .map_err(store_error)?
-            .is_some()
-        || (task.origin != TaskOrigin::Room
+        || (mission_task.is_none()
+            && task.origin != TaskOrigin::Room
             && store
                 .task_delegation_parent(&task.id)
                 .map_err(store_error)?
@@ -639,21 +696,6 @@ fn maybe_tell_waiting_approval(
     {
         return Ok(None);
     }
-    let Ok(page) = agents.chat_history(&ChatHistoryParams {
-        session: session.id.clone(),
-        before: None,
-        limit: Some(25),
-    }) else {
-        return Ok(None);
-    };
-    let Some(approval) = page.items.iter().rev().find_map(|item| match &item.body {
-        ChatItemBody::Approval(approval) if approval.state == ApprovalState::Pending => {
-            Some(approval)
-        }
-        _ => None,
-    }) else {
-        return Ok(None);
-    };
     let key = format!("{}:{}", session.id, approval.request_id);
     {
         let mut posted = POSTED_WAITING_APPROVALS
@@ -663,40 +705,69 @@ fn maybe_tell_waiting_approval(
             return Ok(None);
         }
     }
+    let actor_name = if let Some(bot_id) = task.bot_id.as_deref() {
+        store
+            .get_bot(bot_id)
+            .map_err(store_error)?
+            .map(|b| b.name)
+            .unwrap_or_else(|| "bot".to_owned())
+    } else if let Some(worker_id) = mission_task.as_ref().and_then(|mt| mt.worker_id.as_deref()) {
+        store
+            .get_team_swarm_worker(worker_id)
+            .map_err(store_error)?
+            .map(|w| w.name)
+            .unwrap_or_else(|| "worker".to_owned())
+    } else {
+        "worker".to_owned()
+    };
     let lang = task_room_language(store, &task);
-    let summary = cut(approval.input_summary.trim(), 240);
+    let summary = cut(approval.input_summary.trim(), 180);
+    let detail_part = if summary.is_empty() {
+        String::new()
+    } else {
+        format!(" ({summary})")
+    };
     let text = match lang {
         RoomLanguage::English => format!(
-            "Waiting for you: \"{}\" needs approval for `{}` ({}). Open the Board card to approve, deny, or reply.",
-            task.title, approval.tool, summary
+            "@{actor_name} needs approval for `{}`{detail_part} — task `{}` · session `{}`.",
+            approval.tool, task.id, session.id
         ),
         RoomLanguage::Spanish => format!(
-            "Esperando tu respuesta: \"{}\" necesita aprobación para `{}` ({}). Abrí la tarjeta en el Board para aprobar, denegar o responder.",
-            task.title, approval.tool, summary
+            "@{actor_name} necesita aprobación para `{}`{detail_part} — tarea `{}` · sesión `{}`.",
+            approval.tool, task.id, session.id
         ),
     };
-    let msg_id = new_id();
-    store
-        .insert_team_room_message(&TeamRoomMessageRow {
-            id: msg_id.clone(),
-            team_id: task.team_id.clone(),
-            author: "bot".to_owned(),
-            bot_id: task.bot_id.clone(),
-            text,
-            task_id: Some(task.id.clone()),
-            routine_id: None,
-            card: None,
-            card_answer: None,
-            reply_to: None,
-            reply_bot_id: None,
-            reply_session: None,
-            reply_state: None,
-            origin_team_id: None,
-            source_team_name: None,
-            created_at: now_ms(),
-        })
-        .map_err(store_error)?;
-    attach_worker_sender(store, &task, msg_id).map_err(store_error)?;
+    let now = now_ms();
+    for channel in [
+        super::room::CHANNEL_CONFERENCE,
+        super::room::CHANNEL_SWARM_BOARD,
+    ] {
+        let msg_id = new_id();
+        store
+            .insert_team_room_message(&TeamRoomMessageRow {
+                id: msg_id.clone(),
+                team_id: task.team_id.clone(),
+                author: "bot".to_owned(),
+                bot_id: task.bot_id.clone(),
+                text: text.clone(),
+                task_id: Some(task.id.clone()),
+                routine_id: None,
+                card: None,
+                card_answer: None,
+                reply_to: None,
+                reply_bot_id: None,
+                reply_session: None,
+                reply_state: None,
+                origin_team_id: None,
+                source_team_name: None,
+                channel: channel.to_owned(),
+                truncated: false,
+                session_id: Some(session.id.clone()),
+                created_at: now,
+            })
+            .map_err(store_error)?;
+        attach_worker_sender(store, &task, msg_id).map_err(store_error)?;
+    }
     Ok(Some(task.team_id))
 }
 
@@ -715,11 +786,21 @@ fn publish_linked(state: &AppState, linked: &Linked) {
     if let Some(team) = &linked.room_team {
         publish_room(state, team.clone());
     }
+    if let Some(team) = &linked.swarm_team {
+        publish_swarm(state, team.clone());
+    }
 }
 
 fn publish_room(state: &AppState, team: String) {
     state.events.publish(ChangeEvent {
         topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+        id: team,
+    });
+}
+
+fn publish_swarm(state: &AppState, team: String) {
+    state.events.publish(ChangeEvent {
+        topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
         id: team,
     });
 }
@@ -1029,6 +1110,9 @@ mod tests {
                 reply_state: None,
                 origin_team_id: None,
                 source_team_name: None,
+                channel: super::super::room::CHANNEL_CONFERENCE.to_owned(),
+                truncated: false,
+                session_id: None,
                 created_at: now_ms(),
             })
             .expect("person message");
@@ -1076,6 +1160,9 @@ mod tests {
 
         let messages = store.list_team_room(&team.id, None).unwrap();
         let last = messages.last().expect("bot outcome message");
+        assert_eq!(last.channel, super::super::room::CHANNEL_CONFERENCE);
+        assert!(!last.truncated);
+        assert_eq!(last.session_id.as_deref(), Some("session-ok"));
         assert!(
             last.text.contains("Completada: Revisar duwest"),
             "{}",
@@ -1122,6 +1209,8 @@ mod tests {
 
         let messages = store.list_team_room(&task.team_id, None).unwrap();
         let posted = &messages[0];
+        assert!(posted.truncated);
+        assert_eq!(posted.session_id.as_deref(), Some("session-long"));
         assert_eq!(posted.task_id.as_deref(), Some(task.id.as_str()));
         assert!(
             posted.text.chars().count() < 550,
@@ -1292,6 +1381,7 @@ mod tests {
         assert!(did_latch);
 
         let messages = store.list_team_room(&team.id, None).unwrap();
+        assert_eq!(messages[0].channel, super::super::room::CHANNEL_SWARM_BOARD);
         assert!(
             messages[0].text.contains("Javier → Estrellita"),
             "expected reassignment attribution in room post: {}",
@@ -1361,5 +1451,278 @@ mod tests {
             "{}",
             same_msg.text
         );
+    }
+
+    #[test]
+    fn pending_approval_notifies_both_conference_and_swarm_board_once_per_request_id() {
+        use massorca_core_store::{
+            AgentSessionRow, NewChatItem, RunMode, SessionOrigin, TeamMissionRow,
+            TeamMissionTaskRow, TeamSwarmWorkerRow,
+        };
+        use massorca_protocol::methods::chat::{Approval, ApprovalState, ChatItemBody, RunType};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("store");
+        let agents = super::super::task_start::run_scope_tests::agents_over(&store, dir.path());
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "alpha".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1,
+        };
+        store.insert_team(&team).unwrap();
+        let mission = TeamMissionRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Fix build".to_owned(),
+            goal: "Fix build".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            origin_team_id: None,
+            origin_room_message_id: None,
+            created_at: 1,
+            updated_at: 1,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let proj_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&proj_dir).expect("proj dir");
+        let proj = massorca_core_store::ProjectRow {
+            id: "p-1".to_owned(),
+            kind: massorca_core_store::ProjectKind::Folder,
+            path: proj_dir.to_string_lossy().to_string(),
+            path_key: proj_dir.to_string_lossy().to_string(),
+            name: "proj".to_owned(),
+            workspaces_root: dir.path().join("ws-root").to_string_lossy().to_string(),
+            base_ref: None,
+            icon: None,
+            added_at: 1,
+        };
+        store.insert_project(&proj).unwrap();
+        let ws = massorca_core_store::WorkspaceRow {
+            id: "w-1".to_owned(),
+            project_id: "p-1".to_owned(),
+            kind: massorca_core_store::WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: proj.path.clone(),
+            path_key: proj.path.clone(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: massorca_core_store::WorkspaceState::Ready,
+            request_id: None,
+            created_at: 1,
+            comment: None,
+            in_place: true,
+            name_generated: false,
+        };
+        store.insert_workspace(&ws).unwrap();
+
+        let session_id = new_id();
+        store
+            .insert_agent_session_with_origin(
+                &AgentSessionRow {
+                    id: session_id.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id: "w-1".to_owned(),
+                    parent_id: None,
+                    title: Some("Worker".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: 1,
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                },
+                &SessionOrigin::default(),
+                Some("run-w1"),
+            )
+            .unwrap();
+        store.open_chat_journal(&session_id, "ep-1").unwrap();
+
+        let task = TaskRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "[Implementer] Fix build".to_owned(),
+            body: "Fix build".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: Some(session_id.clone()),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.insert_task(&task).unwrap();
+        let worker = TeamSwarmWorkerRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            mission_id: mission.id.clone(),
+            name: "implementer".to_owned(),
+            role: "Implementer".to_owned(),
+            brief: "Fix build".to_owned(),
+            character: "square".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: "running".to_owned(),
+            task_id: Some(task.id.clone()),
+            session_id: Some(session_id.clone()),
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1,
+            updated_at: 1,
+            closed_at: None,
+        };
+        store.insert_team_swarm_worker(&worker).unwrap();
+        store
+            .insert_team_mission_task(&TeamMissionTaskRow {
+                id: new_id(),
+                mission_id: mission.id,
+                team_id: team.id.clone(),
+                task_id: Some(task.id.clone()),
+                bot_id: None,
+                worker_id: Some(worker.id),
+                role: "Implementer".to_owned(),
+                brief: "Fix build".to_owned(),
+                read_only: false,
+                queue_state: "running".to_owned(),
+                queue_position: 1,
+                workspace_id: None,
+                branch: None,
+                bring_back_status: None,
+                bring_back_commit: None,
+                bring_back_conflicts: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let approval_body = serde_json::to_string(&ChatItemBody::Approval(Approval {
+            request_id: "req-bash-1".to_owned(),
+            tool: "Bash".to_owned(),
+            input_summary: "cargo test".to_owned(),
+            truncated: false,
+            tool_use_id: None,
+            can_always: false,
+            suggestions: Vec::new(),
+            state: ApprovalState::Pending,
+            scope: None,
+            settled_at_ms: None,
+        }))
+        .unwrap();
+        store
+            .add_chat_item(
+                &session_id,
+                &NewChatItem {
+                    id: "item-appr-1",
+                    turn: None,
+                    parent: None,
+                    at_ms: 2,
+                    item_type: "approval",
+                    body: &approval_body,
+                    text: None,
+                },
+                10,
+            )
+            .unwrap();
+
+        let waiting_session = session(
+            &session_id,
+            TerminalState::Live,
+            ActivityState::Waiting,
+            None,
+        );
+        let Session::Known(mut waiting_snapshot) = waiting_session else {
+            panic!("expected known session");
+        };
+        waiting_snapshot.run = RunType::Chat;
+
+        let first = super::maybe_tell_waiting_approval(&store, &agents, &waiting_snapshot)
+            .expect("first notification");
+        assert_eq!(first.as_deref(), Some(team.id.as_str()));
+
+        let room = store.list_team_room(&team.id, None).unwrap();
+        assert_eq!(room.len(), 2);
+        assert!(
+            room.iter()
+                .any(|m| m.channel == super::super::room::CHANNEL_CONFERENCE)
+        );
+        assert!(
+            room.iter()
+                .any(|m| m.channel == super::super::room::CHANNEL_SWARM_BOARD)
+        );
+        for msg in &room {
+            assert!(msg.text.contains("@implementer"), "{}", msg.text);
+            assert!(msg.text.contains("Bash"), "{}", msg.text);
+            assert!(msg.text.contains(&task.id), "{}", msg.text);
+            assert!(msg.text.contains(&session_id), "{}", msg.text);
+            assert!(!msg.truncated);
+            assert_eq!(msg.session_id.as_deref(), Some(session_id.as_str()));
+        }
+
+        // Duplicate notification for the same request_id is suppressed.
+        let repeat = super::maybe_tell_waiting_approval(&store, &agents, &waiting_snapshot)
+            .expect("repeat check");
+        assert_eq!(repeat, None);
+        assert_eq!(store.list_team_room(&team.id, None).unwrap().len(), 2);
+
+        // A new request_id notifies again.
+        let approval_body_2 = serde_json::to_string(&ChatItemBody::Approval(Approval {
+            request_id: "req-edit-2".to_owned(),
+            tool: "Edit".to_owned(),
+            input_summary: "src/lib.rs".to_owned(),
+            truncated: false,
+            tool_use_id: None,
+            can_always: false,
+            suggestions: Vec::new(),
+            state: ApprovalState::Pending,
+            scope: None,
+            settled_at_ms: None,
+        }))
+        .unwrap();
+        store
+            .add_chat_item(
+                &session_id,
+                &NewChatItem {
+                    id: "item-appr-2",
+                    turn: None,
+                    parent: None,
+                    at_ms: 3,
+                    item_type: "approval",
+                    body: &approval_body_2,
+                    text: None,
+                },
+                11,
+            )
+            .unwrap();
+        let second = super::maybe_tell_waiting_approval(&store, &agents, &waiting_snapshot)
+            .expect("second notification");
+        assert_eq!(second.as_deref(), Some(team.id.as_str()));
+        assert_eq!(store.list_team_room(&team.id, None).unwrap().len(), 4);
     }
 }

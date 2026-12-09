@@ -17,8 +17,8 @@ use massorca_protocol::methods::events::{
 };
 use massorca_protocol::methods::tasks::{TaskCreateParams, TaskOrigin};
 use massorca_protocol::methods::team_room::{
-    self, RoomAuthor, TeamRoomList, TeamRoomListParams, TeamRoomMessage, TeamRoomPostParams,
-    TeamRoomPosted,
+    self, RoomAuthor, RoomChannel, TeamRoomList, TeamRoomListParams, TeamRoomMessage,
+    TeamRoomPostParams, TeamRoomPosted,
 };
 use massorca_protocol::methods::teams::{RoutineAddParams, RoutineCadence, SwarmSenderKind};
 use massorca_protocol::methods::usage::AccountUsage;
@@ -37,7 +37,7 @@ use super::room_mention::{self, Mentions, Projects};
 use super::room_reply::{self, Conversation};
 use super::room_schedule::{Moment, scheduled_moment};
 use super::routines::{HostZone, add_routine, routine_view};
-use super::swarm::{insert_swarm_room_line, sender_names_for_room};
+use super::swarm::{insert_swarm_board_line, sender_names_for_room};
 use super::swarm_dispatch::dispatch_peer_handoff;
 use super::swarm_route::{
     RoomLanguage, mentions_coordinator, mentions_monitor, route_to_coordinator,
@@ -51,6 +51,10 @@ use super::{room_quote, room_reply_end, room_typing};
 const MAX_TEXT_CHARS: usize = 4000;
 /// Maximum concise length for an agent's direct room post before condensing with a session reference.
 const MAX_AGENT_ROOM_POST_CHARS: usize = 480;
+/// Room channel key for user-facing Conference Room lines.
+pub(super) const CHANNEL_CONFERENCE: &str = "conference";
+/// Room channel key for internal Swarm Board chatter.
+pub(super) const CHANNEL_SWARM_BOARD: &str = "swarm_board";
 /// The longest task title a line makes, in Unicode scalar values.
 const MAX_TITLE_CHARS: usize = 80;
 /// Lines `team.room_list` returns without a limit: the newest that many.
@@ -266,35 +270,81 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
     .await?;
     publish_changes(&ctx.state, &changes);
     for task in messages.iter().filter_map(|line| line.task.as_ref()) {
-        publish(&ctx, TOPIC_TASK_CHANGED, &task.id);
+        if changes.task.as_deref() != Some(task.id.as_str())
+            && !changes.extra_tasks.iter().any(|id| id == &task.id)
+        {
+            publish(&ctx, TOPIC_TASK_CHANGED, &task.id);
+        }
     }
-    if messages.iter().any(|line| line.routine.is_some()) {
+    if messages.iter().any(|line| line.routine.is_some())
+        && !changes.extra_teams.iter().any(|id| id == &team_id)
+    {
         publish(&ctx, TOPIC_TEAM_CHANGED, &team_id);
     }
-    if wake_monitor || changes.task.is_some() {
+    if (wake_monitor || changes.task.is_some())
+        && !changes.extra_swarms.iter().any(|id| id == &team_id)
+    {
         publish(&ctx, TOPIC_TEAM_SWARM_CHANGED, &team_id);
     }
     if wake_monitor {
         ctx.state.swarm_wakeup.notify_one();
     }
-    if changes.room.as_deref() != Some(team_id.as_str()) {
+    if changes.room.as_deref() != Some(team_id.as_str())
+        && !changes.extra_rooms.iter().any(|id| id == &team_id)
+    {
         publish(&ctx, TOPIC_TEAM_ROOM_CHANGED, &team_id);
     }
     Ok(TeamRoomPosted { messages })
 }
 
-fn condense_agent_room_text(text: String, session_ref: Option<&str>) -> String {
+fn condense_agent_room_text(text: String, session_ref: Option<&str>) -> (String, bool) {
     if text.chars().count() <= MAX_AGENT_ROOM_POST_CHARS {
-        return text;
+        return (text, false);
     }
-    match session_ref {
+    let condensed = match session_ref {
         Some(session) => {
             let suffix = format!(" (session:{session})");
             let budget = MAX_AGENT_ROOM_POST_CHARS.saturating_sub(suffix.chars().count());
             format!("{}{suffix}", room_quote::cut(text.trim(), budget))
         }
         None => room_quote::cut(text.trim(), MAX_AGENT_ROOM_POST_CHARS),
+    };
+    (condensed, true)
+}
+
+/// True when a bot run's `team.room_post` is internal bot/worker coordination chatter rather than
+/// a standalone user-facing reply.
+fn is_internal_agent_post(
+    store: &Store,
+    team_id: &str,
+    task_id: &str,
+    own_bot_id: &str,
+    text: &str,
+) -> Result<bool, ErrorBody> {
+    if store
+        .find_team_mission_task_by_task(task_id)
+        .map_err(store_error)?
+        .is_some()
+    {
+        return Ok(true);
     }
+    if mentions_coordinator(text) || mentions_monitor(text) {
+        return Ok(true);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("[done]")
+        || lower.contains("[blocked]")
+        || lower.contains("[ready-for-review]")
+    {
+        return Ok(true);
+    }
+    let bots = store.list_bots(team_id).map_err(store_error)?;
+    if let Some(target) = mentioned_bot(&bots, text)
+        && target.id != own_bot_id
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// A line from the agent run of `session`: it posts as the bot of the team's task that run works on, or as the bot of
@@ -317,11 +367,11 @@ fn agent_line(
         .map_err(store_error)?
         .filter(|task| task.team_id == team.id)
     else {
-        let condensed = condense_agent_room_text(text, Some(session));
-        return room_reply_end::bot_answer(store, team, session, named, &condensed)?
+        let (condensed, truncated) = condense_agent_room_text(text, Some(session));
+        return room_reply_end::bot_answer(store, team, session, named, &condensed, truncated)?
             .ok_or_else(not_a_bot);
     };
-    let text = condense_agent_room_text(text, None);
+    let (condensed, truncated) = condense_agent_room_text(text, None);
     let Some(bot_id) = task.bot_id.as_deref() else {
         if let Some(worker) = store
             .find_team_swarm_worker_by_session(session)
@@ -336,15 +386,17 @@ fn agent_line(
                     format!("an agent run posts only as its own worker, {}", worker.name),
                 ));
             }
-            return insert_swarm_room_line(
+            return insert_swarm_board_line(
                 store,
                 team,
                 SwarmSenderKind::Worker,
                 Some(worker.id),
                 &worker.name,
                 &worker.character,
-                text,
+                condensed,
                 Some(task.id),
+                truncated,
+                Some(session.to_owned()),
             );
         }
         return Err(not_a_bot());
@@ -358,7 +410,14 @@ fn agent_line(
             format!("an agent run posts only as its own bot, {}", own.name),
         ));
     }
-    insert_line(store, team, Some(&own), text, Some(task.id))
+    let mut row = new_line(team, Some(&own), condensed.clone(), Some(task.id.clone()));
+    if is_internal_agent_post(store, &team.id, &task.id, &own.id, &condensed)? {
+        row.channel = CHANNEL_SWARM_BOARD.to_owned();
+    }
+    row.truncated = truncated;
+    row.session_id = Some(session.to_owned());
+    insert_row(store, &row)?;
+    Ok(row)
 }
 
 /// What a person's line asks for besides its text: the bot it goes to when it names none, the line it replies to, and
@@ -843,6 +902,9 @@ pub(super) fn new_line(
         reply_state: None,
         origin_team_id: None,
         source_team_name: None,
+        channel: CHANNEL_CONFERENCE.to_owned(),
+        truncated: false,
+        session_id: None,
         created_at: now_ms(),
     }
 }
@@ -919,6 +981,10 @@ pub(super) fn views(
                         .map(|bot| bot.name.clone())
                 })
                 .or_else(|| swarm_senders.get(&row.id).cloned());
+            let session_id = row
+                .session_id
+                .clone()
+                .or_else(|| task.as_ref().and_then(|t| t.session_id.clone()));
             Ok(TeamRoomMessage {
                 id: row.id.clone(),
                 team_id: row.team_id.clone(),
@@ -927,9 +993,16 @@ pub(super) fn views(
                     "bot" => RoomAuthor::Bot,
                     _ => RoomAuthor::Unknown,
                 },
+                channel: match row.channel.as_str() {
+                    CHANNEL_CONFERENCE => RoomChannel::Conference,
+                    CHANNEL_SWARM_BOARD => RoomChannel::SwarmBoard,
+                    _ => RoomChannel::Unknown,
+                },
                 bot_id: row.bot_id.clone(),
                 bot_name,
                 text: row.text.clone(),
+                truncated: row.truncated,
+                session_id,
                 task,
                 routine,
                 card: card_view(row),

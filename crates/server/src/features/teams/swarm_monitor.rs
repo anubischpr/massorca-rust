@@ -20,9 +20,10 @@ use tokio::time::MissedTickBehavior;
 use crate::context::AppState;
 use crate::shutdown::ShutdownSignal;
 
-use super::swarm::{ensure_defaults, insert_swarm_room_line};
+use super::swarm::{ensure_defaults, insert_swarm_board_line};
 use super::swarm_route::RoomLanguage;
-use super::task_state;
+use super::task_outcome::maybe_tell_waiting_approval;
+use super::task_state::{self, Session};
 use super::{blocking_state, selectors, store_error};
 
 /// Teams for which Monitor is currently composing/checking an alert (`room.typing` source).
@@ -185,6 +186,15 @@ pub(super) fn check_active_missions(
                 .unwrap_or_default();
 
             for mt in &tasks {
+                if mt.queue_state == "running"
+                    && let Some(task_id) = mt.task_id.as_deref()
+                    && let Ok(Some(task)) = store.get_task(task_id)
+                    && let Ok(Session::Known(session)) = task_state::load(agents, &task)
+                    && maybe_tell_waiting_approval(store, agents, &session)?.is_some()
+                    && !alerted_teams.contains(&team.id)
+                {
+                    alerted_teams.push(team.id.clone());
+                }
                 let Some(reason) = detect_stall(store, agents, mt, now, stall_threshold_ms, lang)?
                 else {
                     continue;
@@ -199,7 +209,7 @@ pub(super) fn check_active_missions(
                 }
                 let target = responsible_mention(&bots, &workers, mt);
                 let text = format!("{target} [stall] {reason}{model_note}");
-                insert_swarm_room_line(
+                insert_swarm_board_line(
                     store,
                     &team,
                     SwarmSenderKind::Monitor,
@@ -208,6 +218,8 @@ pub(super) fn check_active_missions(
                     &monitor.character,
                     text,
                     mt.task_id.clone(),
+                    false,
+                    None,
                 )?;
                 if !alerted_teams.contains(&team.id) {
                     alerted_teams.push(team.id.clone());
@@ -231,7 +243,7 @@ pub(super) fn check_active_missions(
                 });
                 if !already_pinged {
                     let text = format!("{target} [stall] {reason}{model_note}");
-                    insert_swarm_room_line(
+                    insert_swarm_board_line(
                         store,
                         &team,
                         SwarmSenderKind::Monitor,
@@ -239,6 +251,8 @@ pub(super) fn check_active_missions(
                         "Monitor",
                         &monitor.character,
                         text,
+                        None,
+                        false,
                         None,
                     )?;
                     if !alerted_teams.contains(&team.id) {
@@ -557,6 +571,7 @@ mod tests {
 
         let room = store.list_team_room(&team.id, Some(10)).expect("room");
         assert_eq!(room.len(), 1);
+        assert_eq!(room[0].channel, super::super::room::CHANNEL_SWARM_BOARD);
         assert!(
             room[0].text.starts_with("@implementer [stall] "),
             "{}",
@@ -629,6 +644,9 @@ mod tests {
             reply_state: None,
             origin_team_id: None,
             source_team_name: None,
+            channel: super::super::room::CHANNEL_CONFERENCE.to_owned(),
+            truncated: false,
+            session_id: None,
             created_at: 1_000,
         };
         store.insert_team_room_message(&person_msg).expect("person");
