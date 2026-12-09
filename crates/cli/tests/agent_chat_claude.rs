@@ -210,3 +210,81 @@ fn a_cli_version_that_cannot_be_read_is_unknown_and_a_supported_one_is_listed() 
 fn sandbox_supported() -> (Sandbox, Logs) {
     sandbox(&[], &[], &[])
 }
+
+#[test]
+fn a_live_claude_chat_session_delegates_a_child_session_on_first_try() {
+    let (sandbox, _logs) = sandbox(
+        &[
+            await_input("user"),
+            frame(json!({ "type": "system", "subtype": "init", "claude_code_version": "2.1.330" })),
+            json!({
+                "id": "delegate-out",
+                "run_massorca": [
+                    "--json",
+                    "agent",
+                    "delegate",
+                    "--from",
+                    "$MASSORCA_AGENT_SESSION",
+                    "--kind",
+                    "fakechild",
+                    "--read-only",
+                    "--title",
+                    "Child check",
+                    "--prompt",
+                    "inspect"
+                ]
+            }),
+            result(true),
+        ],
+        &[],
+        &[],
+    );
+    let kinds_dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    let fake_child = json!({
+        "id": "fakechild",
+        "name": "Fake Child",
+        "program": [FAKE_AGENT],
+        "prompt": { "mode": "argv" },
+        "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" }
+    });
+    std::fs::write(kinds_dir.join("fakechild.json"), fake_child.to_string())
+        .expect("write fakechild kind");
+
+    let parent = start_chat(&sandbox, "delegate a read-only child");
+    let exec_text = runtime().block_on(async {
+        let client = connect(sandbox.home()).await;
+        let mut transcript = Transcript::open(&client, &parent).await;
+        let items = transcript
+            .until("the delegation command output and turn end", |items| {
+                (turns(items) == [(TurnState::Completed, Some(Outcome::Success))])
+                    .then(|| items.to_vec())
+            })
+            .await;
+        items
+            .into_iter()
+            .find_map(|item| match item.body {
+                ChatItemBody::AssistantMessage { text, .. } if text.starts_with("exec:") => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .expect("the assistant emitted the delegate command output")
+    });
+    let rest = exec_text.strip_prefix("exec:").expect("exec prefix");
+    let (code, payload) = rest.split_once(':').expect("code and output");
+    let (stdout, _stderr) = payload.rsplit_once(':').expect("stdout and stderr");
+    assert_eq!(code, "0", "delegate must exit 0 on first try: {exec_text}");
+    let doc: serde_json::Value = serde_json::from_str(stdout).expect("JSON from delegate");
+    assert_eq!(doc["ok"], true, "{doc}");
+    let child_id = doc["result"]["id"]
+        .as_str()
+        .expect("child session id")
+        .to_owned();
+    assert_eq!(doc["result"]["parent_id"], parent.as_str(), "{doc}");
+
+    let tree = sandbox.json_ok("default", &["agent", "tree", &parent]);
+    let children = tree["children"].as_array().expect("children");
+    assert_eq!(children.len(), 1, "{tree}");
+    assert_eq!(children[0]["id"], child_id.as_str(), "{tree}");
+    assert_eq!(children[0]["parent_id"], parent.as_str(), "{tree}");
+}

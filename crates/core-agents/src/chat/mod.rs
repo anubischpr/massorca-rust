@@ -10,8 +10,10 @@
 //! - `pipe`: the piped child process, its reader, writer and exit.
 
 pub mod adapter;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod gentle_shell;
 pub(crate) mod journal;
 pub(crate) mod pipe;
 pub(crate) mod recorded_writes;
@@ -22,8 +24,10 @@ pub mod version;
 use std::time::Duration;
 
 pub use adapter::{ApprovalAnswer, ChatAdapter, JournalOp, approval_key};
+pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
+pub use gentle_shell::GentleShellAdapter;
 use massorca_protocol::methods::chat::ChatBatch;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use test_adapter::TestAdapter;

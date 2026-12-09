@@ -1,0 +1,310 @@
+use massorca_protocol::methods::agents::Outcome;
+use massorca_protocol::methods::chat::{
+    ApprovalDecision, ApprovalScope, ChatItemBody, DiffStatus, MessageState, NoticeLevel,
+    ToolStatus, TurnState,
+};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::chat::adapter::approval_key;
+use crate::kind::PermissionModeDecl;
+
+fn parse_line(bytes: Vec<u8>) -> Value {
+    let text = String::from_utf8(bytes).expect("utf-8");
+    let body = text.strip_suffix('\n').expect("trailing newline");
+    assert!(!body.contains('\n'), "{text:?}");
+    serde_json::from_str(body).expect("json line")
+}
+
+fn mode_decl(id: &str, bypass: bool) -> PermissionModeDecl {
+    PermissionModeDecl {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: None,
+        args: Vec::new(),
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass,
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    }
+}
+
+#[test]
+fn launch_args_and_env_wire_rpc_mode_resume_and_interactive_host() {
+    let mut adapter = GentleShellAdapter::new();
+    let args = adapter.launch_args(vec![
+        "--model".to_owned(),
+        "anthropic/claude-sonnet-4".to_owned(),
+        "--thinking".to_owned(),
+        "high".to_owned(),
+        "--".to_owned(),
+        "--session".to_owned(),
+        "gs-sess-9".to_owned(),
+    ]);
+    assert_eq!(
+        args,
+        vec![
+            "--",
+            "--mode",
+            "rpc",
+            "--model",
+            "anthropic/claude-sonnet-4",
+            "--thinking",
+            "high",
+            "--session",
+            "gs-sess-9",
+        ]
+    );
+    assert_eq!(
+        adapter.launch_env(),
+        vec![("GENTLE_SHELL_INTERACTIVE_HOST".to_owned(), "1".to_owned())]
+    );
+
+    let opening = parse_line(adapter.opening());
+    assert_eq!(opening["type"], "get_state");
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "id": opening["id"],
+                "type": "response",
+                "command": "get_state",
+                "success": true,
+                "data": { "sessionId": "gs-sess-9" }
+            })
+            .to_string()
+        ),
+        vec![JournalOp::LearnRef {
+            agent_ref: "gs-sess-9".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn streams_thinking_text_tools_diffs_usage_and_settles_turn() {
+    let mut adapter = GentleShellAdapter::new();
+    let prompt = parse_line(adapter.encode_prompt("check build"));
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["message"], "check build");
+
+    assert!(
+        adapter
+            .translate(&json!({ "type": "agent_start" }).to_string())
+            .is_empty()
+    );
+    assert!(
+        adapter
+            .translate(
+                &json!({ "type": "message_start", "message": { "role": "assistant" } }).to_string()
+            )
+            .is_empty()
+    );
+
+    let thought_key = format!("thought:{}:1:1:0", adapter.run);
+    let msg_key = format!("msg:{}:1:1:1", adapter.run);
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_start", "contentIndex": 0 }
+            })
+            .to_string()
+        ),
+        vec![JournalOp::Add {
+            key: Some(thought_key.clone()),
+            parent: None,
+            body: ChatItemBody::Thinking {
+                text: String::new(),
+                state: MessageState::Running,
+            },
+        }]
+    );
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "Checking..." }
+            })
+            .to_string()
+        ),
+        vec![JournalOp::Append {
+            key: thought_key,
+            text: "Checking...".to_owned(),
+        }]
+    );
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_start", "contentIndex": 1 }
+            })
+            .to_string()
+        ),
+        vec![JournalOp::Add {
+            key: Some(msg_key.clone()),
+            parent: None,
+            body: ChatItemBody::AssistantMessage {
+                text: String::new(),
+                state: MessageState::Running,
+            },
+        }]
+    );
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "contentIndex": 1, "delta": "All green." }
+            })
+            .to_string()
+        ),
+        vec![JournalOp::Append {
+            key: msg_key,
+            text: "All green.".to_owned(),
+        }]
+    );
+
+    let tool_start = adapter.translate(
+        &json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call-1",
+            "toolName": "edit",
+            "args": { "path": "src/main.rs", "newText": "fn main() {}\n" }
+        })
+        .to_string(),
+    );
+    assert!(matches!(
+        tool_start.as_slice(),
+        [JournalOp::Add { body: ChatItemBody::ToolUse(tool), .. }]
+            if tool.tool_use_id == "call-1" && tool.status == ToolStatus::Started
+    ));
+
+    let tool_end = adapter.translate(
+        &json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call-1",
+            "toolName": "edit",
+            "result": { "content": [{ "type": "text", "text": "ok" }] },
+            "isError": false
+        })
+        .to_string(),
+    );
+    assert!(matches!(
+        tool_end.as_slice(),
+        [
+            JournalOp::Replace { body: ChatItemBody::ToolUse(tool), .. },
+            JournalOp::Add { body: ChatItemBody::Diff { path, status: DiffStatus::Modified, .. }, .. }
+        ] if tool.status == ToolStatus::Completed && path == "src/main.rs"
+    ));
+
+    let msg_end = adapter.translate(
+        &json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "Checking..." },
+                    { "type": "text", "text": "All green." }
+                ],
+                "usage": { "input": 50, "cacheRead": 10, "output": 12, "totalTokens": 72 }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(msg_end.len(), 3);
+    assert!(matches!(&msg_end[2], JournalOp::Usage { usage } if usage.total_tokens == 72));
+
+    let settled =
+        adapter.translate(&json!({ "type": "agent_settled", "aborted": false }).to_string());
+    assert_eq!(
+        settled,
+        vec![JournalOp::EndTurn {
+            state: TurnState::Completed,
+            outcome: Some(Outcome::Success),
+        }]
+    );
+}
+
+#[test]
+fn live_mode_switch_dialogs_and_interrupt_work() {
+    let mut adapter = GentleShellAdapter::new();
+    let mode_cmd = parse_line(
+        adapter
+            .encode_set_mode(&mode_decl("auto", false))
+            .expect("live mode switch"),
+    );
+    assert_eq!(mode_cmd["type"], "prompt");
+    assert_eq!(mode_cmd["message"], "/gentle:mode auto");
+    assert!(
+        adapter
+            .translate(
+                &json!({
+                    "id": mode_cmd["id"],
+                    "type": "response",
+                    "command": "prompt",
+                    "success": true,
+                    "data": { "disposition": "handled" }
+                })
+                .to_string()
+            )
+            .is_empty()
+    );
+    assert_eq!(adapter.encode_set_mode(&mode_decl("unknown", false)), None);
+
+    // Select dialog becomes pending Approval with always option.
+    let ops = adapter.translate(
+        &json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": "select",
+            "title": "Allow guarded command?",
+            "options": ["Allow once", "Allow for this session", "Deny"]
+        })
+        .to_string(),
+    );
+    let req_id = format!("{}:ui-1", adapter.run);
+    assert!(matches!(
+        ops.as_slice(),
+        [JournalOp::Add { key: Some(key), body: ChatItemBody::Approval(approval), .. }]
+            if *key == approval_key(&req_id) && approval.can_always
+    ));
+    let answer = parse_line(
+        adapter
+            .encode_approval(
+                &req_id,
+                &ApprovalAnswer {
+                    decision: ApprovalDecision::Allow,
+                    scope: ApprovalScope::Always,
+                    message: None,
+                },
+            )
+            .expect("approval answer"),
+    );
+    assert_eq!(answer["type"], "extension_ui_response");
+    assert_eq!(answer["id"], "ui-1");
+    assert_eq!(answer["value"], "Allow for this session");
+    adapter.forget_request(&req_id);
+
+    // Interrupt sends abort and skips late agent_settled.
+    adapter.translate(&json!({ "type": "agent_start" }).to_string());
+    let abort = parse_line(adapter.encode_interrupt().expect("abort"));
+    assert_eq!(abort["type"], "abort");
+    assert!(
+        adapter
+            .translate(&json!({ "type": "agent_settled", "aborted": true }).to_string())
+            .is_empty()
+    );
+
+    let bad = adapter.translate("not json");
+    assert!(matches!(
+        bad.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+}

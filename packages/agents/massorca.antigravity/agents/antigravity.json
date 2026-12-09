@@ -9,6 +9,7 @@
   "resume": ["--conversation", "{ref}"],
   "session_ref": { "history": { "dir": "{home}/.gemini/antigravity-cli", "file": "history.jsonl", "folder": "workspace", "time": "timestamp", "conversation": "conversationId" } },
   "status": { "mechanism": "none" },
+  "chat": { "adapter": "antigravity-acp", "min_version": "1.5.25", "max_major": 1 },
   "permission_modes": [
     {
       "id": "auto",

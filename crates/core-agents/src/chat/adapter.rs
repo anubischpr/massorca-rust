@@ -126,4 +126,9 @@ pub trait ChatAdapter: Send {
     fn encode_set_mode(&mut self, _mode: &PermissionModeDecl) -> Option<Vec<u8>> {
         None
     }
+
+    /// Extra environment variables this dialect requires on the spawned child process.
+    fn launch_env(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }

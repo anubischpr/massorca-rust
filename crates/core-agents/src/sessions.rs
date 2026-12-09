@@ -76,7 +76,7 @@ mod restart;
 mod settings;
 
 pub use chat::ChatOpened;
-use chat::{ChatRun, RunStart, Started};
+use chat::{ChatLaunch, ChatRun, RunStart, Started};
 use delegation::DelegationView;
 use fork::ForkFrom;
 
@@ -1067,7 +1067,7 @@ impl Agents {
             live.insert(
                 session_id.clone(),
                 LiveRun {
-                    token,
+                    token: token.clone(),
                     rules: HookRules::of(&decl),
                     prompt: PromptRules::of(&decl),
                     pending: plan.pending_prompt.as_deref().map(PendingPrompt::new),
@@ -1097,14 +1097,15 @@ impl Agents {
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
             RunStart::Chat(adapter) => self
-                .spawn_chat_run(
-                    &session_id,
+                .spawn_chat_run(ChatLaunch {
+                    session: &session_id,
+                    token,
                     plan,
-                    &workspace.id,
-                    &workspace.path,
+                    workspace_id: &workspace.id,
+                    cwd: &workspace.path,
                     adapter,
-                    decl.prompt.mention.clone(),
-                )
+                    mention: decl.prompt.mention.clone(),
+                })
                 .map(Started::Chat),
         }
         .inspect_err(|_| {
@@ -1484,7 +1485,7 @@ impl Agents {
             live.insert(
                 row.id.clone(),
                 LiveRun {
-                    token,
+                    token: token.clone(),
                     rules: HookRules::of(&decl),
                     prompt: PromptRules::of(&decl),
                     pending: None,
@@ -1508,14 +1509,15 @@ impl Agents {
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
             Some(adapter) => self
-                .spawn_chat_run(
-                    &row.id,
+                .spawn_chat_run(ChatLaunch {
+                    session: &row.id,
+                    token,
                     plan,
-                    &workspace.id,
-                    &workspace.path,
+                    workspace_id: &workspace.id,
+                    cwd: &workspace.path,
                     adapter,
-                    decl.prompt.mention.clone(),
-                )
+                    mention: decl.prompt.mention.clone(),
+                })
                 .map(Started::Chat),
         }
         .inspect_err(|_| {
@@ -1680,8 +1682,18 @@ impl Agents {
     }
 
     /// Whether `token` is the run token of a live run of `session`, compared in constant time.
+    /// Keeps `status` and `chat_runs` locks disjoint.
     pub fn run_token_matches(&self, session: &str, token: &str) -> bool {
-        lock(&self.inner.status)
+        if token.is_empty() {
+            return false;
+        }
+        let in_status = lock(&self.inner.status)
+            .get(session)
+            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token));
+        if in_status {
+            return true;
+        }
+        lock(&self.inner.chat_runs)
             .get(session)
             .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token))
     }

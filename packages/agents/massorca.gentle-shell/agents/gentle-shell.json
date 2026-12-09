@@ -6,8 +6,10 @@
   "program": ["gentle-shell"],
   "args": [],
   "prompt": { "mode": "argv", "separator": false, "paste": "plain", "submit": "\r" },
+  "session_ref": { "learn": "sessionId" },
   "resume": ["--", "--session", "{ref}"],
   "status": { "mechanism": "none" },
+  "chat": { "adapter": "gentle-shell-rpc", "min_version": "5.0.0", "max_major": 5 },
   "ready_screen": "✿ waiting for input",
   "credentials": { "home_env": "PI_CODING_AGENT_DIR", "files": [], "strip_env": [] },
   "instructions": {
