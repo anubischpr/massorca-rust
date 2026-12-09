@@ -1996,4 +1996,58 @@ mod tests {
         assert!(cx.debug_bounds("composer-mention-file-icon-5").is_none());
         assert!(cx.debug_bounds("composer-mention-agent-icon-5").is_none());
     }
+
+    #[gpui::test]
+    fn room_configured_composer_has_no_receiver_dropdown_and_routes_via_at_mentions(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::team_character::{CharacterState, TeamShape};
+
+        cx.update(bind_keys);
+        let (composer, cx) = cx.add_window_view(|_, cx| {
+            Composer::new(picker_state(), access(), cx)
+                .placeholder("Ask the team, or name a bot with @", cx)
+                .attach(false)
+                .model_picker(false)
+                .voice(false)
+                .queueing(false)
+        });
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        assert!(cx.debug_bounds("composer-access").is_some());
+        assert!(cx.debug_bounds("button:room-receiver").is_none());
+
+        cx.simulate_input("@ma");
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(
+                vec![
+                    MentionItem::bot(
+                        "b1",
+                        "Mara",
+                        "@Mara",
+                        TeamShape::Hexagon,
+                        CharacterState::Idle,
+                    )
+                    .detail("Reviewer"),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(composer.read_with(cx, |c, _| c.mention_chips().len()), 1);
+
+        // Updating a non-empty draft (e.g., quote fallback) preserves mention chips.
+        composer.update(cx, |c, cx| c.set_draft("check the logs", cx));
+        assert_eq!(composer.read_with(cx, |c, _| c.mention_chips().len()), 1);
+
+        cx.simulate_keystrokes("enter");
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::Send("@Mara check the logs".to_owned()))
+        );
+    }
 }

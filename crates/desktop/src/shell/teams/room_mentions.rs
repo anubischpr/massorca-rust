@@ -253,6 +253,12 @@ fn resolve_bot_character(
         let shape = team
             .system_role(SystemRoleKind::Coordinator)
             .map(|r| swarm_shape(r.character))
+            .filter(|_| {
+                team.system_role(SystemRoleKind::Coordinator)
+                    .is_some_and(|r| {
+                        r.character != massorca_protocol::methods::teams::SwarmCharacter::Unknown
+                    })
+            })
             .unwrap_or_else(|| team_shape(team.character));
         return Some((
             shape,

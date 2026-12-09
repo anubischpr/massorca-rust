@@ -26,7 +26,7 @@ dialog shell/work_panel.rs 1
 dialog shell/workspace_dialog_views.rs 2
 menu shell/marketplace/more_menu.rs 1
 menu shell/teams/card_menu.rs 1
-menu shell/teams/conference.rs 1
+menu shell/teams/conference.rs 0
 menu shell/teams/filters.rs 1
 menu shell/teams/memory_menu.rs 1
 menu shell/teams/routine_menu.rs 1

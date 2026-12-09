@@ -12,39 +12,43 @@ use std::time::Instant;
 use super::super::Shell;
 use super::room_mentions::MentionSuggestions;
 use super::swarm_panel::active_work_groups_panel;
-use super::{
-    bot_character_state, coordinator_character_state, monitor_character_state, swarm_shape,
-    swarm_worker_character_state, team_character_state, team_pill, team_shape,
-};
+use super::{bot_character_state, swarm_shape, team_character_state, team_pill, team_shape};
 use crate::model::canvas::Canvas;
+use crate::model::shell::HostReach;
 use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
-    TeamPage, receiver, room_view,
+    TeamPage, receiver, room_view, swarm_to_team_character,
 };
 use crate::service::NO_CARDS;
+use crate::shell::start_page::agent_brands;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Pixels, Point,
-    SharedString, Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context,
+    CursorStyle, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hsla,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, ParentElement, Pixels, Point, Render, SharedString, Style, Styled, Subscription,
+    TextAlign, TextRun, WeakEntity, Window, div, point, prelude::*, px, size,
 };
 use jiff::tz::TimeZone;
 use massorca_protocol::methods::team_room::{
     RoomAuthor, RoomCard, TeamRoomAnswerParams, TeamRoomPostParams,
 };
 use massorca_protocol::methods::teams::{
-    SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamAccess,
+    SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamAccess, TeamCharacter,
 };
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
 use massorca_ui::components::composer::{AccessMode, Composer, ComposerEvent};
-use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
-use massorca_ui::components::model_picker::{Choice, PickerState};
-use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::menu::MenuView;
+use massorca_ui::components::model_picker::{AgentBrand, Choice, PickerState};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
+use massorca_ui::components::text_editing::layout::Shaped;
+use massorca_ui::components::text_editing::{TextBuffer, normalize_line_breaks};
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3,
-    SPACE_4, SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
+    Color, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_4, SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
+    TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -53,12 +57,11 @@ const NO_SERVICE: &str = "The Conference room needs a connected MassOrca service
 /// The name a choice card is posted under.
 const ROOM_SPEAKER: &str = "Conference room";
 
-/// The room's state the shell keeps: the composer of the team on screen, each team's picked receiver, and any
-/// non-send refusal notice.
+/// The room's state the shell keeps: the composer of the team on screen, active message text
+/// selection, and any non-send refusal notice.
 #[derive(Default)]
 pub(in crate::shell) struct RoomPage {
     composer: Option<RoomComposer>,
-    picks: BTreeMap<TeamId, BotId>,
     sending: bool,
     notice: Option<(TeamId, String)>,
     /// The choice card whose answer is on its way.
@@ -77,6 +80,9 @@ pub(in crate::shell) struct RoomPage {
     bringing_back: Option<String>,
     /// Immediate optimistic typing indicator shown between send and the next server read.
     optimistic_typing: Option<OptimisticTyping>,
+    /// Active selectable message text in the room so only one message holds selection at once.
+    active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+    /// Legacy receiver menu slot kept empty (`shell/mod.rs` reads it as `None`).
     pub(in crate::shell) receiver_menu: Option<OpenReceiverMenu>,
     /// What the composer's last `@` word can name (AUTO-13).
     pub(in crate::shell) mentions: MentionSuggestions,
@@ -96,12 +102,10 @@ impl fmt::Debug for RoomPage {
                 "team",
                 &self.composer.as_ref().map(|composer| composer.team),
             )
-            .field("picks", &self.picks)
             .field("sending", &self.sending)
             .field("notice", &self.notice)
             .field("reply", &self.reply)
             .field("answering", &self.answering)
-            .field("receiver_menu", &self.receiver_menu.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -109,21 +113,13 @@ impl fmt::Debug for RoomPage {
 struct RoomComposer {
     team: TeamId,
     composer: Entity<Composer>,
-    receiver: Rc<RefCell<ReceiverControlState>>,
     _events: Subscription,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ReceiverControlState {
-    label: String,
-    enabled: bool,
-}
-
-/// The receiver menu on screen: the team's bots, and where it opened.
+/// Legacy receiver menu handle kept for `shell/mod.rs` overlay plumbing (always `None`).
 pub(in crate::shell) struct OpenReceiverMenu {
     pub(in crate::shell) menu: Entity<MenuView>,
     pub(in crate::shell) at: Point<Pixels>,
-    _subscription: Subscription,
 }
 
 /// What the Conference page draws.
@@ -142,6 +138,10 @@ pub(in crate::shell) struct RoomFrame {
     typing: Vec<TypingEntry>,
     /// The quote of the bot line the next line replies to.
     replying: Option<String>,
+    /// Brand colours keyed by agent kind id for coloring bot/role names.
+    brands: BTreeMap<String, AgentBrand>,
+    /// Shared tracker so only one room message keeps an active text selection.
+    active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     /// Whether Swarm Mode (`team-swarm/1` / Coordinator & Monitor) is available.
     pub(super) swarm_offered: bool,
     /// Whether the Active Work Groups panel is collapsed for this team.
@@ -220,33 +220,13 @@ impl Shell {
         {
             typing_names.push(opt.target.clone());
         }
+        let brands = {
+            let state = self.store.read(cx).state();
+            let (installed, catalogue) = state.extension_lists();
+            agent_brands(installed, catalogue)
+        };
         let typing = typing_entries(&typing_names, &team);
-        let (composer, receiver_state) = self.room_composer(team_id, cx);
-        let ready = matches!(view, RoomView::Lines(_)) && (!team.bots.is_empty() || swarm_offered);
-        let picked = self.room_page.picks.get(&team_id).copied();
-        let receiver = room_receiver(&team, picked, swarm_offered)
-            .and_then(|bot| team.bot(bot))
-            .map(|bot| (bot.name.clone(), team.lead == Some(bot.id)));
-        let receiver_label = match &receiver {
-            Some((name, true)) => format!("Lead bot: {name}"),
-            Some((name, false)) => format!("To: {name}"),
-            None if swarm_offered => "To: Coordinator".to_owned(),
-            None if !team.bots.is_empty() => "To: choose on a card".to_owned(),
-            None => "No bot".to_owned(),
-        };
-        let next_receiver = ReceiverControlState {
-            label: receiver_label,
-            enabled: ready && !team.bots.is_empty(),
-        };
-        let receiver_changed = {
-            let mut current = receiver_state.borrow_mut();
-            if *current == next_receiver {
-                false
-            } else {
-                *current = next_receiver;
-                true
-            }
-        };
+        let composer = self.room_composer(team_id, cx);
         let (access_modes, access_selected, access_details) = team_access_options(team.access);
         composer.update(cx, |composer, cx| {
             // Keep the Conference Room composer always unlocked while background tasks run.
@@ -264,9 +244,6 @@ impl Shell {
                     RoomView::Unavailable(sentence) => Some(SharedString::from(sentence.clone())),
                 };
                 composer.set_send_unavailable(unavailable, cx);
-            }
-            if receiver_changed {
-                cx.notify();
             }
         });
         let notice = self
@@ -290,6 +267,8 @@ impl Shell {
                 .as_ref()
                 .filter(|(team, _, _)| *team == team_id && answers_replies)
                 .map(|(_, _, quote)| quote.clone()),
+            brands,
+            active_selection: self.room_page.active_selection.clone(),
             swarm_offered,
             work_groups_collapsed: self.room_page.collapsed_work_groups.contains(&team_id),
             cancelling_mission: self.room_page.cancelling_mission.clone(),
@@ -368,7 +347,7 @@ impl Shell {
         .detach();
     }
 
-    /// Makes the next line of `team`'s room a reply to the bot line `line`, quoted as `quote`.
+    /// Makes the next line of `team`'s room a reply to the line `line`, quoted as `quote`.
     pub(in crate::shell) fn reply_to_room_line(
         &mut self,
         team: TeamId,
@@ -378,6 +357,52 @@ impl Shell {
     ) {
         self.room_page.reply = Some((team, line, quote));
         cx.notify();
+    }
+
+    /// Quotes an excerpt from a room line into the composer, preserving `reply_to` and the quote
+    /// banner when replies are supported.
+    fn quote_room_line(
+        &mut self,
+        team: TeamId,
+        target: RoomQuoteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = target.excerpt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let quote = format!("{}: {trimmed}", target.speaker);
+        if target.answers_replies {
+            self.reply_to_room_line(team, target.line, quote, cx);
+        } else {
+            let composer = self.room_composer(team, cx);
+            composer.update(cx, |composer, cx| {
+                let existing = composer.draft(cx);
+                let formatted = quoted_markdown_block(&quote);
+                let next = if existing.trim().is_empty() {
+                    format!("{formatted}\n")
+                } else {
+                    format!("{formatted}\n\n{existing}")
+                };
+                composer.set_draft(&next, cx);
+            });
+            cx.notify();
+        }
+        self.focus_room_composer(team, window, cx);
+    }
+
+    /// Focuses the active Conference Room composer for `team`.
+    fn focus_room_composer(&mut self, team: TeamId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(composer) = self
+            .room_page
+            .composer
+            .as_ref()
+            .filter(|composer| composer.team == team)
+        {
+            let entity = composer.composer.clone();
+            entity.update(cx, |composer, cx| composer.focus(window, cx));
+        }
     }
 
     /// The shared `Composer` entity of `team`'s room, once created.
@@ -391,18 +416,14 @@ impl Shell {
     }
 
     /// The shared `Composer` of `team`'s room; a new team gets a fresh composer.
-    fn room_composer(
-        &mut self,
-        team: TeamId,
-        cx: &mut Context<Self>,
-    ) -> (Entity<Composer>, Rc<RefCell<ReceiverControlState>>) {
+    fn room_composer(&mut self, team: TeamId, cx: &mut Context<Self>) -> Entity<Composer> {
         if let Some(composer) = self
             .room_page
             .composer
             .as_ref()
             .filter(|composer| composer.team == team)
         {
-            return (composer.composer.clone(), composer.receiver.clone());
+            return composer.composer.clone();
         }
         let picker = PickerState::new(
             Vec::new(),
@@ -412,9 +433,6 @@ impl Shell {
                 fast: false,
             },
         );
-        let receiver = Rc::new(RefCell::new(ReceiverControlState::default()));
-        let receiver_control = receiver.clone();
-        let pick_shell = cx.entity().downgrade();
         let composer = cx.new(|cx| {
             Composer::new(picker, team_access_modes(), cx)
                 .placeholder("Ask the team, or name a bot with @", cx)
@@ -428,23 +446,6 @@ impl Shell {
                 .model_picker(false)
                 .voice(false)
                 .queueing(false)
-                .leading_control(move |_, _| {
-                    let state = receiver_control.borrow();
-                    let label = state.label.clone();
-                    let enabled = state.enabled;
-                    let pick = pick_shell.clone();
-                    Button::new("room-receiver", label)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .trailing_icon(IconName::ChevronDown)
-                        .disabled(!enabled)
-                        .on_click(move |window, cx| {
-                            let _ = pick.update(cx, |shell, cx| {
-                                shell.open_receiver_menu(team, window, cx);
-                            });
-                        })
-                        .into_any_element()
-                })
         });
         let events = cx.subscribe(
             &composer,
@@ -468,10 +469,9 @@ impl Shell {
         self.room_page.composer = Some(RoomComposer {
             team,
             composer: composer.clone(),
-            receiver: receiver.clone(),
             _events: events,
         });
-        (composer, receiver)
+        composer
     }
 
     /// Posts the composer's text to `team`'s room. The draft stays until the service accepts it; a refusal
@@ -495,8 +495,12 @@ impl Shell {
             return;
         };
         let swarm_offered = self.model.teams().is_swarm_offered() || team_data.swarm.is_some();
-        let picked = self.room_page.picks.get(&team).copied();
-        let chosen = room_receiver(&team_data, picked, swarm_offered);
+        // Without a `To:` dropdown, targeting a specific bot uses `@`; otherwise Swarm Mode defaults to Coordinator.
+        let chosen = if swarm_offered {
+            None
+        } else {
+            receiver(&team_data, None)
+        };
         let to = chosen.and_then(|bot| {
             self.store
                 .read(cx)
@@ -549,7 +553,7 @@ impl Shell {
             reply_to,
             ask: None,
             // Without an explicit receiver, a host that routes places the line; Coordinator handles Swarm Mode.
-            route: (picked.is_none() || chosen.is_none()).then_some(true),
+            route: Some(true),
         };
         cx.spawn(async move |this, cx| {
             let answer = service.post_to_team_room(params).await;
@@ -623,64 +627,6 @@ impl Shell {
         })
         .detach();
     }
-
-    /// Opens the menu of the bots a line naming none can go to, at the pointer.
-    pub(in crate::shell) fn open_receiver_menu(
-        &mut self,
-        team: TeamId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(team_data) = self.model.teams().team(team) else {
-            return;
-        };
-        let swarm_offered = self.model.teams().is_swarm_offered() || team_data.swarm.is_some();
-        let picked = self.room_page.picks.get(&team).copied();
-        let chosen = room_receiver(team_data, picked, swarm_offered);
-        let bots: Vec<BotId> = team_data.bots.iter().map(|bot| bot.id).collect();
-        let mut entries: Vec<MenuEntry> = team_data
-            .bots
-            .iter()
-            .map(|bot| {
-                let label = if team_data.lead == Some(bot.id) {
-                    format!("{} (lead)", bot.name)
-                } else {
-                    bot.name.clone()
-                };
-                MenuItem::new(label).checked(Some(bot.id) == chosen).into()
-            })
-            .collect();
-        let auto_row = if swarm_offered {
-            let row = entries.len();
-            entries.push(
-                MenuItem::new("Auto (Coordinator routes)")
-                    .checked(picked.is_none())
-                    .into(),
-            );
-            Some(row)
-        } else {
-            None
-        };
-        let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(OverlayLayer::Page));
-        let subscription =
-            cx.subscribe_in(&menu, window, move |shell, _, event: &MenuEvent, _, cx| {
-                shell.room_page.receiver_menu = None;
-                if let MenuEvent::Chosen(choice) = event {
-                    if auto_row == Some(choice.row) {
-                        shell.room_page.picks.remove(&team);
-                    } else if let Some(bot) = bots.get(choice.row) {
-                        shell.room_page.picks.insert(team, *bot);
-                    }
-                }
-                cx.notify();
-            });
-        self.room_page.receiver_menu = Some(OpenReceiverMenu {
-            menu,
-            at: window.mouse_position(),
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
 }
 
 fn team_access_modes() -> Vec<AccessMode> {
@@ -718,13 +664,87 @@ fn team_access_from_index(index: usize) -> TeamAccess {
     }
 }
 
-/// The explicit bot receiver for `team`, or `None` when Swarm Mode routes via Coordinator by default.
-fn room_receiver(team: &Team, picked: Option<BotId>, swarm_offered: bool) -> Option<BotId> {
-    let picked = picked.filter(|bot| team.bot(*bot).is_some());
-    if swarm_offered {
-        picked
+struct RoomQuoteTarget {
+    line: String,
+    speaker: String,
+    excerpt: String,
+    answers_replies: bool,
+}
+
+fn quoted_markdown_block(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Effective character for the team and its Coordinator (Team == Coordinator).
+fn team_effective_character(team: &Team) -> TeamCharacter {
+    team.system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(team.character)
+}
+
+/// Avatar state for already-published messages in the room thread: `Idle`, or `Unreachable` when
+/// the host cannot be reached. `Working` is reserved exclusively for active `typing_rows`.
+fn published_message_character_state(reach: HostReach) -> CharacterState {
+    if matches!(reach, HostReach::Unreachable { .. }) {
+        CharacterState::Unreachable
     } else {
-        receiver(team, picked)
+        CharacterState::Idle
+    }
+}
+
+/// Picks the brand color (`first` or `second`) with higher contrast against `surface`.
+fn brand_name_color(brand: &AgentBrand, surface: Color) -> Color {
+    match brand.second {
+        Some(second) if second.contrast(surface) > brand.first.contrast(surface) => second,
+        _ => brand.first,
+    }
+}
+
+/// Resolves the agent kind id for a speaker so its name can use its agent brand color.
+fn speaker_agent_kind<'a>(speaker: &Speaker, team: &'a Team) -> Option<&'a str> {
+    match speaker {
+        Speaker::Bot { bot_id, name, .. } => bot_id
+            .and_then(|id| team.bot(id))
+            .or_else(|| team.bots.iter().find(|b| b.name.eq_ignore_ascii_case(name)))
+            .map(|bot| bot.kind.as_str()),
+        Speaker::Swarm {
+            kind,
+            sender_id,
+            name,
+            ..
+        } => match kind {
+            SwarmSenderKind::Coordinator => team
+                .system_role(SystemRoleKind::Coordinator)
+                .map(|role| role.kind.as_str()),
+            SwarmSenderKind::Monitor => team
+                .system_role(SystemRoleKind::Monitor)
+                .map(|role| role.kind.as_str()),
+            SwarmSenderKind::Worker => team.swarm.as_ref().and_then(|swarm| {
+                sender_id
+                    .as_deref()
+                    .and_then(|sid| {
+                        swarm
+                            .active_workers
+                            .iter()
+                            .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                            .find(|w| w.id == sid)
+                    })
+                    .or_else(|| {
+                        swarm
+                            .active_workers
+                            .iter()
+                            .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                            .find(|w| w.name.eq_ignore_ascii_case(name))
+                    })
+                    .map(|worker| worker.kind.as_str())
+            }),
+            SwarmSenderKind::Unknown => None,
+        },
+        Speaker::Person | Speaker::Room | Speaker::Gone => None,
     }
 }
 
@@ -748,10 +768,7 @@ fn typing_entries(names: &[String], team: &Team) -> Vec<TypingEntry> {
         }
         seen.push(name.clone());
         let (shape, label) = if name.eq_ignore_ascii_case("coordinator") {
-            let shape = team
-                .system_role(SystemRoleKind::Coordinator)
-                .map(|r| swarm_shape(r.character))
-                .unwrap_or_else(|| team_shape(team.character));
+            let shape = team_shape(team_effective_character(team));
             (shape, "Coordinator is thinking…".to_owned())
         } else if name.eq_ignore_ascii_case("monitor") {
             let shape = team
@@ -862,7 +879,7 @@ pub(in crate::shell) fn conference_page(
         .child(team_pill(
             TeamPage::Conference(team_id),
             &frame.team.name,
-            frame.team.character,
+            team_effective_character(&frame.team),
             team_character_state(&frame.team),
             &frame.shell,
             window,
@@ -882,7 +899,12 @@ pub(in crate::shell) fn conference_page(
             .flex()
             .flex_col()
             .gap(px(SPACE_4))
-            .children(lines.iter().map(|line| line_view(line, &frame, &theme)))
+            .children(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| line_view(index, line, &frame, &theme, window, cx)),
+            )
             .when(!frame.typing.is_empty(), |thread| {
                 thread.child(typing_rows(&frame.typing, &theme, window, cx))
             })
@@ -942,47 +964,466 @@ fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
         })
 }
 
-/// One line: a person's bubble on the right, or a bot's row with its character, name, Lead tag, time, and its task,
-/// routine or choice card.
-fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
+/// Read-only selectable and copyable (`Ctrl+C` / `Cmd+C`) message body text in the Conference Room.
+struct SelectableMessage {
+    id: ElementId,
+    selector: String,
+    focus_handle: FocusHandle,
+    buffer: TextBuffer,
+    shaped: Option<Rc<Shaped>>,
+    bounds: Option<Bounds<Pixels>>,
+    selecting: bool,
+    active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+    shell: WeakEntity<Shell>,
+}
+
+impl Focusable for SelectableMessage {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SelectableMessage {
+    fn new(
+        id: ElementId,
+        selector: String,
+        text: &str,
+        active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+        shell: WeakEntity<Shell>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            id,
+            selector,
+            focus_handle: cx.focus_handle(),
+            buffer: TextBuffer::new(normalize_line_breaks(text)),
+            shaped: None,
+            bounds: None,
+            selecting: false,
+            active_selection,
+            shell,
+        }
+    }
+
+    fn set_text_if_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        let normalized = normalize_line_breaks(text);
+        if self.buffer.text() != normalized {
+            self.buffer.set_text(&normalized);
+            self.shaped = None;
+            cx.notify();
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selected = self.buffer.selected_text();
+        if selected.is_empty() {
+            None
+        } else {
+            Some(selected.to_owned())
+        }
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.buffer.selected().is_empty() {
+            let cursor = self.buffer.cursor();
+            self.buffer.move_to(cursor);
+            self.notify_shell(cx);
+            cx.notify();
+        }
+    }
+
+    fn copy_selection(&self, cx: &App) -> bool {
+        let selected = self.buffer.selected_text();
+        if selected.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
+        true
+    }
+
+    fn claim_active_selection(&self, cx: &mut Context<Self>) {
+        let current_id = cx.entity_id();
+        let previous = self
+            .active_selection
+            .borrow_mut()
+            .replace(cx.entity().downgrade());
+        if let Some(prev) = previous.and_then(|weak| weak.upgrade())
+            && prev.entity_id() != current_id
+        {
+            prev.update(cx, |msg, cx| msg.clear_selection(cx));
+        }
+    }
+
+    fn notify_shell(&self, cx: &mut App) {
+        let _ = self.shell.update(cx, |_, cx| cx.notify());
+    }
+
+    fn shape(&self, wrap_width: Option<Pixels>, window: &Window, cx: &App) -> Shaped {
+        let text = SharedString::from(self.buffer.text().to_owned());
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let color = Hsla::from(cx.theme().palette.text.primary);
+        let runs = [TextRun {
+            len: text.len(),
+            font: style.font(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let lines = window
+            .text_system()
+            .shape_text(text, font_size, &runs, wrap_width, None)
+            .map(|lines| lines.into_vec())
+            .unwrap_or_default();
+        Shaped::new(lines, line_height, wrap_width.unwrap_or(px(0.)))
+    }
+
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return self.buffer.cursor();
+        };
+        let at = point(position.x - bounds.left(), position.y - bounds.top());
+        self.buffer.snap_to_grapheme(shaped.offset_for_point(at))
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.claim_active_selection(cx);
+        self.selecting = true;
+        let prev = self.buffer.selected();
+        let index = self.index_at(event.position);
+        match (event.click_count, event.modifiers.shift) {
+            (1, true) => self.buffer.select_to(index),
+            (2, _) => self.buffer.select_word_at(index),
+            (n, _) if n >= 3 => self.buffer.select_line_at(index),
+            _ => self.buffer.move_to(index),
+        }
+        if self.buffer.selected() != prev {
+            self.notify_shell(cx);
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        let prev = self.buffer.selected();
+        let index = self.index_at(event.position);
+        self.buffer.select_to(index);
+        if self.buffer.selected() != prev {
+            self.notify_shell(cx);
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.selecting = false;
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        if mods.secondary(cx) && !mods.alt && !mods.shift {
+            match event.keystroke.key.as_str() {
+                "c" => {
+                    if self.copy_selection(cx) {
+                        cx.stop_propagation();
+                    }
+                }
+                "a" => {
+                    self.claim_active_selection(cx);
+                    self.buffer.select_all();
+                    self.notify_shell(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        } else if event.keystroke.key == "escape"
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && !self.buffer.selected().is_empty()
+        {
+            self.clear_selection(cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for SelectableMessage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selector = self.selector.clone();
+        div()
+            .id(self.id.clone())
+            .debug_selector(move || selector.clone())
+            .track_focus(&self.focus_handle)
+            .cursor(CursorStyle::IBeam)
+            .text_style(TYPE_BODY)
+            .text_color(cx.theme().palette.text.primary)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .child(SelectableMessageElement {
+                message: cx.entity(),
+            })
+    }
+}
+
+struct SelectableMessageElement {
+    message: Entity<SelectableMessage>,
+}
+
+struct SelectablePrepaint {
+    shaped: Rc<Shaped>,
+    selection: Vec<PaintQuad>,
+}
+
+impl Element for SelectableMessageElement {
+    type RequestLayoutState = ();
+    type PrepaintState = SelectablePrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = Style::default();
+        let message = self.message.clone();
+        let layout = window.request_measured_layout(style, move |known, available, window, cx| {
+            let wrap_width = known.width.or(match available.width {
+                AvailableSpace::Definite(width) => Some(width),
+                AvailableSpace::MinContent => Some(px(0.)),
+                AvailableSpace::MaxContent => None,
+            });
+            let shaped = message.read(cx).shape(wrap_width, window, cx);
+            let natural_width = shaped
+                .lines
+                .iter()
+                .map(|line| line.size(shaped.line_height).width)
+                .fold(px(0.), Pixels::max)
+                .ceil();
+            let width = known.width.unwrap_or(natural_width);
+            size(width, shaped.content_height)
+        });
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> SelectablePrepaint {
+        let palette = cx.theme().palette;
+        let shaped = Rc::new(
+            self.message
+                .read(cx)
+                .shape(Some(bounds.size.width), window, cx),
+        );
+        let selected = self.message.read(cx).buffer.selected();
+        let selection = if !selected.is_empty() {
+            shaped.selection_quads(selected, bounds.origin, Hsla::from(palette.selection.bg))
+        } else {
+            Vec::new()
+        };
+        let stored = shaped.clone();
+        self.message.update(cx, |msg, _| {
+            msg.bounds = Some(bounds);
+            msg.shaped = Some(stored);
+        });
+        SelectablePrepaint { shaped, selection }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut SelectablePrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let line_height = prepaint.shaped.line_height;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in prepaint.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            for (line, line_top) in prepaint.shaped.lines.iter().zip(&prepaint.shaped.tops) {
+                line.paint(
+                    point(bounds.left(), bounds.top() + *line_top),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
+            }
+        });
+    }
+}
+
+/// One line: a person's bubble on the right, or a bot's row with its character, name, Lead tag, time,
+/// selectable text, Copy/Quote/Reply actions, and its task, routine or choice card.
+fn line_view(
+    index: usize,
+    line: &RoomLine,
+    frame: &RoomFrame,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let (team, shell) = (&frame.team, &frame.shell);
     let palette = theme.palette;
-    match &line.speaker {
-        Speaker::Person => div()
-            .flex()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(px(560.))
-                    .px(px(SPACE_3))
-                    .py(px(SPACE_2))
-                    .rounded(px(RADIUS_LG))
-                    .bg(palette.surface.raised)
-                    .text_style(TYPE_BODY)
-                    .text_color(palette.text.primary)
-                    .debug_selector(|| "room-person-line".to_owned())
-                    .children(line.quote.as_deref().map(|quote| quote_view(quote, theme)))
-                    .child(line.text.clone()),
+    let selectable = (!line.text.is_empty()).then(|| {
+        let state_id = ElementId::Name(SharedString::from(format!(
+            "room-msg-text:{}:{index}:{}",
+            team.id.0, line.id
+        )));
+        let selector = format!("room-message-text-{}", line.id);
+        let active_selection = frame.active_selection.clone();
+        let shell_weak = shell.clone();
+        let initial_text = line.text.clone();
+        let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
+            SelectableMessage::new(
+                state_id,
+                selector,
+                &initial_text,
+                active_selection,
+                shell_weak,
+                cx,
             )
-            .into_any_element(),
+        });
+        entity.update(cx, |msg, cx| msg.set_text_if_changed(&line.text, cx));
+        entity
+    });
+    let selected_text = selectable
+        .as_ref()
+        .and_then(|msg| msg.read(cx).selected_text());
+    let has_selection = selected_text.is_some();
+
+    match &line.speaker {
+        Speaker::Person => {
+            let quote_source = selected_text
+                .as_deref()
+                .unwrap_or(line.text.as_str())
+                .to_owned();
+            let quote_label = if has_selection {
+                "Quote selection"
+            } else {
+                "Quote"
+            };
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(palette.text.tertiary)
+                        .child(line.time.clone()),
+                )
+                .when_some(selectable.clone(), |row, msg| {
+                    row.when(has_selection, |row| {
+                        let copy_msg = msg.clone();
+                        row.child(
+                            Button::new(format!("room-copy-{}", line.id), "Copy")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, cx| {
+                                    copy_msg.read(cx).copy_selection(cx);
+                                }),
+                        )
+                    })
+                })
+                .when(!line.text.is_empty(), |row| {
+                    let (shell, team_id, id) = (shell.clone(), team.id, line.id.clone());
+                    let answers_replies = frame.answers_replies;
+                    let clear_msg = selectable.clone();
+                    row.child(
+                        Button::new(format!("room-quote-{}", line.id), quote_label)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .on_click(move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.quote_room_line(
+                                        team_id,
+                                        RoomQuoteTarget {
+                                            line: id.clone(),
+                                            speaker: "You".to_owned(),
+                                            excerpt: quote_source.clone(),
+                                            answers_replies,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                if let Some(msg) = &clear_msg {
+                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                                }
+                            }),
+                    )
+                });
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .rounded(px(RADIUS_LG))
+                        .bg(palette.surface.raised)
+                        .text_style(TYPE_BODY)
+                        .text_color(palette.text.primary)
+                        .debug_selector(|| "room-person-line".to_owned())
+                        .children(line.quote.as_deref().map(|quote| quote_view(quote, theme)))
+                        .when_some(selectable, |bubble, msg| bubble.child(msg)),
+                )
+                .child(actions)
+                .into_any_element()
+        }
         speaker => {
+            let published_state = published_message_character_state(team.reach);
             let (name, badge, character, char_state) = match speaker {
                 Speaker::Bot {
-                    bot_id,
                     name,
                     lead,
                     character,
+                    ..
                 } => (
                     name.clone(),
                     lead.then_some(("Lead", BadgeTone::Accent)),
                     *character,
-                    bot_id.map_or(CharacterState::Idle, |id| bot_character_state(team, id)),
+                    published_state,
                 ),
                 Speaker::Swarm {
                     kind,
-                    sender_id,
                     name,
                     character,
+                    ..
                 } => {
                     let badge = match kind {
                         SwarmSenderKind::Coordinator => Some(("Coordinator", BadgeTone::Accent)),
@@ -990,38 +1431,38 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                         SwarmSenderKind::Worker => Some(("Worker", BadgeTone::Neutral)),
                         SwarmSenderKind::Unknown => None,
                     };
-                    let state = match kind {
-                        SwarmSenderKind::Coordinator => coordinator_character_state(team),
-                        SwarmSenderKind::Monitor => monitor_character_state(team),
-                        SwarmSenderKind::Worker => sender_id
-                            .as_deref()
-                            .and_then(|sid| {
-                                team.swarm.as_ref().and_then(|s| {
-                                    s.active_workers
-                                        .iter()
-                                        .chain(s.missions.iter().flat_map(|m| m.workers.iter()))
-                                        .find(|w| w.id == sid)
-                                })
-                            })
-                            .map_or(CharacterState::Idle, |w| {
-                                swarm_worker_character_state(w.status, team.reach)
-                            }),
-                        SwarmSenderKind::Unknown => CharacterState::Idle,
+                    let character = match kind {
+                        SwarmSenderKind::Coordinator => team_effective_character(team),
+                        _ => *character,
                     };
-                    (name.clone(), badge, *character, state)
+                    (name.clone(), badge, character, published_state)
                 }
                 Speaker::Room => (
                     ROOM_SPEAKER.to_owned(),
                     None,
-                    team.character,
-                    CharacterState::Idle,
+                    team_effective_character(team),
+                    published_state,
                 ),
                 _ => (
                     "A removed bot".to_owned(),
                     None,
-                    team.character,
+                    team_effective_character(team),
                     CharacterState::Unreachable,
                 ),
+            };
+            let name_color = speaker_agent_kind(speaker, team)
+                .and_then(|kind| frame.brands.get(kind))
+                .map_or(palette.text.primary, |brand| {
+                    brand_name_color(brand, palette.surface.canvas)
+                });
+            let quote_source = selected_text
+                .as_deref()
+                .unwrap_or(line.text.as_str())
+                .to_owned();
+            let quote_label = if has_selection {
+                "Quote selection"
+            } else {
+                "Quote"
             };
             let meta = div()
                 .flex()
@@ -1030,7 +1471,11 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                 .child(
                     div()
                         .text_style(TYPE_BODY_STRONG)
-                        .text_color(palette.text.primary)
+                        .text_color(name_color)
+                        .debug_selector({
+                            let id = line.id.clone();
+                            move || format!("room-speaker-name-{id}")
+                        })
                         .child(name.clone()),
                 )
                 .when_some(badge, |meta, (tag, tone)| {
@@ -1041,37 +1486,87 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                         .text_style(TYPE_CAPTION)
                         .text_color(palette.text.tertiary)
                         .child(line.time.clone()),
-                );
+                )
+                .when_some(selectable.clone(), |meta, msg| {
+                    meta.when(has_selection, |meta| {
+                        let copy_msg = msg.clone();
+                        meta.child(
+                            Button::new(format!("room-copy-{}", line.id), "Copy")
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, cx| {
+                                    copy_msg.read(cx).copy_selection(cx);
+                                }),
+                        )
+                    })
+                });
             // A bot or Swarm participant's line can be replied to (decision 0122).
             let reply = matches!(speaker, Speaker::Bot { .. } | Speaker::Swarm { .. })
                 && frame.answers_replies;
-            let meta = meta.when(reply, |meta| {
-                let (shell, team, id) = (shell.clone(), team.id, line.id.clone());
-                let quote = format!("{name}: {}", line.text);
-                meta.child(
-                    Button::new(format!("room-reply-{}", line.id), "Reply")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.reply_to_room_line(team, id.clone(), quote.clone(), cx);
-                            });
-                        }),
-                )
-            });
+            let meta = meta
+                .when(reply, |meta| {
+                    let (shell, team_id, id) = (shell.clone(), team.id, line.id.clone());
+                    let quote = format!("{name}: {quote_source}");
+                    let clear_msg = selectable.clone();
+                    meta.child(
+                        Button::new(format!("room-reply-{}", line.id), "Reply")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .on_click(move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.reply_to_room_line(
+                                        team_id,
+                                        id.clone(),
+                                        quote.clone(),
+                                        cx,
+                                    );
+                                    shell.focus_room_composer(team_id, window, cx);
+                                });
+                                if let Some(msg) = &clear_msg {
+                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                                }
+                            }),
+                    )
+                })
+                .when(!line.text.is_empty(), |meta| {
+                    let (shell, team_id, id, speaker_name) =
+                        (shell.clone(), team.id, line.id.clone(), name.clone());
+                    let answers_replies = frame.answers_replies;
+                    let clear_msg = selectable.clone();
+                    let quote_excerpt = quote_source.clone();
+                    meta.child(
+                        Button::new(format!("room-quote-{}", line.id), quote_label)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .on_click(move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.quote_room_line(
+                                        team_id,
+                                        RoomQuoteTarget {
+                                            line: id.clone(),
+                                            speaker: speaker_name.clone(),
+                                            excerpt: quote_excerpt.clone(),
+                                            answers_replies,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                if let Some(msg) = &clear_msg {
+                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                                }
+                            }),
+                    )
+                });
             let body = div()
                 .flex()
+                .flex_1()
                 .flex_col()
                 .gap(px(SPACE_1))
                 .min_w_0()
                 .child(meta)
                 .children(line.quote.as_deref().map(|quote| quote_view(quote, theme)))
-                .child(
-                    div()
-                        .text_style(TYPE_BODY)
-                        .text_color(palette.text.primary)
-                        .child(line.text.clone()),
-                )
+                .when_some(selectable, |body, msg| body.child(msg))
                 .children(
                     line.task
                         .as_ref()
@@ -1105,10 +1600,18 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                 .gap(px(SPACE_3))
                 .debug_selector(|| "room-bot-line".to_owned())
                 .child(
-                    TeamCharacterMark::new(team_shape(character), name)
-                        .id(format!("room-line-char-{}", line.id))
-                        .size(SIZE_AVATAR_MD)
-                        .state(char_state),
+                    div()
+                        .flex_none()
+                        .debug_selector({
+                            let id = line.id.clone();
+                            move || format!("room-line-char-{id}")
+                        })
+                        .child(
+                            TeamCharacterMark::new(team_shape(character), name)
+                                .id(format!("room-line-char-{}", line.id))
+                                .size(SIZE_AVATAR_MD)
+                                .state(char_state),
+                        ),
                 )
                 .child(body)
                 .into_any_element()
@@ -1508,7 +2011,10 @@ mod tests {
         assert!(cx.debug_bounds("composer-column").is_some());
         assert!(cx.debug_bounds("composer-primary").is_some());
         assert!(cx.debug_bounds("composer-access").is_some());
-        assert!(cx.debug_bounds("button:room-receiver").is_some());
+        assert!(
+            cx.debug_bounds("button:room-receiver").is_none(),
+            "To: recipient selector dropdown is removed"
+        );
         assert!(
             cx.debug_bounds("room-start").is_none(),
             "Start at once checkbox is removed"
@@ -1696,44 +2202,78 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_receiver_picked_takes_lines_that_name_no_bot(cx: &mut TestAppContext) {
-        let (mut rig, cx) = open_room(cx);
+    fn without_a_receiver_dropdown_at_mention_targets_bot_and_plain_text_defaults_to_coordinator(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::team_room::TeamRoomPosted;
+
+        let (mut rig, cx) = rig(cx, &[]);
+        let mut record = team("t1", "Desarrollo");
+        record.bots = vec![bot("b1", "Mara", false), bot("b2", "Bruno", true)];
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm_snapshot(false)),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
         rig.updates
             .send(room_read(Vec::new()))
-            .expect("the store listens");
+            .expect("store listens");
         cx.run_until_parked();
         draw(cx);
-        rig.shell.update_in(cx, |shell, window, cx| {
-            shell.open_receiver_menu(TeamId(1), window, cx);
-        });
-        let menu = rig.shell.read_with(cx, |shell, _| {
+        assert!(cx.debug_bounds("button:room-receiver").is_none());
+
+        // Plain message without `@` defaults to Coordinator (`to: None`, `route: Some(true)`).
+        type_line(&rig, cx, "Summarize status");
+        click(cx, "composer-primary");
+        let (params, reply) = std::iter::from_fn(|| rig.script.next())
+            .find_map(|cmd| match cmd {
+                Command::Room(RoomCommand::Post { params, reply }) => Some((params, reply)),
+                _ => None,
+            })
+            .expect("Send posts plain message");
+        assert_eq!(params.to, None);
+        assert_eq!(params.route, Some(true));
+        let _ = reply.send(Ok(TeamRoomPosted {
+            messages: Vec::new(),
+        }));
+        cx.run_until_parked();
+
+        // Targeting a specific bot uses `@BotName` directly in the text/chips.
+        type_line(&rig, cx, "@Mara check the logs");
+        click(cx, "composer-primary");
+        draw(cx);
+        let opt_target = rig.shell.read_with(cx, |shell, _| {
             shell
                 .room_page
-                .receiver_menu
+                .optimistic_typing
                 .as_ref()
-                .map(|open| open.menu.clone())
-                .expect("the receiver menu opens")
+                .map(|opt| opt.target.clone())
         });
-        menu.update(cx, |_, cx| {
-            cx.emit(MenuEvent::Chosen(
-                massorca_ui::components::menu::MenuChoice {
-                    row: 0,
-                    child: None,
-                },
-            ));
-        });
-        cx.run_until_parked();
-        type_line(&rig, cx, "Check the logs");
-        click(cx, "composer-primary");
+        assert_eq!(opt_target.as_deref(), Some("Mara"));
         let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
-            panic!("Send posts the line");
+            panic!("Send posts @Mara message");
         };
-        assert_eq!(
-            params.to.as_deref(),
-            Some("b1"),
-            "Mara, picked in the composer"
-        );
-        assert_eq!(params.route, None, "a picked receiver is not routed");
+        assert_eq!(params.text, "@Mara check the logs");
+        assert_eq!(params.to, None);
+        assert_eq!(params.route, Some(true));
     }
 
     #[gpui::test]
@@ -2323,19 +2863,8 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
 
-        // Default recipient is ALWAYS "To: Coordinator" when swarm_offered is true.
-        let receiver_label = rig.shell.read_with(cx, |shell, _| {
-            shell
-                .room_page
-                .composer
-                .as_ref()
-                .expect("composer exists")
-                .receiver
-                .borrow()
-                .label
-                .clone()
-        });
-        assert_eq!(receiver_label, "To: Coordinator");
+        // No `To:` dropdown exists; Swarm Mode defaults to Coordinator automatically.
+        assert!(cx.debug_bounds("button:room-receiver").is_none());
 
         // Sending without picking a bot or `@bot` routes to Coordinator (to = None, route = Some(true))
         // and immediately renders the optimistic animated Coordinator typing row before server reply.
@@ -2403,5 +2932,297 @@ mod tests {
             cx.debug_bounds("room-typing").is_none(),
             "typing row clears once server read reports no active typers"
         );
+    }
+
+    #[gpui::test]
+    fn bot_and_swarm_names_use_contrast_checked_agent_brand_colors_in_light_and_dark_themes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::ExtensionsRead;
+        use massorca_protocol::methods::extensions::{
+            AgentItem, Banner, ExtensionItem, ExtensionState, Listing, Risk, UninstallEffects,
+        };
+        use massorca_ui::Appearance;
+
+        // Pure color contrast selection works across dark & light surfaces.
+        let brand = AgentBrand {
+            first: Color::rgba8(0x18, 0x18, 0x1b, 1.0),
+            second: Some(Color::rgba8(0xf5, 0x9e, 0x0b, 1.0)),
+        };
+        assert_eq!(
+            brand_name_color(&brand, Theme::new(Appearance::Dark).palette.surface.canvas),
+            brand.second.unwrap()
+        );
+        assert_eq!(
+            brand_name_color(&brand, Theme::new(Appearance::Light).palette.surface.canvas),
+            brand.first
+        );
+
+        let (rig, cx) = open_room(cx);
+        let claude_pkg = ExtensionItem {
+            id: "massorca.claude".to_owned(),
+            name: "Claude".to_owned(),
+            description: "Claude agent".to_owned(),
+            version: "1.0.0".to_owned(),
+            publisher: "massorca".to_owned(),
+            state: ExtensionState::Enabled,
+            installed: None,
+            listing: Listing {
+                category: "agents".to_owned(),
+                banner: Some(Banner {
+                    colors: vec!["#18181b".to_owned(), "#f59e0b".to_owned()],
+                    ..crate::service::fixtures::base_banner()
+                }),
+                ..crate::service::fixtures::base_listing()
+            },
+            permissions: Vec::new(),
+            risk: Risk {
+                ..crate::service::fixtures::base_risk()
+            },
+            readme: None,
+            agents: vec![AgentItem {
+                id: "claude".to_owned(),
+                ..crate::service::fixtures::base_agent_item()
+            }],
+            programs: Vec::new(),
+            detected: None,
+            settings: Vec::new(),
+            uninstall: UninstallEffects {
+                ..crate::service::fixtures::base_uninstall_effects()
+            },
+            problem: None,
+        };
+        rig.updates
+            .send(StoreUpdate::Extensions(ExtensionsRead {
+                number: 1,
+                installed: Ok(vec![claude_pkg]),
+                catalogue: Ok(Vec::new()),
+                history: Default::default(),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(room_read(vec![line(
+                RoomAuthor::Bot,
+                Some(("b1", "Mara")),
+                "Brand color check",
+            )]))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-speaker-name-Brand color check")
+                .is_some()
+        );
+
+        // Verify resolved RoomFrame carries brand colors and picks contrast-checked colors in both themes.
+        rig.shell.update_in(cx, |shell, window, cx| {
+            Theme::set(Appearance::Light, cx);
+            let frame = shell.room_frame(window, cx).expect("room frame");
+            let claude_brand = frame.brands.get("claude").expect("claude brand resolved");
+            assert_eq!(
+                brand_name_color(claude_brand, cx.theme().palette.surface.canvas),
+                claude_brand.first
+            );
+            Theme::set(Appearance::Dark, cx);
+            assert_eq!(
+                brand_name_color(claude_brand, cx.theme().palette.surface.canvas),
+                claude_brand.second.unwrap()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn message_bodies_are_selectable_copyable_with_ctrl_c_and_quotable_preserving_reply_to(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = open_room(cx);
+        rig.updates
+            .send(room_read(vec![
+                line(RoomAuthor::Person, None, "alpha beta gamma"),
+                line(RoomAuthor::Bot, Some(("b1", "Mara")), "hello world snippet"),
+            ]))
+            .expect("the store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        let bot_text_bounds = cx
+            .debug_bounds("room-message-text-hello world snippet")
+            .expect("bot message renders selectable text");
+        // Drag-select a substring of the message body, then verify Ctrl+C / Cmd+C copies it.
+        let start_point = point(
+            bot_text_bounds.left() + px(1.0),
+            bot_text_bounds.top() + bot_text_bounds.size.height * 0.5,
+        );
+        let end_point = point(
+            bot_text_bounds.left() + px(38.0),
+            bot_text_bounds.top() + bot_text_bounds.size.height * 0.5,
+        );
+        cx.simulate_mouse_move(start_point, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(
+            start_point,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            end_point,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(end_point, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("button:room-copy-hello world snippet")
+                .is_some(),
+            "selecting text surfaces Copy action"
+        );
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Ctrl+C / Cmd+C copies selected text");
+        assert!(!copied.is_empty());
+        assert!("hello world snippet".starts_with(&copied));
+
+        // Quote selection into the composer preserving `reply_to` and the quote banner.
+        click(cx, "button:room-quote-hello world snippet");
+        assert!(cx.debug_bounds("room-replying").is_some());
+        let banner_quote = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_page.reply.clone());
+        assert_eq!(
+            banner_quote,
+            Some((
+                TeamId(1),
+                "hello world snippet".to_owned(),
+                format!("Mara: {copied}")
+            ))
+        );
+        type_line(&rig, cx, "Confirming");
+        click(cx, "composer-primary");
+        let Some(Command::Room(RoomCommand::Post { params, reply })) = rig.script.next() else {
+            panic!("Send posts quoted reply");
+        };
+        assert_eq!(params.reply_to.as_deref(), Some("hello world snippet"));
+        assert_eq!(params.text, "Confirming");
+        let _ = reply.send(Ok(massorca_protocol::methods::team_room::TeamRoomPosted {
+            messages: Vec::new(),
+        }));
+        cx.run_until_parked();
+
+        // Quoting a person's message without selection also populates the quote banner & reply_to.
+        assert!(
+            cx.debug_bounds("room-message-text-alpha beta gamma")
+                .is_some()
+        );
+        click(cx, "button:room-quote-alpha beta gamma");
+        let person_quote = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_page.reply.clone());
+        assert_eq!(
+            person_quote,
+            Some((
+                TeamId(1),
+                "alpha beta gamma".to_owned(),
+                "You: alpha beta gamma".to_owned()
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn published_messages_stay_idle_while_only_active_typing_rows_animate(cx: &mut TestAppContext) {
+        use crate::model::shell::HostReach;
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn};
+        use massorca_protocol::methods::teams::{BoardCard, BoardColumn};
+
+        assert_eq!(
+            published_message_character_state(HostReach::Connected),
+            CharacterState::Idle
+        );
+        assert_eq!(
+            published_message_character_state(HostReach::Unreachable { minutes: 1 }),
+            CharacterState::Unreachable
+        );
+
+        let (rig, cx) = rig(cx, &[]);
+        let mut record = team("t1", "Desarrollo");
+        // Team character differs in fixture, but Coordinator's Hexagon character must govern Team == Coordinator.
+        record.team.character = TeamCharacter::Blob;
+        record.bots = vec![bot("b1", "Mara", false)];
+        record.board.columns = vec![BoardColumn {
+            column: WireColumn::Running,
+            cards: vec![BoardCard {
+                id: "task-1".into(),
+                title: "Running work".into(),
+                bot_id: Some("b1".into()),
+                bot: Some("Mara".into()),
+                state: CardState::Working,
+                last_known: false,
+                error: None,
+                error_code: None,
+                workspace_id: None,
+                branch: None,
+                at_ms: 1,
+            }],
+        }];
+        let mut swarm = swarm_snapshot(true);
+        swarm.system_roles[0].character = SwarmCharacter::Hexagon;
+        swarm.room_senders[0].character = SwarmCharacter::Square; // stale sender snapshot
+
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 1,
+                answers_cards: true,
+                answers_replies: true,
+                typing: vec!["Coordinator".into()],
+                delegations: Vec::new(),
+                room: Ok(vec![
+                    line(RoomAuthor::Bot, Some(("b1", "Mara")), "bot-msg"),
+                    line(RoomAuthor::Bot, None, "coord-msg"),
+                ]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Team == Coordinator character consistency.
+        rig.shell.read_with(cx, |shell, _| {
+            let t = shell.model.teams().team(TeamId(1)).expect("team");
+            assert_eq!(team_effective_character(t), TeamCharacter::Hexagon);
+        });
+        assert!(cx.debug_bounds("room-line-char-bot-msg").is_some());
+        assert!(cx.debug_bounds("room-line-char-coord-msg").is_some());
+        assert!(cx.debug_bounds("room-typing-char-0").is_some());
+        assert!(cx.debug_bounds("room-typing-dots-0").is_some());
     }
 }

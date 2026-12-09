@@ -197,11 +197,32 @@ fn swarm_speaker(message: &TeamRoomMessage, team: &Team) -> Option<Speaker> {
             .iter()
             .find(|s| s.message_id == message.id)
     }) {
+        // Keep Coordinator/Team character consistent with Team == Coordinator when the system role is present.
+        let character = match sender.kind {
+            SwarmSenderKind::Coordinator => team
+                .system_role(SystemRoleKind::Coordinator)
+                .map(|r| swarm_to_team_character(r.character))
+                .filter(|c| *c != TeamCharacter::Unknown)
+                .unwrap_or_else(|| {
+                    let from_sender = swarm_to_team_character(sender.character);
+                    if from_sender == TeamCharacter::Unknown {
+                        team.character
+                    } else {
+                        from_sender
+                    }
+                }),
+            SwarmSenderKind::Monitor => team
+                .system_role(SystemRoleKind::Monitor)
+                .map(|r| swarm_to_team_character(r.character))
+                .filter(|c| *c != TeamCharacter::Unknown)
+                .unwrap_or_else(|| swarm_to_team_character(sender.character)),
+            _ => swarm_to_team_character(sender.character),
+        };
         return Some(Speaker::Swarm {
             kind: sender.kind,
             sender_id: sender.sender_id.clone(),
             name: sender.name.clone(),
-            character: swarm_to_team_character(sender.character),
+            character,
         });
     }
     let name = message.bot_name.as_deref()?;
@@ -724,6 +745,78 @@ mod tests {
                 sender_id: Some("w1".into()),
                 name: "parser-worker".into(),
                 character: TeamCharacter::Hexagon,
+            }
+        );
+    }
+
+    #[test]
+    fn coordinator_speaker_prefers_live_coordinator_role_character_for_team_consistency() {
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, TeamLaneQueue, TeamRoomSwarmSender, TeamSwarmConfig,
+            TeamSwarmState, TeamSystemRole,
+        };
+
+        let mut team = team();
+        team.character = TeamCharacter::Blob;
+        team.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: vec![TeamSystemRole {
+                id: "t1:coordinator".into(),
+                team_id: "t1".into(),
+                role: SystemRoleKind::Coordinator,
+                character: SwarmCharacter::Diamond,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                enabled: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+            monitor_state: MonitorState::Sleeping,
+            missions: Vec::new(),
+            active_workers: Vec::new(),
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: vec![TeamRoomSwarmSender {
+                message_id: "coord-line".into(),
+                kind: SwarmSenderKind::Coordinator,
+                sender_id: Some("t1:coordinator".into()),
+                name: "Coordinator".into(),
+                character: SwarmCharacter::Square,
+            }],
+        });
+
+        let read = TeamRoomRead {
+            team: "t".to_owned(),
+            number: 1,
+            answers_cards: true,
+            answers_replies: true,
+            typing: Vec::new(),
+            delegations: Vec::new(),
+            room: Ok(vec![message(RoomAuthor::Bot, None, "coord-line")]),
+        };
+        let RoomView::Lines(lines) =
+            room_view(Some(&read), &team, &TeamIds::default(), &TimeZone::UTC)
+        else {
+            panic!("the room has lines");
+        };
+        assert_eq!(
+            lines[0].speaker,
+            Speaker::Swarm {
+                kind: SwarmSenderKind::Coordinator,
+                sender_id: Some("t1:coordinator".into()),
+                name: "Coordinator".into(),
+                character: TeamCharacter::Diamond,
             }
         );
     }
