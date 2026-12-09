@@ -5,7 +5,6 @@
 mod harness;
 
 use harness::{Sandbox, eventually, single_document, with_json};
-use predicates::prelude::PredicateBooleanExt;
 use serde_json::{Value, json};
 
 /// Generous upper bound for `--until`; the wait ends as soon as the state is observed.
@@ -94,19 +93,36 @@ fn room(sandbox: &Sandbox) -> Vec<String> {
 }
 
 #[test]
-fn a_team_without_bots_refuses_a_line_and_keeps_its_room_empty() {
+fn a_team_without_bots_routes_to_coordinator_from_minute_zero() {
     let sandbox = team_sandbox();
-    let refused = error_of(
-        &sandbox,
-        &["team", "room", "post", "alpha", "Parse the headers"],
+    let posted = sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "room",
+            "post",
+            "alpha",
+            "Parse the headers",
+            "--no-start",
+        ],
     );
-    assert_eq!(refused["code"], "task.no_bot", "{refused}");
-    assert_eq!(refused["message"], "Add a bot to this team first.");
-    assert!(room(&sandbox).is_empty());
-    sandbox
-        .run("default", &["team", "room", "list", "alpha"])
-        .success()
-        .stdout(predicates::str::contains("no lines"));
+    let lines = posted["messages"].as_array().expect("messages");
+    assert_eq!(lines.len(), 2, "{posted}");
+    assert_eq!(lines[0]["author"], "person");
+    assert_eq!(lines[1]["author"], "bot");
+    assert_eq!(lines[1]["bot_name"], "Coordinator");
+    assert!(
+        lines[1]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Swarm mission started")),
+        "{posted}"
+    );
+    let swarm = sandbox.json_ok("default", &["team", "swarm", "show", "alpha"]);
+    assert_eq!(
+        swarm["missions"].as_array().map(Vec::len),
+        Some(1),
+        "{swarm}"
+    );
 }
 
 #[test]
@@ -256,7 +272,7 @@ fn a_line_with_a_day_and_a_time_becomes_a_one_time_routine_instead_of_a_task() {
             "room",
             "post",
             "alpha",
-            "Back up the docs on 2099-01-02 at 09:00",
+            "@mara Back up the docs on 2099-01-02 at 09:00",
         ],
     );
     let lines = posted["messages"].as_array().expect("posted lines");
@@ -266,9 +282,10 @@ fn a_line_with_a_day_and_a_time_becomes_a_one_time_routine_instead_of_a_task() {
     assert_eq!(routine["run_date"], "2099-01-02");
     assert_eq!(routine["time"], "09:00");
     assert!(lines[1].get("task").is_none(), "no task is made: {posted}");
+    let routine_name = routine["name"].as_str().expect("routine name");
     assert_eq!(
         lines[1]["text"],
-        "Routine created: Back up the docs on 2099-01-02 at 09:00. It runs once on 2099-01-02 at 09:00."
+        format!("Routine created: {routine_name}. It runs once on 2099-01-02 at 09:00.")
     );
 
     let routines = sandbox.json_ok("default", &["team", "routine", "list", "alpha"]);
@@ -290,8 +307,8 @@ fn a_refused_routine_or_a_time_only_mentioned_leaves_the_line_a_task() {
     add_bot(&sandbox, "mara");
 
     for text in [
-        "Rotate the logs on 2000-01-01 at 09:00",
-        "The 5pm deploy today will break login, please fix now",
+        "@mara Rotate the logs on 2000-01-01 at 09:00",
+        "@mara The 5pm deploy today will break login, please fix now",
     ] {
         let posted = sandbox.json_ok("default", &["team", "room", "post", "alpha", text]);
         let answer = &posted["messages"][1];
@@ -350,7 +367,7 @@ fn no_start_leaves_the_task_in_todo_with_the_mention_left_out_of_its_title() {
 }
 
 #[test]
-fn a_card_answered_with_a_bot_starts_its_task_and_a_second_answer_is_refused() {
+fn an_unmentioned_work_request_launches_swarm_mission_and_non_card_answer_is_refused() {
     let sandbox = team_sandbox();
     add_bot(&sandbox, "mara");
     add_bot(&sandbox, "bruno");
@@ -363,65 +380,27 @@ fn a_card_answered_with_a_bot_starts_its_task_and_a_second_answer_is_refused() {
             "post",
             "alpha",
             "Parse the headers with hold",
+            "--no-start",
         ],
     );
-    let card = &posted["messages"][1];
-    let card_id = card["id"].as_str().expect("card id").to_owned();
-    let options = card["card"]["options"].as_array().expect("options");
-    assert_eq!(options.len(), 3, "two bots and this team's Todo: {posted}");
-    let bruno = options
-        .iter()
-        .find(|option| option["label"] == "bruno")
-        .expect("bruno is offered")["choice"]
-        .as_str()
-        .expect("choice")
-        .to_owned();
-    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
-    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(0), "{board}");
-    sandbox
-        .run("default", &["team", "room", "list", "alpha"])
-        .success()
-        .stdout(
-            predicates::str::contains(format!("card {card_id}: bot:"))
-                .and(predicates::str::contains(format!("{bruno} (bruno)"))),
-        );
+    let person = &posted["messages"][0];
+    let person_id = person["id"].as_str().expect("person id").to_owned();
+    let reply = &posted["messages"][1];
+    assert_eq!(reply["bot_name"], "Coordinator", "{posted}");
+    assert!(reply.get("card").is_none(), "{posted}");
+    assert!(
+        reply["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Swarm mission started")),
+        "{posted}"
+    );
 
-    let answered = sandbox.json_ok(
-        "default",
-        &["team", "room", "answer", "alpha", &card_id, &bruno],
-    );
-    assert_eq!(
-        answered["card"]["card"]["answer"],
-        bruno.as_str(),
-        "{answered}"
-    );
-    let line = &answered["messages"][0];
-    assert_eq!(line["bot_name"], "bruno", "{answered}");
-    assert_eq!(
-        line["text"],
-        "Added to the Board: Parse the headers with hold"
-    );
-    // The fake agent reports idle at start and working at its prompt, so the answer may catch it between the two.
-    let task = line["task"]["id"]
-        .as_str()
-        .expect("the line's task")
-        .to_owned();
-    eventually("the fake agent started", || {
-        let shown = sandbox.json_ok("default", &["task", "show", task.as_str()]);
-        (shown["column"] == "running").then_some(())
-    });
+    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
+    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(1), "{board}");
 
     let refused = error_of(
         &sandbox,
-        &["team", "room", "answer", "alpha", &card_id, "todo"],
+        &["team", "room", "answer", "alpha", &person_id, "todo"],
     );
-    assert_eq!(refused["code"], "team.room_card_answered", "{refused}");
-    sandbox
-        .run("default", &["team", "room", "list", "alpha"])
-        .success()
-        .stdout(predicates::str::contains(format!(
-            "card {card_id}: answered bruno"
-        )));
-    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
-    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(1), "{board}");
+    assert_eq!(refused["code"], "team.room_card_not_found", "{refused}");
 }

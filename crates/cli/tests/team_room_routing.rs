@@ -110,76 +110,90 @@ fn after(sandbox: &Sandbox, id: &str) -> Vec<Value> {
 }
 
 #[test]
-fn the_routing_query_gives_a_line_to_the_bot_it_names() {
+fn direct_bot_mention_and_team_mention_route_without_coordinator() {
     let sandbox = sandbox();
-    let id = routed(&sandbox, "Tidy the parser please route=bot:bruno");
-    let placed = after(&sandbox, &id);
+    let posted = sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "room",
+            "post",
+            "alpha",
+            "@bruno Tidy the parser please",
+            "--no-start",
+        ],
+    );
+    let placed = &posted["messages"][1];
     assert_eq!(
-        placed[0]["bot_name"],
+        placed["bot_name"],
         "bruno",
-        "{placed:?}\n{}",
+        "{posted}\n{}",
         sandbox.service_log_tail("default")
     );
     assert_eq!(
-        placed[0]["text"],
-        "Added to the Board, not started: Tidy the parser please route=bot:bruno"
+        placed["text"],
+        "Added to the Board, not started: Tidy the parser please"
     );
-    assert_eq!(placed[0]["task"]["column"], "open", "{placed:?}");
-}
+    assert_eq!(placed["task"]["column"], "open", "{posted}");
 
-#[test]
-fn the_routing_query_sends_a_line_to_another_team_or_answers_it_as_a_conversation() {
-    let sandbox = sandbox();
-    let id = routed(&sandbox, "Redraw the diagram route=team:beta");
-    let placed = after(&sandbox, &id);
+    let to_beta = sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "room",
+            "post",
+            "alpha",
+            "@team:beta Redraw the diagram",
+            "--no-start",
+        ],
+    );
     assert_eq!(
-        placed[0]["text"],
-        "Sent to team beta, in its Todo: Redraw the diagram route=team:beta"
+        to_beta["messages"][1]["text"],
+        "Sent to team beta, in its Todo: @team:beta Redraw the diagram"
     );
     let beta = sandbox.json_ok("default", &["task", "list", "--team", "beta"]);
     assert_eq!(beta["tasks"].as_array().map(Vec::len), Some(1), "{beta}");
-
-    let asked = routed(&sandbox, "What is the parser for? route=conversation");
-    let answer = eventually("a bot to answer", || {
-        room(&sandbox, "alpha")
-            .into_iter()
-            .find(|line| line["author"] == "bot" && line["reply_to"] == asked.as_str())
-    });
-    assert_eq!(
-        answer["bot_name"], "mara",
-        "the first bot answers: {answer}"
-    );
-    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
-    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(0), "{board}");
 }
 
 #[test]
-fn an_unclear_route_gets_a_choice_card() {
+fn coordinator_answers_conversation_directly_without_creating_board_tasks() {
     let sandbox = sandbox();
-    let id = routed(&sandbox, "Something about the docs");
+    let id = routed(&sandbox, "Hello, what is the status?");
     let placed = after(&sandbox, &id);
-    let card = &placed[0]["card"];
-    assert_eq!(card["request_id"], id.as_str(), "{placed:?}");
+    assert_eq!(placed[0]["bot_name"], "Coordinator", "{placed:?}");
+    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
+    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(0), "{board}");
+    let swarm = sandbox.json_ok("default", &["team", "swarm", "show", "alpha"]);
+    assert_eq!(swarm["monitor_state"], "sleeping", "{swarm}");
+    assert_eq!(
+        swarm
+            .get("missions")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        0,
+        "{swarm}"
+    );
+}
+
+#[test]
+fn coordinator_launches_work_request_without_choice_cards() {
+    let sandbox = sandbox();
+    let id = routed(&sandbox, "Implement auth endpoint and write unit tests");
+    let placed = after(&sandbox, &id);
+    assert_eq!(placed[0]["bot_name"], "Coordinator", "{placed:?}");
+    assert!(placed[0].get("card").is_none(), "{placed:?}");
     assert!(
         placed[0]["text"]
             .as_str()
-            .is_some_and(|text| text.starts_with("The room could not tell who should take this.")),
+            .is_some_and(|text| text.contains("Swarm mission started")),
         "{placed:?}"
     );
-    let choices: Vec<&str> = card["options"]
-        .as_array()
-        .expect("options")
-        .iter()
-        .filter_map(|option| option["label"].as_str())
-        .collect();
-    assert_eq!(
-        choices,
-        ["mara", "bruno", "beta", "Keep in this team's Todo"]
-    );
+    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
+    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(2), "{board}");
 }
 
 #[test]
-fn a_default_agent_without_a_read_only_mode_never_runs_the_query_and_the_line_gets_a_card() {
+fn a_coordinator_agent_without_a_read_only_mode_falls_back_deterministically_with_no_card() {
     let sandbox = sandbox();
     let bare = json!({
         "id": "bare",
@@ -189,22 +203,26 @@ fn a_default_agent_without_a_read_only_mode_never_runs_the_query_and_the_line_ge
     });
     let dir = sandbox.profile_dir("default").join("agents").join("kinds");
     std::fs::write(dir.join("bare.json"), bare.to_string()).expect("write a kind file");
-    sandbox.json_ok("default", &["config", "set", "agents.default_kind", "bare"]);
-    let posted = sandbox.json_ok(
+    sandbox.json_ok(
         "default",
         &[
             "team",
-            "room",
-            "post",
+            "swarm",
+            "role-update",
             "alpha",
-            "Tidy the parser route=bot:bruno",
-            "--route",
-            "--no-start",
+            "coordinator",
+            "--agent",
+            "bare",
         ],
+    );
+    let posted = sandbox.json_ok(
+        "default",
+        &["team", "room", "post", "alpha", "What is the status?"],
     );
     let lines = posted["messages"].as_array().expect("lines");
     assert_eq!(lines.len(), 2, "{posted}");
-    assert_eq!(lines[1]["card"]["request_id"], lines[0]["id"], "{posted}");
+    assert_eq!(lines[1]["bot_name"], "Coordinator", "{posted}");
+    assert!(lines[1].get("card").is_none(), "{posted}");
     let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
     assert_eq!(board["tasks"].as_array().map(Vec::len), Some(0), "{board}");
 }

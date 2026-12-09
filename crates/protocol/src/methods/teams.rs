@@ -65,6 +65,28 @@ pub const ROUTINE_RUNS: &str = "team.routine_runs";
 /// Makes one run now without moving the schedule.
 pub const ROUTINE_RUN: &str = "team.routine_run";
 
+/// Swarm Mode methods (capability `team-swarm/1`, decision 0250).
+/// Params: [`TeamRef`]. Result: [`TeamSwarmState`].
+pub const SWARM_SHOW: &str = "team.swarm_show";
+/// Params: [`TeamSwarmConfigUpdateParams`]. Result: [`TeamSwarmConfig`].
+pub const SWARM_CONFIG_UPDATE: &str = "team.swarm_config_update";
+/// Params: [`TeamRef`]. Result: [`TeamSystemRoleList`].
+pub const SYSTEM_ROLE_LIST: &str = "team.system_role_list";
+/// Params: [`TeamSystemRoleUpdateParams`]. Result: [`TeamSystemRole`].
+pub const SYSTEM_ROLE_UPDATE: &str = "team.system_role_update";
+/// Params: [`TeamMissionListParams`]. Result: [`TeamMissionList`].
+pub const MISSION_LIST: &str = "team.mission_list";
+/// Params: [`TeamMissionRef`]. Result: [`TeamMission`].
+pub const MISSION_SHOW: &str = "team.mission_show";
+/// Params: [`TeamMissionRef`]. Result: [`TeamMission`].
+pub const MISSION_CANCEL: &str = "team.mission_cancel";
+/// Params: [`TeamSwarmWorkerListParams`]. Result: [`TeamSwarmWorkerList`].
+pub const SWARM_WORKER_LIST: &str = "team.swarm_worker_list";
+/// Params: [`TeamSwarmEscalateParams`]. Result: [`TeamMission`]. Called by a bot's run to escalate to Coordinator.
+pub const SWARM_ESCALATE: &str = "team.swarm_escalate";
+/// Params: [`TeamSwarmBringBackParams`]. Result: [`MissionTask`]. Merges or retries bring-back of a mission task.
+pub const SWARM_BRING_BACK: &str = "team.swarm_bring_back";
+
 /// The shape a team or bot character is drawn with. Cosmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -786,4 +808,401 @@ impl ChildReport {
     pub fn is_empty(&self) -> bool {
         self.status.is_none() && self.outcome.is_none()
     }
+}
+
+/// The 6 Electron character keys used for Swarm system roles and ephemeral dynamic workers (decision 0250).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmCharacter {
+    Square,
+    Circle,
+    #[default]
+    Triangle,
+    Hexagon,
+    Diamond,
+    #[serde(alias = "star")]
+    Blob,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SwarmCharacter {
+    /// All six canonical wire keys in display order.
+    pub const ALL: [SwarmCharacter; 6] = [
+        Self::Square,
+        Self::Circle,
+        Self::Triangle,
+        Self::Hexagon,
+        Self::Diamond,
+        Self::Blob,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::Circle => "circle",
+            Self::Triangle => "triangle",
+            Self::Hexagon => "hexagon",
+            Self::Diamond => "diamond",
+            Self::Blob => "blob",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Fixed non-deletable system role kinds on every team (decision 0250).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemRoleKind {
+    Coordinator,
+    Monitor,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SystemRoleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Monitor => "monitor",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Lifecycle state of the lightweight Monitor agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorState {
+    #[default]
+    Sleeping,
+    Awake,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Lifecycle state of a Swarm mission / work group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionStatus {
+    Planning,
+    Active,
+    Completed,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Lane queue state of one mission subtask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionTaskQueueState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Lifecycle state of an ephemeral dynamic worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmWorkerStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Archived,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Outcome of merging an isolated writer worktree back into its base checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BringBackStatus {
+    Pending,
+    Merged,
+    Conflict,
+    Skipped,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who sent a Swarm message in the Conference Room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmSenderKind {
+    Coordinator,
+    Monitor,
+    Worker,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Result of a `bring-back` merge check on a writer worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BringBackReport {
+    pub status: BringBackStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+}
+
+/// Per-team Swarm configuration (concurrency cap, default 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmConfig {
+    pub team_id: String,
+    pub max_concurrent_workers: u32,
+    pub updated_at_ms: i64,
+}
+
+/// Params of `team.swarm_config_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmConfigUpdateParams {
+    pub team: String,
+    pub max_concurrent_workers: u32,
+}
+
+/// A fixed non-deletable system role (`Coordinator` or `Monitor`) on a team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSystemRole {
+    pub id: String,
+    pub team_id: String,
+    pub role: SystemRoleKind,
+    pub character: SwarmCharacter,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub enabled: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Result of `team.system_role_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSystemRoleList {
+    pub roles: Vec<TeamSystemRole>,
+}
+
+/// Params of `team.system_role_update`. Empty `model` or `effort` clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSystemRoleUpdateParams {
+    pub team: String,
+    pub role: SystemRoleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<SwarmCharacter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// An ephemeral dynamic worker spawned for one Swarm mission without polluting the permanent user roster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWorker {
+    pub id: String,
+    pub team_id: String,
+    pub mission_id: String,
+    pub name: String,
+    pub role: String,
+    pub brief: String,
+    pub character: SwarmCharacter,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub read_only: bool,
+    pub status: SwarmWorkerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back: Option<BringBackReport>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<i64>,
+}
+
+/// One subtask inside a Swarm mission / work group, queued or running in a lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionTask {
+    pub id: String,
+    pub mission_id: String,
+    pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_character: Option<SwarmCharacter>,
+    pub role: String,
+    pub brief: String,
+    pub read_only: bool,
+    pub queue_state: MissionTaskQueueState,
+    pub queue_position: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back: Option<BringBackReport>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A Swarm mission / work group launched by Coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMission {
+    pub id: String,
+    pub team_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_message_id: Option<String>,
+    pub title: String,
+    pub goal: String,
+    pub status: MissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_session_id: Option<String>,
+    pub monitor_state: MonitorState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_last_check_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<MissionTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<SwarmWorker>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<i64>,
+}
+
+/// Lane queue snapshot for a team: capacity, active lanes, and overflow queued work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLaneQueue {
+    pub capacity: u32,
+    pub running_count: u32,
+    pub queued_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running: Vec<MissionTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<MissionTask>,
+}
+
+/// Swarm sender attribution for a Conference Room line posted by Coordinator, Monitor, or an ephemeral worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamRoomSwarmSender {
+    pub message_id: String,
+    pub kind: SwarmSenderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    pub name: String,
+    pub character: SwarmCharacter,
+}
+
+/// Full Swarm snapshot for a team (`team.swarm_show`), designed for direct UI rendering in PR 3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmState {
+    pub team_id: String,
+    pub config: TeamSwarmConfig,
+    pub system_roles: Vec<TeamSystemRole>,
+    pub monitor_state: MonitorState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missions: Vec<TeamMission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_workers: Vec<SwarmWorker>,
+    pub queue: TeamLaneQueue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_senders: Vec<TeamRoomSwarmSender>,
+}
+
+/// Params of `team.mission_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMissionListParams {
+    pub team: String,
+    #[serde(default)]
+    pub include_closed: bool,
+}
+
+/// Result of `team.mission_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMissionList {
+    pub missions: Vec<TeamMission>,
+}
+
+/// Selects a Swarm mission by id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMissionRef {
+    pub mission: String,
+}
+
+/// Params of `team.swarm_worker_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmWorkerListParams {
+    pub team: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+/// Result of `team.swarm_worker_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmWorkerList {
+    pub workers: Vec<SwarmWorker>,
+}
+
+/// Params of `team.swarm_escalate`: a bot run escalates its work to Coordinator for Swarm decomposition.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmEscalateParams {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl fmt::Debug for TeamSwarmEscalateParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TeamSwarmEscalateParams")
+            .field("text", &"[redacted]")
+            .field("session", &self.session)
+            .field(
+                "agent_token",
+                &self.agent_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+/// Params of `team.swarm_bring_back`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamSwarmBringBackParams {
+    pub mission_task: String,
 }

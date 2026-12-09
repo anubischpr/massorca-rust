@@ -28,6 +28,7 @@ use super::task_start::{Changes, publish_changes};
 use super::{blocking, invalid, selectors, store_error};
 
 /// What a card says; an older client shows only this.
+#[cfg_attr(not(test), allow(dead_code))]
 const CARD_TEXT: &str = "No bot was named and the team has no lead. Who should take this? \
 Choose one of the team's bots, another team, or keep it in this team's Todo.";
 /// The label of the option that keeps a request in this team's Todo.
@@ -49,6 +50,7 @@ struct StoredCard {
 }
 
 /// Stores a person's line and the card that asks where it goes. Nothing else is made until the card is answered.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn card_lines(
     store: &Store,
     team: &TeamRow,

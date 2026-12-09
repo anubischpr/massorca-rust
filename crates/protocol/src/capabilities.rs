@@ -225,6 +225,9 @@ pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 pub const AUTOMATION_OWNER_FENCE: &str = "automation-owner-fence/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
+/// Bot Teams Swarm Mode (`team.swarm_*`, `team.system_role_*`, `team.mission_*`, decision 0250): system roles,
+/// ephemeral dynamic workers, lane queue, git worktree isolation/bring-back, and lightweight monitor.
+pub const TEAM_SWARM: &str = "team-swarm/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
 /// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
 pub const ORCHESTRATION: &str = "orchestration/1";

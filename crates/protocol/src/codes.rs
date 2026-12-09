@@ -408,6 +408,16 @@ pub const TEAM_DELEGATE_SELF: &str = "team.delegate_self";
 pub const TEAM_DELEGATE_DEPTH_EXCEEDED: &str = "team.delegate_depth_exceeded";
 /// `team.delegate` with `read_only` to another team: a read-only child shares its parent's workspace, so it stays in its team.
 pub const TEAM_DELEGATE_READS_OTHER_TEAM: &str = "team.delegate_reads_other_team";
+/// Fixed system roles (`Coordinator` and `Monitor`) cannot be deleted or added as user bots (decision 0250).
+pub const TEAM_SYSTEM_ROLE_FIXED: &str = "team.system_role_fixed";
+/// No Swarm mission with that id exists.
+pub const TEAM_MISSION_NOT_FOUND: &str = "team.mission_not_found";
+/// No mission task with that id exists.
+pub const TEAM_MISSION_TASK_NOT_FOUND: &str = "team.mission_task_not_found";
+/// `team.swarm_escalate` from a call that is not an agent run of a bot's task with its run token.
+pub const TEAM_SWARM_ESCALATE_NOT_A_BOT: &str = "team.swarm_escalate_not_a_bot";
+/// `team.swarm_bring_back` stopped on merge conflicts; `data.paths` lists conflicting files.
+pub const TEAM_SWARM_BRING_BACK_CONFLICT: &str = "team.swarm_bring_back_conflict";
 
 /// `marketplace.service.*` names a service this build does not know.
 pub const SERVICE_UNKNOWN: &str = "marketplace.service_unknown";

@@ -12,12 +12,16 @@ use massorca_protocol::methods::team_room::{
 };
 use massorca_protocol::methods::teams::{
     self, Board, BoardParams, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams,
-    DelegationList, DelegationTree, Routine, RoutineAddParams, RoutineList, RoutineRef, RoutineRun,
-    RoutineRunList, RoutineRunsParams, RoutineUpdateParams, Team, TeamCreateParams,
-    TeamDelegateParams, TeamDelegated, TeamList, TeamMemoryAddParams, TeamMemoryLine,
-    TeamMemoryList, TeamMemoryListParams, TeamMemoryRemoveParams, TeamProject,
-    TeamProjectAddParams, TeamProjectList, TeamProjectRemoveParams, TeamProjectShowParams,
-    TeamProjectUpdateParams, TeamRef, TeamRemoveParams, TeamUpdateParams,
+    DelegationList, DelegationTree, MissionTask, Routine, RoutineAddParams, RoutineList,
+    RoutineRef, RoutineRun, RoutineRunList, RoutineRunsParams, RoutineUpdateParams, Team,
+    TeamCreateParams, TeamDelegateParams, TeamDelegated, TeamList, TeamMemoryAddParams,
+    TeamMemoryLine, TeamMemoryList, TeamMemoryListParams, TeamMemoryRemoveParams, TeamMission,
+    TeamMissionList, TeamMissionListParams, TeamMissionRef, TeamProject, TeamProjectAddParams,
+    TeamProjectList, TeamProjectRemoveParams, TeamProjectShowParams, TeamProjectUpdateParams,
+    TeamRef, TeamRemoveParams, TeamSwarmBringBackParams, TeamSwarmConfig,
+    TeamSwarmConfigUpdateParams, TeamSwarmEscalateParams, TeamSwarmState, TeamSwarmWorkerList,
+    TeamSwarmWorkerListParams, TeamSystemRole, TeamSystemRoleList, TeamSystemRoleUpdateParams,
+    TeamUpdateParams,
 };
 
 use crate::client::Client;
@@ -324,5 +328,82 @@ impl Client {
     /// `team.routine_run`: makes one run now, without moving the schedule.
     pub async fn team_routine_run(&self, params: &RoutineRef) -> Result<RoutineRun, ClientError> {
         self.call(teams::ROUTINE_RUN, params).await
+    }
+
+    /// `team.swarm_show`: full Swarm Mode state (system roles, concurrency cap, missions, ephemeral workers, queue).
+    pub async fn team_swarm_show(&self, params: &TeamRef) -> Result<TeamSwarmState, ClientError> {
+        self.call(teams::SWARM_SHOW, params).await
+    }
+
+    /// `team.swarm_config_update`: updates per-team Swarm Mode settings such as concurrency cap.
+    pub async fn team_swarm_config_update(
+        &self,
+        params: &TeamSwarmConfigUpdateParams,
+    ) -> Result<TeamSwarmConfig, ClientError> {
+        self.call(teams::SWARM_CONFIG_UPDATE, params).await
+    }
+
+    /// `team.system_role_list`: lists fixed non-deletable system roles (`Coordinator`, `Monitor`).
+    pub async fn team_system_role_list(
+        &self,
+        params: &TeamRef,
+    ) -> Result<TeamSystemRoleList, ClientError> {
+        self.call(teams::SYSTEM_ROLE_LIST, params).await
+    }
+
+    /// `team.system_role_update`: updates configuration (`character`, `kind`, `model`, `effort`, `enabled`) for a system role.
+    pub async fn team_system_role_update(
+        &self,
+        params: &TeamSystemRoleUpdateParams,
+    ) -> Result<TeamSystemRole, ClientError> {
+        self.call(teams::SYSTEM_ROLE_UPDATE, params).await
+    }
+
+    /// `team.mission_list`: lists Swarm missions / work groups for a team.
+    pub async fn team_mission_list(
+        &self,
+        params: &TeamMissionListParams,
+    ) -> Result<TeamMissionList, ClientError> {
+        self.call(teams::MISSION_LIST, params).await
+    }
+
+    /// `team.mission_show`: shows one Swarm mission with its tasks and ephemeral workers.
+    pub async fn team_mission_show(
+        &self,
+        params: &TeamMissionRef,
+    ) -> Result<TeamMission, ClientError> {
+        self.call(teams::MISSION_SHOW, params).await
+    }
+
+    /// `team.mission_cancel`: cancels a Swarm mission, closes queued tasks and archives ephemeral workers.
+    pub async fn team_mission_cancel(
+        &self,
+        params: &TeamMissionRef,
+    ) -> Result<TeamMission, ClientError> {
+        self.call(teams::MISSION_CANCEL, params).await
+    }
+
+    /// `team.swarm_worker_list`: lists ephemeral dynamic workers for a team or mission.
+    pub async fn team_swarm_worker_list(
+        &self,
+        params: &TeamSwarmWorkerListParams,
+    ) -> Result<TeamSwarmWorkerList, ClientError> {
+        self.call(teams::SWARM_WORKER_LIST, params).await
+    }
+
+    /// `team.swarm_escalate`: called by a bot run to escalate work to Coordinator.
+    pub async fn team_swarm_escalate(
+        &self,
+        params: &TeamSwarmEscalateParams,
+    ) -> Result<TeamMission, ClientError> {
+        self.call(teams::SWARM_ESCALATE, params).await
+    }
+
+    /// `team.swarm_bring_back`: merges or retries bring-back of a finished mission task's isolated worktree.
+    pub async fn team_swarm_bring_back(
+        &self,
+        params: &TeamSwarmBringBackParams,
+    ) -> Result<MissionTask, ClientError> {
+        self.call(teams::SWARM_BRING_BACK, params).await
     }
 }

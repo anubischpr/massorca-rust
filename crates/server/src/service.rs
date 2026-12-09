@@ -380,7 +380,10 @@ impl Service {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accepts all service startup subsystem options for in-process and test entrypoints"
+    )]
     async fn start_inner_with_options(
         config: ServiceConfig,
         network: NetworkConfig,
@@ -620,6 +623,7 @@ impl Service {
             activity: Activity::default(),
             first_prompt_titles: Default::default(),
             usage: Arc::default(),
+            swarm_wakeup: Arc::default(),
         });
         let _ = first_prompt_state.set(Arc::downgrade(&state));
         // Subscribed before the first request is served, so no agent change is missed (decision 0072).
@@ -653,6 +657,10 @@ impl Service {
             Arc::clone(&state),
             signal.clone(),
         ));
+        let swarm_monitor_stop = tokio::spawn(features::follow_swarm_monitor(
+            Arc::clone(&state),
+            signal.clone(),
+        ));
         let usage_stop = tokio::spawn(features::follow_usage(Arc::clone(&state), signal.clone()));
         let review_refresh_stop = tokio::spawn(features::follow_review_refresh(
             Arc::clone(&state),
@@ -678,6 +686,7 @@ impl Service {
             let _ = terminals_stop.await;
             let _ = outcomes_stop.await;
             let _ = routines_stop.await;
+            let _ = swarm_monitor_stop.await;
             let _ = automations_stop.await;
             let _ = usage_stop.await;
             let _ = review_refresh_stop.await;

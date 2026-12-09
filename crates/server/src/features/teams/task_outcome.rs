@@ -19,6 +19,8 @@ use crate::shutdown::ShutdownSignal;
 
 use super::room_reply_end::{ReplyEnd, reply_end, settle_reply};
 use super::room_route;
+use super::swarm_dispatch;
+use super::swarm_route;
 use super::task_state::{Session, observed_outcome};
 use super::{blocking_state, store_error};
 
@@ -74,6 +76,10 @@ async fn react(state: &Arc<AppState>, change: Change) {
         Ok((linked, replied)) => {
             if let Some(linked) = linked {
                 publish_linked(state, &linked);
+                if let Some(latched) = linked.latched_outcome {
+                    swarm_dispatch::handle_task_outcome_settled(state, linked.task_id, latched)
+                        .await;
+                }
             }
             if let Some(team) = replied {
                 publish_room(state, team);
@@ -81,9 +87,10 @@ async fn react(state: &Arc<AppState>, change: Change) {
         }
         Err(error) => report(&error),
     }
-    // A routing query's run that ended places its room line (AUTO-13).
+    // A routing query's run that ended places its room line (AUTO-13 / Swarm).
     if let Some(end) = route_end {
-        room_route::settle(state, route_session, end).await;
+        room_route::settle(state, route_session.clone(), end.clone()).await;
+        swarm_route::settle(state, route_session, end).await;
     }
 }
 
@@ -107,9 +114,12 @@ async fn resync(state: &Arc<AppState>) {
     .await;
     match linked {
         Ok((linked, replied, routed, stale)) => {
-            linked
-                .iter()
-                .for_each(|linked| publish_linked(state, linked));
+            for item in linked {
+                publish_linked(state, &item);
+                if let Some(latched) = item.latched_outcome {
+                    swarm_dispatch::handle_task_outcome_settled(state, item.task_id, latched).await;
+                }
+            }
             replied
                 .into_iter()
                 .for_each(|team| publish_room(state, team));
@@ -127,6 +137,7 @@ async fn resync(state: &Arc<AppState>) {
 struct Linked {
     task_id: String,
     room_team: Option<String>,
+    latched_outcome: Option<TaskOutcome>,
 }
 
 /// Latches `outcome` into the task linked to `session_id`, if there is one, and returns that task. A latched outcome
@@ -140,14 +151,17 @@ fn latch_linked(
         return Ok(None);
     };
     let mut room_team = None;
+    let mut latched_outcome = None;
     if let Some(outcome) = outcome
         && store.latch_task_outcome(&task.id, session_id, outcome, now_ms())?
     {
         room_team = tell_room(store, &task, outcome)?;
+        latched_outcome = Some(outcome);
     }
     Ok(Some(Linked {
         task_id: task.id,
         room_team,
+        latched_outcome,
     }))
 }
 
@@ -162,8 +176,9 @@ fn tell_room(
     if task.origin != TaskOrigin::Room && store.task_delegation_parent(&task.id)?.is_none() {
         return Ok(None);
     }
+    let msg_id = new_id();
     store.insert_team_room_message(&TeamRoomMessageRow {
-        id: new_id(),
+        id: msg_id.clone(),
         team_id: task.team_id.clone(),
         author: "bot".to_owned(),
         bot_id: task.bot_id.clone(),
@@ -178,6 +193,19 @@ fn tell_room(
         reply_state: None,
         created_at: now_ms(),
     })?;
+    if task.bot_id.is_none()
+        && let Some(mt) = store.find_team_mission_task_by_task(&task.id)?
+        && let Some(worker_id) = mt.worker_id
+        && let Some(worker) = store.get_team_swarm_worker(&worker_id)?
+    {
+        store.insert_team_room_swarm_sender(&massorca_core_store::TeamRoomSwarmSenderRow {
+            message_id: msg_id,
+            sender_kind: "worker".to_owned(),
+            sender_id: Some(worker.id),
+            sender_name: worker.name,
+            character: worker.character,
+        })?;
+    }
     Ok(Some(task.team_id.clone()))
 }
 

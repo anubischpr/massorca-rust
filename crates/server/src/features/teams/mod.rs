@@ -20,11 +20,16 @@ mod routine_timer;
 pub(crate) mod routines;
 mod run_lists;
 mod selectors;
+mod swarm;
+mod swarm_dispatch;
+mod swarm_monitor;
+mod swarm_route;
 mod task;
 mod task_outcome;
 mod task_start;
 
 pub(crate) use routine_timer::follow_routines;
+pub(crate) use swarm_monitor::follow_swarm_monitor;
 pub(crate) use task_start::start_gate;
 pub(crate) use {task_start::worktree_name, task_state::observed_outcome};
 mod task_state;
@@ -63,6 +68,8 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     handles.extend(room::register(registries)?);
     handles.extend(team_delegate::register(registries)?);
     handles.extend(team_message::register(registries)?);
+    handles.extend(swarm::register(registries)?);
+    handles.extend(swarm_dispatch::register(registries)?);
     Ok(handles)
 }
 

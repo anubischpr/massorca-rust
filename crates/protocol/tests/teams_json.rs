@@ -7,7 +7,7 @@ use massorca_protocol::methods::teams::{
     Board, BoardCard, BoardColumn, BoardParams, Bot, BotUpdateParams, CodeSource, MemorySource,
     Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamDelegateParams, TeamMemoryAddParams,
     TeamMemoryLine, TeamProject, TeamProjectAddParams, TeamProjectShowParams,
-    TeamProjectUpdateParams,
+    TeamProjectUpdateParams, TeamSwarmEscalateParams,
 };
 use serde_json::{Value, json};
 
@@ -450,4 +450,32 @@ fn a_delegation_debug_shows_neither_its_text_nor_its_token() {
     assert!(!shown.contains("Parse the headers"));
     assert!(!shown.contains("secret-token"));
     assert!(shown.contains("Mara"));
+}
+
+#[test]
+fn swarm_character_wire_keys_match_electron_contract_and_alias_star() {
+    use massorca_protocol::methods::teams::SwarmCharacter;
+    let encoded = serde_json::to_value(SwarmCharacter::ALL).unwrap();
+    assert_eq!(
+        encoded,
+        json!(["square", "circle", "triangle", "hexagon", "diamond", "blob"])
+    );
+    let legacy_star: SwarmCharacter = serde_json::from_value(json!("star")).unwrap();
+    assert_eq!(legacy_star, SwarmCharacter::Blob);
+    let unknown: SwarmCharacter = serde_json::from_value(json!("octagon")).unwrap();
+    assert_eq!(unknown, SwarmCharacter::Unknown);
+}
+
+#[test]
+fn swarm_escalate_debug_redacts_text_and_token() {
+    let params = TeamSwarmEscalateParams {
+        text: "Sensitive escalation prompt".to_owned(),
+        session: Some("sess-1".to_owned()),
+        agent_token: Some("secret-tok".to_owned()),
+        request_id: Some("req-1".to_owned()),
+    };
+    let shown = format!("{params:?}");
+    assert!(!shown.contains("Sensitive escalation prompt"));
+    assert!(!shown.contains("secret-tok"));
+    assert!(shown.contains("sess-1"));
 }

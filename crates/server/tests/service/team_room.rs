@@ -8,7 +8,7 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::events::TOPIC_TEAM_CHANGED;
 use massorca_protocol::methods::tasks::{Column, Task, TaskListParams};
 use massorca_protocol::methods::team_room::{
-    RoomAuthor, RoomChoiceKind, TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
+    RoomAuthor, TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
 };
 use massorca_protocol::methods::teams::{BotAddParams, RoutineCadence, TeamCreateParams, TeamRef};
 
@@ -218,7 +218,8 @@ async fn tasks_of(client: &massorca_client::Client, team: &str) -> Vec<Task> {
 }
 
 #[tokio::test]
-async fn a_line_no_bot_can_be_picked_for_gets_a_card_answered_once_into_todo() {
+async fn an_unmentioned_work_request_routes_to_coordinator_with_no_card_and_non_card_answers_fail()
+{
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -226,81 +227,33 @@ async fn a_line_no_bot_can_be_picked_for_gets_a_card_answered_once_into_todo() {
     team_with(&client, "beta", &[]).await;
 
     let posted = client
-        .team_room_post(&post("Add magic link sign-in", None))
+        .team_room_post(&held("Add magic link sign-in"))
         .await
         .expect("team.room_post");
-    let [person, card] = posted.messages.as_slice() else {
-        panic!("a line and its card: {posted:?}");
+    let [person, answer_line] = posted.messages.as_slice() else {
+        panic!("a line and Coordinator's answer: {posted:?}");
     };
     assert_eq!(person.author, RoomAuthor::Person);
     assert_eq!(
-        (card.author, card.bot_name.as_deref()),
-        (RoomAuthor::Bot, None)
-    );
-    let offered = card.card.as_ref().expect("the line is a card");
-    assert_eq!(offered.request_id, person.id);
-    let kinds: Vec<(RoomChoiceKind, &str)> = offered
-        .options
-        .iter()
-        .map(|option| (option.kind, option.label.as_str()))
-        .collect();
-    assert_eq!(
-        kinds,
-        [
-            (RoomChoiceKind::Bot, "Mara"),
-            (RoomChoiceKind::Bot, "Bruno"),
-            (RoomChoiceKind::Team, "beta"),
-            (RoomChoiceKind::Todo, "Keep in this team's Todo"),
-        ]
+        (answer_line.author, answer_line.bot_name.as_deref()),
+        (RoomAuthor::Bot, Some("Coordinator"))
     );
     assert!(
-        tasks_of(&client, "alpha").await.is_empty(),
-        "no task until it is answered"
+        answer_line.card.is_none(),
+        "Swarm mode launches via Coordinator without a choice card"
     );
 
-    let not_offered = client
-        .team_room_answer(&answer(&card.id, "bot:nobody"))
-        .await
-        .expect_err("a choice the card does not offer");
-    assert_eq!(remote_code(&not_offered), codes::REQUEST_INVALID_PARAMS);
+    let tasks = tasks_of(&client, "alpha").await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].column, Column::Open);
+    assert_eq!(tasks[0].body, "Add magic link sign-in");
+
     let not_a_card = client
         .team_room_answer(&answer(&person.id, "todo"))
         .await
         .expect_err("a person's line is no card");
     assert_eq!(remote_code(&not_a_card), codes::TEAM_ROOM_CARD_NOT_FOUND);
 
-    let answered = client
-        .team_room_answer(&answer(&card.id, "todo"))
-        .await
-        .expect("team.room_answer");
-    assert_eq!(
-        answered
-            .card
-            .card
-            .as_ref()
-            .and_then(|card| card.answer.as_deref()),
-        Some("todo")
-    );
-    let [confirmation] = answered.messages.as_slice() else {
-        panic!("one confirmation: {answered:?}");
-    };
-    assert_eq!(
-        confirmation.text,
-        "Kept in this team's Todo: Add magic link sign-in"
-    );
-    let task = confirmation
-        .task
-        .as_ref()
-        .expect("the confirmation carries its task");
-    assert_eq!((task.column, task.bot_id.as_deref()), (Column::Open, None));
-    assert_eq!(task.body, "Add magic link sign-in");
-
-    let again = client
-        .team_room_answer(&answer(&card.id, &offered.options[0].choice))
-        .await
-        .expect_err("a card takes one answer");
-    assert_eq!(remote_code(&again), codes::TEAM_ROOM_CARD_ANSWERED);
-    assert_eq!(tasks_of(&client, "alpha").await.len(), 1);
     let room = client
         .team_room_list(&TeamRoomListParams {
             team: "alpha".to_owned(),
@@ -308,34 +261,26 @@ async fn a_line_no_bot_can_be_picked_for_gets_a_card_answered_once_into_todo() {
         })
         .await
         .expect("team.room_list");
-    assert_eq!(room.messages.len(), 3);
-    assert_eq!(room.messages[1], answered.card);
+    assert_eq!(room.messages.len(), 2);
     stop(running).await;
 }
 
 #[tokio::test]
-async fn a_card_sends_its_request_to_a_bot_or_to_another_team_todo() {
+async fn explicit_bot_selector_and_team_mention_route_held_tasks_directly() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     team_with(&client, "alpha", &[("Mara", false), ("Bruno", false)]).await;
     team_with(&client, "beta", &[("Iris", true), ("Nora", false)]).await;
 
-    // Start off is kept on the card, so the bot's task waits in Todo and no agent starts.
+    let mut to_bruno = held("Parse the headers");
+    to_bruno.to = Some("Bruno".to_owned());
     let first = client
-        .team_room_post(&held("Parse the headers"))
+        .team_room_post(&to_bruno)
         .await
         .expect("team.room_post");
-    let card = &first.messages[1];
-    let bruno = card.card.as_ref().expect("a card").options[1]
-        .choice
-        .clone();
-    let to_bot = client
-        .team_room_answer(&answer(&card.id, &bruno))
-        .await
-        .expect("team.room_answer");
-    let [line] = to_bot.messages.as_slice() else {
-        panic!("the bot's answer: {to_bot:?}");
+    let [_, line] = first.messages.as_slice() else {
+        panic!("the bot's answer: {first:?}");
     };
     assert_eq!(line.bot_name.as_deref(), Some("Bruno"));
     assert_eq!(
@@ -349,52 +294,44 @@ async fn a_card_sends_its_request_to_a_bot_or_to_another_team_todo() {
     );
 
     let second = client
-        .team_room_post(&held("Review the copy"))
+        .team_room_post(&held("@team:beta Review the copy"))
         .await
         .expect("team.room_post");
-    let card = &second.messages[1];
-    let beta = card
-        .card
-        .as_ref()
-        .expect("a card")
-        .options
-        .iter()
-        .find(|option| option.kind == RoomChoiceKind::Team)
-        .expect("the other team")
-        .choice
-        .clone();
-    let to_team = client
-        .team_room_answer(&answer(&card.id, &beta))
-        .await
-        .expect("team.room_answer");
-    assert_eq!(
-        to_team.messages[0].text,
-        "Sent to team beta, in its Todo: Review the copy"
+    assert!(
+        second.messages[1].text.contains("Sent to team beta"),
+        "{second:?}"
     );
     let sent = tasks_of(&client, "beta").await;
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].title, "Review the copy");
+    assert_eq!(sent[0].title, "@team:beta Review the copy");
     assert_eq!(sent[0].column, Column::Open);
     assert_eq!(sent[0].session_id, None, "it waits for that team");
-    assert!(sent[0].bot_id.is_some(), "the other team's lead owns it");
     assert_eq!(tasks_of(&client, "alpha").await.len(), 1);
     stop(running).await;
 }
 
 #[tokio::test]
-async fn a_lead_a_mention_or_an_only_bot_still_take_a_line_with_no_card() {
+async fn unmentioned_lines_route_to_coordinator_while_bot_mentions_take_fast_path() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     team_with_bots(&client).await;
     team_with(&client, "solo", &[("Iris", false)]).await;
 
-    let to_lead = client
+    let to_coordinator = client
         .team_room_post(&held("Check the logs"))
         .await
         .expect("team.room_post");
-    assert_eq!(to_lead.messages[1].bot_name.as_deref(), Some("Bruno"));
-    assert!(to_lead.messages.iter().all(|line| line.card.is_none()));
+    assert_eq!(
+        to_coordinator.messages[1].bot_name.as_deref(),
+        Some("Coordinator")
+    );
+    assert!(
+        to_coordinator
+            .messages
+            .iter()
+            .all(|line| line.card.is_none())
+    );
     let mentioned = client
         .team_room_post(&held("@Mara check the docs"))
         .await
@@ -403,7 +340,7 @@ async fn a_lead_a_mention_or_an_only_bot_still_take_a_line_with_no_card() {
     let mut solo = held("Check the build");
     solo.team = "solo".to_owned();
     let only = client.team_room_post(&solo).await.expect("team.room_post");
-    assert_eq!(only.messages[1].bot_name.as_deref(), Some("Iris"));
+    assert_eq!(only.messages[1].bot_name.as_deref(), Some("Coordinator"));
     assert!(only.messages[1].card.is_none());
     stop(running).await;
 }

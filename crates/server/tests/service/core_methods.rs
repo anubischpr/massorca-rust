@@ -109,6 +109,16 @@ const TEAM_METHODS: &[&str] = &[
     "task.reopen",
     "task.stop",
     "task.rm",
+    "team.swarm_show",
+    "team.swarm_config_update",
+    "team.system_role_list",
+    "team.system_role_update",
+    "team.mission_list",
+    "team.mission_show",
+    "team.mission_cancel",
+    "team.swarm_worker_list",
+    "team.swarm_escalate",
+    "team.swarm_bring_back",
 ];
 
 /// The extension methods this build registers (capability `extensions/1`).

@@ -216,6 +216,8 @@ const READS: &[&str] = &[
     "team.delegation_tree",
     "team.list",
     "team.memory_list",
+    "team.mission_list",
+    "team.mission_show",
     "team.project_list",
     "team.project_show",
     "team.room_list",
@@ -224,6 +226,9 @@ const READS: &[&str] = &[
     "team.routine_list",
     "team.routine_runs",
     "team.show",
+    "team.swarm_show",
+    "team.swarm_worker_list",
+    "team.system_role_list",
     "terminal.list",
     "terminal.show",
     "terminal.wait",
@@ -344,6 +349,26 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "team.update",
         "the handler refuses full access and checks a name, purpose or workspaces change by every place the team uses (G-i)",
+    ),
+    (
+        "team.swarm_config_update",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.system_role_update",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.mission_cancel",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.swarm_bring_back",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.swarm_escalate",
+        "verified by bot_run session + agent_token inside the caller's own team",
     ),
 ];
 

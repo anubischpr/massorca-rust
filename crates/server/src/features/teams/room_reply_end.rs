@@ -26,6 +26,7 @@ const ANSWERED: &str = "answered";
 const CLOSED: &str = "closed";
 
 /// How a reply run's turn ended: with its result text when it succeeded, or forgotten by the agents domain.
+#[derive(Clone)]
 pub(crate) enum ReplyEnd {
     Finished(Option<String>),
     Forgotten,

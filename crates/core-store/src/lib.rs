@@ -33,6 +33,7 @@ mod team_projects;
 mod team_room;
 mod team_room_routes;
 mod team_routines;
+mod team_swarm;
 mod teams;
 mod terminal_refs;
 mod workspaces;
@@ -72,6 +73,11 @@ pub use team_projects::TeamProjectRow;
 pub use team_room::TeamRoomMessageRow;
 pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
+pub use team_swarm::{
+    DEFAULT_MAX_CONCURRENT_WORKERS, MAX_CONCURRENT_WORKERS_LIMIT, TeamMissionRow,
+    TeamMissionTaskRow, TeamRoomSwarmRouteRow, TeamRoomSwarmSenderRow, TeamSwarmConfigRow,
+    TeamSwarmWorkerRow, TeamSystemRoleRow,
+};
 pub use teams::TeamRow;
 pub use terminal_refs::TerminalReferenceRow;
 pub use workspaces::{

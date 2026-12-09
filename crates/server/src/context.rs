@@ -11,7 +11,7 @@ use massorca_core_vault::Vault;
 use massorca_core_workspace::Workspaces;
 use massorca_profile::Profile;
 use massorca_protocol::PeerInfo;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::activity::Activity;
 use crate::capability::CapabilityRegistry;
@@ -88,6 +88,8 @@ pub struct AppState {
     pub(crate) activity: Activity,
     /// Which workspaces the first-prompt rename has decided (decision 0118); held in memory for the service's run.
     pub(crate) first_prompt_titles: crate::features::first_prompt_rename::TitleBook,
+    /// Wakes the Bot Teams Swarm Monitor when a mission starts or changes.
+    pub(crate) swarm_wakeup: Arc<Notify>,
 }
 
 /// The context a handler receives. The principal is read from here only.
