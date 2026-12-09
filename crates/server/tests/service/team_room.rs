@@ -806,3 +806,198 @@ async fn live_coordinator_delegates_spanish_ask_conversation_to_model_and_clears
 
     stop(running).await;
 }
+
+#[tokio::test]
+async fn direct_project_mention_bot_fast_exit_captures_stderr_and_cwd() {
+    use massorca_protocol::methods::agents::{self, AgentArchive, AgentSessionRef};
+    use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
+    use massorca_protocol::methods::teams::{TeamAccess, TeamProjectAddParams};
+
+    let home = temp_home();
+    let repo_dir = home.path().join("duwest-direct");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    let kinds_dir = profile_dir.join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("javier_fast_fail.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\ncd\r\necho javier-stderr-diag 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("javier_fast_fail.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\npwd\necho javier-stderr-diag >&2\nexit 1\n",
+        )
+        .expect("script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    let kind = serde_json::json!({
+        "id": "javier-fast-fail",
+        "name": "Javier Fast Fail",
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "permission_modes": [
+            { "id": "read-only", "label": "Read-only", "args": [] },
+            { "id": "full-access", "label": "Full", "args": ["--full-access"], "bypass": true }
+        ],
+        "default_permission_mode": "read-only"
+    });
+    std::fs::write(kinds_dir.join("javier-fast-fail.json"), kind.to_string()).expect("kind json");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    let javier_kind = kinds
+        .kinds
+        .iter()
+        .find(|k| k.id == "javier-fast-fail")
+        .expect("javier-fast-fail kind");
+    assert!(
+        javier_kind.problems.is_empty() && javier_kind.installed,
+        "javier-fast-fail invalid/uninstalled: {:?}",
+        javier_kind
+    );
+
+    let project = client
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().to_string(),
+            name: Some("duwest".to_owned()),
+            kind: Some(ProjectKind::Folder),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("project.add");
+
+    client
+        .team_create(&TeamCreateParams {
+            name: "direct-es".to_owned(),
+            purpose: None,
+            character: None,
+            access: Some(TeamAccess::Full),
+            workspaces: Some(true),
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_project_add(&TeamProjectAddParams {
+            team: "direct-es".to_owned(),
+            name: "duwest".to_owned(),
+            goal: None,
+            brief: None,
+            source_project: Some(project.id),
+            code_source: None,
+        })
+        .await
+        .expect("team.project_add");
+    client
+        .team_bot_add(&BotAddParams {
+            team: "direct-es".to_owned(),
+            name: "Javier".to_owned(),
+            job: "Revisor".to_owned(),
+            kind: "javier-fast-fail".to_owned(),
+            model: None,
+            effort: None,
+            lead: false,
+            skills: Vec::new(),
+            character: None,
+        })
+        .await
+        .expect("bot add");
+
+    let mut events = client.subscribe_events().await.expect("events");
+    client
+        .team_room_post(&TeamRoomPostParams {
+            team: "direct-es".to_owned(),
+            text: "@Javier revisa @project:duwest por favor".to_owned(),
+            bot: None,
+            to: None,
+            session: None,
+            agent_token: None,
+            start: Some(true),
+            reply_to: None,
+            ask: None,
+            route: None,
+        })
+        .await
+        .expect("post to Javier");
+
+    let mut settled_session: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(_))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+        )
+        .await
+        {
+            let tasks = client
+                .task_list(&TaskListParams {
+                    team: Some("direct-es".to_owned()),
+                    project: None,
+                    bot: None,
+                    column: None,
+                })
+                .await
+                .expect("tasks");
+            if let Some(t) = tasks.tasks.iter().find(|t| t.outcome.is_some())
+                && let Some(sid) = t.session_id.clone()
+            {
+                let room = client
+                    .team_room_list(&TeamRoomListParams {
+                        team: "direct-es".to_owned(),
+                        limit: None,
+                    })
+                    .await
+                    .expect("room");
+                if room
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Bloqueada:") && m.text.contains("javier-stderr-diag"))
+                {
+                    settled_session = Some(sid);
+                    break;
+                }
+            }
+        }
+    }
+
+    let session_id = settled_session.expect("expected Spanish fast-exit report from @Javier");
+    let archive: AgentArchive = client
+        .call(
+            agents::ARCHIVE,
+            &AgentSessionRef {
+                session: session_id,
+            },
+        )
+        .await
+        .expect("agent.archive");
+    assert!(archive.released);
+    let archived_text = archive.text.unwrap_or_default();
+    assert!(
+        archived_text.contains("javier-stderr-diag") && archived_text.contains("duwest-direct"),
+        "expected stderr + duwest cwd in agent_session_archives, got: {archived_text:?}"
+    );
+
+    stop(running).await;
+}

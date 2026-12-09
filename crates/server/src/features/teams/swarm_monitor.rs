@@ -111,8 +111,9 @@ async fn run_check(state: &Arc<AppState>) {
     }
 }
 
-/// Inspects active missions in read-only fashion, records check timestamp / sleep state, and posts `@mention`
-/// nudges for any stalled or conflicted tasks. Never edits code and never kills or stops any process.
+/// Inspects active missions in read-only fashion, records check timestamp / sleep state, and posts concise `[stall]`
+/// `@mention` nudges ONLY after a real silence threshold. Never assigns tasks, never interrupts on command failures,
+/// never posts "Waiting for you" cards, never edits code, and never kills or stops any process.
 pub(super) fn check_active_missions(
     store: &Store,
     agents: &Agents,
@@ -177,6 +178,12 @@ pub(super) fn check_active_missions(
                 .map(|s| s.message_id)
                 .collect();
 
+            let model_note = monitor
+                .model
+                .as_deref()
+                .map(|m| format!(" [monitor:{m}]"))
+                .unwrap_or_default();
+
             for mt in &tasks {
                 let Some(reason) = detect_stall(store, agents, mt, now, stall_threshold_ms, lang)?
                 else {
@@ -191,12 +198,7 @@ pub(super) fn check_active_missions(
                     continue;
                 }
                 let target = responsible_mention(&bots, &workers, mt);
-                let model_note = monitor
-                    .model
-                    .as_deref()
-                    .map(|m| format!(" [monitor:{m}]"))
-                    .unwrap_or_default();
-                let text = format!("{target} {reason}{model_note}");
+                let text = format!("{target} [stall] {reason}{model_note}");
                 insert_swarm_room_line(
                     store,
                     &team,
@@ -209,6 +211,39 @@ pub(super) fn check_active_missions(
                 )?;
                 if !alerted_teams.contains(&team.id) {
                     alerted_teams.push(team.id.clone());
+                }
+            }
+
+            if let Some((target, reason)) = detect_unanswered_mention_stall(
+                &recent_room,
+                &monitor_message_ids,
+                &bots,
+                &workers,
+                now,
+                stall_threshold_ms,
+                lang,
+            ) {
+                let already_pinged = recent_room.iter().any(|line| {
+                    monitor_message_ids.contains(&line.id)
+                        && line.task_id.is_none()
+                        && line.text.starts_with(&format!("{target} [stall]"))
+                        && now.saturating_sub(line.created_at) < ALERT_COOLDOWN_MS
+                });
+                if !already_pinged {
+                    let text = format!("{target} [stall] {reason}{model_note}");
+                    insert_swarm_room_line(
+                        store,
+                        &team,
+                        SwarmSenderKind::Monitor,
+                        Some(monitor.id.clone()),
+                        "Monitor",
+                        &monitor.character,
+                        text,
+                        None,
+                    )?;
+                    if !alerted_teams.contains(&team.id) {
+                        alerted_teams.push(team.id.clone());
+                    }
                 }
             }
         }
@@ -249,14 +284,18 @@ fn detect_stall(
     stall_threshold_ms: i64,
     lang: RoomLanguage,
 ) -> Result<Option<String>, ErrorBody> {
-    if mt.bring_back_status.as_deref() == Some("conflict") {
+    // Only ping on real silence; command failures / exit errors belong to Coordinator via task_outcome.
+    if mt.bring_back_status.as_deref() == Some("conflict")
+        && now.saturating_sub(mt.updated_at) >= stall_threshold_ms
+    {
+        let secs = now.saturating_sub(mt.updated_at) / 1000;
         let target = mt.branch.as_deref().unwrap_or(&mt.role);
         return Ok(Some(match lang {
             RoomLanguage::English => {
-                format!("Bring-back merge conflict on `{target}` needs resolution.")
+                format!("Bring-back merge conflict on `{target}` unaddressed for {secs}s.")
             }
             RoomLanguage::Spanish => {
-                format!("El conflicto de merge en bring-back sobre `{target}` necesita resolución.")
+                format!("Conflicto de merge en `{target}` sin resolver desde hace {secs}s.")
             }
         }));
     }
@@ -272,67 +311,88 @@ fn detect_stall(
     let session = task_state::load(agents, &task)?;
     let standing = task_state::standing(&task, &session);
     let age_ms = now.saturating_sub(task.updated_at);
-    let reason_detail = task
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let detail_suffix = reason_detail
-        .map(|detail| format!(" ({detail})"))
-        .unwrap_or_default();
     match standing.state {
-        CardState::Stuck => Ok(Some(match lang {
-            RoomLanguage::English => format!(
-                "Subtask \"{}\" is stuck{detail_suffix}; please inspect and unblock.",
-                task.title
-            ),
-            RoomLanguage::Spanish => format!(
-                "La subtarea \"{}\" está trabada{detail_suffix}; revisala para desbloquearla.",
-                task.title
-            ),
-        })),
-        CardState::Stopped => Ok(Some(match lang {
-            RoomLanguage::English => format!(
-                "Subtask \"{}\" stopped without completing{detail_suffix}; please review.",
-                task.title
-            ),
-            RoomLanguage::Spanish => format!(
-                "La subtarea \"{}\" se detuvo sin completarse{detail_suffix}; por favor revisala.",
-                task.title
-            ),
-        })),
         CardState::Waiting if age_ms >= stall_threshold_ms => {
             let secs = age_ms / 1000;
             Ok(Some(match lang {
                 RoomLanguage::English => {
-                    format!(
-                        "Subtask \"{}\" has been waiting without progress for {secs}s.",
-                        task.title
-                    )
+                    format!("\"{}\" waiting without progress for {secs}s.", task.title)
                 }
                 RoomLanguage::Spanish => {
-                    format!(
-                        "La subtarea \"{}\" lleva {secs}s esperando sin avanzar.",
-                        task.title
-                    )
+                    format!("\"{}\" lleva {secs}s esperando sin avanzar.", task.title)
                 }
             }))
         }
         CardState::Working | CardState::NotStarted if age_ms >= stall_threshold_ms * 3 => {
             let secs = age_ms / 1000;
             Ok(Some(match lang {
-                RoomLanguage::English => format!(
-                    "Subtask \"{}\" has had no activity update for {secs}s; checking in.",
-                    task.title
-                ),
-                RoomLanguage::Spanish => format!(
-                    "La subtarea \"{}\" lleva {secs}s sin novedades de actividad; paso a revisar.",
-                    task.title
-                ),
+                RoomLanguage::English => {
+                    format!("\"{}\" silent with no progress for {secs}s.", task.title)
+                }
+                RoomLanguage::Spanish => {
+                    format!("\"{}\" sin novedades desde hace {secs}s.", task.title)
+                }
             }))
         }
         _ => Ok(None),
     }
+}
+
+fn detect_unanswered_mention_stall(
+    recent_room: &[massorca_core_store::TeamRoomMessageRow],
+    monitor_message_ids: &HashSet<String>,
+    bots: &[massorca_core_store::BotRow],
+    workers: &[massorca_core_store::TeamSwarmWorkerRow],
+    now: i64,
+    stall_threshold_ms: i64,
+    lang: RoomLanguage,
+) -> Option<(String, String)> {
+    let mut candidate_names: Vec<String> = bots.iter().map(|b| b.name.clone()).collect();
+    for w in workers {
+        if !matches!(w.status.as_str(), "archived" | "completed" | "failed")
+            && !candidate_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&w.name))
+        {
+            candidate_names.push(w.name.clone());
+        }
+    }
+    for (idx, line) in recent_room.iter().enumerate().rev() {
+        if monitor_message_ids.contains(&line.id) {
+            continue;
+        }
+        let age_ms = now.saturating_sub(line.created_at);
+        if age_ms < stall_threshold_ms {
+            return None;
+        }
+        for name in &candidate_names {
+            let needle = format!("@{}", name.to_ascii_lowercase());
+            let lower = line.text.to_ascii_lowercase();
+            let Some(pos) = lower.find(&needle) else {
+                continue;
+            };
+            let after = lower[pos + needle.len()..].chars().next();
+            if after.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-') {
+                continue;
+            }
+            let answered = recent_room[idx + 1..].iter().any(|later| {
+                !monitor_message_ids.contains(&later.id) && later.created_at >= line.created_at
+            });
+            if !answered {
+                let secs = age_ms / 1000;
+                let msg = match lang {
+                    RoomLanguage::English => {
+                        format!("@{name} mention unanswered for {secs}s.")
+                    }
+                    RoomLanguage::Spanish => {
+                        format!("Mención a @{name} sin respuesta desde hace {secs}s.")
+                    }
+                };
+                return Some((format!("@{name}"), msg));
+            }
+        }
+    }
+    None
 }
 
 fn already_alerted_recently(
@@ -496,7 +556,7 @@ mod tests {
         let room = store.list_team_room(&team.id, Some(10)).expect("room");
         assert_eq!(room.len(), 1);
         assert!(
-            room[0].text.starts_with("@implementer "),
+            room[0].text.starts_with("@implementer [stall] "),
             "{}",
             room[0].text
         );
@@ -535,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_alerts_in_spanish_include_error_and_clear_typing_state() {
+    fn monitor_is_silent_on_command_failure_and_pings_stall_only_after_silence_threshold() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open_in_memory().expect("in-memory store");
         let agents = agents_over(&store, dir.path());
@@ -634,7 +694,7 @@ mod tests {
             id: new_id(),
             mission_id: mission.id,
             team_id: team.id.clone(),
-            task_id: Some(task.id),
+            task_id: Some(task.id.clone()),
             bot_id: None,
             worker_id: Some(worker.id),
             role: "Reviewer".to_owned(),
@@ -652,9 +712,75 @@ mod tests {
         };
         store.insert_team_mission_task(&mt).expect("mt");
 
-        let alerted = check_active_missions(&store, &agents, 5_000, DEFAULT_STALL_THRESHOLD_MS)
-            .expect("check");
-        assert_eq!(alerted, vec![team.id.clone()]);
+        // Monitor stays silent on command failures (task_outcome + Coordinator own error handling).
+        let alerted_early =
+            check_active_missions(&store, &agents, 5_000, DEFAULT_STALL_THRESHOLD_MS)
+                .expect("check early");
+        assert!(
+            alerted_early.is_empty(),
+            "monitor must not interrupt on command failure"
+        );
+        assert!(!is_typing(&team.id));
+        assert_eq!(
+            store
+                .list_team_room(&team.id, Some(10))
+                .expect("room")
+                .len(),
+            1
+        );
+
+        // Once the task is genuinely silent past the threshold (e.g. unstarted/waiting), Monitor posts a concise [stall] ping in Spanish.
+        let silent_task = TaskRow {
+            id: task.id,
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "Revisar duwest".to_owned(),
+            body: "Revisá el proyecto".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: None,
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.delete_task(&silent_task.id).ok();
+        store.insert_task(&silent_task).expect("silent task");
+        let silent_mt = TeamMissionTaskRow {
+            id: new_id(),
+            mission_id: mt.mission_id,
+            team_id: team.id.clone(),
+            task_id: Some(silent_task.id),
+            bot_id: None,
+            worker_id: mt.worker_id,
+            role: mt.role,
+            brief: mt.brief,
+            read_only: mt.read_only,
+            queue_state: "running".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store
+            .insert_team_mission_task(&silent_mt)
+            .expect("silent mt");
+
+        let alerted_stall = check_active_missions(
+            &store,
+            &agents,
+            1_000 + DEFAULT_STALL_THRESHOLD_MS * 3,
+            DEFAULT_STALL_THRESHOLD_MS,
+        )
+        .expect("check stall");
+        assert_eq!(alerted_stall, vec![team.id.clone()]);
         assert!(
             !is_typing(&team.id),
             "Monitor typing must clear once notice posts"
@@ -662,16 +788,13 @@ mod tests {
 
         let room = store.list_team_room(&team.id, Some(10)).expect("room");
         let monitor_line = room.last().expect("monitor notice");
-        assert!(monitor_line.text.starts_with("@Javier "));
         assert!(
-            monitor_line.text.contains("se detuvo sin completarse"),
+            monitor_line.text.starts_with("@Javier [stall] "),
             "{}",
             monitor_line.text
         );
         assert!(
-            monitor_line
-                .text
-                .contains("Claude CLI exited with permission error"),
+            monitor_line.text.contains("sin novedades"),
             "{}",
             monitor_line.text
         );

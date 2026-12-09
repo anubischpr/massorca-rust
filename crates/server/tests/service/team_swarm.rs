@@ -551,3 +551,360 @@ async fn spanish_coordinator_replies_and_project_mention_readonly_mission() {
 
     stop(running).await;
 }
+
+fn write_fake_kind(
+    profile_dir: &std::path::Path,
+    id: &str,
+    program: serde_json::Value,
+    args: serde_json::Value,
+    models: serde_json::Value,
+    efforts: serde_json::Value,
+) {
+    let kinds_dir = profile_dir.join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    let kind = serde_json::json!({
+        "id": id,
+        "name": id,
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "permission_modes": [
+            { "id": "read-only", "label": "Read-only", "args": [] },
+            { "id": "full-access", "label": "Full", "args": ["--full-access"], "bypass": true }
+        ],
+        "default_permission_mode": "read-only",
+        "model": { "flag": "--model", "choices": models },
+        "effort": { "flag": "--effort", "levels": efforts }
+    });
+    std::fs::write(kinds_dir.join(format!("{id}.json")), kind.to_string()).expect("kind json");
+}
+
+#[tokio::test]
+async fn ephemeral_workers_route_distinct_models_and_efforts_from_complexity() {
+    let home = temp_home();
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    std::fs::create_dir_all(&profile_dir).expect("profile dir");
+
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("swarm_routed.cmd");
+        std::fs::write(&script, "@echo off\r\necho ok\r\n").expect("script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("swarm_routed.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ok\n").expect("script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    write_fake_kind(
+        &profile_dir,
+        "swarm-routed",
+        program,
+        args,
+        serde_json::json!([
+            { "id": "deep-opus", "label": "Deep", "efforts": ["low", "medium", "high"] },
+            { "id": "fast-haiku", "label": "Fast", "efforts": ["low", "medium"] }
+        ]),
+        serde_json::json!([
+            { "id": "low", "label": "Low" },
+            { "id": "medium", "label": "Medium" },
+            { "id": "high", "label": "High" }
+        ]),
+    );
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    let routed_kind = kinds
+        .kinds
+        .iter()
+        .find(|k| k.id == "swarm-routed")
+        .expect("swarm-routed kind");
+    assert!(
+        routed_kind.problems.is_empty() && routed_kind.installed,
+        "swarm-routed invalid/uninstalled: {:?}",
+        routed_kind
+    );
+
+    client
+        .team_create(&TeamCreateParams {
+            name: "routed-team".to_owned(),
+            purpose: None,
+            character: None,
+            access: Some(massorca_protocol::methods::teams::TeamAccess::Full),
+            workspaces: None,
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: "routed-team".to_owned(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("swarm-routed".to_owned()),
+            model: Some("deep-opus".to_owned()),
+            effort: Some("high".to_owned()),
+            enabled: Some(true),
+        })
+        .await
+        .expect("update coordinator");
+
+    // Launch two subtasks: one simple read-only docs check, one complex architecture/security refactor.
+    client
+        .team_room_post(&room_post(
+            "routed-team",
+            "1. Check README docs quickly\n2. Design security auth migration and concurrency refactor",
+            Some(false),
+        ))
+        .await
+        .expect("launch routed mission");
+
+    let workers = client
+        .team_swarm_worker_list(&TeamSwarmWorkerListParams {
+            team: "routed-team".to_owned(),
+            mission: None,
+            include_archived: true,
+        })
+        .await
+        .expect("workers");
+    assert_eq!(workers.workers.len(), 2, "two ephemeral workers spawned");
+    let models_and_efforts: Vec<(Option<&str>, Option<&str>)> = workers
+        .workers
+        .iter()
+        .map(|w| (w.model.as_deref(), w.effort.as_deref()))
+        .collect();
+    assert!(
+        models_and_efforts.contains(&(Some("fast-haiku"), Some("low"))),
+        "simple subtask should route to fast model + low effort: {models_and_efforts:?}"
+    );
+    assert!(
+        models_and_efforts.contains(&(Some("deep-opus"), Some("high"))),
+        "complex subtask should route to strong model + high effort: {models_and_efforts:?}"
+    );
+
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn fast_exiting_worker_archives_stderr_and_surfaces_exit_code_in_room() {
+    use massorca_protocol::methods::agents::{self, AgentArchive, AgentSessionRef};
+
+    let home = temp_home();
+    let repo_dir = home.path().join("duwest-fast");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    let init = massorca_process::command("git")
+        .args(["init"])
+        .current_dir(&repo_dir)
+        .output()
+        .expect("git init");
+    assert!(init.status.success());
+
+    let profile_dir = massorca_profile::Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("profile")
+    .dir()
+    .to_path_buf();
+    std::fs::create_dir_all(&profile_dir).expect("profile dir");
+    let (program, args) = if cfg!(windows) {
+        let script = profile_dir.join("fast_fail.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho fast-exit-stderr-detail 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("script");
+        (
+            serde_json::json!(["cmd"]),
+            serde_json::json!(["/C", script.to_string_lossy()]),
+        )
+    } else {
+        let script = profile_dir.join("fast_fail.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho fast-exit-stderr-detail >&2\nexit 1\n",
+        )
+        .expect("script");
+        (
+            serde_json::json!(["sh"]),
+            serde_json::json!([script.to_string_lossy()]),
+        )
+    };
+    write_fake_kind(
+        &profile_dir,
+        "fast-fail-cli",
+        program,
+        args,
+        serde_json::json!([{ "id": "fast-model", "label": "Fast", "efforts": ["low", "high"] }]),
+        serde_json::json!([{ "id": "low", "label": "Low" }, { "id": "high", "label": "High" }]),
+    );
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let kinds = client.agent_kinds().await.expect("agent.kinds");
+    let fail_kind = kinds
+        .kinds
+        .iter()
+        .find(|k| k.id == "fast-fail-cli")
+        .expect("fast-fail-cli kind");
+    assert!(
+        fail_kind.problems.is_empty() && fail_kind.installed,
+        "fast-fail-cli invalid/uninstalled: {:?}",
+        fail_kind
+    );
+
+    let project = client
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().to_string(),
+            name: Some("duwest".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("project.add");
+
+    client
+        .team_create(&TeamCreateParams {
+            name: "fast-fail-team".to_owned(),
+            purpose: None,
+            character: None,
+            access: Some(massorca_protocol::methods::teams::TeamAccess::Full),
+            workspaces: Some(true),
+        })
+        .await
+        .expect("team.create");
+    client
+        .team_project_add(&TeamProjectAddParams {
+            team: "fast-fail-team".to_owned(),
+            name: "duwest".to_owned(),
+            goal: None,
+            brief: None,
+            source_project: Some(project.id),
+            code_source: None,
+        })
+        .await
+        .expect("team.project_add");
+    client
+        .team_system_role_update(&TeamSystemRoleUpdateParams {
+            team: "fast-fail-team".to_owned(),
+            role: SystemRoleKind::Coordinator,
+            character: None,
+            kind: Some("fast-fail-cli".to_owned()),
+            model: Some("fast-model".to_owned()),
+            effort: Some("high".to_owned()),
+            enabled: Some(true),
+        })
+        .await
+        .expect("set coordinator");
+
+    // Disable live Coordinator turn so deterministic planning runs directly with fast-fail-cli worker.
+    // Wait: Coordinator with enabled=true works too because fast-fail-cli exits 1 and deterministic fallback launches the mission!
+    let mut events = client.subscribe_events().await.expect("events");
+    client
+        .team_room_post(&room_post(
+            "fast-fail-team",
+            "Revisa @project:duwest por favor",
+            Some(true),
+        ))
+        .await
+        .expect("post work");
+
+    let mut settled_task_session: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + super::common::REPLY_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(_))) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            events.next_as::<massorca_protocol::methods::events::ChangeEvent>(),
+        )
+        .await
+        {
+            let tasks = client
+                .task_list(&TaskListParams {
+                    team: Some("fast-fail-team".to_owned()),
+                    project: None,
+                    bot: None,
+                    column: None,
+                })
+                .await
+                .expect("tasks");
+            if let Some(t) = tasks.tasks.iter().find(|t| t.outcome.is_some())
+                && let Some(sid) = t.session_id.clone()
+            {
+                let room = client
+                    .team_room_list(&TeamRoomListParams {
+                        team: "fast-fail-team".to_owned(),
+                        limit: None,
+                    })
+                    .await
+                    .expect("room");
+                if room
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("fast-exit-stderr-detail"))
+                {
+                    settled_task_session = Some(sid);
+                    break;
+                }
+            }
+        }
+    }
+
+    let session_id =
+        settled_task_session.expect("expected settled fast-fail task reporting stderr");
+    let archive: AgentArchive = client
+        .call(
+            agents::ARCHIVE,
+            &AgentSessionRef {
+                session: session_id,
+            },
+        )
+        .await
+        .expect("agent.archive");
+    assert!(archive.released, "fast-exit session archived");
+    assert!(
+        archive
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("fast-exit-stderr-detail")),
+        "agent_session_archives must capture <100ms exit stderr: {:?}",
+        archive.text
+    );
+
+    let room = client
+        .team_room_list(&TeamRoomListParams {
+            team: "fast-fail-team".to_owned(),
+            limit: None,
+        })
+        .await
+        .expect("final room");
+    assert!(
+        !room.messages.iter().any(
+            |m| m.text.contains("Waiting for you") || m.text.contains("Esperando tu respuesta")
+        ),
+        "swarm must never post Waiting-for-you user cards: {:?}",
+        room.messages
+    );
+    assert!(
+        room.messages
+            .iter()
+            .any(|m| m.text.contains("@Coordinator [blocked]")
+                && m.text.contains("fast-exit-stderr-detail")),
+        "expected @Coordinator [blocked] report with stderr: {:?}",
+        room.messages
+    );
+
+    stop(running).await;
+}

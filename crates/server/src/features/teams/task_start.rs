@@ -396,6 +396,21 @@ impl Place {
     }
 }
 
+fn resolve_task_project_id(
+    store: &Store,
+    team_id: &str,
+    task: &TaskRow,
+) -> Result<Option<String>, ErrorBody> {
+    if let Some(id) = task.project_id.clone() {
+        return Ok(Some(id));
+    }
+    let projects = store.list_team_projects(team_id).map_err(store_error)?;
+    let combined = format!("{}\n{}", task.title, task.body);
+    Ok(super::swarm_dispatch::project_id_for_brief(
+        &combined, &projects,
+    ))
+}
+
 fn prepare_read_only(
     store: &Store,
     workspaces: &Workspaces,
@@ -409,9 +424,9 @@ fn prepare_read_only(
             own_worktree: false,
         });
     }
-    if let Some(project_id) = task.project_id.as_deref()
+    if let Some(project_id) = resolve_task_project_id(store, &team.id, task)?
         && let Some(source) = store
-            .get_team_project(project_id)
+            .get_team_project(&project_id)
             .map_err(store_error)?
             .and_then(|project| project.source_project_id)
         && let Some(project) =
@@ -513,11 +528,11 @@ fn linked_place(
     attempt: &str,
     changes: &mut Changes,
 ) -> Result<Option<Place>, ErrorBody> {
-    let Some(project_id) = task.project_id.as_deref() else {
+    let Some(project_id) = resolve_task_project_id(store, &task.team_id, task)? else {
         return Ok(None);
     };
     let Some(source) = store
-        .get_team_project(project_id)
+        .get_team_project(&project_id)
         .map_err(store_error)?
         .and_then(|project| project.source_project_id)
     else {
@@ -808,7 +823,7 @@ pub(super) fn start_reply_run(
         bot.effort.as_deref(),
     );
     start_room_session(
-        store, agents, workspaces, team, run, options, grant, changes, false,
+        store, agents, workspaces, team, run, options, grant, changes, true,
     )
 }
 
@@ -845,7 +860,39 @@ pub(super) fn start_room_run(
     )
 }
 
-/// Starts `run` in `team`'s folder with the model and effort the run names, and returns its session.
+/// Resolves the working folder for a room session, honoring any `@project:<name>` mention in `prompt`.
+fn room_session_workspace(
+    store: &Store,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    prompt: &str,
+    changes: &mut Changes,
+) -> Result<Workspace, ErrorBody> {
+    let projects = store.list_team_projects(&team.id).map_err(store_error)?;
+    if let Some(project_id) = super::swarm_dispatch::project_id_for_brief(prompt, &projects)
+        && let Some(source) = store
+            .get_team_project(&project_id)
+            .map_err(store_error)?
+            .and_then(|tp| tp.source_project_id)
+        && let Some(project) =
+            unless_missing(workspaces.show_project(&source), codes::PROJECT_NOT_FOUND)?
+    {
+        match project.kind {
+            ProjectKind::Folder => {
+                return linked_folder(workspaces, &project.id, &project.path, changes);
+            }
+            ProjectKind::Git => {
+                if let Some(ws) = linked_git_read_only(workspaces, &project, changes)? {
+                    return Ok(ws);
+                }
+            }
+            ProjectKind::Unknown => {}
+        }
+    }
+    team_folder(store, workspaces, team, changes)
+}
+
+/// Starts `run` in `team`'s folder (or mentioned project workspace) with the model and effort the run names, and returns its session.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared room session starter across store, runtime handles, room run, and deltas"
@@ -861,9 +908,9 @@ fn start_room_session(
     changes: &mut Changes,
     prefer_chat: bool,
 ) -> Result<String, ErrorBody> {
-    // The team folder is made under the gate, as a task start makes it.
+    // The team folder or mentioned project workspace is resolved under the gate, as a task start does.
     let _gate = start_gate();
-    let workspace = team_folder(store, workspaces, team, changes)?;
+    let workspace = room_session_workspace(store, workspaces, team, &run.prompt, changes)?;
     let (model, effort) = options;
     let params = AgentStartParams {
         account: None,
@@ -1154,6 +1201,9 @@ fn actor_prompt(
     }
     text.push_str(
         "Respond in the exact same language as the user's request above or below (for example, Spanish if the request is in Spanish, English if in English).\n",
+    );
+    text.push_str(
+        "Conference Room collaboration protocol: hand off or reply directly to peers via `@<peer-name>` (e.g. `massorca team room post`) without routing routine hops through `@Coordinator`; tag `@Coordinator [done] <summary>` on final deliverables or `@Coordinator [blocked] <blocker>` on blockers.\n",
     );
     if let Some(dir) = workspace_path {
         text.push_str(&format!("Working directory: {dir}\n"));
@@ -1974,5 +2024,28 @@ pub(super) mod run_scope_tests {
         assert!(ro_prompt.contains("Working directory:"));
         assert!(ro_prompt.contains("ExitPlanMode"));
         assert!(ro_prompt.contains("Respond in the exact same language"));
+        assert!(ro_prompt.contains("@<peer-name>"));
+        assert!(ro_prompt.contains("@Coordinator [done]"));
+        assert!(ro_prompt.contains("@Coordinator [blocked]"));
+    }
+
+    #[test]
+    fn room_session_workspace_resolves_project_mention_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, workspaces, _agents, _app, app_dir) = host(root.path());
+        let team = store.get_team("a").unwrap().unwrap();
+        let mut changes = Changes::default();
+        let ws = room_session_workspace(
+            &store,
+            &workspaces,
+            &team,
+            "Revisa @project:app por favor",
+            &mut changes,
+        )
+        .expect("room_session_workspace resolves @project:linked");
+        assert_eq!(
+            std::fs::canonicalize(&ws.path).unwrap(),
+            std::fs::canonicalize(&app_dir).unwrap()
+        );
     }
 }

@@ -755,6 +755,12 @@ impl Agents {
     /// was stopped, `unverifiable` otherwise: nothing says how it ended).
     fn on_chat_exit(&self, session: &str, run_id: &str, exit: RunExit) {
         let stopped = exit.reason != RunExitReason::Exited;
+        let exit_failed = exit.code.is_some_and(|code| code != 0) || exit.signal.is_some();
+        let stderr = self
+            .chat_run(session)
+            .filter(|run| run.run_id == run_id)
+            .map(|run| run.pipe.stderr_tail())
+            .unwrap_or_default();
         {
             let mut live = lock(&self.inner.status);
             match self.store().get_agent_session(session) {
@@ -775,13 +781,26 @@ impl Agents {
                 runs.remove(session);
             }
         }
-        if self
+        let stderr_trimmed = stderr.trim();
+        let has_journal = self
             .store()
             .chat_journal_head(session)
             .ok()
             .flatten()
-            .is_none()
-        {
+            .is_some();
+        if !stderr_trimmed.is_empty() && (exit_failed || stopped) && has_journal {
+            let _ = self.change_journal(session, |writer| {
+                writer.apply(JournalOp::Add {
+                    key: None,
+                    parent: None,
+                    body: ChatItemBody::Notice {
+                        level: NoticeLevel::Error,
+                        text: stderr_trimmed.to_owned(),
+                    },
+                })
+            });
+        }
+        if !has_journal {
             return;
         }
         let state = if stopped {
@@ -1045,7 +1064,13 @@ impl Agents {
         cwd: std::path::PathBuf,
         adapter: Box<dyn ChatAdapter>,
     ) -> Arc<ChatRun> {
-        let run_id = uuid::Uuid::now_v7().to_string();
+        let run_id = self
+            .store()
+            .agent_session_run(session)
+            .ok()
+            .flatten()
+            .and_then(|run| run.run_id)
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let (on_line, on_exit) = {
             let (lines, ends) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.inner));
             let (line_session, end_session) = (session.to_owned(), session.to_owned());

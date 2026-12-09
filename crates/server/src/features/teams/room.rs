@@ -21,6 +21,7 @@ use massorca_protocol::methods::team_room::{
     TeamRoomPosted,
 };
 use massorca_protocol::methods::teams::{RoutineAddParams, RoutineCadence, SwarmSenderKind};
+use massorca_protocol::methods::usage::AccountUsage;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
@@ -37,7 +38,10 @@ use super::room_reply::{self, Conversation};
 use super::room_schedule::{Moment, scheduled_moment};
 use super::routines::{HostZone, add_routine, routine_view};
 use super::swarm::{insert_swarm_room_line, sender_names_for_room};
-use super::swarm_route::{mentions_coordinator, mentions_monitor, route_to_coordinator};
+use super::swarm_dispatch::dispatch_peer_handoff;
+use super::swarm_route::{
+    RoomLanguage, mentions_coordinator, mentions_monitor, route_to_coordinator,
+};
 use super::task::{create_task, view_of};
 use super::task_start::{Changes, publish_changes, start_task};
 use super::{blocking, invalid, non_blank, selectors, store_error, task_state};
@@ -157,37 +161,51 @@ enum Poster {
 }
 
 async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPosted, ErrorBody> {
-    let poster = match (params.agent_token.as_deref(), params.session.clone()) {
-        // An agent run proves its session with its run token, and then posts only as its own task's bot.
-        (Some(token), Some(session)) if ctx.state.agents.run_token_matches(&session, token) => {
-            Poster::Agent {
-                session,
-                bot: params.bot.clone(),
+    let (poster, usage_snapshots, agent_handoff_ctx) =
+        match (params.agent_token.as_deref(), params.session.clone()) {
+            // An agent run proves its session with its run token, and then posts only as its own task's bot.
+            (Some(token), Some(session)) if ctx.state.agents.run_token_matches(&session, token) => {
+                let handoff_ctx = if params.text.contains('@') {
+                    Some((for_mutation(&ctx).await?, secret_grant(&ctx)))
+                } else {
+                    None
+                };
+                (
+                    Poster::Agent {
+                        session,
+                        bot: params.bot.clone(),
+                    },
+                    Vec::new(),
+                    handoff_ctx,
+                )
             }
-        }
-        (Some(_), _) => {
-            return Err(ErrorBody::new(
-                codes::PERMISSION_DENIED,
-                "the agent token does not match a live run of that session",
-            ));
-        }
-        (None, _) => match params.bot.clone() {
-            Some(bot) => Poster::Bot(bot),
-            // Only a person's line starts a task, so only it needs the workspaces root and the vault grant.
-            None => Poster::Person {
-                asked: Box::new(PersonAsk {
-                    to: params.to.clone(),
-                    reply_to: params.reply_to.clone(),
-                    ask: params.ask,
-                }),
-                start: Start {
-                    workspaces: for_mutation(&ctx).await?,
-                    grant: secret_grant(&ctx),
-                    at_once: params.start.unwrap_or(true),
-                },
+            (Some(_), _) => {
+                return Err(ErrorBody::new(
+                    codes::PERMISSION_DENIED,
+                    "the agent token does not match a live run of that session",
+                ));
+            }
+            (None, _) => match params.bot.clone() {
+                Some(bot) => (Poster::Bot(bot), Vec::new(), None),
+                // Only a person's line starts a task, so only it needs the workspaces root and the vault grant.
+                None => (
+                    Poster::Person {
+                        asked: Box::new(PersonAsk {
+                            to: params.to.clone(),
+                            reply_to: params.reply_to.clone(),
+                            ask: params.ask,
+                        }),
+                        start: Start {
+                            workspaces: for_mutation(&ctx).await?,
+                            grant: secret_grant(&ctx),
+                            at_once: params.start.unwrap_or(true),
+                        },
+                    },
+                    ctx.state.usage.cached_snapshots(now_ms()),
+                    None,
+                ),
             },
-        },
-    };
+        };
     let principal = ctx.principal.clone();
     let (team_id, changes, messages, wake_monitor) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
@@ -210,11 +228,32 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
                 vec![insert_line(store, &team, Some(&bot), text, None)?]
             }
             Poster::Agent { session, bot } => {
-                vec![agent_line(store, &team, &session, bot.as_deref(), text)?]
+                let row = agent_line(store, &team, &session, bot.as_deref(), text)?;
+                if let Some((workspaces, grant)) = agent_handoff_ctx {
+                    wake_monitor = dispatch_peer_handoff(
+                        store,
+                        agents,
+                        &workspaces,
+                        &team,
+                        &session,
+                        &row,
+                        grant,
+                        &mut changes,
+                    )?;
+                }
+                vec![row]
             }
             Poster::Person { asked, start } => {
-                let (rows, wake) =
-                    person_line(store, agents, start, &team, &asked, text, &mut changes)?;
+                let (rows, wake) = person_line(
+                    store,
+                    agents,
+                    start,
+                    &team,
+                    &asked,
+                    text,
+                    &usage_snapshots,
+                    &mut changes,
+                )?;
                 wake_monitor = wake;
                 rows
             }
@@ -317,6 +356,10 @@ struct PersonAsk {
 /// instead, unless the routine is refused. A line no bot can be picked for gets a choice card. A line that asks, or
 /// answers a bot's line, is a conversation instead: one bot answers it and no task is made.
 /// A team without bots refuses the line and stores nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes person message with usage telemetry for worker selection"
+)]
 fn person_line(
     store: &Store,
     agents: &Agents,
@@ -324,6 +367,7 @@ fn person_line(
     team: &TeamRow,
     asked: &PersonAsk,
     text: String,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let bots = store.list_bots(&team.id).map_err(store_error)?;
@@ -422,6 +466,7 @@ fn person_line(
             ask: asked.ask,
             text,
         },
+        usage_snapshots,
         changes,
     )
 }
@@ -522,8 +567,12 @@ pub(super) fn deliver(
         insert_row(store, &line)?;
         lines.push(line);
     }
+    let lang = RoomLanguage::from_text(&request.text);
     if !start.at_once {
-        let answer = format!("Added to the Board, not started: {title}");
+        let answer = match lang {
+            RoomLanguage::English => format!("Added to the Board, not started: {title}"),
+            RoomLanguage::Spanish => format!("Agregada al Tablero, sin iniciar: {title}"),
+        };
         lines.push(insert_line(store, team, Some(bot), answer, Some(task.id))?);
         return Ok(lines);
     }
@@ -535,8 +584,18 @@ pub(super) fn deliver(
         start.grant,
         changes,
     ) {
-        Ok(_) => format!("Added to the Board: {title}"),
-        Err(error) => format!("Added to the Board. It did not start: {}", error.message),
+        Ok(_) => match lang {
+            RoomLanguage::English => format!("Added to the Board: {title}"),
+            RoomLanguage::Spanish => format!("Agregada al Tablero: {title}"),
+        },
+        Err(error) => match lang {
+            RoomLanguage::English => {
+                format!("Added to the Board. It did not start: {}", error.message)
+            }
+            RoomLanguage::Spanish => {
+                format!("Agregada al Tablero. No pudo iniciar: {}", error.message)
+            }
+        },
     };
     lines.push(insert_line(store, team, Some(bot), answer, Some(task.id))?);
     Ok(lines)

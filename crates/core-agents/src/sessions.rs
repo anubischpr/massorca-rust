@@ -31,7 +31,7 @@ use massorca_protocol::methods::agents::{
     OptionApplied, OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast,
     SessionMeta,
 };
-use massorca_protocol::methods::chat::RunType;
+use massorca_protocol::methods::chat::{ChatItemBody, NoticeLevel, RunType};
 use massorca_protocol::methods::history::HistoryImportResult;
 use massorca_protocol::methods::terminals::{
     DEFAULT_COLS, DEFAULT_ROWS, ExitReason, TerminalExit, TerminalState,
@@ -399,6 +399,8 @@ struct Inner {
     extension_runtime: OnceLock<Arc<dyn ExtensionRuntime>>,
     /// Per-live-session metadata needed to dispatch extension lifecycle hooks without holding `status`.
     hook_meta: Mutex<HashMap<String, HookRunMeta>>,
+    /// Captured stdout/stderr tail recorded at run exit so fast-exiting terminal/chat runs never lose output before `release`.
+    exit_outputs: Mutex<HashMap<String, ArchivedOutput>>,
 }
 
 /// Session metadata kept while a run is live so extension lifecycle hooks can fire cleanly without holding `status`.
@@ -592,6 +594,7 @@ impl Agents {
                 check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
                 extension_runtime: OnceLock::new(),
                 hook_meta: Mutex::new(HashMap::new()),
+                exit_outputs: Mutex::new(HashMap::new()),
             }),
             caller: None,
         };
@@ -2583,6 +2586,7 @@ impl Agents {
         live.remove(&session.id);
         lock(&self.inner.chosen_fast).remove(&session.id);
         lock(&self.inner.started).remove(&session.id);
+        lock(&self.inner.exit_outputs).remove(&session.id);
         self.forget_chat(&session.id);
         self.notify(Change::Forgotten(session.id.clone()));
         // Closed once the status lock is released: a close can wait for the terminal's kill grace.
@@ -2743,8 +2747,12 @@ impl Agents {
         }
         let (text, truncated) = match &row.terminal_id {
             Some(terminal) => match self.inner.config.terminals.text(terminal) {
-                Ok(text) => keep_archive_tail(&text, ARCHIVE_MAX_BYTES),
-                Err(TerminalError::NotFound) => (String::new(), false),
+                Ok(text) if !text.trim().is_empty() => keep_archive_tail(&text, ARCHIVE_MAX_BYTES),
+                Ok(_) | Err(TerminalError::NotFound) => lock(&self.inner.exit_outputs)
+                    .get(&id)
+                    .cloned()
+                    .map(|cached| (cached.text, cached.truncated))
+                    .unwrap_or_else(|| (String::new(), false)),
                 Err(error) => {
                     return Err(AgentError::new(
                         codes::AGENT_ARCHIVE_FAILED,
@@ -2754,7 +2762,15 @@ impl Agents {
                     ));
                 }
             },
-            None => (String::new(), false),
+            None => lock(&self.inner.exit_outputs)
+                .get(&id)
+                .cloned()
+                .map(|cached| (cached.text, cached.truncated))
+                .or_else(|| {
+                    self.chat_exit_text(&id)
+                        .map(|text| keep_archive_tail(&text, ARCHIVE_MAX_BYTES))
+                })
+                .unwrap_or_else(|| (String::new(), false)),
         };
         if !self
             .store()
@@ -2821,6 +2837,29 @@ impl Agents {
                 truncated: archive.truncated,
             });
         Ok((session, output))
+    }
+
+    /// Captures any available stdout/stderr output for `selector` whether released or still un-released.
+    /// Prefers the stored archive when released, then the exit-time capture, then live terminal/chat buffers.
+    pub fn exit_output(&self, selector: &str) -> Result<Option<ArchivedOutput>, AgentError> {
+        let row = self.resolve(selector)?;
+        if let Some(archive) = self.store().get_agent_session_archive(&row.id)? {
+            return Ok(Some(ArchivedOutput {
+                text: archive.text,
+                truncated: archive.truncated,
+            }));
+        }
+        if let Some(cached) = lock(&self.inner.exit_outputs).get(&row.id).cloned() {
+            return Ok(Some(cached));
+        }
+        let raw = match &row.terminal_id {
+            Some(terminal) => self.inner.config.terminals.text(terminal).ok(),
+            None => self.chat_exit_text(&row.id),
+        };
+        Ok(raw.filter(|text| !text.trim().is_empty()).map(|text| {
+            let (text, truncated) = keep_archive_tail(&text, ARCHIVE_MAX_BYTES);
+            ArchivedOutput { text, truncated }
+        }))
     }
 
     /// Marks every session whose run was live when the service last stopped as exited with reason `service_stopped`
@@ -3600,6 +3639,7 @@ impl Agents {
         // A turn that ended before the exit was told to the parent then (decision 0170).
         let told = live.get(&row.id).is_some_and(|run| run.finished);
         if let Some(catalog) = &catalog {
+            self.capture_exit_output(row, run);
             if matches!(run, RunRef::Terminal(_)) {
                 remove_hook_token(&paths::run_dir(self.profile_dir(), &row.id));
             }
@@ -3677,6 +3717,59 @@ impl Agents {
             ))));
         }
         Ok(execution)
+    }
+
+    /// Captures any available terminal screen text or chat stderr/notices as a run exits so fast-exiting
+    /// runs (<100ms) never lose their diagnostics before `release()` or terminal eviction.
+    fn capture_exit_output(&self, row: &AgentSessionRow, run: RunRef<'_>) {
+        let raw = match run {
+            RunRef::Terminal(terminal) => self
+                .inner
+                .config
+                .terminals
+                .text(terminal)
+                .ok()
+                .filter(|text| !text.trim().is_empty()),
+            RunRef::Chat(_) => self.chat_exit_text(&row.id),
+        };
+        let mut exit_outputs = lock(&self.inner.exit_outputs);
+        match raw {
+            Some(text) => {
+                let (text, truncated) = keep_archive_tail(&text, ARCHIVE_MAX_BYTES);
+                exit_outputs.insert(row.id.clone(), ArchivedOutput { text, truncated });
+            }
+            None => {
+                exit_outputs.remove(&row.id);
+            }
+        }
+    }
+
+    /// Collects stderr tail plus any recorded error notices or assistant replies for a chat session.
+    fn chat_exit_text(&self, session: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(stderr) = self.chat_output(session) {
+            let trimmed = stderr.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        if let Ok(page) = crate::chat::journal::newest_page(self.store(), session, "", 25) {
+            for item in page.items {
+                match item.body {
+                    ChatItemBody::Notice {
+                        level: NoticeLevel::Error,
+                        text,
+                    } if !text.trim().is_empty() && !parts.iter().any(|p| p == text.trim()) => {
+                        parts.push(text.trim().to_owned());
+                    }
+                    ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                        parts.push(text.trim().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
     }
 }
 
@@ -5457,6 +5550,156 @@ mod release_tests {
         assert_eq!(keep_archive_tail(&text, 4), ("yyy".to_owned(), true));
         assert_eq!(ARCHIVE_MAX_BYTES, 262_144);
     }
+
+    #[test]
+    fn fast_exiting_chat_run_captures_stderr_into_exit_output_and_archive() {
+        let (agents, workspace_id, profile) = service();
+        let session_id =
+            super::extension_runtime_tests::insert_live_chat_row(&agents, &workspace_id, "codex");
+        #[cfg(windows)]
+        let (program, args) = (
+            PathBuf::from("cmd.exe"),
+            vec![
+                "/C".to_owned(),
+                "echo codex-fast-exit-stderr 1>&2 & exit 1".to_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            PathBuf::from("sh"),
+            vec![
+                "-c".to_owned(),
+                "echo codex-fast-exit-stderr >&2; exit 1".to_owned(),
+            ],
+        );
+        let _run = agents.spawn_test_chat_run(
+            &session_id,
+            program,
+            args,
+            profile.path().to_path_buf(),
+            Box::new(crate::chat::TestAdapter::default()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(shown) = agents.show(&session_id)
+                && shown.execution.state == TerminalState::Exited
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let shown = agents.show(&session_id).unwrap();
+        assert_eq!(shown.execution.state, TerminalState::Exited);
+        assert_eq!(shown.execution.exit.as_ref().and_then(|e| e.code), Some(1));
+        let captured = agents
+            .exit_output(&session_id)
+            .unwrap()
+            .expect("captured fast-exit stderr before release");
+        assert!(
+            captured.text.contains("codex-fast-exit-stderr"),
+            "{:?}",
+            captured.text
+        );
+        let released = agents.release(&session_id).unwrap();
+        assert!(released.released);
+        let (_, archived) = agents.archived_output(&session_id).unwrap();
+        let archived = archived.expect("archive populated after release");
+        assert!(
+            archived.text.contains("codex-fast-exit-stderr"),
+            "{:?}",
+            archived.text
+        );
+    }
+
+    #[test]
+    fn fast_exiting_terminal_run_captures_output_into_exit_output_and_archive() {
+        let (agents, workspace_id, profile) = service();
+        let session_id = new_id();
+        let ws_dir = profile.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe".to_owned(),
+            vec![
+                "/C".to_owned(),
+                "echo terminal-fast-exit-err 1>&2 & exit 1".to_owned(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "sh".to_owned(),
+            vec![
+                "-c".to_owned(),
+                "echo terminal-fast-exit-err >&2; exit 1".to_owned(),
+            ],
+        );
+        let terminal = agents
+            .terminals()
+            .create(CreateSpec {
+                workspace_id: workspace_id.clone(),
+                cwd: ws_dir,
+                shell: Some(ShellChoice { program, args }),
+                env: BTreeMap::new(),
+                size: PtySize {
+                    cols: 120,
+                    rows: 36,
+                },
+                title: Some("fast-exit".to_owned()),
+                request_id: None,
+                holds_secrets: false,
+            })
+            .unwrap();
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: "codex".to_owned(),
+            workspace_id,
+            parent_id: None,
+            title: Some("fast-exit".to_owned()),
+            read_only: false,
+            agent_ref: None,
+            terminal_id: Some(terminal.id.clone()),
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        agents.store().insert_agent_session(&row).unwrap();
+        let _ = agents
+            .terminals()
+            .wait_for_exit(&terminal.id, Duration::from_secs(5))
+            .unwrap();
+        // Trigger exit recording via show() / sweep.
+        let shown = agents.show(&session_id).unwrap();
+        assert_eq!(shown.execution.state, TerminalState::Exited);
+        assert_eq!(shown.execution.exit.as_ref().and_then(|e| e.code), Some(1));
+        let captured = agents
+            .exit_output(&session_id)
+            .unwrap()
+            .expect("terminal output captured at exit");
+        assert!(
+            captured.text.contains("terminal-fast-exit-err"),
+            "{:?}",
+            captured.text
+        );
+        // Even if the terminal is later closed/evicted before release, release() still writes the captured tail.
+        let _ = agents.terminals().close(&terminal.id);
+        let released = agents.release(&session_id).unwrap();
+        assert!(released.released);
+        let (_, archived) = agents.archived_output(&session_id).unwrap();
+        let archived = archived.expect("archive populated even after terminal close");
+        assert!(
+            archived.text.contains("terminal-fast-exit-err"),
+            "{:?}",
+            archived.text
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5842,7 +6085,7 @@ mod extension_runtime_tests {
         }
     }
 
-    fn insert_live_chat_row(agents: &Agents, workspace_id: &str, kind: &str) -> String {
+    pub(super) fn insert_live_chat_row(agents: &Agents, workspace_id: &str, kind: &str) -> String {
         let session_id = new_id();
         agents
             .store()

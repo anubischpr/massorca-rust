@@ -18,6 +18,7 @@ use massorca_protocol::methods::events::{
 };
 use massorca_protocol::methods::tasks::Column;
 use massorca_protocol::methods::teams::SwarmSenderKind;
+use massorca_protocol::methods::usage::AccountUsage;
 
 use crate::context::AppState;
 use crate::features::workspace_domain::for_mutation_in;
@@ -337,6 +338,10 @@ pub(super) struct CoordinatorRequest<'a> {
 ///   non-blocking Coordinator turn; `task_outcome` settles it when the turn completes.
 /// - If `start.at_once` is false or the agent cannot start (e.g. `agent.not_installed`), classifies deterministically
 ///   right away so the room never hangs or refuses valid input.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes room message to Coordinator with live usage snapshots for worker selection"
+)]
 pub(super) fn route_to_coordinator(
     store: &Store,
     agents: &Agents,
@@ -344,6 +349,7 @@ pub(super) fn route_to_coordinator(
     team: &TeamRow,
     bots: &[BotRow],
     request: CoordinatorRequest<'_>,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let CoordinatorRequest {
@@ -459,6 +465,7 @@ pub(super) fn route_to_coordinator(
                             &person_line,
                             resolved_answer.as_deref(),
                             forced_conversation,
+                            usage_snapshots,
                             changes,
                         )?;
                         let mut lines = vec![person_line];
@@ -489,6 +496,7 @@ pub(super) fn route_to_coordinator(
         start.at_once,
         start.grant,
         ask,
+        usage_snapshots,
         changes,
     )?;
     let mut lines = vec![person_line];
@@ -562,6 +570,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
         }
     };
     let answer = answer_of(&end).map(str::to_owned);
+    let usage = state.usage.cached_snapshots(now_ms());
     let settled = blocking_state(state, move |store, agents| {
         let Some(claimed) = store
             .claim_team_room_swarm_route(&route.message_id)
@@ -603,6 +612,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
             &person_line,
             resolved_answer.as_deref(),
             forced_conversation,
+            &usage,
             &mut changes,
         )?;
         Ok(Some((team.id, changes, wake)))
@@ -639,7 +649,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, session: String, end: ReplyEnd
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "applies coordinator routing decision across store, agents, workspaces, and room state"
+    reason = "applies coordinator routing decision across store, agents, workspaces, usage telemetry, and room state"
 )]
 fn apply_coordinator_decision(
     store: &Store,
@@ -652,6 +662,7 @@ fn apply_coordinator_decision(
     person_line: &TeamRoomMessageRow,
     answer: Option<&str>,
     forced_conversation: bool,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let grant = if route.admin {
@@ -698,6 +709,7 @@ fn apply_coordinator_decision(
                 subtasks,
                 route.start,
                 grant,
+                usage_snapshots,
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
@@ -707,7 +719,7 @@ fn apply_coordinator_decision(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "executes local deterministic routing fallback across store, agents, workspaces, and room state"
+    reason = "executes local deterministic routing fallback across store, agents, workspaces, usage telemetry, and room state"
 )]
 fn resolve_locally(
     store: &Store,
@@ -721,6 +733,7 @@ fn resolve_locally(
     at_once: bool,
     grant: SecretGrant,
     ask: Option<bool>,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     match deterministic_decision(store, agents, team, bots, &person_line.text, ask) {
@@ -750,6 +763,7 @@ fn resolve_locally(
                 subtasks,
                 at_once,
                 grant,
+                usage_snapshots,
                 changes,
             )?;
             Ok((launched.room_messages, launched.wake_monitor))
@@ -1140,17 +1154,18 @@ fn coordinator_prompt(
 ) -> String {
     let mut prompt = if forced_conversation {
         format!(
-            "You are the Coordinator for team {}. A person is speaking with you directly in the Conference Room. \
+            "You are the sole Coordinator for team {}. A person is speaking with you directly in the Conference Room. \
              Respond naturally in the EXACT same language the user wrote in (for example, reply in Spanish if the user wrote in Spanish, or English if they wrote in English). \
              Respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON: {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<natural helpful answer in the user's language>\"}}.\n",
             team.name
         )
     } else {
         format!(
-            "You are the Coordinator for team {}. Classify the user's message and respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON.\n\
+            "You are the sole Coordinator and planner for team {}. Classify the user's message and respond ONLY with a single line starting with `{SWARM_DECISION_PREFIX}` followed by JSON.\n\
              Always write any `reply`, subtask `role`, and subtask `brief` in the EXACT same language the user wrote in (for example, Spanish if the user wrote in Spanish, English if they wrote in English).\n\
+             Workers collaborate peer-to-peer via `@<peer>` and report final `[done]` / `[blocked]` to `@Coordinator`.\n\
              For greetings, status questions, or conversational messages (no work to execute): {SWARM_DECISION_PREFIX}{{\"intent\":\"conversation\",\"reply\":\"<natural concise answer in the user's language>\"}}\n\
-             For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<role>\",\"brief\":\"<subtask>\",\"read_only\":false}}]}}\n",
+             For actionable work requests: {SWARM_DECISION_PREFIX}{{\"intent\":\"work\",\"subtasks\":[{{\"role\":\"<role>\",\"brief\":\"<clear actionable brief in user language>\",\"read_only\":false}}]}}\n",
             team.name
         )
     };
@@ -1866,6 +1881,7 @@ mod tests {
             &person_msg,
             answer.as_deref(),
             true,
+            &[],
             &mut changes,
         )
         .expect("apply decision");

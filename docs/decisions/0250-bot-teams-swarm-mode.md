@@ -13,8 +13,8 @@ Swarm Mode makes every Team work from minute zero—even with zero user roster b
 ### 1. Fixed Non-Deletable System Roles (`Coordinator` and `Monitor`)
 
 - Every Team has two fixed system roles stored in `team_system_roles` (separate from the permanent user `bots` roster):
-  - **`Coordinator`** (default character `hexagon`, default agent kind from `agents.default_kind` / `claude`): eliminates `lead` bot ambiguity, classifies unaddressed or `@Coordinator` Conference Room messages, decomposes work into missions/subtasks, prioritizes user roster bots, spawns ephemeral dynamic workers, and summarizes mission results.
-  - **`Monitor`** (default character `diamond`, defaults to a fast/lightweight model such as `haiku` for `claude` or `gpt-6-luna` for `codex`): observes active missions and posts `@mention` stall nudges.
+  - **`Coordinator`** (default character `hexagon`, default agent kind from `agents.default_kind` / `claude`): eliminates `lead` bot ambiguity, acts as sole planner and decomposer, classifies unaddressed or `@Coordinator` Conference Room messages, prioritizes user roster bots, spawns ephemeral dynamic workers with usage-aware and profile-matched `(kind, model, effort)`, handles failure retries/reassignments/escalations, and synthesizes final mission answers in the user's language.
+  - **`Monitor`** (default character `diamond`, defaults to a fast/lightweight model such as `haiku` for `claude` or `gpt-6-luna` for `codex`): silent stall watchdog only — observes active missions after real silence thresholds and posts concise `[stall]` `@mention` pings without assigning tasks, interrupting on command failures, or posting user approval cards.
 - Both roles are configurable (`character` across the 6 canonical keys `square`, `circle`, `triangle`, `hexagon`, `diamond`, `blob`, plus `kind`, `model`, `effort`, `enabled`) via `team.system_role_update`, and cannot be deleted or shadowed by `team.bot_add` / `team.bot_rm` (`team.system_role_fixed`).
 - Existing teams receive deterministic `Coordinator`, `Monitor`, and `team_swarm_configs` (`max_concurrent_workers = 5`) rows via migration `0244-202612081810_team_swarm_core.sql`, and new teams provision them on creation.
 
@@ -25,12 +25,15 @@ Swarm Mode makes every Team work from minute zero—even with zero user roster b
   - **Conversation / quick query** (greetings, status questions, quick lookups): `Coordinator` answers directly in the Conference Room without creating Board tasks, without spawning ephemeral workers, and without waking `Monitor`.
   - **Work request**: launches a Swarm mission (`team_missions`), creates Board tasks (`tasks`), assigns user bots or ephemeral dynamic workers, and wakes `Monitor`.
 - Room posting never blocks on background task execution or earlier missions; users can keep chatting or launching additional work in parallel.
+- **Peer-to-peer handoffs & status signals**: User bots and ephemeral workers may collaborate directly in the Conference Room via `@<peer>` (e.g. `@implementer` <-> `@verifier`), waking the mentioned peer directly without routing every intermediate hop through `Coordinator` (bounded by a handoff guard to prevent loops). Workers and bots tag `@Coordinator [done]` on final deliverables or `@Coordinator [blocked]` when blocked or needing escalation/reassignment.
 
-### 3. User-Bot Priority, Ephemeral Dynamic Workers, and Automatic Lane Queue
+### 3. User-Bot Priority, Usage + Task-Profile Ephemeral Routing, and Automatic Lane Queue
 
 - For each mission subtask, `Coordinator` scores free user roster bots by competence (job and skill word overlap, reusing `team_delegate` word matching):
   - Free matching user bot -> assigned directly (`tasks.bot_id`).
-  - No matching user bot, or all matching user bots are busy -> spawns an **ephemeral dynamic worker** (`team_swarm_workers`, assigned one of the 6 characters, role, brief, and Coordinator's kind/model). Ephemeral workers appear in the Conference Room and active work groups for the mission and are archived (`status = 'archived'`) on completion without polluting `bots`.
+  - No matching user bot, or all matching user bots are busy -> spawns an **ephemeral dynamic worker** (`team_swarm_workers`, assigned one of the 6 characters, role, brief, and a routed `(kind, model, effort)` triple). Ephemeral workers appear in the Conference Room and active work groups for the mission and are archived (`status = 'archived'`) on completion without polluting `bots`.
+- **Usage & Subtask-Profile Routing**: Rather than cloning `Coordinator`'s own kind, model, and effort, ephemeral worker routing consults installed enabled agent kinds (`agents.kinds()`), live `UsageBook::cached_snapshots` quota telemetry (remaining headroom and reset time, avoiding exhausted/near-limit kinds at `>= 90%` when healthy alternatives exist), and a four-factor subtask profile (complexity, error impact, verifiability, ambiguity) so simple/verifiable/read-only subtasks use fast models with `low`/`medium` effort while complex/high-impact/ambiguous subtasks use stronger models with `high` effort.
+- **Failure Recovery & Fast-Exit Diagnostics**: `core-agents` captures terminal and chat `stderr` tails immediately on exit (including `<100ms` fast exits and non-zero exits) into `exit_outputs` and `agent_session_archives`. When a worker fails, `task_outcome` surfaces the exact `stderr` + `exit_code` and `Coordinator` attempts bounded automatic retry/reassignment onto an alternative healthy agent or free bot before synthesizing the final mission report in the user's language.
 - Per-team concurrency cap defaults to **5** (`team_swarm_configs.max_concurrent_workers`, configurable `1..=64` via `team.swarm_config_update`).
 - Overflow subtasks enter the lane queue (`team_mission_tasks.queue_state = 'queued'`, Board column `Open` / `To do`). When any task settles, `on_task_settled` automatically dispatches the next queued subtask(s) without user confirmation.
 
@@ -43,11 +46,11 @@ Swarm Mode makes every Team work from minute zero—even with zero user roster b
   - Clean merge -> records `bring_back_status = 'merged'` and merge commit SHA, then archives the worker.
   - Conflict -> `Git::merge_no_ff` aborts cleanly, records `bring_back_status = 'conflict'` with conflicting paths, and posts an `@Coordinator` alert in the Conference Room. Failed merges can be retried via `team.swarm_bring_back`.
 
-### 5. Lightweight Monitor Agent (`swarm_monitor`-style)
+### 5. Silent Stall Watchdog (`swarm_monitor`-style)
 
 - `follow_swarm_monitor` awaits `AppState::swarm_wakeup` with zero CPU/token cost when no active missions exist.
-- Wakes immediately when a mission launches; checks active missions periodically in read-only fashion; **never edits code and never kills processes**.
-- Detects stalled (`Waiting`/`Idle` beyond threshold, `Stuck`, `Stopped`) or conflicted subtasks and posts an `@mention` in the Conference Room calling the responsible `@Bot` / `@Worker` or `@Coordinator` (rate-limited by cooldown).
+- Wakes immediately when a mission launches; checks active missions periodically in read-only fashion; **never assigns tasks, never interrupts on command failures, never posts `"Waiting for you"` user cards, never edits code, and never kills processes**.
+- Posts a concise `@<target> [stall]` ping to `@Coordinator` or the waiting member only after a genuine silence threshold (stalled waiting/working tasks, unresolved merge conflicts, or unanswered `@mention` handoffs, rate-limited by cooldown).
 - Returns to `sleeping` (0 cost) as soon as all mission tasks close.
 
 ### 6. Schema, Capability, and Protocol

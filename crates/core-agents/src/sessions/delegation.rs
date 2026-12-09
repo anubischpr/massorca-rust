@@ -1320,7 +1320,7 @@ then report"
     use massorca_protocol::methods::projects::ProjectAddParams;
     use massorca_protocol::methods::workspaces::WorkspaceCreateParams;
 
-    use super::super::tests::service;
+    use super::super::tests::{service, service_searching};
     use super::super::{LiveRun, PromptRules, lock};
     use super::{AgentError, MergeResult, RepoOps, SecretGrant};
     use crate::kind::PasteMode;
@@ -1417,7 +1417,10 @@ then report"
 
     #[test]
     fn an_agent_cannot_delegate_into_a_bypass_mode() {
-        let (agents, workspace_id, _profile) = service();
+        let (agents, workspace_id, _profile) = service_searching(
+            std::sync::Arc::new(crate::BuiltInPackages),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
         let parent = session_row(&workspace_id, None);
         agents.store().insert_agent_session(&parent).unwrap();
         live_run(&agents, &parent.id, "parent-token");

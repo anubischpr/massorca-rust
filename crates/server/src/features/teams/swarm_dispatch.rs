@@ -10,9 +10,10 @@ use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_git::MergeOutcome;
 use massorca_core_store::{
     BotRow, Store, TaskOutcome, TaskRow, TeamMissionRow, TeamMissionTaskRow, TeamRow,
-    TeamSwarmWorkerRow, new_id, now_ms,
+    TeamSwarmWorkerRow, TeamSystemRoleRow, new_id, now_ms,
 };
 use massorca_core_workspace::{DomainError, Workspaces};
+use massorca_protocol::methods::agents::{AgentKind, PackageState};
 use massorca_protocol::methods::events::TOPIC_TEAM_SWARM_CHANGED;
 use massorca_protocol::methods::projects::ProjectKind;
 use massorca_protocol::methods::tasks::{TaskCreateParams, TaskOrigin as ProtocolTaskOrigin};
@@ -20,6 +21,7 @@ use massorca_protocol::methods::teams::{
     self, MissionTask, SwarmSenderKind, TeamMission, TeamSwarmBringBackParams,
     TeamSwarmEscalateParams,
 };
+use massorca_protocol::methods::usage::{AccountUsage, UsageState, WindowKind};
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{AppState, Registries, RequestCtx};
@@ -37,10 +39,20 @@ use super::swarm::{
 };
 use super::swarm_route::RoomLanguage;
 use super::task::new_task_row;
-use super::task_start::{Changes, TaskActor, publish_changes, start_swarm_task};
+use super::task_outcome::extract_task_outcome_detail;
+use super::task_start::{Changes, TaskActor, publish_changes, start_reply_run, start_swarm_task};
 use super::task_state;
 use super::team_delegate::{bot_run, profile_words, words_of};
 use super::{blocking, non_blank, selectors, store_error};
+
+/// Utilization cutoff at or above which an agent kind is treated as exhausted for Swarm worker routing.
+const SWARM_QUOTA_CUTOFF_PCT: f64 = 90.0;
+/// Fallback utilization when no live usage reading exists for a candidate kind.
+const SWARM_STALE_USAGE_PCT: f64 = 60.0;
+/// Maximum automatic retry/reassignment attempts per `(role, brief)` within a mission.
+const MAX_SUBTASK_ATTEMPTS: usize = 2;
+/// Maximum direct peer-to-peer handoff hops in a mission or recent room window to prevent loops.
+const MAX_PEER_HANDOFFS: usize = 6;
 
 /// Serializes git `bring-back` merges across concurrent worker completions.
 static BRING_BACK_GATE: Mutex<()> = Mutex::new(());
@@ -92,9 +104,18 @@ async fn escalate_handler(
 ) -> Result<TeamMission, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     let grant = secret_grant(&ctx);
+    let usage = ctx.state.usage.cached_snapshots(now_ms());
     let (mission, changes, wake_monitor) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
-        let result = escalate_from_bot(store, agents, &workspaces, params, grant, &mut changes)?;
+        let result = escalate_from_bot(
+            store,
+            agents,
+            &workspaces,
+            params,
+            grant,
+            &usage,
+            &mut changes,
+        )?;
         Ok((result, changes, true))
     })
     .await?;
@@ -144,6 +165,7 @@ fn escalate_from_bot(
     workspaces: &Workspaces,
     params: TeamSwarmEscalateParams,
     _grant: SecretGrant,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<TeamMission, ErrorBody> {
     let text = non_blank(&params.text, "the escalation text")?;
@@ -183,16 +205,16 @@ fn escalate_from_bot(
         subtasks,
         true,
         SecretGrant::Withhold("bot escalation runs without host-admin vault secrets"),
+        usage_snapshots,
         changes,
     )?;
     build_mission_view(store, &bots, launched.mission)
 }
 
-/// Launches a Swarm mission for `goal`: prioritizes free matching user roster bots, spawns ephemeral dynamic workers
-/// for remaining/parallel subtasks, enqueues overflow above the team's concurrency cap, and starts eligible lanes.
+/// Launches a Swarm mission using cached `usage_snapshots` and subtask profiles for ephemeral worker routing.
 #[expect(
     clippy::too_many_arguments,
-    reason = "orchestrates mission creation across store, agents, workspaces, team, and event deltas"
+    reason = "orchestrates mission creation across store, agents, workspaces, usage telemetry, team, and event deltas"
 )]
 pub(super) fn launch_mission(
     store: &Store,
@@ -205,6 +227,7 @@ pub(super) fn launch_mission(
     subtasks: Vec<PlannedSubtask>,
     at_once: bool,
     grant: SecretGrant,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<LaunchedMission, ErrorBody> {
     let now = now_ms();
@@ -281,6 +304,8 @@ pub(super) fn launch_mission(
         }
     };
 
+    let available_kinds = agents.kinds().kinds;
+
     for subtask in subtasks {
         let matched_bot = pick_free_matching_bot(&bot_profiles, &busy_bots, &subtask);
         let (assigned_bot_id, worker_row) = match matched_bot {
@@ -293,6 +318,14 @@ pub(super) fn launch_mission(
                     unique_worker_name(&subtask.role, worker_idx, &mut used_worker_names);
                 let character = next_worker_character(worker_idx).to_owned();
                 worker_idx += 1;
+                let route = choose_worker_route(
+                    &available_kinds,
+                    &coordinator,
+                    usage_snapshots,
+                    &subtask,
+                    &[],
+                    now,
+                );
                 let worker = TeamSwarmWorkerRow {
                     id: new_id(),
                     team_id: team.id.clone(),
@@ -301,9 +334,9 @@ pub(super) fn launch_mission(
                     role: subtask.role.clone(),
                     brief: subtask.brief.clone(),
                     character,
-                    kind: coordinator.kind.clone(),
-                    model: coordinator.model.clone(),
-                    effort: coordinator.effort.clone(),
+                    kind: route.kind,
+                    model: route.model,
+                    effort: route.effort,
                     read_only: subtask.read_only,
                     status: "queued".to_owned(),
                     task_id: None,
@@ -344,9 +377,21 @@ pub(super) fn launch_mission(
                 .insert_team_swarm_worker(&worker)
                 .map_err(store_error)?;
             let id = worker.id.clone();
+            let route_tag = format_route_tag(
+                &worker.kind,
+                worker.model.as_deref(),
+                worker.effort.as_deref(),
+            );
+            let brief_excerpt = cut_brief(&subtask.brief, 120);
             let assignment = match lang {
-                RoomLanguage::English => format!("{} (ephemeral: {})", subtask.role, worker.name),
-                RoomLanguage::Spanish => format!("{} (efímero: {})", subtask.role, worker.name),
+                RoomLanguage::English => format!(
+                    "@{} ({}, ephemeral{}): {}",
+                    worker.name, subtask.role, route_tag, brief_excerpt
+                ),
+                RoomLanguage::Spanish => format!(
+                    "@{} ({}, efímero{}): {}",
+                    worker.name, subtask.role, route_tag, brief_excerpt
+                ),
             };
             created_assignments.push(assignment);
             Some(id)
@@ -355,7 +400,8 @@ pub(super) fn launch_mission(
                 .as_deref()
                 .and_then(|id| bots.iter().find(|b| b.id == id))
                 .map_or("bot", |b| b.name.as_str());
-            created_assignments.push(format!("{} (@{bot_name})", subtask.role));
+            let brief_excerpt = cut_brief(&subtask.brief, 120);
+            created_assignments.push(format!("@{bot_name} ({}): {brief_excerpt}", subtask.role));
             None
         };
 
@@ -399,7 +445,15 @@ pub(super) fn launch_mission(
     changes.room = Some(team.id.clone());
 
     if at_once {
-        dispatch_team_lanes(store, agents, workspaces, &team.id, grant, changes)?;
+        dispatch_team_lanes(
+            store,
+            agents,
+            workspaces,
+            &team.id,
+            grant,
+            usage_snapshots,
+            changes,
+        )?;
     }
 
     let updated_mission = store
@@ -416,12 +470,15 @@ pub(super) fn launch_mission(
 
 /// Dispatches queued mission tasks into free worker lanes up to `max_concurrent_workers` (default 5),
 /// respecting 1-writer serialization for non-Git folders and isolated git worktrees for parallel Git writers.
+/// Dispatches queued mission tasks into free worker lanes up to `max_concurrent_workers` (default 5),
+/// respecting 1-writer serialization for non-Git folders and isolated git worktrees for parallel Git writers.
 pub(super) fn dispatch_team_lanes(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     team_id: &str,
     grant: SecretGrant,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<(), ErrorBody> {
     let team = selectors::team(store, team_id)?;
@@ -555,11 +612,19 @@ pub(super) fn dispatch_team_lanes(
                     }
                 }
                 if let Some(outcome) = latched_outcome {
-                    on_task_settled(store, agents, workspaces, &task.id, outcome, changes)?;
+                    on_task_settled(
+                        store,
+                        agents,
+                        workspaces,
+                        &task.id,
+                        outcome,
+                        usage_snapshots,
+                        changes,
+                    )?;
                 }
             }
             Err(err) => {
-                // Failed to start (e.g. agent.not_installed): mark failed, report the reason, and keep lane free so queue doesn't wedge.
+                // Failed to start (e.g. agent.not_installed): mark failed, attempt Coordinator retry onto a healthy alternative if available, and keep lane free so queue doesn't wedge.
                 let failed_at = now_ms();
                 store
                     .update_team_mission_task_queue(&mt.id, "failed", None, None, failed_at)
@@ -582,11 +647,32 @@ pub(super) fn dispatch_team_lanes(
                 let actor_label = actor_bot
                     .as_ref()
                     .map(|b| format!("@{}", b.name))
-                    .or_else(|| actor_worker.as_ref().map(|w| w.name.clone()))
+                    .or_else(|| actor_worker.as_ref().map(|w| format!("@{}", w.name)))
                     .unwrap_or_else(|| mt.role.clone());
-                let note = format_start_failure(lang, &actor_label, &task.title, &err.message);
-                post_bring_back_note(store, &team, note, Some(task.id.clone()), changes)?;
-                maybe_close_mission(store, &team, &mt.mission_id, changes)?;
+                let failed_kind = actor_bot
+                    .as_ref()
+                    .map(|b| b.kind.as_str())
+                    .or_else(|| actor_worker.as_ref().map(|w| w.kind.as_str()));
+                let retried = maybe_retry_or_reassign_task(
+                    store,
+                    agents,
+                    workspaces,
+                    &team,
+                    &mt,
+                    &task,
+                    &actor_label,
+                    failed_kind,
+                    &err.message,
+                    usage_snapshots,
+                    grant,
+                    lang,
+                    changes,
+                )?;
+                if !retried {
+                    let note = format_start_failure(lang, &actor_label, &task.title, &err.message);
+                    post_bring_back_note(store, &team, note, Some(task.id.clone()), changes)?;
+                    maybe_close_mission(store, agents, &team, &mt.mission_id, changes)?;
+                }
             }
         }
     }
@@ -594,14 +680,15 @@ pub(super) fn dispatch_team_lanes(
 }
 
 /// Handles a settled Board task (`task_outcome` or immediate latch): executes conflict-checked `bring-back` before
-/// closing/archiving any ephemeral dynamic worker, closes the mission if all tasks finished, and auto-dispatches
-/// queued overflow tasks when lanes free.
+/// closing/archiving any ephemeral dynamic worker, retries/reassigns failures when healthy alternatives remain,
+/// closes the mission with a localized Coordinator synthesis if all tasks finished, and auto-dispatches queued tasks.
 pub(super) fn on_task_settled(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     task_id: &str,
     outcome: TaskOutcome,
+    usage_snapshots: &[AccountUsage],
     changes: &mut Changes,
 ) -> Result<Option<String>, ErrorBody> {
     let Some(mt) = store
@@ -640,9 +727,6 @@ pub(super) fn on_task_settled(
 
     let final_queue_state = if outcome == TaskOutcome::Success && bb_status != "conflict" {
         "done"
-    } else if outcome == TaskOutcome::Success {
-        // Conflict preserves worktree/branch so Coordinator or user can resolve; lane itself is freed.
-        "failed"
     } else {
         "failed"
     };
@@ -650,17 +734,27 @@ pub(super) fn on_task_settled(
         .update_team_mission_task_queue(&mt.id, final_queue_state, None, None, now)
         .map_err(store_error)?;
 
+    let mut actor_label = mt.role.clone();
+    let mut failed_kind: Option<String> = None;
+    if let Some(bot_id) = mt.bot_id.as_deref()
+        && let Ok(Some(bot)) = store.get_bot(bot_id)
+    {
+        actor_label = format!("@{}", bot.name);
+        failed_kind = Some(bot.kind);
+    }
+
     if let Some(worker_id) = mt.worker_id.as_deref() {
+        let worker_row = store.get_team_swarm_worker(worker_id).ok().flatten();
+        if let Some(w) = &worker_row {
+            actor_label = format!("@{}", w.name);
+            failed_kind = Some(w.kind.clone());
+        }
         let task_session = store
             .get_task(task_id)
             .ok()
             .flatten()
             .and_then(|t| t.session_id);
-        let worker_session = store
-            .get_team_swarm_worker(worker_id)
-            .ok()
-            .flatten()
-            .and_then(|w| w.session_id);
+        let worker_session = worker_row.and_then(|w| w.session_id);
         stop_run(
             agents,
             task_session.as_deref().or(worker_session.as_deref()),
@@ -679,13 +773,46 @@ pub(super) fn on_task_settled(
             .map_err(store_error)?;
     }
 
-    maybe_close_mission(store, &team, &mt.mission_id, changes)?;
+    let mut retried = false;
+    if final_queue_state == "failed"
+        && bb_status != "conflict"
+        && outcome != TaskOutcome::Cancelled
+        && let Some(task) = store.get_task(task_id).map_err(store_error)?
+    {
+        let lang = mission_room_language(store, &team.id, &mt.mission_id, Some(&task.title));
+        let failure_detail = extract_task_outcome_detail(Some(agents), &task, None, outcome, lang)
+            .or_else(|| task.error.clone())
+            .unwrap_or_else(|| match lang {
+                RoomLanguage::English => "worker exited without a final result".to_owned(),
+                RoomLanguage::Spanish => "el worker terminó sin respuesta final".to_owned(),
+            });
+        retried = maybe_retry_or_reassign_task(
+            store,
+            agents,
+            workspaces,
+            &team,
+            &mt,
+            &task,
+            &actor_label,
+            failed_kind.as_deref(),
+            &failure_detail,
+            usage_snapshots,
+            SecretGrant::Withhold("coordinator retry runs without caller secrets"),
+            lang,
+            changes,
+        )?;
+    }
+
+    if !retried {
+        maybe_close_mission(store, agents, &team, &mt.mission_id, changes)?;
+    }
     dispatch_team_lanes(
         store,
         agents,
         workspaces,
         &team.id,
         SecretGrant::Withhold("auto-dispatched lane runs without caller secrets"),
+        usage_snapshots,
         changes,
     )?;
     Ok(Some(team.id))
@@ -704,9 +831,18 @@ pub(crate) async fn handle_task_outcome_settled(
             return;
         }
     };
+    let usage = state.usage.cached_snapshots(now_ms());
     let result = super::blocking_state(state, move |store, agents| {
         let mut changes = Changes::default();
-        let team_id = on_task_settled(store, agents, &workspaces, &task_id, outcome, &mut changes)?;
+        let team_id = on_task_settled(
+            store,
+            agents,
+            &workspaces,
+            &task_id,
+            outcome,
+            &usage,
+            &mut changes,
+        )?;
         Ok((team_id, changes))
     })
     .await;
@@ -875,6 +1011,7 @@ fn post_bring_back_note(
 
 fn maybe_close_mission(
     store: &Store,
+    agents: &Agents,
     team: &TeamRow,
     mission_id: &str,
     changes: &mut Changes,
@@ -889,7 +1026,12 @@ fn maybe_close_mission(
     {
         return Ok(());
     }
-    let any_failed = tasks.iter().any(|mt| mt.queue_state == "failed");
+    let any_failed = tasks.iter().any(|mt| {
+        mt.queue_state == "failed"
+            && !tasks.iter().any(|other| {
+                other.id != mt.id && other.role == mt.role && other.queue_state == "done"
+            })
+    });
     let status = if any_failed { "failed" } else { "completed" };
     let now = now_ms();
     store
@@ -904,7 +1046,15 @@ fn maybe_close_mission(
             mission.room_message_id.as_deref(),
             Some(&mission.goal),
         );
-        let summary = format_mission_closed(lang, status, &mission.title, done_count, tasks.len());
+        let summary = synthesize_mission_closure(
+            store,
+            agents,
+            lang,
+            status,
+            &mission.title,
+            &tasks,
+            done_count,
+        );
         let coordinator = store
             .get_team_system_role(&team.id, "coordinator")
             .map_err(store_error)?;
@@ -1108,13 +1258,868 @@ fn mission_room_language(
 }
 
 fn format_mission_started(lang: RoomLanguage, title: &str, assignments: &[String]) -> String {
-    let joined = assignments.join(", ");
+    let joined = assignments.join("\n- ");
     match lang {
-        RoomLanguage::English => format!("Swarm mission started: {title}\nAssignments: {joined}"),
+        RoomLanguage::English => {
+            format!("Swarm mission started: {title}\nAssignments:\n- {joined}")
+        }
         RoomLanguage::Spanish => {
-            format!("Misión Swarm iniciada: {title}\nAsignaciones: {joined}")
+            format!("Misión Swarm iniciada: {title}\nAsignaciones:\n- {joined}")
         }
     }
+}
+
+fn format_route_tag(kind: &str, model: Option<&str>, effort: Option<&str>) -> String {
+    let mut parts = vec![kind];
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        parts.push(m);
+    }
+    if let Some(e) = effort.filter(|s| !s.trim().is_empty()) {
+        parts.push(e);
+    }
+    format!(", {}", parts.join("/"))
+}
+
+fn cut_brief(text: &str, max_chars: usize) -> String {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        trimmed
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn synthesize_mission_closure(
+    store: &Store,
+    agents: &Agents,
+    lang: RoomLanguage,
+    status: &str,
+    title: &str,
+    tasks: &[TeamMissionTaskRow],
+    done_count: usize,
+) -> String {
+    let mut lines = vec![format_mission_closed(
+        lang,
+        status,
+        title,
+        done_count,
+        tasks.len(),
+    )];
+    for mt in tasks {
+        let Some(task_id) = mt.task_id.as_deref() else {
+            continue;
+        };
+        let Ok(Some(task)) = store.get_task(task_id) else {
+            continue;
+        };
+        let outcome = task.outcome.unwrap_or(if mt.queue_state == "done" {
+            TaskOutcome::Success
+        } else {
+            TaskOutcome::Failure
+        });
+        let detail = extract_task_outcome_detail(Some(agents), &task, None, outcome, lang)
+            .or_else(|| task.error.clone());
+        let status_label = match (lang, mt.queue_state.as_str()) {
+            (RoomLanguage::Spanish, "done") => "completada",
+            (RoomLanguage::Spanish, "failed") => "fallida",
+            (RoomLanguage::Spanish, "cancelled") => "cancelada",
+            (_, state) => state,
+        };
+        match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(excerpt) => {
+                lines.push(format!(
+                    "- [{}] ({status_label}): {}",
+                    mt.role,
+                    cut_brief(excerpt, 240)
+                ));
+            }
+            None => lines.push(format!("- [{}] ({status_label})", mt.role)),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Complexity, error-impact, verifiability, and ambiguity profile used to route ephemeral Swarm workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubtaskTier {
+    Simple,
+    Balanced,
+    Complex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkerRouteChoice {
+    pub(super) kind: String,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) tier: SubtaskTier,
+}
+
+/// Evaluates explicit complexity, error impact, verifiability, and ambiguity of `subtask` to pick a reasoning tier.
+pub(super) fn classify_subtask_tier(subtask: &PlannedSubtask) -> SubtaskTier {
+    let lower = subtask.brief.to_ascii_lowercase();
+    let word_count = lower.split_whitespace().count();
+
+    let high_complexity_or_impact = [
+        "architect",
+        "arquitect",
+        "security",
+        "seguridad",
+        "auth",
+        "migration",
+        "migraci",
+        "refactor",
+        "concurrency",
+        "deadlock",
+        "race",
+        "database",
+        "schema",
+        "production",
+        "producci",
+        "deploy",
+        "debug",
+        "design",
+        "diseñ",
+        "protocol",
+        "kernel",
+        "multi-file",
+        "cross-cutting",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    let low_complexity_verifiable = [
+        "typo", "readme", "docs", "document", "lint", "format", "fmt", "status", "list", "check",
+        "revisa", "resume", "summar", "quick", "simple", "rápid", "rapido", "ping", "verify",
+        "verifica", "test", "prueba",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    if high_complexity_or_impact || (!subtask.read_only && word_count >= 18) {
+        SubtaskTier::Complex
+    } else if subtask.read_only || (low_complexity_verifiable && word_count <= 14) {
+        SubtaskTier::Simple
+    } else {
+        SubtaskTier::Balanced
+    }
+}
+
+fn kind_usage_metrics(
+    kind: &str,
+    usage_snapshots: &[AccountUsage],
+    now_ms: i64,
+) -> (bool, f64, i64) {
+    let matching: Vec<&AccountUsage> = usage_snapshots
+        .iter()
+        .filter(|u| u.kind.eq_ignore_ascii_case(kind))
+        .collect();
+    if matching.is_empty() {
+        return (false, SWARM_STALE_USAGE_PCT, i64::MAX);
+    }
+
+    let mut best: Option<(bool, f64, i64)> = None;
+    for snap in matching {
+        let (exhausted, pct, reset_ms) = match snap.state {
+            UsageState::Ok | UsageState::Refreshing => {
+                let mut worst_pct: Option<f64> = None;
+                let mut any_limited = false;
+                let mut earliest_reset = i64::MAX;
+                for w in &snap.windows {
+                    if !matches!(
+                        w.window,
+                        WindowKind::Session | WindowKind::Weekly | WindowKind::Monthly
+                    ) {
+                        continue;
+                    }
+                    if w.limited {
+                        any_limited = true;
+                    }
+                    if let Some(p) = w.used_percent.filter(|p| p.is_finite()) {
+                        worst_pct = Some(worst_pct.map_or(p.max(0.0), |cur| cur.max(p.max(0.0))));
+                    }
+                    if let Some(r) = w.resets_at_ms.filter(|&r| r >= now_ms) {
+                        earliest_reset = earliest_reset.min(r);
+                    }
+                }
+                let pct = if any_limited {
+                    worst_pct.unwrap_or(100.0).max(100.0)
+                } else {
+                    worst_pct.unwrap_or(SWARM_STALE_USAGE_PCT)
+                };
+                let exhausted = any_limited || pct >= SWARM_QUOTA_CUTOFF_PCT;
+                (exhausted, pct, earliest_reset)
+            }
+            UsageState::SignedOut | UsageState::KeyRefused => (true, 100.0, i64::MAX),
+            _ => (false, SWARM_STALE_USAGE_PCT, i64::MAX),
+        };
+        let replace = match best {
+            None => true,
+            Some((b_ex, b_pct, b_rst)) => (exhausted, pct, reset_ms) < (b_ex, b_pct, b_rst),
+        };
+        if replace {
+            best = Some((exhausted, pct, reset_ms));
+        }
+    }
+    best.unwrap_or((false, SWARM_STALE_USAGE_PCT, i64::MAX))
+}
+
+/// Chooses the `(kind, model, effort)` for an ephemeral worker using installed kinds, live `UsageBook` telemetry,
+/// and the subtask's complexity/impact/verifiability/ambiguity tier.
+pub(super) fn choose_worker_route(
+    available_kinds: &[AgentKind],
+    coordinator: &TeamSystemRoleRow,
+    usage_snapshots: &[AccountUsage],
+    subtask: &PlannedSubtask,
+    exclude_kinds: &[&str],
+    now: i64,
+) -> WorkerRouteChoice {
+    let tier = classify_subtask_tier(subtask);
+    let enabled_kinds: Vec<&AgentKind> = available_kinds
+        .iter()
+        .filter(|k| {
+            k.package.state == PackageState::Enabled
+                && k.problems.is_empty()
+                && !exclude_kinds
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&k.id))
+        })
+        .collect();
+    let installed_pool: Vec<&AgentKind> = enabled_kinds
+        .iter()
+        .copied()
+        .filter(|k| k.installed)
+        .collect();
+    let pool = if !installed_pool.is_empty() {
+        installed_pool
+    } else {
+        enabled_kinds
+    };
+
+    let selected_kind: Option<&AgentKind> = if !pool.is_empty() {
+        let mut ranked: Vec<(&AgentKind, bool, f64, i64)> = pool
+            .into_iter()
+            .map(|k| {
+                let (ex, pct, rst) = kind_usage_metrics(&k.id, usage_snapshots, now);
+                (k, ex, pct, rst)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| (a.0.id != coordinator.kind).cmp(&(b.0.id != coordinator.kind)))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        Some(ranked[0].0)
+    } else {
+        None
+    };
+
+    let Some(kind) = selected_kind else {
+        let fallback_effort = match tier {
+            SubtaskTier::Simple => Some("low".to_owned()),
+            SubtaskTier::Balanced => Some("medium".to_owned()),
+            SubtaskTier::Complex => coordinator
+                .effort
+                .clone()
+                .or_else(|| Some("high".to_owned())),
+        };
+        let fallback_kind = available_kinds
+            .iter()
+            .find(|k| {
+                !exclude_kinds
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&k.id))
+            })
+            .map_or_else(|| coordinator.kind.clone(), |k| k.id.clone());
+        return WorkerRouteChoice {
+            kind: fallback_kind,
+            model: coordinator.model.clone(),
+            effort: fallback_effort,
+            tier,
+        };
+    };
+
+    let (model, effort) = pick_model_and_effort_for_kind(kind, tier);
+    WorkerRouteChoice {
+        kind: kind.id.clone(),
+        model,
+        effort,
+        tier,
+    }
+}
+
+fn pick_model_and_effort_for_kind(
+    kind: &AgentKind,
+    tier: SubtaskTier,
+) -> (Option<String>, Option<String>) {
+    let choices = kind
+        .model
+        .as_ref()
+        .map(|m| m.choices.as_slice())
+        .unwrap_or(&[]);
+    let chosen_choice = if choices.is_empty() {
+        None
+    } else {
+        match tier {
+            SubtaskTier::Simple => choices
+                .iter()
+                .find(|c| {
+                    let id = c.id.to_ascii_lowercase();
+                    id.contains("haiku")
+                        || id.contains("flash")
+                        || id.contains("mini")
+                        || id.contains("luna")
+                        || id.contains("sol")
+                })
+                .or_else(|| choices.last()),
+            SubtaskTier::Balanced => choices
+                .iter()
+                .find(|c| {
+                    let id = c.id.to_ascii_lowercase();
+                    id.contains("sonnet")
+                        || id.contains("terra")
+                        || id.contains("sol")
+                        || id.contains("pro")
+                })
+                .or_else(|| choices.iter().find(|c| c.default))
+                .or_else(|| choices.get(choices.len() / 2)),
+            SubtaskTier::Complex => choices
+                .iter()
+                .find(|c| {
+                    let id = c.id.to_ascii_lowercase();
+                    id.contains("opus")
+                        || id.contains("astra")
+                        || id.contains("ultra")
+                        || id.contains("max")
+                })
+                .or_else(|| choices.first()),
+        }
+    };
+
+    let model_id = chosen_choice.map(|c| c.id.clone());
+    let desired_efforts: &[&str] = match tier {
+        SubtaskTier::Simple => &["low", "minimal", "medium"],
+        SubtaskTier::Balanced => &["medium", "high", "low"],
+        SubtaskTier::Complex => &["high", "xhigh", "medium"],
+    };
+
+    let supported_efforts: Vec<&str> = match chosen_choice.and_then(|c| c.efforts.as_ref()) {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => kind
+            .effort
+            .as_ref()
+            .map(|e| e.levels.iter().map(|l| l.id.as_str()).collect())
+            .unwrap_or_default(),
+    };
+
+    let effort = if supported_efforts.is_empty() {
+        desired_efforts.first().map(|s| (*s).to_owned())
+    } else {
+        desired_efforts
+            .iter()
+            .find(|want| {
+                supported_efforts
+                    .iter()
+                    .any(|avail| avail.eq_ignore_ascii_case(want))
+            })
+            .map(|want| {
+                supported_efforts
+                    .iter()
+                    .find(|avail| avail.eq_ignore_ascii_case(want))
+                    .copied()
+                    .unwrap_or(want)
+                    .to_owned()
+            })
+            .or_else(|| supported_efforts.first().map(|s| (*s).to_owned()))
+    };
+
+    (model_id, effort)
+}
+
+/// Attempts one Coordinator retry/reassignment onto an alternative healthy worker/bot when a task fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "re-enqueues replacement task across store, agents, workspaces, usage telemetry, and room"
+)]
+fn maybe_retry_or_reassign_task(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    failed_mt: &TeamMissionTaskRow,
+    failed_task: &TaskRow,
+    failed_actor_label: &str,
+    failed_kind: Option<&str>,
+    failure_detail: &str,
+    usage_snapshots: &[AccountUsage],
+    grant: SecretGrant,
+    lang: RoomLanguage,
+    changes: &mut Changes,
+) -> Result<bool, ErrorBody> {
+    let mission_tasks = store
+        .list_team_mission_tasks(&failed_mt.mission_id)
+        .map_err(store_error)?;
+    let prior_attempts = mission_tasks
+        .iter()
+        .filter(|mt| mt.role == failed_mt.role && mt.brief == failed_mt.brief)
+        .count();
+    if prior_attempts >= MAX_SUBTASK_ATTEMPTS {
+        return Ok(false);
+    }
+
+    let available_kinds = agents.kinds().kinds;
+    let installed_count = available_kinds
+        .iter()
+        .filter(|k| {
+            k.installed && k.package.state == PackageState::Enabled && k.problems.is_empty()
+        })
+        .count();
+    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let busy_bots = busy_bot_ids(store, agents, &team.id)?;
+    let skills = store.team_bot_skills(&team.id).map_err(store_error)?;
+    let bot_profiles: Vec<(BotRow, BTreeSet<String>)> = bots
+        .iter()
+        .filter(|b| Some(b.id.as_str()) != failed_mt.bot_id.as_deref())
+        .map(|b| {
+            let words = profile_words(b, &skills);
+            (b.clone(), words)
+        })
+        .collect();
+    let subtask = PlannedSubtask {
+        role: failed_mt.role.clone(),
+        brief: failed_mt.brief.clone(),
+        read_only: failed_mt.read_only,
+    };
+    let free_alt_bot = pick_free_matching_bot(&bot_profiles, &busy_bots, &subtask);
+    let exclude: Vec<&str> = failed_kind.into_iter().collect();
+    let has_alt_kind = available_kinds.iter().any(|k| {
+        k.installed
+            && k.package.state == PackageState::Enabled
+            && k.problems.is_empty()
+            && !exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&k.id))
+    });
+    if free_alt_bot.is_none() && installed_count == 0 && !has_alt_kind {
+        // No installed CLI or alternative bot exists in this environment to recover from failure.
+        return Ok(false);
+    }
+
+    let coordinator = store
+        .get_team_system_role(&team.id, "coordinator")
+        .map_err(store_error)?
+        .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "coordinator missing"))?;
+    let now = now_ms();
+    let mut used_worker_names: HashSet<String> =
+        bots.iter().map(|b| b.name.to_ascii_lowercase()).collect();
+    let existing_workers = store
+        .list_team_swarm_workers(&team.id, Some(&failed_mt.mission_id), true)
+        .map_err(store_error)?;
+    for w in &existing_workers {
+        used_worker_names.insert(w.name.to_ascii_lowercase());
+    }
+
+    let retry_body = match lang {
+        RoomLanguage::English => format!(
+            "{}\n\nPrevious attempt by {failed_actor_label} failed: {}",
+            failed_mt.brief,
+            cut_brief(failure_detail, 300)
+        ),
+        RoomLanguage::Spanish => format!(
+            "{}\n\nEl intento anterior de {failed_actor_label} falló: {}",
+            failed_mt.brief,
+            cut_brief(failure_detail, 300)
+        ),
+    };
+
+    let (assigned_bot_id, worker_row, replacement_mention) = match free_alt_bot {
+        Some(bot) => (Some(bot.id.clone()), None, format!("@{}", bot.name)),
+        None => {
+            let route = choose_worker_route(
+                &available_kinds,
+                &coordinator,
+                usage_snapshots,
+                &subtask,
+                &exclude,
+                now,
+            );
+            let idx = existing_workers.len();
+            let worker_name = unique_worker_name(&failed_mt.role, idx, &mut used_worker_names);
+            let character = next_worker_character(idx).to_owned();
+            let mention = format!("@{worker_name}");
+            let worker = TeamSwarmWorkerRow {
+                id: new_id(),
+                team_id: team.id.clone(),
+                mission_id: failed_mt.mission_id.clone(),
+                name: worker_name,
+                role: failed_mt.role.clone(),
+                brief: failed_mt.brief.clone(),
+                character,
+                kind: route.kind,
+                model: route.model,
+                effort: route.effort,
+                read_only: failed_mt.read_only,
+                status: "queued".to_owned(),
+                task_id: None,
+                session_id: None,
+                workspace_id: None,
+                branch: None,
+                bring_back_status: None,
+                bring_back_commit: None,
+                bring_back_conflicts: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            };
+            (None, Some(worker), mention)
+        }
+    };
+
+    let task_row = new_task_row(
+        store,
+        TaskCreateParams {
+            team: team.id.clone(),
+            title: task_title_from_subtask(&failed_mt.role, &failed_mt.brief),
+            body: Some(retry_body),
+            bot: assigned_bot_id.clone(),
+            project: failed_task.project_id.clone(),
+            origin: Some(ProtocolTaskOrigin::Room),
+        },
+    )?;
+    store.insert_task(&task_row).map_err(store_error)?;
+    changes.task = Some(task_row.id.clone());
+
+    let worker_id = if let Some(mut worker) = worker_row {
+        worker.task_id = Some(task_row.id.clone());
+        store
+            .insert_team_swarm_worker(&worker)
+            .map_err(store_error)?;
+        Some(worker.id)
+    } else {
+        None
+    };
+
+    let queue_position = store
+        .next_team_queue_position(&team.id)
+        .map_err(store_error)?;
+    let retry_mt = TeamMissionTaskRow {
+        id: new_id(),
+        mission_id: failed_mt.mission_id.clone(),
+        team_id: team.id.clone(),
+        task_id: Some(task_row.id),
+        bot_id: assigned_bot_id,
+        worker_id,
+        role: failed_mt.role.clone(),
+        brief: failed_mt.brief.clone(),
+        read_only: failed_mt.read_only,
+        queue_state: "queued".to_owned(),
+        queue_position,
+        workspace_id: None,
+        branch: None,
+        bring_back_status: None,
+        bring_back_commit: None,
+        bring_back_conflicts: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .insert_team_mission_task(&retry_mt)
+        .map_err(store_error)?;
+
+    let notice = match lang {
+        RoomLanguage::English => format!(
+            "{replacement_mention} Reassigning `{}` after {failed_actor_label} failed ({}).",
+            failed_mt.role,
+            cut_brief(failure_detail, 180)
+        ),
+        RoomLanguage::Spanish => format!(
+            "{replacement_mention} Reasignando `{}` tras el fallo de {failed_actor_label} ({}).",
+            failed_mt.role,
+            cut_brief(failure_detail, 180)
+        ),
+    };
+    insert_swarm_room_line(
+        store,
+        team,
+        SwarmSenderKind::Coordinator,
+        Some(coordinator.id),
+        "Coordinator",
+        &coordinator.character,
+        notice,
+        None,
+    )?;
+    changes.room = Some(team.id.clone());
+
+    let _ = workspaces;
+    let _ = grant;
+    Ok(true)
+}
+
+/// Handles peer-to-peer `@<peer>` handoffs and `@Coordinator [blocked]` messages posted by an active agent
+/// run in the Conference Room without routing every peer hop through Coordinator.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches Conference Room peer handoffs across store, agents, workspaces, team, and event deltas"
+)]
+pub(super) fn dispatch_peer_handoff(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    sender_session: &str,
+    posted_line: &massorca_core_store::TeamRoomMessageRow,
+    grant: SecretGrant,
+    changes: &mut Changes,
+) -> Result<bool, ErrorBody> {
+    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let active_missions = store
+        .list_team_missions(&team.id, false)
+        .map_err(store_error)?;
+    let active_mission = active_missions.first();
+    let workers = match active_mission {
+        Some(m) => store
+            .list_team_swarm_workers(&team.id, Some(&m.id), false)
+            .map_err(store_error)?,
+        None => Vec::new(),
+    };
+
+    let sender_task = store
+        .find_task_by_session(sender_session)
+        .map_err(store_error)?
+        .filter(|t| t.team_id == team.id);
+    let sender_worker = store
+        .find_team_swarm_worker_by_session(sender_session)
+        .map_err(store_error)?
+        .filter(|w| w.team_id == team.id);
+    let sender_bot_id = sender_task.as_ref().and_then(|t| t.bot_id.as_deref());
+    let sender_worker_id = sender_worker.as_ref().map(|w| w.id.as_str());
+    let sender_label = sender_worker
+        .as_ref()
+        .map(|w| format!("@{}", w.name))
+        .or_else(|| {
+            sender_bot_id
+                .and_then(|id| bots.iter().find(|b| b.id == id))
+                .map(|b| format!("@{}", b.name))
+        })
+        .unwrap_or_else(|| "@peer".to_owned());
+
+    let lower = posted_line.text.to_ascii_lowercase();
+    let mut wake_monitor = false;
+
+    // 1. Direct peer-to-peer @<peer> handoff (bypassing Coordinator).
+    let mut handoff_count = 0usize;
+    if let Some(m) = active_mission {
+        let tasks = store.list_team_mission_tasks(&m.id).map_err(store_error)?;
+        handoff_count = tasks
+            .iter()
+            .filter(|mt| mt.role.starts_with("Handoff:") || mt.brief.starts_with("[peer-handoff]"))
+            .count();
+    }
+    if handoff_count < MAX_PEER_HANDOFFS {
+        // Match bots first, then active/known workers in the active mission.
+        for bot in &bots {
+            if Some(bot.id.as_str()) == sender_bot_id {
+                continue;
+            }
+            if !mentions_target(&posted_line.text, &bot.name) {
+                continue;
+            }
+            let handoff_prompt = format!("Peer handoff from {sender_label}: {}", posted_line.text);
+            if deliver_to_running_bot(store, agents, &team.id, &bot.id, &handoff_prompt)? {
+                continue;
+            }
+            if let Some(mission) = active_mission {
+                let task_row = new_task_row(
+                    store,
+                    TaskCreateParams {
+                        team: team.id.clone(),
+                        title: task_title_from_subtask(
+                            &format!("Handoff:{}", bot.name),
+                            &posted_line.text,
+                        ),
+                        body: Some(format!("[peer-handoff] {handoff_prompt}")),
+                        bot: Some(bot.id.clone()),
+                        project: sender_task.as_ref().and_then(|t| t.project_id.clone()),
+                        origin: Some(ProtocolTaskOrigin::Room),
+                    },
+                )?;
+                store.insert_task(&task_row).map_err(store_error)?;
+                changes.task = Some(task_row.id.clone());
+                let queue_position = store
+                    .next_team_queue_position(&team.id)
+                    .map_err(store_error)?;
+                let now = now_ms();
+                let mt = TeamMissionTaskRow {
+                    id: new_id(),
+                    mission_id: mission.id.clone(),
+                    team_id: team.id.clone(),
+                    task_id: Some(task_row.id),
+                    bot_id: Some(bot.id.clone()),
+                    worker_id: None,
+                    role: format!("Handoff:{}", bot.name),
+                    brief: format!("[peer-handoff] {handoff_prompt}"),
+                    read_only: false,
+                    queue_state: "queued".to_owned(),
+                    queue_position,
+                    workspace_id: None,
+                    branch: None,
+                    bring_back_status: None,
+                    bring_back_commit: None,
+                    bring_back_conflicts: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                store.insert_team_mission_task(&mt).map_err(store_error)?;
+                wake_monitor = true;
+            } else {
+                let req = format!("team.peer_handoff:{}:{}", posted_line.id, bot.id);
+                let _ = start_reply_run(
+                    store,
+                    agents,
+                    workspaces,
+                    team,
+                    bot,
+                    handoff_prompt,
+                    &req,
+                    grant,
+                    changes,
+                );
+            }
+        }
+
+        for worker in &workers {
+            if Some(worker.id.as_str()) == sender_worker_id {
+                continue;
+            }
+            if !mentions_target(&posted_line.text, &worker.name) {
+                continue;
+            }
+            let handoff_prompt = format!("Peer handoff from {sender_label}: {}", posted_line.text);
+            if let Some(ws_session) = worker.session_id.as_deref()
+                && agents.show(ws_session).ok().is_some_and(|s| {
+                    s.execution.state
+                        != massorca_protocol::methods::terminals::TerminalState::Exited
+                })
+                && agents.prompt(ws_session, &handoff_prompt, false).is_ok()
+            {
+                continue;
+            }
+            if let Some(mission) = active_mission {
+                let now = now_ms();
+                let task_row = new_task_row(
+                    store,
+                    TaskCreateParams {
+                        team: team.id.clone(),
+                        title: task_title_from_subtask(
+                            &format!("Handoff:{}", worker.name),
+                            &posted_line.text,
+                        ),
+                        body: Some(format!("[peer-handoff] {handoff_prompt}")),
+                        bot: None,
+                        project: sender_task.as_ref().and_then(|t| t.project_id.clone()),
+                        origin: Some(ProtocolTaskOrigin::Room),
+                    },
+                )?;
+                store.insert_task(&task_row).map_err(store_error)?;
+                changes.task = Some(task_row.id.clone());
+                let queue_position = store
+                    .next_team_queue_position(&team.id)
+                    .map_err(store_error)?;
+                let mt = TeamMissionTaskRow {
+                    id: new_id(),
+                    mission_id: mission.id.clone(),
+                    team_id: team.id.clone(),
+                    task_id: Some(task_row.id),
+                    bot_id: None,
+                    worker_id: Some(worker.id.clone()),
+                    role: format!("Handoff:{}", worker.name),
+                    brief: format!("[peer-handoff] {handoff_prompt}"),
+                    read_only: worker.read_only,
+                    queue_state: "queued".to_owned(),
+                    queue_position,
+                    workspace_id: None,
+                    branch: None,
+                    bring_back_status: None,
+                    bring_back_commit: None,
+                    bring_back_conflicts: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                store.insert_team_mission_task(&mt).map_err(store_error)?;
+                wake_monitor = true;
+            }
+        }
+    }
+
+    if wake_monitor {
+        dispatch_team_lanes(store, agents, workspaces, &team.id, grant, &[], changes)?;
+    }
+
+    // 2. Escalation to @Coordinator on [blocked]: acknowledge cleanly in the room language.
+    if super::swarm_route::mentions_coordinator(&posted_line.text) && lower.contains("[blocked]") {
+        ensure_defaults(store, &team.id, now_ms())?;
+        if let Some(coordinator) = store
+            .get_team_system_role(&team.id, "coordinator")
+            .map_err(store_error)?
+        {
+            let lang = RoomLanguage::from_text(&posted_line.text);
+            let reply = match lang {
+                RoomLanguage::English => format!(
+                    "{sender_label} Blocker logged by Coordinator; reviewing escalation: {}",
+                    cut_brief(&posted_line.text, 180)
+                ),
+                RoomLanguage::Spanish => format!(
+                    "{sender_label} Bloqueo registrado por Coordinator; revisando escalación: {}",
+                    cut_brief(&posted_line.text, 180)
+                ),
+            };
+            insert_swarm_room_line(
+                store,
+                team,
+                SwarmSenderKind::Coordinator,
+                Some(coordinator.id),
+                "Coordinator",
+                &coordinator.character,
+                reply,
+                posted_line.task_id.clone(),
+            )?;
+            changes.room = Some(team.id.clone());
+        }
+    }
+
+    Ok(wake_monitor)
+}
+
+fn deliver_to_running_bot(
+    store: &Store,
+    agents: &Agents,
+    team_id: &str,
+    bot_id: &str,
+    prompt: &str,
+) -> Result<bool, ErrorBody> {
+    for task in store.list_tasks(Some(team_id)).map_err(store_error)? {
+        if task.outcome.is_none()
+            && task.bot_id.as_deref() == Some(bot_id)
+            && let Some(session_id) = task.session_id.as_deref()
+            && task_state::is_running(&task_state::load(agents, &task)?)
+            && agents.prompt(session_id, prompt, false).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn mentions_target(text: &str, name: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let needle = format!("@{}", name.to_ascii_lowercase());
+    lower.match_indices(&needle).any(|(at, _)| {
+        let before = lower[..at].chars().next_back();
+        let after = lower[at + needle.len()..].chars().next();
+        before.is_none_or(|c| !c.is_alphanumeric())
+            && after.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-')
+    })
 }
 
 fn format_mission_closed(
@@ -1160,7 +2165,7 @@ fn format_start_failure(
     }
 }
 
-fn project_id_for_brief(
+pub(super) fn project_id_for_brief(
     brief: &str,
     projects: &[massorca_core_store::TeamProjectRow],
 ) -> Option<String> {
@@ -1253,5 +2258,313 @@ mod tests {
         );
         assert!(err_es.contains("No pude iniciar a @Javier"));
         assert!(err_es.contains("missing binary"));
+    }
+
+    fn fake_kind(id: &str, models: &[(&str, &[&str])], installed: bool) -> AgentKind {
+        use massorca_protocol::methods::agents::{
+            KindCredentials, KindEffort, KindEffortLevel, KindModel, KindModelChoice, KindPackage,
+            StatusMechanism,
+        };
+        AgentKind {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            icon: id.to_owned(),
+            owner: "core".to_owned(),
+            installed,
+            detected: installed,
+            program_path: installed.then(|| format!("/usr/bin/{id}")),
+            package: KindPackage {
+                state: PackageState::Enabled,
+                id: None,
+                version: None,
+            },
+            resumable: true,
+            status_mechanism: StatusMechanism::None,
+            credentials: KindCredentials {
+                supported: false,
+                imported: false,
+                sign_in: None,
+            },
+            problems: Vec::new(),
+            permission_modes: Vec::new(),
+            default_permission_mode: None,
+            chat: None,
+            model: Some(KindModel {
+                choices: models
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (m, efforts))| KindModelChoice {
+                        id: (*m).to_owned(),
+                        label: (*m).to_owned(),
+                        default: i == 0,
+                        efforts: Some(efforts.iter().map(|e| (*e).to_owned()).collect()),
+                        fast: false,
+                        variants: Vec::new(),
+                        default_effort: None,
+                    })
+                    .collect(),
+                listing: None,
+            }),
+            effort: Some(KindEffort {
+                levels: ["low", "medium", "high"]
+                    .iter()
+                    .map(|id| KindEffortLevel {
+                        id: (*id).to_owned(),
+                        label: (*id).to_owned(),
+                    })
+                    .collect(),
+                default: Some("medium".to_owned()),
+            }),
+            fast: None,
+        }
+    }
+
+    fn fake_usage(kind: &str, pct: f64, limited: bool, resets_at_ms: i64) -> AccountUsage {
+        use massorca_protocol::methods::usage::{HOST_ACCOUNT, UsageWindow};
+        AccountUsage {
+            kind: kind.to_owned(),
+            account: HOST_ACCOUNT.to_owned(),
+            label: "host".to_owned(),
+            state: UsageState::Ok,
+            windows: vec![UsageWindow {
+                window: WindowKind::Session,
+                name: None,
+                window_minutes: Some(300),
+                used_percent: Some(pct),
+                started_at_ms: None,
+                resets_at_ms: Some(resets_at_ms),
+                tokens: None,
+                limited,
+            }],
+            windows_read_at_ms: Some(1_000),
+            ..AccountUsage::default()
+        }
+    }
+
+    #[test]
+    fn worker_routing_uses_live_usage_and_subtask_profile_instead_of_cloning_coordinator() {
+        let coordinator = TeamSystemRoleRow {
+            id: "coord-1".to_owned(),
+            team_id: "t1".to_owned(),
+            role: "coordinator".to_owned(),
+            character: "hexagon".to_owned(),
+            kind: "claude".to_owned(),
+            model: Some("claude-opus-4-6".to_owned()),
+            effort: Some("high".to_owned()),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let kinds = vec![
+            fake_kind(
+                "claude",
+                &[
+                    ("claude-opus-4-6", &["low", "medium", "high"]),
+                    ("claude-haiku-4-5", &["low", "medium"]),
+                ],
+                true,
+            ),
+            fake_kind(
+                "codex",
+                &[
+                    ("gpt-6.2-astra", &["low", "medium", "high"]),
+                    ("gpt-6-luna", &["low", "medium"]),
+                ],
+                true,
+            ),
+        ];
+
+        // When claude is near-limit (95% limited), routing picks healthy codex,
+        // and picks fast/low for read-only vs strong/high for complex architecture/security.
+        let usage = vec![
+            fake_usage("claude", 95.0, true, 50_000),
+            fake_usage("codex", 15.0, false, 90_000),
+        ];
+        let simple = PlannedSubtask {
+            role: "Reviewer".to_owned(),
+            brief: "Check README docs and status quickly".to_owned(),
+            read_only: true,
+        };
+        let simple_choice = choose_worker_route(&kinds, &coordinator, &usage, &simple, &[], 2_000);
+        assert_eq!(simple_choice.kind, "codex");
+        assert_eq!(simple_choice.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(simple_choice.effort.as_deref(), Some("low"));
+        assert_eq!(simple_choice.tier, SubtaskTier::Simple);
+
+        let complex = PlannedSubtask {
+            role: "Security Architect".to_owned(),
+            brief: "Investigate auth concurrency deadlock and design schema migration".to_owned(),
+            read_only: false,
+        };
+        let complex_choice =
+            choose_worker_route(&kinds, &coordinator, &usage, &complex, &[], 2_000);
+        assert_eq!(complex_choice.kind, "codex");
+        assert_eq!(complex_choice.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(complex_choice.effort.as_deref(), Some("high"));
+        assert_eq!(complex_choice.tier, SubtaskTier::Complex);
+
+        // When claude is healthy (20% used) and codex is exhausted (92%), simple vs complex choose distinct claude models/efforts.
+        let flipped_usage = vec![
+            fake_usage("claude", 20.0, false, 50_000),
+            fake_usage("codex", 92.0, false, 90_000),
+        ];
+        let simple_claude =
+            choose_worker_route(&kinds, &coordinator, &flipped_usage, &simple, &[], 2_000);
+        assert_eq!(simple_claude.kind, "claude");
+        assert_eq!(simple_claude.model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(simple_claude.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn peer_handoff_wakes_mentioned_worker_directly_without_coordinator() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("store");
+        let agents =
+            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
+        let workspaces = Workspaces::new(
+            store.clone(),
+            massorca_core_git::Git::with_binary("git"),
+            dir.path().join("ws"),
+        );
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "p2p-team".to_owned(),
+            purpose: String::new(),
+            character: "hexagon".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1_000,
+        };
+        store.insert_team(&team).unwrap();
+        ensure_defaults(&store, &team.id, 1_000).unwrap();
+
+        let mission = TeamMissionRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Peer handoff mission".to_owned(),
+            goal: "Implement and verify".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).unwrap();
+
+        let impl_task = new_task_row(
+            &store,
+            TaskCreateParams {
+                team: team.id.clone(),
+                title: "Implement feature".to_owned(),
+                body: None,
+                bot: None,
+                project: None,
+                origin: Some(ProtocolTaskOrigin::Room),
+            },
+        )
+        .unwrap();
+        store.insert_task(&impl_task).unwrap();
+        store
+            .link_task_session(&impl_task.id, "sess-impl", 1_000)
+            .unwrap();
+
+        let worker_a = TeamSwarmWorkerRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            mission_id: mission.id.clone(),
+            name: "worker-a".to_owned(),
+            role: "Implementer".to_owned(),
+            brief: "Code".to_owned(),
+            character: "square".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: "running".to_owned(),
+            task_id: Some(impl_task.id.clone()),
+            session_id: Some("sess-impl".to_owned()),
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        let worker_b = TeamSwarmWorkerRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            mission_id: mission.id.clone(),
+            name: "worker-b".to_owned(),
+            role: "Verifier".to_owned(),
+            brief: "Verify".to_owned(),
+            character: "circle".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read_only: true,
+            status: "queued".to_owned(),
+            task_id: None,
+            session_id: None,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_001,
+            updated_at: 1_001,
+            closed_at: None,
+        };
+        store.insert_team_swarm_worker(&worker_a).unwrap();
+        store.insert_team_swarm_worker(&worker_b).unwrap();
+
+        let posted_line = massorca_core_store::TeamRoomMessageRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            author: "bot".to_owned(),
+            bot_id: None,
+            text: "@worker-b please verify the parser fix".to_owned(),
+            task_id: Some(impl_task.id),
+            routine_id: None,
+            card: None,
+            card_answer: None,
+            reply_to: None,
+            reply_bot_id: None,
+            reply_session: None,
+            reply_state: None,
+            created_at: 2_000,
+        };
+        store.insert_team_room_message(&posted_line).unwrap();
+
+        let mut changes = Changes::default();
+        let woke = dispatch_peer_handoff(
+            &store,
+            &agents,
+            &workspaces,
+            &team,
+            "sess-impl",
+            &posted_line,
+            SecretGrant::Withhold("test"),
+            &mut changes,
+        )
+        .unwrap();
+        assert!(woke, "peer @worker-b mention wakes direct handoff lane");
+
+        let tasks = store.list_team_mission_tasks(&mission.id).unwrap();
+        assert!(
+            tasks.iter().any(|mt| mt.role == "Handoff:worker-b"
+                && mt.worker_id.as_deref() == Some(worker_b.id.as_str())),
+            "expected direct handoff mission task for worker-b: {tasks:?}"
+        );
+        let senders = store.list_team_room_swarm_senders(&team.id).unwrap();
+        assert!(
+            !senders.iter().any(|s| s.sender_kind == "coordinator"),
+            "peer handoff must NOT route through Coordinator"
+        );
     }
 }

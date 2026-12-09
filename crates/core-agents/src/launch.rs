@@ -293,7 +293,7 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
             // The kind cannot take it after launch, and the shim's line would overflow cmd.exe's limit (decision 0168).
             return Err(LaunchError::ShimPromptTooLong);
         } else {
-            prompt_args = launch_prompt_args(decl, text);
+            prompt_args = launch_prompt_args(decl, text, shim);
         }
     }
     args.extend(input.caller_args.iter().cloned());
@@ -350,25 +350,38 @@ fn is_cmd_shim(program: &Path) -> bool {
 }
 
 /// The launch arguments of a prompt in the kind's mode (0054).
-fn launch_prompt_args(decl: &KindDecl, text: &str) -> Vec<String> {
+fn launch_prompt_args(decl: &KindDecl, text: &str, shim: bool) -> Vec<String> {
+    let owned_single_line;
+    let prompt_text = if shim && text.contains(['\n', '\r']) {
+        // cmd.exe truncates .cmd/.bat arguments at raw line breaks; collapse them cleanly.
+        owned_single_line = text
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        owned_single_line.as_str()
+    } else {
+        text
+    };
     let mut prompt_args = Vec::new();
     match decl.prompt.mode {
         PromptMode::Argv => {
             if decl.prompt.separator {
                 prompt_args.push("--".to_owned());
             }
-            prompt_args.push(text.to_owned());
+            prompt_args.push(prompt_text.to_owned());
         }
         PromptMode::Flag => {
             prompt_args.extend(decl.prompt.flag.clone());
-            prompt_args.push(text.to_owned());
+            prompt_args.push(prompt_text.to_owned());
         }
         PromptMode::StartupQuery => {
             prompt_args.extend(
                 decl.prompt
                     .flag
                     .as_ref()
-                    .map(|flag| format!("{flag}={text}")),
+                    .map(|flag| format!("{flag}={prompt_text}")),
             );
         }
         PromptMode::None => {}
@@ -1650,6 +1663,14 @@ mod tests {
         let plan = fixture.first(Some("a\nb"));
         assert_eq!(plan.args.last().map(String::as_str), Some("a\nb"));
         assert_eq!(plan.pending_prompt, None);
+
+        let mut shim = Fixture::new(fake(json!({ "mode": "argv" })));
+        shim.program = PathBuf::from("C:/agents/codex.cmd");
+        let shim_plan = shim.first(Some("line one\r\nline two\nline three"));
+        assert_eq!(
+            shim_plan.args.last().map(String::as_str),
+            Some("line one line two line three")
+        );
     }
 
     #[test]

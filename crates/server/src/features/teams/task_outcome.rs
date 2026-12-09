@@ -81,6 +81,13 @@ async fn react(state: &Arc<AppState>, change: Change) {
             Some(end) => settle_reply(store, agents, &session_id, end)?,
             None => None,
         };
+        if replied.is_some()
+            && session_snapshot
+                .as_ref()
+                .is_some_and(|s| s.execution.state == TerminalState::Exited)
+        {
+            let _ = agents.release(&session_id);
+        }
         let mut linked = latch_linked_with(
             store,
             Some(agents),
@@ -216,6 +223,21 @@ fn latch_linked_with(
     {
         room_team = tell_room_with(store, agents, &task, session, outcome)?;
         latched_outcome = Some(outcome);
+        if task.origin == TaskOrigin::Room
+            && let Some(agents) = agents
+        {
+            let exited = session
+                .map(|s| s.execution.state == TerminalState::Exited)
+                .unwrap_or_else(|| {
+                    agents
+                        .show(session_id)
+                        .ok()
+                        .is_some_and(|s| s.execution.state == TerminalState::Exited)
+                });
+            if exited {
+                let _ = agents.release(session_id);
+            }
+        }
     }
     Ok(Some(Linked {
         task_id: task.id,
@@ -260,9 +282,16 @@ fn tell_room_with(
     let lang = task_room_language(store, task);
     let header = format!("{}: {}", outcome_word_for(outcome, lang), task.title);
     let detail = extract_task_outcome_detail(agents, task, session, outcome, lang);
+    let is_swarm_worker_failure =
+        task.bot_id.is_none() && matches!(outcome, TaskOutcome::Failure | TaskOutcome::Interrupted);
+    let prefix = if is_swarm_worker_failure {
+        "@Coordinator [blocked] "
+    } else {
+        ""
+    };
     let text = match detail {
-        Some(body) if !body.trim().is_empty() => format!("{header}\n\n{}", body.trim()),
-        _ => header,
+        Some(body) if !body.trim().is_empty() => format!("{prefix}{header}\n\n{}", body.trim()),
+        _ => format!("{prefix}{header}"),
     };
     let msg_id = new_id();
     store.insert_team_room_message(&TeamRoomMessageRow {
@@ -335,7 +364,7 @@ fn outcome_word_for(outcome: TaskOutcome, lang: RoomLanguage) -> &'static str {
     }
 }
 
-fn extract_task_outcome_detail(
+pub(super) fn extract_task_outcome_detail(
     agents: Option<&Agents>,
     task: &TaskRow,
     session: Option<&AgentSession>,
@@ -395,20 +424,27 @@ fn extract_task_outcome_detail(
         return None;
     }
 
-    if let Some(err) = task
+    let captured_output = agents.and_then(|a| {
+        task.session_id
+            .as_deref()
+            .or_else(|| loaded_session.as_ref().map(|s| s.id.as_str()))
+            .and_then(|session_id| a.exit_output(session_id).ok().flatten())
+            .map(|archive| clean_archive_tail(&archive.text))
+            .filter(|tail| !tail.is_empty())
+    });
+
+    let mut msg = if let Some(err) = task
         .error
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(cut(err, MAX_ROOM_OUTCOME_DETAIL_CHARS));
-    }
-
-    if let Some(exit) = loaded_session
+        cut(err, MAX_ROOM_OUTCOME_DETAIL_CHARS)
+    } else if let Some(exit) = loaded_session
         .as_ref()
         .and_then(|s| s.execution.exit.as_ref())
     {
-        let mut msg = match (lang, exit.code, exit.signal.as_deref()) {
+        match (lang, exit.code, exit.signal.as_deref()) {
             (RoomLanguage::English, Some(code), _) => {
                 format!("Worker exited before completing the task (exit code {code}).")
             }
@@ -427,21 +463,35 @@ fn extract_task_outcome_detail(
             (RoomLanguage::Spanish, None, None) => {
                 "El worker se detuvo antes de reportar una respuesta final.".to_owned()
             }
-        };
-        if let Some(agents) = agents
-            && let Some(session_id) = task.session_id.as_deref()
-            && let Ok((_, Some(archive))) = agents.archived_output(session_id)
-        {
-            let tail = clean_archive_tail(&archive.text);
-            if !tail.is_empty() {
-                msg.push('\n');
-                msg.push_str(&cut(&tail, 400));
+        }
+    } else {
+        match lang {
+            RoomLanguage::English => "Worker failed before reporting a final answer.".to_owned(),
+            RoomLanguage::Spanish => {
+                "El worker falló antes de reportar una respuesta final.".to_owned()
             }
         }
-        return Some(msg);
-    }
+    };
 
-    None
+    if let Some(tail) = captured_output
+        && !msg.contains(&tail)
+    {
+        msg.push('\n');
+        msg.push_str(&cut(&tail, 400));
+    }
+    if task.error.is_some()
+        && let Some(code) = loaded_session
+            .as_ref()
+            .and_then(|s| s.execution.exit.as_ref())
+            .and_then(|e| e.code)
+        && !msg.contains(&code.to_string())
+    {
+        msg.push_str(&match lang {
+            RoomLanguage::English => format!(" (exit code {code})"),
+            RoomLanguage::Spanish => format!(" (código de salida {code})"),
+        });
+    }
+    Some(msg)
 }
 
 fn clean_archive_tail(raw: &str) -> String {
@@ -491,6 +541,11 @@ fn maybe_tell_waiting_approval(
         return Ok(None);
     };
     if task.outcome.is_some()
+        || task.bot_id.is_none()
+        || store
+            .find_team_mission_task_by_task(&task.id)
+            .map_err(store_error)?
+            .is_some()
         || (task.origin != TaskOrigin::Room
             && store
                 .task_delegation_parent(&task.id)

@@ -390,5 +390,23 @@ mod tests {
         store.insert_task(&done_task).expect("insert task");
         // Forgotten session is Stopped, not Working, so not typing.
         assert!(!is_task_working(&agents, &done_task).unwrap());
+
+        // Worker with settled outcome no longer shows as typing.
+        store
+            .update_team_swarm_worker_state(
+                &running_worker.id,
+                "archived",
+                None,
+                None,
+                None,
+                now + 5,
+                Some(now + 5),
+            )
+            .unwrap();
+        let after_archive = typing(&store, &agents, &team, &bots).unwrap();
+        assert!(
+            !after_archive.iter().any(|t| t.bot_name == "implementer"),
+            "archived worker must not remain in typing list: {after_archive:?}"
+        );
     }
 }

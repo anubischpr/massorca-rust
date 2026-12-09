@@ -223,13 +223,49 @@ pub struct SupportProbe {
 
 impl InstructionsDecl {
     /// The launch arguments that carry `text`.
+    ///
+    /// Templates wrapping the placeholder in double quotes (such as Codex's
+    /// `developer_instructions="{text}"`) are formatted as single-line TOML basic strings so
+    /// line breaks, quotes, and Windows backslashes cannot break `-c` TOML parsing or
+    /// `.cmd` command lines.
     #[must_use]
     pub fn args_with(&self, text: &str) -> Vec<String> {
+        let quoted_placeholder = format!("\"{TEXT_PLACEHOLDER}\"");
         self.args
             .iter()
-            .map(|arg| arg.replace(TEXT_PLACEHOLDER, text))
+            .map(|arg| {
+                if arg.contains(&quoted_placeholder) {
+                    let toml_basic = toml_single_line_basic_string(text);
+                    arg.replace(&quoted_placeholder, &toml_basic)
+                } else {
+                    arg.replace(TEXT_PLACEHOLDER, text)
+                }
+            })
             .collect()
     }
+}
+
+fn toml_single_line_basic_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Where a kind's CLI keeps one conversation per agent ref (decision 0160). The folder is the run's account home when it
@@ -2685,6 +2721,26 @@ mod tests {
         assert_eq!(
             decl.instructions.expect("declared").args_with("hello"),
             ["--note=hello"]
+        );
+        let codex_like = parse({
+            let mut value = minimal();
+            value["instructions"] =
+                serde_json::json!({ "args": ["-c", "developer_instructions=\"{text}\""] });
+            value
+        });
+        let rendered = codex_like
+            .instructions
+            .expect("declared")
+            .args_with("Line 1\nC:\\work\\duwest \"quoted\"");
+        assert_eq!(rendered[0], "-c");
+        assert!(
+            !rendered[1].contains('\n'),
+            "TOML-escaped developer_instructions must stay single-line: {rendered:?}"
+        );
+        let parsed: toml_edit::DocumentMut = rendered[1].parse().expect("valid TOML key=value");
+        assert_eq!(
+            parsed["developer_instructions"].as_str(),
+            Some("Line 1\nC:\\work\\duwest \"quoted\"")
         );
     }
 
