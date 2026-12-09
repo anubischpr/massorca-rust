@@ -157,7 +157,7 @@ impl Shell {
                     out.push(RoomMention {
                         kind: RoomMentionKind::Bot,
                         id: worker.id.clone(),
-                        label: format!("{} ({})", worker.name, worker.role),
+                        label: worker.name.clone(),
                         insert: format!("@{}", worker.name),
                         project: None,
                     });
@@ -257,7 +257,7 @@ fn resolve_bot_character(
         return Some((
             shape,
             coordinator_character_state(team),
-            Some("Coordinator".to_owned()),
+            Some("Swarm coordinator".to_owned()),
         ));
     }
     if mention.id.eq_ignore_ascii_case("monitor") || mention.insert.eq_ignore_ascii_case("@Monitor")
@@ -269,7 +269,7 @@ fn resolve_bot_character(
         return Some((
             shape,
             monitor_character_state(team),
-            Some("Monitor".to_owned()),
+            Some("Swarm monitor".to_owned()),
         ));
     }
     if let Some(worker) = team.swarm.as_ref().and_then(|swarm| {

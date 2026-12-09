@@ -14,7 +14,7 @@ use super::policy::{
     visible_attachments,
 };
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
-use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use crate::components::agent_icon::{AgentIcon, AgentIconSize};
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::file_icon;
@@ -40,12 +40,12 @@ struct ChipSpec {
     chip_id: Option<(&'static str, usize)>,
     group_name: SharedString,
     chip_selector: Option<String>,
+    detail_selector: Option<String>,
     remove_selector: String,
-    agent: Option<AgentKind>,
-    icon: IconName,
-    icon_color: gpui::Hsla,
-    prefix: Option<&'static str>,
+    leading: AnyElement,
     label: String,
+    detail: Option<String>,
+    always_show_remove: bool,
     remove_label: &'static str,
     tooltip_text: Option<SharedString>,
 }
@@ -360,27 +360,25 @@ impl Composer {
             .when_some(spec.chip_selector, |el, selector| {
                 el.debug_selector(move || selector.clone())
             })
-            .child(match spec.agent {
-                Some(agent) => AgentIcon::new(agent)
-                    .size(AgentIconSize::XSmall)
-                    .into_any_element(),
-                None => Icon::new(spec.icon)
-                    .size(IconSize::Small)
-                    .color(spec.icon_color)
-                    .into_any_element(),
-            });
-        if let Some(prefix) = spec.prefix {
+            .child(spec.leading);
+        chip = chip.child(div().min_w_0().child(spec.label));
+        if let Some(detail) = spec.detail {
+            let detail_selector = spec.detail_selector;
             chip = chip.child(
                 div()
+                    .min_w_0()
                     .text_style(TYPE_CAPTION)
                     .text_color(p.text.tertiary)
-                    .child(prefix),
+                    .when_some(detail_selector, |el, selector| {
+                        el.debug_selector(move || selector.clone())
+                    })
+                    .child(detail),
             );
         }
-        chip = chip.child(div().min_w_0().child(spec.label));
+        let always_show = spec.always_show_remove;
         let remove_slot = div()
             .debug_selector(move || remove_selector.clone())
-            .when(!remove_focused, |slot| {
+            .when(!always_show && !remove_focused, |slot| {
                 slot.opacity(0.)
                     .group_hover(group_name.clone(), |slot| slot.opacity(1.))
             })
@@ -388,8 +386,11 @@ impl Composer {
                 IconButton::new(spec.key, IconName::X, spec.remove_label)
                     .size(ButtonSize::Compact)
                     .focus_handle(remove_focus)
-                    .on_click(move |_, cx| {
-                        composer.update(cx, |this, cx| on_remove(this, cx));
+                    .on_click(move |window, cx| {
+                        composer.update(cx, |this, cx| {
+                            on_remove(this, cx);
+                            this.focus(window, cx);
+                        });
                     }),
             );
         let chip = chip.child(remove_slot);
@@ -422,12 +423,15 @@ impl Composer {
                 chip_id: None,
                 group_name: format!("composer-chip-{id}").into(),
                 chip_selector: None,
+                detail_selector: None,
                 remove_selector: format!("chip-remove-{id}"),
-                agent: None,
-                icon: IconName::File,
-                icon_color: p.text.secondary.into(),
-                prefix: None,
+                leading: Icon::new(IconName::File)
+                    .size(IconSize::Small)
+                    .color(p.text.secondary)
+                    .into_any_element(),
                 label,
+                detail: None,
+                always_show_remove: false,
                 remove_label: "Remove attachment",
                 tooltip_text: None,
             },
@@ -445,9 +449,49 @@ impl Composer {
     ) -> AnyElement {
         let p = cx.theme().palette;
         let id = chip.id;
-        let (icon, icon_color) = mention_kind_icon(chip.kind, &p);
+        let leading: AnyElement = if let Some(agent) = chip.agent {
+            div()
+                .flex_none()
+                .debug_selector(move || format!("composer-mention-chip-agent-{id}"))
+                .child(AgentIcon::new(agent).size(AgentIconSize::XSmall))
+                .into_any_element()
+        } else if let MentionKind::Bot(Some(character)) = chip.kind {
+            div()
+                .flex_none()
+                .debug_selector(move || format!("composer-mention-chip-char-{id}"))
+                .child(
+                    TeamCharacterMark::new(character.shape, chip.label.clone())
+                        .id(format!("composer-mention-chip-char-{id}"))
+                        .size(SIZE_ICON_SM)
+                        .state(character.state),
+                )
+                .into_any_element()
+        } else if chip.kind == MentionKind::File {
+            div()
+                .flex_none()
+                .debug_selector(move || format!("composer-mention-chip-file-icon-{id}"))
+                .child(file_icon::file_glyph(&chip.label, &p))
+                .into_any_element()
+        } else {
+            let (icon, icon_color) = mention_kind_icon(chip.kind, &p);
+            div()
+                .flex_none()
+                .debug_selector(move || format!("composer-mention-chip-icon-{id}"))
+                .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
+                .into_any_element()
+        };
         let label = truncate_name(&chip.label, CHIP_NAME_MAX);
-        let tip: SharedString = format!("{}: {}", chip.kind.label(), chip.insert).into();
+        let detail = chip
+            .detail
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| truncate_name(text, CHIP_NAME_MAX));
+        let tip: SharedString = match &chip.detail {
+            Some(detail) if !detail.trim().is_empty() => {
+                format!("{}: {} · {detail}", chip.kind.label(), chip.insert).into()
+            }
+            _ => format!("{}: {}", chip.kind.label(), chip.insert).into(),
+        };
         self.removable_chip(
             ChipSpec {
                 id,
@@ -455,12 +499,12 @@ impl Composer {
                 chip_id: Some(("composer-mention-chip", id as usize)),
                 group_name: format!("composer-mention-chip-{id}").into(),
                 chip_selector: Some(format!("composer-mention-chip-{id}")),
+                detail_selector: Some(format!("composer-mention-chip-detail-{id}")),
                 remove_selector: format!("composer-mention-remove-{id}"),
-                agent: chip.agent,
-                icon,
-                icon_color,
-                prefix: Some(chip.kind.label()),
+                leading,
                 label,
+                detail,
+                always_show_remove: true,
                 remove_label: "Remove mention",
                 tooltip_text: Some(tip),
             },

@@ -155,6 +155,7 @@ pub struct MentionChip {
     pub agent: Option<AgentKind>,
     pub key: SharedString,
     pub label: SharedString,
+    pub detail: Option<SharedString>,
     pub insert: SharedString,
 }
 
@@ -500,6 +501,7 @@ mod tests {
                 agent: Some(AgentKind::Claude),
                 key: "agent:claude".into(),
                 label: "Claude".into(),
+                detail: Some("Ready".into()),
                 insert: "@agent:claude".into(),
             },
             MentionChip {
@@ -508,6 +510,7 @@ mod tests {
                 agent: None,
                 key: "file:src/main.rs".into(),
                 label: "src/main.rs".into(),
+                detail: Some("Core".into()),
                 insert: "@file:src/main.rs".into(),
             },
         ];

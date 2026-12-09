@@ -6,12 +6,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use super::super::Shell;
 use super::room_mentions::MentionSuggestions;
 use super::swarm_panel::active_work_groups_panel;
 use super::{
-    bot_character_state, coordinator_character_state, monitor_character_state,
+    bot_character_state, coordinator_character_state, monitor_character_state, swarm_shape,
     swarm_worker_character_state, team_character_state, team_pill, team_shape,
 };
 use crate::model::canvas::Canvas;
@@ -25,8 +27,12 @@ use gpui::{
     SharedString, Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use jiff::tz::TimeZone;
-use massorca_protocol::methods::team_room::{RoomCard, TeamRoomAnswerParams, TeamRoomPostParams};
-use massorca_protocol::methods::teams::{SwarmSenderKind, SwarmWorkerStatus, TeamAccess};
+use massorca_protocol::methods::team_room::{
+    RoomAuthor, RoomCard, TeamRoomAnswerParams, TeamRoomPostParams,
+};
+use massorca_protocol::methods::teams::{
+    SwarmSenderKind, SwarmWorkerStatus, SystemRoleKind, TeamAccess,
+};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
@@ -35,10 +41,10 @@ use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
-use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark};
+use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
+    LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -69,9 +75,18 @@ pub(in crate::shell) struct RoomPage {
     cancelling_mission: Option<String>,
     /// Mission task id currently running manual bring-back retry.
     bringing_back: Option<String>,
+    /// Immediate optimistic typing indicator shown between send and the next server read.
+    optimistic_typing: Option<OptimisticTyping>,
     pub(in crate::shell) receiver_menu: Option<OpenReceiverMenu>,
     /// What the composer's last `@` word can name (AUTO-13).
     pub(in crate::shell) mentions: MentionSuggestions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OptimisticTyping {
+    team: TeamId,
+    target: String,
+    read_number_at_send: u64,
 }
 
 impl fmt::Debug for RoomPage {
@@ -123,8 +138,8 @@ pub(in crate::shell) struct RoomFrame {
     answers_cards: bool,
     /// The host answers replies and questions (`team-room/3`).
     answers_replies: bool,
-    /// "Mara is typing…" while a bot works.
-    typing: Option<String>,
+    /// Active Coordinator / Monitor / worker / bot typing indicators in the thread.
+    typing: Vec<TypingEntry>,
     /// The quote of the bot line the next line replies to.
     replying: Option<String>,
     /// Whether Swarm Mode (`team-swarm/1` / Coordinator & Monitor) is available.
@@ -154,7 +169,7 @@ impl Shell {
         let team = self.model.teams().team(team_id)?.clone();
         let swarm_offered = self.model.teams().is_swarm_offered() || team.swarm.is_some();
         let key = self.team_key(team_id, cx);
-        let (mut answers_cards, mut answers_replies, mut typing) = (false, false, None);
+        let (mut answers_cards, mut answers_replies, mut typing_names) = (false, false, Vec::new());
         let view = match (&self.service, &key) {
             (Some(service), Some(key)) => {
                 if self.room_page.requested.as_deref() != Some(key.as_str()) {
@@ -172,7 +187,17 @@ impl Shell {
                 if let Some(read) = state.team_rooms.get(key) {
                     answers_cards = read.answers_cards;
                     answers_replies = read.answers_replies;
-                    typing = typing_text(&read.typing);
+                    typing_names = read.typing.clone();
+                    if self
+                        .room_page
+                        .optimistic_typing
+                        .as_ref()
+                        .is_some_and(|opt| {
+                            opt.team == team_id && read.number > opt.read_number_at_send
+                        })
+                    {
+                        self.room_page.optimistic_typing = None;
+                    }
                 }
                 room_view(
                     state.team_rooms.get(key),
@@ -183,16 +208,29 @@ impl Shell {
             }
             _ => RoomView::Unavailable(NO_SERVICE.to_owned()),
         };
+        if matches!(view, RoomView::Lines(_))
+            && let Some(opt) = self
+                .room_page
+                .optimistic_typing
+                .as_ref()
+                .filter(|opt| opt.team == team_id)
+            && !typing_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&opt.target))
+        {
+            typing_names.push(opt.target.clone());
+        }
+        let typing = typing_entries(&typing_names, &team);
         let (composer, receiver_state) = self.room_composer(team_id, cx);
         let ready = matches!(view, RoomView::Lines(_)) && (!team.bots.is_empty() || swarm_offered);
         let picked = self.room_page.picks.get(&team_id).copied();
-        let receiver = receiver(&team, picked)
+        let receiver = room_receiver(&team, picked, swarm_offered)
             .and_then(|bot| team.bot(bot))
             .map(|bot| (bot.name.clone(), team.lead == Some(bot.id)));
         let receiver_label = match &receiver {
             Some((name, true)) => format!("Lead bot: {name}"),
             Some((name, false)) => format!("To: {name}"),
-            None if swarm_offered && team.bots.is_empty() => "To: Coordinator".to_owned(),
+            None if swarm_offered => "To: Coordinator".to_owned(),
             None if !team.bots.is_empty() => "To: choose on a card".to_owned(),
             None => "No bot".to_owned(),
         };
@@ -415,7 +453,7 @@ impl Shell {
                     shell.send_room_line(team, text.clone(), composer.clone(), cx);
                 }
                 ComposerEvent::RetrySend => {
-                    let text = composer.read(cx).draft(cx);
+                    let text = composer.read(cx).composed_draft(cx);
                     shell.send_room_line(team, text, composer.clone(), cx);
                 }
                 ComposerEvent::AccessChanged(index) => {
@@ -456,8 +494,10 @@ impl Shell {
         ) else {
             return;
         };
+        let swarm_offered = self.model.teams().is_swarm_offered() || team_data.swarm.is_some();
         let picked = self.room_page.picks.get(&team).copied();
-        let to = receiver(&team_data, picked).and_then(|bot| {
+        let chosen = room_receiver(&team_data, picked, swarm_offered);
+        let to = chosen.and_then(|bot| {
             self.store
                 .read(cx)
                 .state()
@@ -465,9 +505,24 @@ impl Shell {
                 .key(bot.0)
                 .map(str::to_owned)
         });
+        let read_number_at_send = self
+            .store
+            .read(cx)
+            .state()
+            .team_rooms
+            .get(&key)
+            .map_or(0, |read| read.number);
         composer.update(cx, |composer, cx| composer.set_error(None, cx));
         self.room_page.sending = true;
         self.room_page.notice = None;
+        self.room_page.optimistic_typing =
+            optimistic_typing_target(&team_data, &text, chosen, swarm_offered).map(|target| {
+                OptimisticTyping {
+                    team,
+                    target,
+                    read_number_at_send,
+                }
+            });
         cx.notify();
         // Only a host with `team-room/3` answers a reply or a question; an older one would make them tasks.
         let replies = self
@@ -493,13 +548,29 @@ impl Shell {
             start: None,
             reply_to,
             ask: None,
-            // Without a receiver picked, a host that routes places the line; the lead is only the fallback (AUTO-13).
-            route: picked.is_none().then_some(true),
+            // Without an explicit receiver, a host that routes places the line; Coordinator handles Swarm Mode.
+            route: (picked.is_none() || chosen.is_none()).then_some(true),
         };
         cx.spawn(async move |this, cx| {
             let answer = service.post_to_team_room(params).await;
             this.update(cx, |shell, cx| {
                 shell.room_page.sending = false;
+                let clear_optimistic = match &answer {
+                    Err(_) => true,
+                    Ok(posted) => posted
+                        .messages
+                        .iter()
+                        .any(|message| message.author != RoomAuthor::Person),
+                };
+                if clear_optimistic
+                    && shell
+                        .room_page
+                        .optimistic_typing
+                        .as_ref()
+                        .is_some_and(|opt| opt.team == team)
+                {
+                    shell.room_page.optimistic_typing = None;
+                }
                 composer.update(cx, |composer, cx| match answer {
                     Ok(_) => {
                         composer.set_error(None, cx);
@@ -565,7 +636,7 @@ impl Shell {
         };
         let swarm_offered = self.model.teams().is_swarm_offered() || team_data.swarm.is_some();
         let picked = self.room_page.picks.get(&team).copied();
-        let chosen = receiver(team_data, picked);
+        let chosen = room_receiver(team_data, picked, swarm_offered);
         let bots: Vec<BotId> = team_data.bots.iter().map(|bot| bot.id).collect();
         let mut entries: Vec<MenuEntry> = team_data
             .bots
@@ -647,13 +718,121 @@ fn team_access_from_index(index: usize) -> TeamAccess {
     }
 }
 
-/// The room's typing line: "Mara is typing…", "Mara and Bruno are typing…"; none while no bot works.
-fn typing_text(names: &[String]) -> Option<String> {
-    match names {
-        [] => None,
-        [one] => Some(format!("{one} is typing…")),
-        [rest @ .., last] => Some(format!("{} and {last} are typing…", rest.join(", "))),
+/// The explicit bot receiver for `team`, or `None` when Swarm Mode routes via Coordinator by default.
+fn room_receiver(team: &Team, picked: Option<BotId>, swarm_offered: bool) -> Option<BotId> {
+    let picked = picked.filter(|bot| team.bot(*bot).is_some());
+    if swarm_offered {
+        picked
+    } else {
+        receiver(team, picked)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TypingEntry {
+    name: String,
+    shape: TeamShape,
+    label: String,
+}
+
+/// Resolves active typing names (`Coordinator`, `Monitor`, workers, or team bots) to their character shapes and labels.
+fn typing_entries(names: &[String], team: &Team) -> Vec<TypingEntry> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut entries = Vec::new();
+    for name in names {
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        seen.push(name.clone());
+        let (shape, label) = if name.eq_ignore_ascii_case("coordinator") {
+            let shape = team
+                .system_role(SystemRoleKind::Coordinator)
+                .map(|r| swarm_shape(r.character))
+                .unwrap_or_else(|| team_shape(team.character));
+            (shape, "Coordinator is thinking…".to_owned())
+        } else if name.eq_ignore_ascii_case("monitor") {
+            let shape = team
+                .system_role(SystemRoleKind::Monitor)
+                .map(|r| swarm_shape(r.character))
+                .unwrap_or(TeamShape::Diamond);
+            (shape, "Monitor is typing…".to_owned())
+        } else if let Some(worker) = team.swarm.as_ref().and_then(|s| {
+            s.active_workers
+                .iter()
+                .chain(s.missions.iter().flat_map(|m| m.workers.iter()))
+                .find(|w| w.name.eq_ignore_ascii_case(name))
+        }) {
+            (swarm_shape(worker.character), format!("{name} is typing…"))
+        } else if let Some(bot) = team.bots.iter().find(|b| b.name.eq_ignore_ascii_case(name)) {
+            (team_shape(bot.character), format!("{name} is typing…"))
+        } else {
+            (team_shape(team.character), format!("{name} is typing…"))
+        };
+        entries.push(TypingEntry {
+            name: name.clone(),
+            shape,
+            label,
+        });
+    }
+    entries
+}
+
+/// Predicts who will start working immediately on send for optimistic typing feedback.
+fn optimistic_typing_target(
+    team: &Team,
+    text: &str,
+    chosen_bot: Option<BotId>,
+    swarm_offered: bool,
+) -> Option<String> {
+    let mut mentions_team = false;
+    for token in text.split_whitespace() {
+        let Some(after) = token.strip_prefix('@') else {
+            continue;
+        };
+        let clean = after.trim_end_matches([',', ';', ':', ')', '!', '?', '.']);
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.starts_with("team:") {
+            mentions_team = true;
+            continue;
+        }
+        if lower.starts_with("project:") || lower.starts_with("file:") {
+            continue;
+        }
+        if swarm_offered && lower == "coordinator" {
+            return Some("Coordinator".to_owned());
+        }
+        if swarm_offered && lower == "monitor" {
+            return Some("Monitor".to_owned());
+        }
+        if let Some(worker) = team.swarm.as_ref().and_then(|s| {
+            s.active_workers.iter().find(|w| {
+                !matches!(w.status, SwarmWorkerStatus::Archived)
+                    && w.name.eq_ignore_ascii_case(clean)
+            })
+        }) {
+            return Some(worker.name.clone());
+        }
+        if let Some(bot) = team
+            .bots
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(clean))
+        {
+            return Some(bot.name.clone());
+        }
+    }
+    if let Some(bot) = chosen_bot.and_then(|id| team.bot(id)) {
+        return Some(bot.name.clone());
+    }
+    if swarm_offered && !mentions_team {
+        return Some("Coordinator".to_owned());
+    }
+    None
 }
 
 /// The Conference room page.
@@ -691,23 +870,24 @@ pub(in crate::shell) fn conference_page(
         ))
         .child(div().flex_1())
         .child(bots_row(&frame.team, &theme));
-    let thread =
-        match &frame.view {
-            RoomView::Loading => note("Reading the room…", &theme).into_any_element(),
-            RoomView::Unavailable(sentence) => note(sentence, &theme).into_any_element(),
-            RoomView::Lines(lines) if lines.is_empty() => note(EMPTY_ROOM, &theme)
+    let thread = match &frame.view {
+        RoomView::Loading => note("Reading the room…", &theme).into_any_element(),
+        RoomView::Unavailable(sentence) => note(sentence, &theme).into_any_element(),
+        RoomView::Lines(lines) if lines.is_empty() && frame.typing.is_empty() => {
+            note(EMPTY_ROOM, &theme)
                 .debug_selector(|| "room-empty".to_owned())
-                .into_any_element(),
-            RoomView::Lines(lines) => div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_4))
-                .children(lines.iter().map(|line| line_view(line, &frame, &theme)))
-                .children(frame.typing.clone().map(|typing| {
-                    note(&typing, &theme).debug_selector(|| "room-typing".to_owned())
-                }))
-                .into_any_element(),
-        };
+                .into_any_element()
+        }
+        RoomView::Lines(lines) => div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_4))
+            .children(lines.iter().map(|line| line_view(line, &frame, &theme)))
+            .when(!frame.typing.is_empty(), |thread| {
+                thread.child(typing_rows(&frame.typing, &theme, window, cx))
+            })
+            .into_any_element(),
+    };
     let show_work_groups = frame.swarm_offered || frame.team.swarm.is_some();
     div()
         .size_full()
@@ -1157,6 +1337,89 @@ fn note(text: &str, theme: &Theme) -> gpui::Div {
         .text_style(TYPE_BODY_SM)
         .text_color(theme.palette.text.tertiary)
         .child(text.to_owned())
+}
+
+static TYPING_EPOCH: OnceLock<Instant> = OnceLock::new();
+const TYPING_PULSE_PERIOD_SECS: f32 = 1.2;
+
+/// Animated typing bubble/rows for active Coordinator, Monitor, workers, or bots.
+fn typing_rows(
+    entries: &[TypingEntry],
+    theme: &Theme,
+    window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let reduced = cx.reduce_motion();
+    let dot_opacities = if reduced {
+        [0.75_f32; 3]
+    } else {
+        window.request_animation_frame();
+        let elapsed = TYPING_EPOCH
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_secs_f32();
+        [0, 1, 2].map(|idx| {
+            let phase =
+                ((elapsed / TYPING_PULSE_PERIOD_SECS) - (idx as f32) * 0.18).rem_euclid(1.0);
+            let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+            0.25 + 0.75 * wave
+        })
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .debug_selector(|| "room-typing".to_owned())
+        .children(entries.iter().enumerate().map(|(index, entry)| {
+            let dots = div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .debug_selector(move || format!("room-typing-dots-{index}"))
+                .children(dot_opacities.into_iter().map(|opacity| {
+                    div()
+                        .size(px(5.0))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(theme.palette.text.tertiary)
+                        .opacity(opacity)
+                }));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_3))
+                .debug_selector(move || format!("room-typing-row-{index}"))
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("room-typing-char-{index}"))
+                        .child(
+                            TeamCharacterMark::new(entry.shape, entry.name.clone())
+                                .id(format!("room-typing-char-{index}"))
+                                .size(SIZE_AVATAR_MD)
+                                .state(CharacterState::Working),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .rounded(px(RADIUS_LG))
+                        .bg(theme.palette.surface.raised)
+                        .border_1()
+                        .border_color(theme.palette.border.subtle)
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(theme.palette.text.secondary)
+                                .child(entry.label.clone()),
+                        )
+                        .child(dots),
+                )
+        }))
 }
 
 #[cfg(test)]
@@ -1642,6 +1905,8 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("room-typing").is_some(), "Mara is typing…");
+        assert!(cx.debug_bounds("room-typing-char-0").is_some());
+        assert!(cx.debug_bounds("room-typing-dots-0").is_some());
         assert!(cx.debug_bounds("room-ask").is_none());
 
         click(cx, "button:room-reply-Parsed");
@@ -1674,7 +1939,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_at_word_asks_shared_composer_popover_with_bot_character_marks_and_replaces_on_pick(
+    fn an_at_word_inserts_visual_mention_chips_and_sends_structured_tokens(
         cx: &mut TestAppContext,
     ) {
         use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, RoomMentions};
@@ -1728,17 +1993,64 @@ mod tests {
         assert!(cx.debug_bounds("composer-mention-bot-char-1").is_none());
         assert!(cx.debug_bounds("composer-mention-file-icon-2").is_some());
 
+        // Pick Mara -> removes `@ma` from TextArea and adds chip 1 with TeamCharacterMark + detail.
         click(cx, "composer-mention-row-0");
         cx.run_until_parked();
         draw(cx);
         rig.shell.read_with(cx, |shell, cx| {
             let composer = shell.room_composer_entity(TeamId(1)).expect("the composer");
-            assert_eq!(composer.read(cx).draft(cx), "ask @Mara ");
+            assert_eq!(composer.read(cx).draft(cx), "ask ");
+            assert_eq!(composer.read(cx).mention_chips().len(), 1);
         });
-        assert!(
-            cx.debug_bounds("composer-mention-menu").is_none(),
-            "picking a bot closes the popover and inserts a trailing space"
-        );
+        assert!(cx.debug_bounds("composer-mention-menu").is_none());
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-char-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-detail-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-remove-1").is_some());
+
+        // Add a Project mention chip as well while preserving existing chips.
+        rig.shell.update(cx, |shell, cx| {
+            let composer = shell.room_composer_entity(TeamId(1)).expect("the composer");
+            composer.update(cx, |composer, cx| {
+                let mut text = composer.draft(cx);
+                text.push_str("@du");
+                composer.set_draft(&text, cx);
+            });
+        });
+        cx.run_until_parked();
+        let Some(Command::Room(RoomCommand::Mentions { reply, .. })) = rig.script.next() else {
+            panic!("second @ word asks for suggestions");
+        };
+        let _ = reply.send(Ok(RoomMentions {
+            mentions: vec![RoomMention {
+                kind: RoomMentionKind::Project,
+                id: "p1".into(),
+                label: "duwest".into(),
+                insert: "@project:duwest".into(),
+                project: None,
+            }],
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "composer-mention-row-0");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-icon-2").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-detail-2").is_some());
+
+        // Remove chip 1 (`@Mara`) via its `×` button and send with remaining `@project:duwest` chip.
+        click(cx, "composer-mention-remove-1");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
+        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
+
+        click(cx, "composer-primary");
+        let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
+            panic!("Send posts the serialized mention tokens");
+        };
+        assert_eq!(params.text, "@project:duwest ask");
     }
 
     fn swarm_snapshot(running: bool) -> TeamSwarmState {
@@ -1970,5 +2282,126 @@ mod tests {
             _ => None,
         });
         assert_eq!(cancelled, Some(("t1".into(), "m1".into())));
+    }
+
+    #[gpui::test]
+    fn swarm_mode_defaults_to_coordinator_with_non_empty_bots_and_shows_optimistic_animated_typing(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::team_room::TeamRoomPosted;
+
+        let (mut rig, cx) = rig(cx, &[]);
+        let mut record = team("t1", "Desarrollo");
+        // Multiple bots with no lead would show "To: choose on a card" without Swarm Mode.
+        record.bots = vec![bot("b1", "Mara", false), bot("b2", "Bruno", true)];
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm_snapshot(false)),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+        rig.updates
+            .send(room_read(Vec::new()))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Default recipient is ALWAYS "To: Coordinator" when swarm_offered is true.
+        let receiver_label = rig.shell.read_with(cx, |shell, _| {
+            shell
+                .room_page
+                .composer
+                .as_ref()
+                .expect("composer exists")
+                .receiver
+                .borrow()
+                .label
+                .clone()
+        });
+        assert_eq!(receiver_label, "To: Coordinator");
+
+        // Sending without picking a bot or `@bot` routes to Coordinator (to = None, route = Some(true))
+        // and immediately renders the optimistic animated Coordinator typing row before server reply.
+        type_line(&rig, cx, "Plan the release");
+        click(cx, "composer-primary");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-typing").is_some(),
+            "optimistic typing row shows immediately on send"
+        );
+        assert!(cx.debug_bounds("room-typing-row-0").is_some());
+        assert!(cx.debug_bounds("room-typing-char-0").is_some());
+        assert!(cx.debug_bounds("room-typing-dots-0").is_some());
+
+        let (params, reply) = std::iter::from_fn(|| rig.script.next())
+            .find_map(|cmd| match cmd {
+                Command::Room(RoomCommand::Post { params, reply }) => Some((params, reply)),
+                _ => None,
+            })
+            .expect("Send posts the message");
+        assert_eq!(params.to, None);
+        assert_eq!(params.route, Some(true));
+
+        let person_line = line(RoomAuthor::Person, None, "Plan the release");
+        let _ = reply.send(Ok(TeamRoomPosted {
+            messages: vec![person_line.clone()],
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        // Optimistic typing stays until the newer TeamRoomRead arrives.
+        assert!(cx.debug_bounds("room-typing").is_some());
+
+        // Server read reconciles with Coordinator + Monitor typing, then clears when idle.
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 2,
+                answers_cards: true,
+                answers_replies: true,
+                typing: vec!["Coordinator".into(), "Monitor".into()],
+                delegations: Vec::new(),
+                room: Ok(vec![person_line.clone()]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("room-typing-row-0").is_some());
+        assert!(cx.debug_bounds("room-typing-row-1").is_some());
+
+        let coord_reply = line(RoomAuthor::Bot, None, "coord-msg");
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 3,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(vec![person_line, coord_reply]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-typing").is_none(),
+            "typing row clears once server read reports no active typers"
+        );
     }
 }

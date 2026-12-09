@@ -309,6 +309,11 @@ impl Composer {
         self.text.read(cx).text().to_owned()
     }
 
+    /// The draft text combined with any attached mention chips, ready to send.
+    pub fn composed_draft(&self, cx: &App) -> String {
+        compose_prompt_with_mentions(&self.draft(cx), &self.mention_chips)
+    }
+
     /// Replaces the draft, for example when the user returns to a session.
     /// Clearing the draft (`""`) also clears inserted mention chips and closes the `@` menu.
     pub fn set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -577,11 +582,13 @@ impl Composer {
             }
             TextAreaEvent::HistoryPrevious => {
                 if let Some(text) = self.history.older() {
+                    self.mention_chips.clear();
                     self.set_draft(&text, cx);
                 }
             }
             TextAreaEvent::HistoryNext => {
                 if let Some(text) = self.history.newer() {
+                    self.mention_chips.clear();
                     self.set_draft(&text, cx);
                 }
             }
@@ -649,43 +656,60 @@ impl Composer {
         let Some(item) = self.mention_suggestions.get(index).cloned() else {
             return;
         };
+        let asks_more = item.insert.ends_with([':', '/']);
         if let Some((range, _)) = self.mention_query.take() {
-            let asks_more = item.insert.ends_with([':', '/']);
-            let replacement = if asks_more {
-                item.insert.to_string()
-            } else {
-                format!("{} ", item.insert)
-            };
             self.text.update(cx, |area, cx| {
-                let replace_range = if !asks_more
-                    && area
-                        .text()
-                        .get(range.end..)
-                        .is_some_and(|rest| rest.starts_with(' '))
-                {
-                    range.start..range.end + 1
+                if asks_more {
+                    area.replace_range_in_place(range, item.insert.as_ref(), cx);
                 } else {
-                    range
-                };
-                area.replace_range_in_place(replace_range, &replacement, cx);
+                    let text = area.text();
+                    let has_leading_space =
+                        range.start == 0 || text[..range.start].ends_with(char::is_whitespace);
+                    let replace_range = if has_leading_space
+                        && text
+                            .get(range.end..)
+                            .is_some_and(|rest| rest.starts_with(' '))
+                    {
+                        range.start..range.end + 1
+                    } else {
+                        range
+                    };
+                    area.replace_range_in_place(replace_range, "", cx);
+                }
             });
         }
         self.mention_dismissed = None;
-        self.mention_suggestions.clear();
-        self.mention_active = 0;
-        self.mention_loading = false;
-        self.sync_menu_key_intercept(cx);
-        cx.emit(ComposerEvent::MentionQuery(None));
 
-        let id = self.next_mention_id;
-        self.next_mention_id += 1;
-        let chip = MentionChip {
-            id,
-            kind: item.kind,
-            agent: item.agent,
-            key: item.id,
-            label: item.label,
-            insert: item.insert,
+        if asks_more {
+            // Narrowing prefixes (`@file:`, `@file:src/`) stay in TextArea and keep the menu open.
+            self.sync_mention_query(cx);
+            cx.notify();
+            return;
+        }
+
+        self.close_mention_menu(true, cx);
+
+        let chip = if let Some(existing) = self
+            .mention_chips
+            .iter()
+            .find(|chip| chip.kind == item.kind && chip.insert == item.insert)
+            .cloned()
+        {
+            existing
+        } else {
+            let id = self.next_mention_id;
+            self.next_mention_id += 1;
+            let chip = MentionChip {
+                id,
+                kind: item.kind,
+                agent: item.agent,
+                key: item.id,
+                label: item.label,
+                detail: item.detail,
+                insert: item.insert,
+            };
+            self.mention_chips.push(chip.clone());
+            chip
         };
         cx.emit(ComposerEvent::MentionInserted(chip));
         cx.notify();
@@ -1685,7 +1709,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn typing_at_opens_mention_menu_shows_agent_icon_and_inserts_inline(cx: &mut TestAppContext) {
+    fn typing_at_opens_mention_menu_inserts_chips_with_icons_and_detail_and_removes_via_x(
+        cx: &mut TestAppContext,
+    ) {
         let (composer, cx) = composer_in(cx);
         let events = record(&composer, cx);
         focus_and_draw(&composer, cx);
@@ -1716,16 +1742,25 @@ mod tests {
         assert!(cx.debug_bounds("composer-mention-file-icon-2").is_none());
         assert!(cx.debug_bounds("composer-mention-agent-icon-2").is_none());
 
-        // Move down to File (`src/main.rs`) and pick with Enter.
+        // Move down to File (`src/main.rs`) and pick with Enter -> inserts visual chip & removes `@`.
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
         assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
-        assert_eq!(draft_of(&composer, cx), "review @file:src/main.rs ");
-        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
-        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
+        assert_eq!(draft_of(&composer, cx), "review ");
+        assert_eq!(
+            composer.read_with(cx, |composer, _| composer.mention_chips().len()),
+            1
+        );
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
+        assert!(
+            cx.debug_bounds("composer-mention-chip-file-icon-1")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("composer-mention-chip-detail-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-remove-1").is_some());
 
-        // Insert a Session mention inline via click as well.
-        cx.simulate_input("with @fix");
+        // Insert a Session mention chip via click as well.
+        cx.simulate_input("this @fix");
         composer.update(cx, |composer, cx| {
             composer.set_mention_suggestions(vec![sample_mentions()[2].clone()], cx);
         });
@@ -1736,17 +1771,33 @@ mod tests {
             .center();
         cx.simulate_click(row, gpui::Modifiers::none());
         cx.run_until_parked();
-        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
         assert_eq!(
-            draft_of(&composer, cx),
-            "review @file:src/main.rs with @session:s-1 "
+            composer.read_with(cx, |composer, _| composer.mention_chips().len()),
+            2
         );
+        assert_eq!(draft_of(&composer, cx), "review this ");
+        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-icon-2").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-detail-2").is_some());
 
-        // Sending keeps the inline mentions in exact sentence order.
+        // Clicking `×` removes chip 1 and emits MentionRemoved(1).
+        let remove = cx
+            .debug_bounds("composer-mention-remove-1")
+            .expect("remove button drawn")
+            .center();
+        cx.simulate_click(remove, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
+        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
+        assert!(events.borrow().contains(&ComposerEvent::MentionRemoved(1)));
+
+        // Sending prefixes remaining chip tokens before the trimmed draft text.
         cx.simulate_keystrokes("enter");
-        assert!(events.borrow().iter().any(|event| {
-            *event == ComposerEvent::Send("review @file:src/main.rs with @session:s-1 ".to_owned())
-        }));
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::Send("@session:s-1 review this".to_owned()))
+        );
     }
 
     #[gpui::test]
@@ -1833,24 +1884,35 @@ mod tests {
             "prefix mention ending in ':' keeps the menu open"
         );
 
-        // Picking a bot mention inserts `@Mara ` with trailing space and closes the menu.
+        // Picking a bot mention inserts a visual chip with TeamCharacterMark and closes the menu.
         composer.update(cx, |composer, cx| {
             composer.set_mention_suggestions(
-                vec![MentionItem::bot(
-                    "b1",
-                    "Mara",
-                    "@Mara",
-                    TeamShape::Circle,
-                    CharacterState::Idle,
-                )],
+                vec![
+                    MentionItem::bot(
+                        "b1",
+                        "Mara",
+                        "@Mara",
+                        TeamShape::Circle,
+                        CharacterState::Idle,
+                    )
+                    .detail("Lead bot"),
+                ],
                 cx,
             );
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(draft_of(&composer, cx), "@Mara ");
+        assert_eq!(draft_of(&composer, cx), "");
         assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
+        assert_eq!(
+            composer.read_with(cx, |composer, _| composer.mention_chips().len()),
+            1
+        );
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-char-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-detail-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-remove-1").is_some());
     }
 
     #[gpui::test]
