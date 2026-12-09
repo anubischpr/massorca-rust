@@ -7,6 +7,12 @@ use super::super::sidebar::row_focus;
 use super::access::access_control;
 use super::filters::board_filter_button;
 use super::home::team_character;
+use super::session_drawer::{
+    DetailRoomUpdate, DetailSessionState, DetailTranscriptEntry, DrawerBadge, PendingApprovalView,
+    SessionDrawerData, SessionDrawerHeader, SessionTranscriptView, build_transcript_entries,
+    format_session_exit, format_session_state, last_bot_message_for_session,
+    last_notice_from_items, pending_approval_from_items, session_drawer_panel,
+};
 use super::{swarm_worker_character_state, team_character_state, team_pill, team_shape};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
@@ -22,30 +28,24 @@ use gpui::{
     MouseButton, ParentElement, Role, ScrollHandle, SharedString, Styled, Subscription, WeakEntity,
     Window, div, point, prelude::*, px,
 };
-use massorca_protocol::methods::agents::{ActivityState, AgentPromptParams, AgentSession, Outcome};
-use massorca_protocol::methods::chat::{
-    ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams, ChatItemBody,
-    DiffStatus, MessageState, NoticeLevel, PlanStatus, RunType, SubagentStatus, ToolStatus,
-};
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::tasks::{CardState, Task};
-use massorca_protocol::methods::team_room::{RoomAuthor, TeamRoomPostParams};
+use massorca_protocol::methods::team_room::RoomAuthor;
 use massorca_protocol::methods::teams::{BringBackStatus, MissionTaskQueueState, TeamCharacter};
-use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
+use massorca_protocol::methods::terminals::TerminalState;
 use massorca_ui::components::agent_status::AgentState as GlyphState;
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::board_column::{BoardCard, BoardColumn, EMPTY_COLUMN_TEXT};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::CharacterState;
-use massorca_ui::components::text_field::TextField;
-use massorca_ui::icon::IconName;
 use massorca_ui::tokens::{
-    LAYOUT_BOARD_COLUMN_WIDTH, RADIUS_LG, RADIUS_MD, SIZE_CONTROL_COMFORTABLE, SPACE_1, SPACE_2,
-    SPACE_3, SPACE_4, SPACE_5, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_MONO,
-    TYPE_TITLE_SM,
+    LAYOUT_BOARD_COLUMN_WIDTH, RADIUS_LG, SIZE_CONTROL_COMFORTABLE, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, SPACE_5, TYPE_BODY_SM, TYPE_CAPTION, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 use std::future::Future;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// The keys a picked card reads: Space, the arrows and Escape.
@@ -654,34 +654,6 @@ fn board_card(
     })
 }
 
-struct PendingApprovalView {
-    request_id: String,
-    seq: u64,
-    tool: String,
-    input_summary: String,
-    can_always: bool,
-}
-
-struct DetailRoomUpdate {
-    speaker: String,
-    text: String,
-}
-
-struct DetailSessionState {
-    execution: &'static str,
-    live: bool,
-    activity: Option<String>,
-    kind: String,
-    model: Option<String>,
-    notes: Vec<String>,
-}
-
-struct DetailTranscriptEntry {
-    label: String,
-    body: String,
-    is_user: bool,
-}
-
 struct TaskDetailView {
     task: crate::model::teams::Task,
     team_key: Option<String>,
@@ -782,63 +754,16 @@ fn build_task_detail(
     let session_state = session.map(format_session_state);
     let exit_summary = session.and_then(format_session_exit);
 
-    let transcript = store.and_then(|s| {
-        let sid = session_id.as_deref()?;
-        s.chat.get(sid)
-    });
-    let pending_approval = transcript.and_then(|chat| {
-        chat.items().iter().rev().find_map(|item| match &item.body {
-            ChatItemBody::Approval(approval) if approval.state == ApprovalState::Pending => {
-                Some(PendingApprovalView {
-                    request_id: approval.request_id.clone(),
-                    seq: item.seq,
-                    tool: approval.tool.clone(),
-                    input_summary: approval.input_summary.clone(),
-                    can_always: approval.can_always,
-                })
-            }
-            _ => None,
-        })
-    });
-    let last_notice = transcript.and_then(|chat| {
-        chat.items().iter().rev().find_map(|item| match &item.body {
-            ChatItemBody::Notice { level, text }
-                if matches!(level, NoticeLevel::Error | NoticeLevel::Warning)
-                    && !text.trim().is_empty() =>
-            {
-                Some(text.trim().to_owned())
-            }
-            _ => None,
-        })
-    });
-    let transcript_entries = transcript
-        .map(|chat| build_transcript_entries(chat, assignee.as_deref()))
+    let transcript_items = store
+        .and_then(|s| session_id.as_deref().and_then(|sid| s.chat.get(sid)))
+        .map(|chat| chat.items());
+    let pending_approval = transcript_items.and_then(pending_approval_from_items);
+    let last_notice = transcript_items.and_then(last_notice_from_items);
+    let transcript_entries = transcript_items
+        .map(|items| build_transcript_entries(items, assignee.as_deref()))
         .unwrap_or_default();
-    let last_bot_message = session
-        .as_ref()
-        .and_then(|s| s.result.as_deref().or(s.meta.preview.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .filter(|msg| {
-            transcript_entries
-                .iter()
-                .rev()
-                .find(|entry| !entry.is_user)
-                .is_none_or(|entry| entry.body != *msg)
-        })
-        .or_else(|| {
-            transcript_entries.is_empty().then(|| {
-                transcript.and_then(|chat| {
-                    chat.items().iter().rev().find_map(|item| match &item.body {
-                        ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                            Some(text.trim().to_owned())
-                        }
-                        _ => None,
-                    })
-                })
-            })?
-        });
+    let last_bot_message =
+        last_bot_message_for_session(session, transcript_items, &transcript_entries);
 
     let room_updates = store
         .and_then(|s| {
@@ -899,193 +824,6 @@ fn build_task_detail(
     })
 }
 
-fn format_session_state(session: &AgentSession) -> DetailSessionState {
-    let live = session.execution.state != TerminalState::Exited;
-    let execution = match session.execution.state {
-        TerminalState::Live => "Live",
-        TerminalState::Exited => "Exited",
-        TerminalState::Unverifiable => "Unverifiable",
-        TerminalState::Unknown => "Unknown",
-    };
-    let activity = session.activity.as_ref().map(|activity| {
-        let state = match activity.state {
-            ActivityState::Working => "Working",
-            ActivityState::Waiting => "Waiting for input",
-            ActivityState::Idle => "Idle",
-            ActivityState::Done => match activity.outcome {
-                Some(Outcome::Success) => "Done · Success",
-                Some(Outcome::Failure) => "Done · Failure",
-                Some(Outcome::Cancelled) => "Done · Cancelled",
-                Some(Outcome::Interrupted) => "Done · Interrupted",
-                Some(Outcome::Unknown) | None => "Done",
-            },
-            ActivityState::Unknown => "Unknown",
-        };
-        state.to_owned()
-    });
-    DetailSessionState {
-        execution,
-        live,
-        activity,
-        kind: session.kind.clone(),
-        model: session.meta.model.clone(),
-        notes: session.notes.clone(),
-    }
-}
-
-fn build_transcript_entries(
-    chat: &crate::model::chat_transcript::ChatTranscript,
-    assignee: Option<&str>,
-) -> Vec<DetailTranscriptEntry> {
-    let speaker = assignee.unwrap_or("Assistant");
-    let mut entries = Vec::new();
-    for item in chat.items() {
-        match &item.body {
-            ChatItemBody::UserMessage { text } if !text.trim().is_empty() => {
-                entries.push(DetailTranscriptEntry {
-                    label: "Prompt".to_owned(),
-                    body: text.trim().to_owned(),
-                    is_user: true,
-                });
-            }
-            ChatItemBody::AssistantMessage { text, state } => {
-                let trimmed = text.trim();
-                let body = if trimmed.is_empty() && *state == MessageState::Running {
-                    "Writing response...".to_owned()
-                } else if trimmed.is_empty() {
-                    continue;
-                } else {
-                    trimmed.to_owned()
-                };
-                entries.push(DetailTranscriptEntry {
-                    label: speaker.to_owned(),
-                    body,
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Thinking { text, .. } if !text.trim().is_empty() => {
-                entries.push(DetailTranscriptEntry {
-                    label: "Thinking".to_owned(),
-                    body: text.trim().to_owned(),
-                    is_user: false,
-                });
-            }
-            ChatItemBody::ToolUse(tool) => {
-                let status = match tool.status {
-                    ToolStatus::Started | ToolStatus::Updated => "running",
-                    ToolStatus::Completed => "completed",
-                    ToolStatus::Failed => "failed",
-                    ToolStatus::Interrupted => "interrupted",
-                    ToolStatus::Unknown => "unknown",
-                };
-                let mut parts = Vec::new();
-                if !tool.input_summary.trim().is_empty() {
-                    parts.push(tool.input_summary.trim().to_owned());
-                }
-                if let Some(out) = tool
-                    .output_summary
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(out.to_owned());
-                }
-                entries.push(DetailTranscriptEntry {
-                    label: format!("Tool · {} ({status})", tool.name),
-                    body: parts.join("\n"),
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Subagent {
-                description,
-                agent_type,
-                status,
-                ..
-            } => {
-                let status = match status {
-                    SubagentStatus::Running => "running",
-                    SubagentStatus::Completed => "completed",
-                    SubagentStatus::Failed => "failed",
-                    SubagentStatus::Interrupted => "interrupted",
-                    SubagentStatus::Unknown => "unknown",
-                };
-                let kind = agent_type.as_deref().unwrap_or("Subagent");
-                entries.push(DetailTranscriptEntry {
-                    label: format!("{kind} ({status})"),
-                    body: description.trim().to_owned(),
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Plan { entries: steps, .. } if !steps.is_empty() => {
-                let body = steps
-                    .iter()
-                    .map(|step| {
-                        let mark = match step.status {
-                            PlanStatus::Completed => "[x]",
-                            PlanStatus::InProgress => "[~]",
-                            PlanStatus::Pending | PlanStatus::Unknown => "[ ]",
-                        };
-                        format!("{mark} {}", step.text)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                entries.push(DetailTranscriptEntry {
-                    label: "Plan".to_owned(),
-                    body,
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Diff {
-                path,
-                status,
-                patch,
-                ..
-            } => {
-                let status = match status {
-                    DiffStatus::Added => "added",
-                    DiffStatus::Modified => "modified",
-                    DiffStatus::Deleted => "deleted",
-                    DiffStatus::Renamed => "renamed",
-                    DiffStatus::Unknown => "changed",
-                };
-                entries.push(DetailTranscriptEntry {
-                    label: format!("File · {path} ({status})"),
-                    body: patch.trim().to_owned(),
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Approval(approval) if approval.state != ApprovalState::Pending => {
-                let state = match approval.state {
-                    ApprovalState::Allowed => "allowed",
-                    ApprovalState::Denied => "denied",
-                    ApprovalState::Cancelled => "cancelled",
-                    ApprovalState::Pending | ApprovalState::Unknown => "pending",
-                };
-                entries.push(DetailTranscriptEntry {
-                    label: format!("Approval · {} ({state})", approval.tool),
-                    body: approval.input_summary.trim().to_owned(),
-                    is_user: false,
-                });
-            }
-            ChatItemBody::Notice { level, text } if !text.trim().is_empty() => {
-                let level_label = match level {
-                    NoticeLevel::Info => "info",
-                    NoticeLevel::Warning => "warning",
-                    NoticeLevel::Error => "error",
-                    NoticeLevel::Unknown => "notice",
-                };
-                entries.push(DetailTranscriptEntry {
-                    label: format!("Notice ({level_label})"),
-                    body: text.trim().to_owned(),
-                    is_user: false,
-                });
-            }
-            _ => {}
-        }
-    }
-    entries
-}
-
 fn resolve_task_session<'a>(
     store: &'a StoreState,
     team_key: Option<&str>,
@@ -1120,37 +858,6 @@ fn resolve_task_session<'a>(
         .max_by_key(|session| session.created_at_ms)
 }
 
-fn format_session_exit(session: &AgentSession) -> Option<String> {
-    if session.execution.state != TerminalState::Exited {
-        return None;
-    }
-    let Some(exit) = &session.execution.exit else {
-        return Some("Session exited without reporting a completion status.".to_owned());
-    };
-    let mut parts = Vec::new();
-    match exit.reason {
-        ExitReason::Exited => parts.push("Exited".to_owned()),
-        ExitReason::Killed => parts.push("Killed".to_owned()),
-        ExitReason::ServiceStopped => parts.push("Service stopped".to_owned()),
-        ExitReason::HostLost => parts.push("Host lost".to_owned()),
-        ExitReason::Unknown => parts.push("Stopped".to_owned()),
-    }
-    if let Some(code) = exit.code {
-        parts.push(format!("code {code}"));
-    }
-    if let Some(signal) = &exit.signal {
-        parts.push(format!("signal {signal}"));
-    }
-    if session
-        .activity
-        .as_ref()
-        .is_some_and(|a| a.state == ActivityState::Done && a.outcome == Some(Outcome::Success))
-    {
-        return None;
-    }
-    Some(parts.join(" · "))
-}
-
 fn board_task_detail_panel(
     detail: TaskDetailView,
     team: TeamId,
@@ -1159,380 +866,37 @@ fn board_task_detail_panel(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let theme = *cx.theme();
-    let p = &theme.palette;
-
-    let close_shell = shell.clone();
-    let header = div()
-        .debug_selector(|| "board-detail-header".to_owned())
-        .flex()
-        .flex_none()
-        .items_start()
-        .justify_between()
-        .gap(px(SPACE_2))
-        .pb(px(SPACE_3))
-        .border_b_1()
-        .border_color(p.border.subtle)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_1))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .text_style(TYPE_TITLE_SM)
-                        .text_color(p.text.primary)
-                        .child(detail.task.title.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(SPACE_1))
-                        .child(Badge::tag(detail.state_label).tone(detail.state_tone))
-                        .children(detail.assignee.as_ref().map(|who| {
-                            let label = match detail.initial_bot.as_deref() {
-                                Some(initial) => format!("{initial} → {who}"),
-                                None => who.clone(),
-                            };
-                            div()
-                                .debug_selector(|| "board-detail-assignee".to_owned())
-                                .child(Badge::tag(label).tone(BadgeTone::Neutral))
-                        }))
-                        .children(
-                            detail
-                                .branch
-                                .as_ref()
-                                .map(|branch| Badge::tag(branch.clone()).tone(BadgeTone::Info)),
-                        ),
-                ),
-        )
-        .child(
-            Button::new("board-detail-close", "Close")
-                .leading_icon(IconName::X)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    let _ = close_shell.update(cx, |shell, cx| {
-                        shell.clear_board_task(cx);
-                    });
-                }),
-        );
-
-    // Diagnostic / Reason section: error, approval prompt, exit state, last bot message, room updates.
-    let mut reason_card = div()
-        .debug_selector(|| "board-detail-reason".to_owned())
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2))
-        .p(px(SPACE_3))
-        .rounded(px(RADIUS_MD))
-        .border_1()
-        .border_color(p.border.subtle)
-        .bg(p.surface.sunken);
-
-    let mut has_diagnostic = false;
-    if let Some(error) = &detail.error {
-        has_diagnostic = true;
-        let label = match &detail.error_code {
-            Some(code) => format!("Error ({code})"),
-            None => "Error".to_owned(),
+    let mut badges = vec![DrawerBadge {
+        label: detail.state_label.to_owned(),
+        tone: detail.state_tone,
+        selector: None,
+    }];
+    if let Some(who) = &detail.assignee {
+        let label = match detail.initial_bot.as_deref() {
+            Some(initial) => format!("{initial} → {who}"),
+            None => who.clone(),
         };
-        reason_card = reason_card
-            .child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.status.danger_fg)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.primary)
-                    .child(error.clone()),
-            );
+        badges.push(DrawerBadge {
+            label,
+            tone: BadgeTone::Neutral,
+            selector: Some("board-detail-assignee"),
+        });
+    }
+    if let Some(branch) = &detail.branch {
+        badges.push(DrawerBadge {
+            label: branch.clone(),
+            tone: BadgeTone::Info,
+            selector: None,
+        });
     }
 
-    if let Some(exit_text) = &detail.exit_summary {
-        has_diagnostic = true;
-        reason_card = reason_card.child(
-            div()
-                .text_style(TYPE_CAPTION)
-                .text_color(p.status.warning_fg)
-                .child(exit_text.clone()),
-        );
-    }
-
-    if let Some(notice) = &detail.last_notice {
-        has_diagnostic = true;
-        reason_card = reason_card.child(
-            div()
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.status.warning_fg)
-                .child(notice.clone()),
-        );
-    }
-
-    if let Some(approval) = &detail.pending_approval {
-        has_diagnostic = true;
-        let approve_shell = shell.clone();
-        let deny_shell = shell.clone();
-        let session_allow = detail.session_id.clone().unwrap_or_default();
-        let session_deny = session_allow.clone();
-        let req_allow = approval.request_id.clone();
-        let req_deny = approval.request_id.clone();
-        let seq = approval.seq;
-        let allow_scope = if approval.can_always {
-            Some(ApprovalScope::Once)
-        } else {
-            None
-        };
-        reason_card = reason_card
-            .child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.status.warning_fg)
-                    .child(format!("Approval requested: {}", approval.tool)),
-            )
-            .when(!approval.input_summary.trim().is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_style(TYPE_MONO)
-                        .text_color(p.text.secondary)
-                        .child(approval.input_summary.clone()),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
-                    .child(
-                        Button::new("board-detail-approve", "Approve")
-                            .variant(ButtonVariant::Primary)
-                            .size(ButtonSize::Compact)
-                            .disabled(!connected || session_allow.is_empty())
-                            .on_click(move |_, cx| {
-                                let _ = approve_shell.update(cx, |shell, cx| {
-                                    shell.answer_board_approval(
-                                        ChatApprovalAnswerParams {
-                                            session: session_allow.clone(),
-                                            request_id: req_allow.clone(),
-                                            decision: ApprovalDecision::Allow,
-                                            scope: allow_scope,
-                                            message: None,
-                                            seq: Some(seq),
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("board-detail-deny", "Deny")
-                            .variant(ButtonVariant::Danger)
-                            .size(ButtonSize::Compact)
-                            .disabled(!connected || session_deny.is_empty())
-                            .on_click(move |_, cx| {
-                                let _ = deny_shell.update(cx, |shell, cx| {
-                                    shell.answer_board_approval(
-                                        ChatApprovalAnswerParams {
-                                            session: session_deny.clone(),
-                                            request_id: req_deny.clone(),
-                                            decision: ApprovalDecision::Deny,
-                                            scope: None,
-                                            message: Some(
-                                                "Denied from Board task detail.".to_owned(),
-                                            ),
-                                            seq: Some(seq),
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }),
-                    ),
-            );
-    }
-
-    if let Some(session_state) = &detail.session_state {
-        has_diagnostic = true;
-        let mut session_badges = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_1))
-            .child(
-                Badge::tag(session_state.execution).tone(if session_state.live {
-                    BadgeTone::Accent
-                } else {
-                    BadgeTone::Neutral
-                }),
-            )
-            .children(
-                session_state
-                    .activity
-                    .as_ref()
-                    .map(|activity| Badge::tag(activity.clone()).tone(BadgeTone::Info)),
-            )
-            .when(!session_state.kind.is_empty(), |row| {
-                row.child(Badge::tag(session_state.kind.clone()).tone(BadgeTone::Neutral))
-            })
-            .children(
-                session_state
-                    .model
-                    .as_ref()
-                    .map(|model| Badge::tag(model.clone()).tone(BadgeTone::Neutral)),
-            );
-        for note in &session_state.notes {
-            if !note.trim().is_empty() {
-                session_badges = session_badges.child(
-                    div()
-                        .w_full()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.secondary)
-                        .child(note.clone()),
-                );
-            }
-        }
-        reason_card = reason_card.child(
-            div()
-                .debug_selector(|| "board-detail-session-activity".to_owned())
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_1))
-                .child(
-                    div()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.secondary)
-                        .child("Session activity"),
-                )
-                .child(session_badges),
-        );
-    }
-
-    if let Some(last_msg) = &detail.last_bot_message {
-        has_diagnostic = true;
-        reason_card = reason_card
-            .child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.text.secondary)
-                    .child("Latest output"),
-            )
-            .child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.primary)
-                    .child(last_msg.clone()),
-            );
-    }
-
-    if !detail.transcript_entries.is_empty() {
-        has_diagnostic = true;
-        let mut transcript_col = div()
-            .debug_selector(|| "board-detail-transcript".to_owned())
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.text.secondary)
-                    .child("Session transcript"),
-            );
-        for entry in &detail.transcript_entries {
-            transcript_col = transcript_col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_1))
-                    .child(
-                        div()
-                            .text_style(TYPE_BODY_STRONG)
-                            .text_color(if entry.is_user {
-                                p.accent.fg
-                            } else {
-                                p.text.secondary
-                            })
-                            .child(entry.label.clone()),
-                    )
-                    .when(!entry.body.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_style(TYPE_BODY_SM)
-                                .text_color(p.text.primary)
-                                .child(entry.body.clone()),
-                        )
-                    }),
-            );
-        }
-        reason_card = reason_card.child(transcript_col);
-    }
-
-    if !detail.room_updates.is_empty() {
-        has_diagnostic = true;
-        reason_card = reason_card.child(
-            div()
-                .text_style(TYPE_CAPTION)
-                .text_color(p.text.secondary)
-                .child("Room activity"),
-        );
-        for update in &detail.room_updates {
-            reason_card = reason_card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_1))
-                    .child(
-                        div()
-                            .text_style(TYPE_BODY_STRONG)
-                            .text_color(p.text.secondary)
-                            .child(update.speaker.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_style(TYPE_BODY_SM)
-                            .text_color(p.text.primary)
-                            .child(update.text.clone()),
-                    ),
-            );
-        }
-    }
-
-    if !has_diagnostic {
-        let fallback = match detail.task.column {
-            Column::Waiting => {
-                "Task stopped or is waiting for your input. Retry or send instructions below."
-            }
-            Column::Running => "Task is currently running.",
-            Column::Open => "Task has not started yet.",
-            Column::Done => "Task completed.",
-        };
-        reason_card = reason_card.child(
-            div()
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.text.secondary)
-                .child(fallback),
-        );
-    }
-
-    // Action buttons row (kept pinned above scroll area so Retry / Stop / Mark done stay reachable)
-    let mut actions = div()
-        .debug_selector(|| "board-detail-actions".to_owned())
-        .flex()
-        .flex_none()
-        .flex_wrap()
-        .items_center()
-        .gap(px(SPACE_2));
+    let mut extra_actions = Vec::new();
     if let Some(task_key) = detail.task_key.clone() {
         if matches!(detail.task.column, Column::Waiting | Column::Open) {
             let retry_shell = shell.clone();
             let reopen_first = detail.task.column == Column::Waiting;
             let tkey = task_key.clone();
-            actions = actions.child(
+            extra_actions.push(
                 Button::new("board-detail-retry", "Retry")
                     .variant(ButtonVariant::Primary)
                     .size(ButtonSize::Compact)
@@ -1541,13 +905,14 @@ fn board_task_detail_panel(
                         let _ = retry_shell.update(cx, |shell, cx| {
                             shell.retry_board_task(tkey.clone(), reopen_first, cx);
                         });
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
         if detail.task.column == Column::Running {
             let stop_shell = shell.clone();
             let tkey = task_key.clone();
-            actions = actions.child(
+            extra_actions.push(
                 Button::new("board-detail-stop", "Stop")
                     .variant(ButtonVariant::Secondary)
                     .size(ButtonSize::Compact)
@@ -1556,12 +921,13 @@ fn board_task_detail_panel(
                         let _ = stop_shell.update(cx, |shell, cx| {
                             shell.run_board_task_action(tkey.clone(), BoardTaskAction::Stop, cx);
                         });
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
         if detail.task.column != Column::Done {
             let finish_shell = shell.clone();
-            actions = actions.child(
+            extra_actions.push(
                 Button::new("board-detail-finish", "Mark done")
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Compact)
@@ -1574,7 +940,8 @@ fn board_task_detail_panel(
                                 cx,
                             );
                         });
-                    }),
+                    })
+                    .into_any_element(),
             );
         }
     }
@@ -1592,7 +959,7 @@ fn board_task_detail_panel(
         };
         let bb_shell = shell.clone();
         let mt_id = swarm.mission_task_id.clone();
-        actions = actions.child(
+        extra_actions.push(
             Button::new("board-detail-bring-back", label)
                 .variant(ButtonVariant::Secondary)
                 .size(ButtonSize::Compact)
@@ -1601,109 +968,60 @@ fn board_task_detail_panel(
                     let _ = bb_shell.update(cx, |shell, cx| {
                         shell.bring_back_swarm_task(team, mt_id.clone(), cx);
                     });
-                }),
+                })
+                .into_any_element(),
         );
     }
 
-    let reply_box = (connected
-        && detail.task.column != Column::Done
-        && (detail.session_live || detail.team_key.is_some()))
-    .then(|| {
-        let reply_field =
-            window.use_keyed_state(SharedString::from("board-detail-reply"), cx, |_, cx| {
-                TextField::new(cx).placeholder("Reply to worker or send instructions...")
+    let empty_fallback = match detail.task.column {
+        Column::Waiting => {
+            "Task stopped or is waiting for your input. Retry or send instructions below."
+        }
+        Column::Running => "Task is currently running.",
+        Column::Open => "Task has not started yet.",
+        Column::Done => "Task completed.",
+    };
+
+    let close_shell = shell.clone();
+    let drawer = SessionDrawerData {
+        id_prefix: "board-detail",
+        panel_selector: "board-task-detail",
+        header_selector: "board-detail-header",
+        body_selector: "board-detail-reason",
+        scroll_id: "board-task-detail-scroll",
+        outer_margin_right: true,
+        header: SessionDrawerHeader {
+            title: detail.task.title.clone(),
+            title_selector: None,
+            subtitle: None,
+            badges,
+        },
+        session_id: detail.session_id,
+        session_live: detail.session_live,
+        team_key: detail.team_key,
+        mention_handle: detail.mention_handle,
+        error: detail.error,
+        error_code: detail.error_code,
+        exit_summary: detail.exit_summary,
+        last_notice: detail.last_notice,
+        pending_approval: detail.pending_approval,
+        session_state: detail.session_state,
+        last_bot_message: detail.last_bot_message,
+        transcript: SessionTranscriptView::Loaded(detail.transcript_entries),
+        room_updates: detail.room_updates,
+        empty_fallback,
+        allow_reply: detail.task.column != Column::Done,
+        deny_message: "Denied from Board task detail.",
+        extra_actions,
+        actions_selector: Some("board-detail-actions"),
+        on_close: Rc::new(move |cx| {
+            let _ = close_shell.update(cx, |shell, cx| {
+                shell.clear_board_task(cx);
             });
-        let send_field = reply_field.clone();
-        let send_shell = shell.clone();
-        let send_session = detail
-            .session_live
-            .then(|| detail.session_id.clone())
-            .flatten();
-        let send_team = detail.team_key.clone();
-        let send_mention = detail.mention_handle.clone();
+        }),
+    };
 
-        let enter_field = reply_field.clone();
-        let enter_shell = shell.clone();
-        let enter_session = send_session.clone();
-        let enter_team = send_team.clone();
-        let enter_mention = send_mention.clone();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .pt(px(SPACE_2))
-            .border_t_1()
-            .border_color(p.border.subtle)
-            .on_key_down(move |event, window, cx| {
-                if event.keystroke.key.as_str() == "enter" {
-                    let text = enter_field.read(cx).text().trim().to_owned();
-                    if !text.is_empty() {
-                        enter_field.update(cx, |field, cx| field.set_text("", window, cx));
-                        let _ = enter_shell.update(cx, |shell, cx| {
-                            shell.send_board_task_reply(
-                                enter_session.clone(),
-                                enter_team.clone(),
-                                enter_mention.clone(),
-                                text,
-                                cx,
-                            );
-                        });
-                        window.prevent_default();
-                    }
-                }
-            })
-            .child(reply_field.clone())
-            .child(
-                div().flex().justify_end().child(
-                    Button::new("board-detail-send", "Send")
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |window, cx| {
-                            let text = send_field.read(cx).text().trim().to_owned();
-                            if text.is_empty() {
-                                return;
-                            }
-                            send_field.update(cx, |field, cx| field.set_text("", window, cx));
-                            let _ = send_shell.update(cx, |shell, cx| {
-                                shell.send_board_task_reply(
-                                    send_session.clone(),
-                                    send_team.clone(),
-                                    send_mention.clone(),
-                                    text,
-                                    cx,
-                                );
-                            });
-                        }),
-                ),
-            )
-    });
-
-    div()
-        .debug_selector(|| "board-task-detail".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w(px(360.))
-        .h_full()
-        .mr(px(SPACE_5))
-        .p(px(SPACE_4))
-        .gap(px(SPACE_3))
-        .rounded(px(RADIUS_LG))
-        .border_1()
-        .border_color(p.border.default)
-        .bg(p.surface.raised)
-        .child(header)
-        .child(actions)
-        .child(
-            div().flex_1().min_h_0().child(
-                ScrollArea::new("board-task-detail-scroll")
-                    .axis(ScrollAxis::Vertical)
-                    .child(reason_card),
-            ),
-        )
-        .children(reply_box)
-        .into_any_element()
+    session_drawer_panel(drawer, shell, connected, window, cx)
 }
 
 /// Character state for a Board card's assigned permanent bot or ephemeral worker.
@@ -1947,9 +1265,10 @@ impl Shell {
                 });
                 if let Some(session) =
                     resolve_task_session(state, team_key, task_key, card, task_model)
-                    && session.run == RunType::Chat
                 {
-                    service.watch_chat(&session.id);
+                    let sid = session.id.clone();
+                    let _ = (state, service);
+                    self.watch_session_transcript(&sid, cx);
                 }
             }
         }
@@ -1960,23 +1279,6 @@ impl Shell {
     pub(super) fn clear_board_task(&mut self, cx: &mut Context<Self>) {
         self.model.teams_mut().clear_board_task();
         cx.notify();
-    }
-
-    /// Approves or denies a pending chat permission request directly from the Board task detail panel.
-    fn answer_board_approval(&mut self, params: ChatApprovalAnswerParams, cx: &mut Context<Self>) {
-        let Some(service) = self.service.clone() else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            if let Err(refusal) = service.agent_chat_answer(params).await {
-                this.update(cx, |shell, cx| {
-                    shell.model.teams_mut().set_notice(Some(refusal.message()));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 
     /// Reopens (when waiting/stopped) and starts a Board task directly from the detail panel.
@@ -2020,65 +1322,6 @@ impl Shell {
                 BoardTaskAction::Finish => service.finish_task(task_key).await,
             }
         });
-    }
-
-    /// Sends guidance or a reply directly to the live session, or to the Conference Room mentioning the assignee.
-    fn send_board_task_reply(
-        &mut self,
-        session_id: Option<String>,
-        team_key: Option<String>,
-        mention_handle: Option<String>,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(service) = self.service.clone() else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let err = if let Some(session) = session_id {
-                service
-                    .agent_prompt(AgentPromptParams {
-                        session,
-                        text,
-                        force: false,
-                        attachments: Vec::new(),
-                    })
-                    .await
-                    .err()
-            } else if let Some(team) = team_key {
-                let formatted = match mention_handle {
-                    Some(name) if !text.trim_start().starts_with('@') => {
-                        format!("@{name} {text}")
-                    }
-                    _ => text,
-                };
-                service
-                    .post_to_team_room(TeamRoomPostParams {
-                        team,
-                        text: formatted,
-                        bot: None,
-                        to: None,
-                        session: None,
-                        agent_token: None,
-                        start: None,
-                        reply_to: None,
-                        ask: None,
-                        route: Some(true),
-                    })
-                    .await
-                    .err()
-            } else {
-                None
-            };
-            if let Some(refusal) = err {
-                this.update(cx, |shell, cx| {
-                    shell.model.teams_mut().set_notice(Some(refusal.message()));
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 }
 

@@ -4,8 +4,8 @@
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::tasks::Column as WireColumn;
 use massorca_protocol::methods::teams::{
-    Board, Bot as WireBot, MissionTask, Routine as WireRoutine, RoutineCadence,
-    RoutineWeekday as WireWeekday, TeamSwarmState,
+    Board, Bot as WireBot, MissionTask, MissionTaskQueueState, Routine as WireRoutine,
+    RoutineCadence, RoutineWeekday as WireWeekday, SwarmWorkerStatus, TeamSwarmState,
 };
 
 use std::collections::BTreeMap;
@@ -267,10 +267,22 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
         };
         for card in &board_column.cards {
             if let Some(id) = ids.get(&card.id) {
+                let swarm_info = task_swarm_info(&card.id, swarm);
+                let effective_column = match column {
+                    Column::Open
+                        if swarm_info.as_ref().is_some_and(|info| {
+                            info.queue_state == MissionTaskQueueState::Running
+                                || info.worker_status == Some(SwarmWorkerStatus::Running)
+                        }) =>
+                    {
+                        Column::Running
+                    }
+                    other => other,
+                };
                 tasks.push(Task {
                     id: TaskId(id),
                     title: card.title.clone(),
-                    column,
+                    column: effective_column,
                     bot: card
                         .bot_id
                         .as_deref()
@@ -280,7 +292,7 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
                     reach: HostReach::Connected,
                     note: card.error.clone(),
                     session_id: card.session_id.clone(),
-                    swarm: task_swarm_info(&card.id, swarm),
+                    swarm: swarm_info,
                 });
             }
         }
@@ -948,5 +960,128 @@ mod tests {
         let t2_id = state.teams()[1].id;
         assert_eq!(state.team_projects(t2_id).len(), 1);
         assert_eq!(state.team_projects(t2_id)[0].0, state.teams()[0].id);
+    }
+
+    #[test]
+    fn live_teams_with_swarm_attaches_cross_team_delegated_activity_to_sibling_team() {
+        use massorca_protocol::methods::teams::{
+            MissionStatus, MonitorState, SwarmCharacter, SwarmWorker, TeamLaneQueue, TeamMission,
+            TeamSwarmConfig,
+        };
+
+        let origin = record("t1", Vec::new());
+        let mut marketing = record("t2", Vec::new());
+        marketing.team.name = "Marketing".into();
+        marketing.board = Board {
+            team_id: "t2".into(),
+            project_id: None,
+            columns: vec![BoardColumn {
+                column: WireColumn::Open,
+                cards: vec![card("k-mkt", "Draft launch copy", None, None)],
+            }],
+        };
+        let records = [origin, marketing];
+
+        let worker = SwarmWorker {
+            id: "w-mkt".into(),
+            team_id: "t2".into(),
+            mission_id: "m-mkt".into(),
+            name: "copy-worker".into(),
+            role: "Copywriter".into(),
+            brief: "Draft launch copy".into(),
+            character: SwarmCharacter::Circle,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: SwarmWorkerStatus::Running,
+            task_id: Some("k-mkt".into()),
+            session_id: Some("s-mkt".into()),
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            closed_at_ms: None,
+        };
+        let mt = MissionTask {
+            id: "mt-mkt".into(),
+            mission_id: "m-mkt".into(),
+            team_id: "t2".into(),
+            task_id: Some("k-mkt".into()),
+            bot_id: None,
+            bot_name: None,
+            worker_id: Some("w-mkt".into()),
+            worker_name: Some("copy-worker".into()),
+            worker_character: Some(SwarmCharacter::Circle),
+            session_id: Some("s-mkt".into()),
+            role: "Copywriter".into(),
+            brief: "Draft launch copy".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Running,
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+
+        let mut swarms = TeamSwarms::new();
+        swarms.insert(
+            "t2".into(),
+            crate::service::TeamSwarmRead {
+                team: "t2".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t2".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t2".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    monitor_state: MonitorState::Awake,
+                    missions: vec![TeamMission {
+                        id: "m-mkt".into(),
+                        team_id: "t2".into(),
+                        room_message_id: None,
+                        title: "Launch copy".into(),
+                        goal: "Draft launch copy".into(),
+                        status: MissionStatus::Active,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Awake,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt.clone()],
+                        workers: vec![worker.clone()],
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                        closed_at_ms: None,
+                    }],
+                    active_workers: vec![worker],
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 1,
+                        queued_count: 0,
+                        running: vec![mt],
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            },
+        );
+
+        let view = live_teams_with_swarm(
+            &numbered(&records),
+            "This PC",
+            &records,
+            &[],
+            Some(&swarms),
+            true,
+        );
+        let mkt_team = &view.teams()[1];
+        assert_eq!(mkt_team.name, "Marketing");
+        assert!(mkt_team.has_active_swarm());
+        assert_eq!(mkt_team.tasks[0].column, Column::Running);
     }
 }

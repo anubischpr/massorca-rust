@@ -159,13 +159,29 @@ fn team_rows(
         CharacterState::Idle
     };
     let mut row = match team.reach {
-        HostReach::Connected => SidebarRow::team(
-            format!("team-row-{index}"),
-            TeamCharacterMark::new(team_shape(team.character), team.name.clone())
-                .id(format!("sidebar-team-char-{}", team.id.0))
-                .state(char_state),
-            team.name.clone(),
-        ),
+        HostReach::Connected => {
+            let mut row = SidebarRow::team(
+                format!("team-row-{index}"),
+                TeamCharacterMark::new(team_shape(team.character), team.name.clone())
+                    .id(format!("sidebar-team-char-{}", team.id.0))
+                    .state(char_state),
+                team.name.clone(),
+            );
+            if team.working {
+                row = row.trailing(
+                    div()
+                        .debug_selector(move || format!("sidebar-team-working-{}", team.id.0))
+                        .child(Badge::text("Working").tone(BadgeTone::Accent)),
+                );
+            } else if team.waiting {
+                row = row.trailing(
+                    div()
+                        .debug_selector(move || format!("sidebar-team-waiting-{}", team.id.0))
+                        .child(Badge::text("Waiting").tone(BadgeTone::Warning)),
+                );
+            }
+            row
+        }
         // An unreachable team reads like its host row: the status glyph, dimmed (A10).
         HostReach::Unreachable { .. } => SidebarRow::host(
             format!("team-row-{index}"),
@@ -576,5 +592,156 @@ mod tests {
                 })
             ));
         });
+    }
+
+    #[gpui::test]
+    fn sidebar_shows_working_state_for_cross_team_delegation_and_returns_to_idle(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::teams::{
+            MissionStatus, SwarmWorker, SwarmWorkerStatus, TeamMission,
+        };
+
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let primary = wire_team("t1", "Platform");
+        let marketing = wire_team("t2", "Marketing");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![primary, marketing]),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t2".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t2".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t2".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    monitor_state: MonitorState::Awake,
+                    missions: vec![TeamMission {
+                        id: "m-mkt".into(),
+                        team_id: "t2".into(),
+                        room_message_id: None,
+                        title: "Campaign".into(),
+                        goal: "Launch campaign".into(),
+                        status: MissionStatus::Active,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Awake,
+                        monitor_last_check_at_ms: None,
+                        tasks: Vec::new(),
+                        workers: Vec::new(),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                        closed_at_ms: None,
+                    }],
+                    active_workers: vec![SwarmWorker {
+                        id: "w-mkt".into(),
+                        team_id: "t2".into(),
+                        mission_id: "m-mkt".into(),
+                        name: "copy-worker".into(),
+                        role: "Copywriter".into(),
+                        brief: "Write post".into(),
+                        character: SwarmCharacter::Circle,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        read_only: false,
+                        status: SwarmWorkerStatus::Running,
+                        task_id: None,
+                        session_id: None,
+                        workspace_id: None,
+                        branch: None,
+                        bring_back: None,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                        closed_at_ms: None,
+                    }],
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 1,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            cx.notify();
+        });
+        draw(cx);
+
+        rig.shell.read_with(cx, |shell, _| {
+            let sidebar = shell.model.bot_teams_sidebar();
+            assert!(!sidebar.teams[0].working);
+            assert!(sidebar.teams[1].working);
+            assert_eq!(sidebar.teams[1].conference.hint, "1 active");
+            assert_eq!(sidebar.teams[1].board.hint, "1 task");
+        });
+        assert!(cx.debug_bounds("team-character").is_some());
+        assert!(cx.debug_bounds("sidebar-team-working-2").is_some());
+
+        // Complete Marketing's mission -> sidebar returns to Idle.
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t2".into(),
+                number: 2,
+                state: Ok(TeamSwarmState {
+                    team_id: "t2".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t2".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 2,
+                    },
+                    system_roles: Vec::new(),
+                    monitor_state: MonitorState::Sleeping,
+                    missions: vec![TeamMission {
+                        id: "m-mkt".into(),
+                        team_id: "t2".into(),
+                        room_message_id: None,
+                        title: "Campaign".into(),
+                        goal: "Launch campaign".into(),
+                        status: MissionStatus::Completed,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Sleeping,
+                        monitor_last_check_at_ms: None,
+                        tasks: Vec::new(),
+                        workers: Vec::new(),
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                        closed_at_ms: Some(2),
+                    }],
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        rig.shell.read_with(cx, |shell, _| {
+            let sidebar = shell.model.bot_teams_sidebar();
+            assert!(!sidebar.teams[1].working);
+            assert_eq!(sidebar.teams[1].conference.hint, "Nothing open");
+            assert_eq!(sidebar.teams[1].board.hint, "No tasks");
+        });
+        assert!(cx.debug_bounds("sidebar-team-working-2").is_none());
     }
 }

@@ -23,6 +23,7 @@ mod routine_history;
 mod routine_menu;
 mod routine_service;
 mod routines;
+pub(super) mod session_drawer;
 mod sidebar;
 mod swarm_panel;
 mod system_role_dialog;
@@ -38,7 +39,8 @@ use gpui::{
     prelude::*, px,
 };
 use massorca_protocol::methods::teams::{
-    MissionStatus, MonitorState, SwarmCharacter, SwarmWorkerStatus, TeamCharacter,
+    MissionStatus, MissionTaskQueueState, MonitorState, SwarmCharacter, SwarmWorkerStatus,
+    TeamCharacter,
 };
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::style::FocusRing;
@@ -203,14 +205,45 @@ pub(super) fn team_character_state(team: &Team) -> CharacterState {
             .iter()
             .flat_map(|project| project.tasks.iter()),
     );
-    if tasks.clone().any(|task| task.column == Column::Running)
-        || team.swarm.as_ref().is_some_and(|swarm| {
-            swarm.missions.iter().any(|mission| {
+    if tasks.clone().any(|task| {
+        task.column == Column::Running
+            || task.swarm.as_ref().is_some_and(|s| {
                 matches!(
-                    mission.status,
-                    MissionStatus::Planning | MissionStatus::Active
+                    s.queue_state,
+                    MissionTaskQueueState::Running | MissionTaskQueueState::Queued
+                ) || matches!(
+                    s.worker_status,
+                    Some(SwarmWorkerStatus::Running | SwarmWorkerStatus::Queued)
                 )
-            }) || swarm.queue.running_count > 0
+            })
+    }) || team.has_active_swarm()
+        || team.swarm.as_ref().is_some_and(|swarm| {
+            swarm.queue.running_count > 0
+                || swarm.queue.queued_count > 0
+                || !swarm.queue.running.is_empty()
+                || !swarm.queue.queued.is_empty()
+                || swarm.missions.iter().any(|mission| {
+                    matches!(
+                        mission.status,
+                        MissionStatus::Planning | MissionStatus::Active
+                    )
+                })
+                || swarm.missions.iter().flat_map(|m| m.tasks.iter()).any(|t| {
+                    matches!(
+                        t.queue_state,
+                        MissionTaskQueueState::Running | MissionTaskQueueState::Queued
+                    )
+                })
+                || swarm
+                    .active_workers
+                    .iter()
+                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                    .any(|w| {
+                        matches!(
+                            w.status,
+                            SwarmWorkerStatus::Running | SwarmWorkerStatus::Queued
+                        )
+                    })
         })
     {
         CharacterState::Working
