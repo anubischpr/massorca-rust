@@ -1,8 +1,10 @@
-//! Caret movement, the clipboard and the owner's history keys of the multi-line text area.
+//! Caret movement, atomic inline mention navigation/deletion, the clipboard and the owner's
+//! history keys of the multi-line text area.
 
 use gpui::{ClipboardItem, Context, Window, point};
 
 use super::{TextArea, TextAreaEvent};
+use crate::components::text_editing::input::{self, InputHost};
 use crate::components::text_editing::{TextBuffer, normalize_line_breaks};
 
 impl TextArea {
@@ -18,6 +20,167 @@ impl TextArea {
         change(&mut self.buffer);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Moves or selects one grapheme (or one atomic inline mention) horizontally.
+    pub(super) fn move_horizontal_atomic(
+        &mut self,
+        right: bool,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.buffer.selected();
+        if !extend && !selected.is_empty() {
+            let target = if right { selected.end } else { selected.start };
+            self.move_caret(move |buffer| buffer.move_to(target), true, window, cx);
+            return;
+        }
+        let cursor = self.buffer.cursor();
+        let mut target = if right {
+            self.buffer.next_boundary(cursor)
+        } else {
+            self.buffer.prev_boundary(cursor)
+        };
+        if right {
+            if let Some(m) = self
+                .mentions
+                .iter()
+                .find(|m| target > m.range.start && target <= m.range.end)
+            {
+                target = m.range.end;
+            }
+        } else if let Some(m) = self
+            .mentions
+            .iter()
+            .find(|m| target >= m.range.start && target < m.range.end)
+        {
+            target = m.range.start;
+        }
+        self.move_caret(
+            move |buffer| {
+                if extend {
+                    buffer.select_to(target);
+                } else {
+                    buffer.move_to(target);
+                }
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// Deletes the selection, an entire inline mention token at/before the caret, or one grapheme backward.
+    pub(super) fn backspace_atomic(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let mention_range = if self.buffer.selected().is_empty() {
+            let cursor = self.buffer.cursor();
+            self.mentions
+                .iter()
+                .find(|m| cursor > m.range.start && cursor <= m.range.end)
+                .map(|m| m.range.clone())
+        } else {
+            None
+        };
+        if let Some(range) = mention_range {
+            self.edit(window, cx, |buffer| buffer.replace_byte_range(range, ""));
+        } else {
+            self.edit(window, cx, TextBuffer::backspace);
+        }
+    }
+
+    /// Deletes the selection, an entire inline mention token at/after the caret, or one grapheme forward.
+    pub(super) fn delete_atomic(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let mention_range = if self.buffer.selected().is_empty() {
+            let cursor = self.buffer.cursor();
+            self.mentions
+                .iter()
+                .find(|m| cursor >= m.range.start && cursor < m.range.end)
+                .map(|m| m.range.clone())
+        } else {
+            None
+        };
+        if let Some(range) = mention_range {
+            self.edit(window, cx, |buffer| buffer.replace_byte_range(range, ""));
+        } else {
+            self.edit(window, cx, TextBuffer::delete);
+        }
+    }
+
+    /// Deletes backward to the previous word boundary, expanding across any touched inline mention.
+    pub(super) fn delete_word_backward_atomic(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.buffer.selected().is_empty() {
+            self.edit(window, cx, TextBuffer::delete_word_backward);
+            return;
+        }
+        let cursor = self.buffer.cursor();
+        let mut start = self.buffer.prev_word_boundary(cursor);
+        if let Some(m) = self
+            .mentions
+            .iter()
+            .find(|m| start < m.range.end && cursor > m.range.start)
+        {
+            start = start.min(m.range.start);
+        }
+        if start < cursor {
+            self.edit(window, cx, |buffer| {
+                buffer.replace_byte_range(start..cursor, "")
+            });
+        }
+    }
+
+    /// Deletes forward to the next word boundary, expanding across any touched inline mention.
+    pub(super) fn delete_word_forward_atomic(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.buffer.selected().is_empty() {
+            self.edit(window, cx, TextBuffer::delete_word_forward);
+            return;
+        }
+        let cursor = self.buffer.cursor();
+        let mut end = self.buffer.next_word_boundary(cursor);
+        if let Some(m) = self
+            .mentions
+            .iter()
+            .find(|m| cursor < m.range.end && end > m.range.start)
+        {
+            end = end.max(m.range.end);
+        }
+        if end > cursor {
+            self.edit(window, cx, |buffer| {
+                buffer.replace_byte_range(cursor..end, "")
+            });
+        }
+    }
+
+    /// Undoes the last edit, restoring any cataloged inline mention pills that reappear.
+    pub(super) fn edit_undo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let old_text = self.buffer.text().to_owned();
+        self.input_will_edit();
+        let changed = self.buffer.undo();
+        if changed {
+            self.reconcile_mentions(&old_text, true);
+        } else {
+            self.pre_edit_text = None;
+        }
+        input::after_edit(self, changed, window, cx);
+    }
+
+    /// Redoes the last undone edit, restoring any cataloged inline mention pills that reappear.
+    pub(super) fn edit_redo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let old_text = self.buffer.text().to_owned();
+        self.input_will_edit();
+        let changed = self.buffer.redo();
+        if changed {
+            self.reconcile_mentions(&old_text, true);
+        } else {
+            self.pre_edit_text = None;
+        }
+        input::after_edit(self, changed, window, cx);
     }
 
     /// Up and Down move between visual rows; with nothing typed they ask the owner for history.

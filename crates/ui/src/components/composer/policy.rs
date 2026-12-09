@@ -195,6 +195,16 @@ pub fn compose_prompt_with_mentions(text: &str, chips: &[MentionChip]) -> String
     }
 }
 
+/// Finalizes a draft containing inline mention tokens for sending, trimming surrounding
+/// whitespace added for cursor comfort while preserving plain drafts verbatim.
+pub fn compose_inline_draft(text: &str, has_inline_mentions: bool) -> String {
+    if has_inline_mentions {
+        text.trim().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// What the composer's state allows right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Situation {

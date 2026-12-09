@@ -1,6 +1,8 @@
 //! Pointer and wheel input for the multi-line text area: the caret follows the mouse, and the
 //! wheel scrolls the text inside the area.
 
+use std::ops::Range;
+
 use gpui::{
     Context, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
     point, px,
@@ -21,6 +23,17 @@ impl TextArea {
         self.buffer.snap_to_grapheme(shaped.offset_for_point(at))
     }
 
+    fn pill_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return None;
+        };
+        let at = point(
+            position.x - bounds.left(),
+            position.y - bounds.top() + self.scroll,
+        );
+        shaped.pill_range_for_point(at)
+    }
+
     pub(super) fn mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -33,12 +46,20 @@ impl TextArea {
         self.focus(window, cx);
         self.selecting = true;
         let index = self.index_at(event.position);
+        let pill = self.pill_at(event.position);
         let extend = event.modifiers.shift;
         let clicks = event.click_count;
         self.move_caret(
             move |buffer| match (clicks, extend) {
                 (1, true) => buffer.select_to(index),
-                (2, _) => buffer.select_word_at(index),
+                (2, _) => {
+                    if let Some(range) = pill {
+                        buffer.move_to(range.start);
+                        buffer.select_to(range.end);
+                    } else {
+                        buffer.select_word_at(index);
+                    }
+                }
                 (n, _) if n >= 3 => buffer.select_line_at(index),
                 _ => buffer.move_to(index),
             },

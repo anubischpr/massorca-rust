@@ -34,16 +34,16 @@ impl Render for TextArea {
                     .cursor(CursorStyle::IBeam)
             })
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                this.edit(window, cx, TextBuffer::backspace);
+                this.backspace_atomic(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
-                this.edit(window, cx, TextBuffer::delete);
+                this.delete_atomic(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Undo, window, cx| {
-                this.edit(window, cx, TextBuffer::undo);
+                this.edit_undo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Redo, window, cx| {
-                this.edit(window, cx, TextBuffer::redo);
+                this.edit_redo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveWordLeft, window, cx| {
                 this.move_caret(TextBuffer::move_word_left, true, window, cx);
@@ -58,10 +58,10 @@ impl Render for TextArea {
                 this.move_caret(TextBuffer::select_word_right, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DeleteWordBackward, window, cx| {
-                this.edit(window, cx, TextBuffer::delete_word_backward);
+                this.delete_word_backward_atomic(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DeleteWordForward, window, cx| {
-                this.edit(window, cx, TextBuffer::delete_word_forward);
+                this.delete_word_forward_atomic(window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveDocumentStart, window, cx| {
                 this.move_caret(TextBuffer::move_home, true, window, cx);
@@ -76,16 +76,16 @@ impl Render for TextArea {
                 this.move_caret(TextBuffer::select_end, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveLeft, window, cx| {
-                this.move_caret(TextBuffer::move_left, true, window, cx);
+                this.move_horizontal_atomic(false, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveRight, window, cx| {
-                this.move_caret(TextBuffer::move_right, true, window, cx);
+                this.move_horizontal_atomic(true, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                this.move_caret(TextBuffer::select_left, true, window, cx);
+                this.move_horizontal_atomic(false, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                this.move_caret(TextBuffer::select_right, true, window, cx);
+                this.move_horizontal_atomic(true, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if this.intercept_menu_keys {

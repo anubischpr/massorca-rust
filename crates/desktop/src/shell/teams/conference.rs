@@ -10,23 +10,26 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::super::Shell;
-use super::room_mentions::MentionSuggestions;
+use super::room_mentions::{
+    MentionSuggestions, effective_team_character, parse_room_inline_mentions,
+    room_inline_pill_specs,
+};
 use super::swarm_panel::active_work_groups_panel;
 use super::{bot_character_state, swarm_shape, team_character_state, team_pill, team_shape};
 use crate::model::canvas::Canvas;
 use crate::model::shell::HostReach;
 use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
-    TeamPage, receiver, room_view, swarm_to_team_character,
+    TeamPage, receiver, room_view,
 };
 use crate::service::NO_CARDS;
 use crate::shell::start_page::agent_brands;
 use gpui::{
-    AnyElement, App, AppContext, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context,
-    CursorStyle, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hsla,
+    AnyElement, App, AppContext, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle,
+    DispatchPhase, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hsla,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, ParentElement, Pixels, Point, Render, SharedString, Style, Styled, Subscription,
-    TextAlign, TextRun, WeakEntity, Window, div, point, prelude::*, px, size,
+    ParentElement, Pixels, Point, Render, SharedString, Size, Style, Styled, Subscription,
+    WeakEntity, Window, div, point, prelude::*, px, size,
 };
 use jiff::tz::TimeZone;
 use massorca_protocol::methods::team_room::{
@@ -39,12 +42,17 @@ use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
 use massorca_ui::components::composer::{AccessMode, Composer, ComposerEvent};
+use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::menu::MenuView;
 use massorca_ui::components::model_picker::{AgentBrand, Choice, PickerState};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
-use massorca_ui::components::text_editing::layout::Shaped;
+use massorca_ui::components::text_editing::layout::{
+    InlineLayout, InlinePaint, InlinePillSpec, InlineShapeRequest, inline_mention_pill,
+};
 use massorca_ui::components::text_editing::{TextBuffer, normalize_line_breaks};
+use massorca_ui::components::tooltip::TooltipTrigger;
+use massorca_ui::style::Surface;
 use massorca_ui::tokens::{
     Color, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2,
     SPACE_3, SPACE_4, SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
@@ -680,10 +688,7 @@ fn quoted_markdown_block(text: &str) -> String {
 
 /// Effective character for the team and its Coordinator (Team == Coordinator).
 fn team_effective_character(team: &Team) -> TeamCharacter {
-    team.system_role(SystemRoleKind::Coordinator)
-        .map(|role| swarm_to_team_character(role.character))
-        .filter(|character| *character != TeamCharacter::Unknown)
-        .unwrap_or(team.character)
+    effective_team_character(team)
 }
 
 /// Avatar state for already-published messages in the room thread: `Idle`, or `Unreachable` when
@@ -964,13 +969,15 @@ fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
         })
 }
 
-/// Read-only selectable and copyable (`Ctrl+C` / `Cmd+C`) message body text in the Conference Room.
+/// Read-only selectable and copyable (`Ctrl+C` / `Cmd+C`) message body text in the Conference Room,
+/// rendering parsed `@` mention tokens as rich inline pills while keeping clean multiline selection.
 struct SelectableMessage {
     id: ElementId,
     selector: String,
     focus_handle: FocusHandle,
     buffer: TextBuffer,
-    shaped: Option<Rc<Shaped>>,
+    pills: Vec<InlinePillSpec>,
+    shaped: Option<Rc<InlineLayout>>,
     bounds: Option<Bounds<Pixels>>,
     selecting: bool,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
@@ -988,6 +995,7 @@ impl SelectableMessage {
         id: ElementId,
         selector: String,
         text: &str,
+        pills: Vec<InlinePillSpec>,
         active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
         shell: WeakEntity<Shell>,
         cx: &mut Context<Self>,
@@ -997,6 +1005,7 @@ impl SelectableMessage {
             selector,
             focus_handle: cx.focus_handle(),
             buffer: TextBuffer::new(normalize_line_breaks(text)),
+            pills,
             shaped: None,
             bounds: None,
             selecting: false,
@@ -1005,10 +1014,20 @@ impl SelectableMessage {
         }
     }
 
-    fn set_text_if_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn set_content_if_changed(
+        &mut self,
+        text: &str,
+        pills: Vec<InlinePillSpec>,
+        cx: &mut Context<Self>,
+    ) {
         let normalized = normalize_line_breaks(text);
-        if self.buffer.text() != normalized {
-            self.buffer.set_text(&normalized);
+        let text_changed = self.buffer.text() != normalized;
+        let pills_changed = self.pills != pills;
+        if text_changed || pills_changed {
+            if text_changed {
+                self.buffer.set_text(&normalized);
+            }
+            self.pills = pills;
             self.shaped = None;
             cx.notify();
         }
@@ -1041,6 +1060,18 @@ impl SelectableMessage {
         true
     }
 
+    fn copy_selection_or_all(&self, cx: &App) {
+        let selected = self.buffer.selected_text();
+        let text = if selected.is_empty() {
+            self.buffer.text().to_owned()
+        } else {
+            selected.to_owned()
+        };
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     fn claim_active_selection(&self, cx: &mut Context<Self>) {
         let current_id = cx.entity_id();
         let previous = self
@@ -1058,26 +1089,30 @@ impl SelectableMessage {
         let _ = self.shell.update(cx, |_, cx| cx.notify());
     }
 
-    fn shape(&self, wrap_width: Option<Pixels>, window: &Window, cx: &App) -> Shaped {
-        let text = SharedString::from(self.buffer.text().to_owned());
+    fn shape_inline(
+        &self,
+        wrap_width: Option<Pixels>,
+        pills: &[(std::ops::Range<usize>, Size<Pixels>)],
+        window: &Window,
+        cx: &App,
+    ) -> InlineLayout {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let color = Hsla::from(cx.theme().palette.text.primary);
-        let runs = [TextRun {
-            len: text.len(),
-            font: style.font(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        let lines = window
-            .text_system()
-            .shape_text(text, font_size, &runs, wrap_width, None)
-            .map(|lines| lines.into_vec())
-            .unwrap_or_default();
-        Shaped::new(lines, line_height, wrap_width.unwrap_or(px(0.)))
+        InlineLayout::shape(
+            InlineShapeRequest {
+                text: self.buffer.text(),
+                font: style.font(),
+                font_size,
+                line_height,
+                color,
+                wrap_width,
+                spans: &[],
+                pills,
+            },
+            window,
+        )
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
@@ -1088,15 +1123,31 @@ impl SelectableMessage {
         self.buffer.snap_to_grapheme(shaped.offset_for_point(at))
     }
 
+    fn pill_at(&self, position: Point<Pixels>) -> Option<std::ops::Range<usize>> {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return None;
+        };
+        let at = point(position.x - bounds.left(), position.y - bounds.top());
+        shaped.pill_range_for_point(at)
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.claim_active_selection(cx);
         self.selecting = true;
         let prev = self.buffer.selected();
         let index = self.index_at(event.position);
+        let pill = self.pill_at(event.position);
         match (event.click_count, event.modifiers.shift) {
             (1, true) => self.buffer.select_to(index),
-            (2, _) => self.buffer.select_word_at(index),
+            (2, _) => {
+                if let Some(range) = pill {
+                    self.buffer.move_to(range.start);
+                    self.buffer.select_to(range.end);
+                } else {
+                    self.buffer.select_word_at(index);
+                }
+            }
             (n, _) if n >= 3 => self.buffer.select_line_at(index),
             _ => self.buffer.move_to(index),
         }
@@ -1120,8 +1171,11 @@ impl SelectableMessage {
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            cx.notify();
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1179,13 +1233,19 @@ struct SelectableMessageElement {
     message: Entity<SelectableMessage>,
 }
 
+struct SelectableRequestState {
+    pills: Vec<AnyElement>,
+    pill_sizes: Vec<(std::ops::Range<usize>, Size<Pixels>)>,
+}
+
 struct SelectablePrepaint {
-    shaped: Rc<Shaped>,
-    selection: Vec<PaintQuad>,
+    shaped: Rc<InlineLayout>,
+    selection: Vec<gpui::PaintQuad>,
+    pills: Vec<AnyElement>,
 }
 
 impl Element for SelectableMessageElement {
-    type RequestLayoutState = ();
+    type RequestLayoutState = SelectableRequestState;
     type PrepaintState = SelectablePrepaint;
 
     fn id(&self) -> Option<ElementId> {
@@ -1201,27 +1261,42 @@ impl Element for SelectableMessageElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let (selected, specs) = {
+            let msg = self.message.read(cx);
+            (msg.buffer.selected(), msg.pills.clone())
+        };
+        let mut pills = Vec::with_capacity(specs.len());
+        let mut pill_sizes = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let pill_selected = selected.start < spec.range.end && selected.end > spec.range.start;
+            let mut el = inline_mention_pill(spec, pill_selected, cx);
+            let measured = el.layout_as_root(
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                window,
+                cx,
+            );
+            pills.push(el);
+            pill_sizes.push((spec.range.clone(), measured));
+        }
+
         let style = Style::default();
         let message = self.message.clone();
+        let sizes = pill_sizes.clone();
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let wrap_width = known.width.or(match available.width {
                 AvailableSpace::Definite(width) => Some(width),
                 AvailableSpace::MinContent => Some(px(0.)),
                 AvailableSpace::MaxContent => None,
             });
-            let shaped = message.read(cx).shape(wrap_width, window, cx);
-            let natural_width = shaped
-                .lines
-                .iter()
-                .map(|line| line.size(shaped.line_height).width)
-                .fold(px(0.), Pixels::max)
-                .ceil();
-            let width = known.width.unwrap_or(natural_width);
+            let shaped = message
+                .read(cx)
+                .shape_inline(wrap_width, &sizes, window, cx);
+            let width = known.width.unwrap_or(shaped.content_width);
             size(width, shaped.content_height)
         });
-        (layout, ())
+        (layout, SelectableRequestState { pills, pill_sizes })
     }
 
     fn prepaint(
@@ -1229,28 +1304,35 @@ impl Element for SelectableMessageElement {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> SelectablePrepaint {
         let palette = cx.theme().palette;
-        let shaped = Rc::new(
-            self.message
-                .read(cx)
-                .shape(Some(bounds.size.width), window, cx),
-        );
+        let shaped = Rc::new(self.message.read(cx).shape_inline(
+            Some(bounds.size.width),
+            &state.pill_sizes,
+            window,
+            cx,
+        ));
         let selected = self.message.read(cx).buffer.selected();
         let selection = if !selected.is_empty() {
             shaped.selection_quads(selected, bounds.origin, Hsla::from(palette.selection.bg))
         } else {
             Vec::new()
         };
+        let mut pills = std::mem::take(&mut state.pills);
+        shaped.prepaint_pills(&mut pills, bounds.origin, window, cx);
         let stored = shaped.clone();
         self.message.update(cx, |msg, _| {
             msg.bounds = Some(bounds);
             msg.shaped = Some(stored);
         });
-        SelectablePrepaint { shaped, selection }
+        SelectablePrepaint {
+            shaped,
+            selection,
+            pills,
+        }
     }
 
     fn paint(
@@ -1263,28 +1345,106 @@ impl Element for SelectableMessageElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let line_height = prepaint.shaped.line_height;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for quad in prepaint.selection.drain(..) {
-                window.paint_quad(quad);
-            }
-            for (line, line_top) in prepaint.shaped.lines.iter().zip(&prepaint.shaped.tops) {
-                line.paint(
-                    point(bounds.left(), bounds.top() + *line_top),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .ok();
-            }
-        });
+        let selecting = self.message.read(cx).selecting;
+        if selecting {
+            let msg_move = self.message.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && !bounds.contains(&event.position) {
+                    msg_move.update(cx, |msg, cx| msg.mouse_move(event, window, cx));
+                }
+            });
+            let msg_up = self.message.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    msg_up.update(cx, |msg, cx| msg.mouse_up(event, window, cx));
+                }
+            });
+        }
+        let selection = std::mem::take(&mut prepaint.selection);
+        prepaint.shaped.paint(
+            InlinePaint {
+                bounds,
+                origin: bounds.origin,
+                selection,
+                pills: &mut prepaint.pills,
+                caret: None,
+            },
+            window,
+            cx,
+        );
     }
 }
 
+/// Compact always-visible Copy and Reply/Quote icon buttons for a room message bubble.
+fn message_action_icons(
+    line: &RoomLine,
+    speaker_name: String,
+    selected_text: Option<&str>,
+    selectable: Option<Entity<SelectableMessage>>,
+    frame: &RoomFrame,
+) -> Vec<AnyElement> {
+    if line.text.is_empty() {
+        return Vec::new();
+    }
+    let has_selection = selected_text.is_some();
+    let quote_source = selected_text.unwrap_or(line.text.as_str()).to_owned();
+    let team_id = frame.team.id;
+    let answers_replies = frame.answers_replies;
+    let mut icons = Vec::with_capacity(2);
+    if let Some(msg) = selectable.clone() {
+        let copy_btn = IconButton::new(format!("room-copy-{}", line.id), IconName::Copy, "Copy")
+            .size(ButtonSize::Compact)
+            .surface(Surface::Canvas)
+            .on_click(move |_, cx| {
+                msg.read(cx).copy_selection_or_all(cx);
+            });
+        icons.push(
+            TooltipTrigger::new(format!("room-copy-tip-{}", line.id), "Copy", copy_btn)
+                .into_any_element(),
+        );
+    }
+    let reply_tip = if has_selection {
+        "Quote selection"
+    } else {
+        "Reply"
+    };
+    let shell = frame.shell.clone();
+    let id = line.id.clone();
+    let clear_msg = selectable;
+    let reply_btn = IconButton::new(
+        format!("room-reply-{}", line.id),
+        IconName::MessageSquare,
+        reply_tip,
+    )
+    .size(ButtonSize::Compact)
+    .surface(Surface::Canvas)
+    .on_click(move |window, cx| {
+        let _ = shell.update(cx, |shell, cx| {
+            shell.quote_room_line(
+                team_id,
+                RoomQuoteTarget {
+                    line: id.clone(),
+                    speaker: speaker_name.clone(),
+                    excerpt: quote_source.clone(),
+                    answers_replies,
+                },
+                window,
+                cx,
+            );
+        });
+        if let Some(msg) = &clear_msg {
+            msg.update(cx, |msg, cx| msg.clear_selection(cx));
+        }
+    });
+    icons.push(
+        TooltipTrigger::new(format!("room-reply-tip-{}", line.id), reply_tip, reply_btn)
+            .into_any_element(),
+    );
+    icons
+}
+
 /// One line: a person's bubble on the right, or a bot's row with its character, name, Lead tag, time,
-/// selectable text, Copy/Quote/Reply actions, and its task, routine or choice card.
+/// selectable text with inline mention pills, Copy/Reply icon buttons, and its task, routine or choice card.
 fn line_view(
     index: usize,
     line: &RoomLine,
@@ -1296,6 +1456,8 @@ fn line_view(
     let (team, shell) = (&frame.team, &frame.shell);
     let palette = theme.palette;
     let selectable = (!line.text.is_empty()).then(|| {
+        let parsed_mentions = parse_room_inline_mentions(&line.text, team);
+        let inline_pills = room_inline_pill_specs(&line.id, &parsed_mentions, team);
         let state_id = ElementId::Name(SharedString::from(format!(
             "room-msg-text:{}:{index}:{}",
             team.id.0, line.id
@@ -1304,35 +1466,36 @@ fn line_view(
         let active_selection = frame.active_selection.clone();
         let shell_weak = shell.clone();
         let initial_text = line.text.clone();
+        let initial_pills = inline_pills.clone();
         let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
             SelectableMessage::new(
                 state_id,
                 selector,
                 &initial_text,
+                initial_pills,
                 active_selection,
                 shell_weak,
                 cx,
             )
         });
-        entity.update(cx, |msg, cx| msg.set_text_if_changed(&line.text, cx));
+        entity.update(cx, |msg, cx| {
+            msg.set_content_if_changed(&line.text, inline_pills, cx)
+        });
         entity
     });
     let selected_text = selectable
         .as_ref()
         .and_then(|msg| msg.read(cx).selected_text());
-    let has_selection = selected_text.is_some();
 
     match &line.speaker {
         Speaker::Person => {
-            let quote_source = selected_text
-                .as_deref()
-                .unwrap_or(line.text.as_str())
-                .to_owned();
-            let quote_label = if has_selection {
-                "Quote selection"
-            } else {
-                "Quote"
-            };
+            let action_icons = message_action_icons(
+                line,
+                "You".to_owned(),
+                selected_text.as_deref(),
+                selectable.clone(),
+                frame,
+            );
             let actions = div()
                 .flex()
                 .items_center()
@@ -1343,47 +1506,7 @@ fn line_view(
                         .text_color(palette.text.tertiary)
                         .child(line.time.clone()),
                 )
-                .when_some(selectable.clone(), |row, msg| {
-                    row.when(has_selection, |row| {
-                        let copy_msg = msg.clone();
-                        row.child(
-                            Button::new(format!("room-copy-{}", line.id), "Copy")
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Compact)
-                                .on_click(move |_, cx| {
-                                    copy_msg.read(cx).copy_selection(cx);
-                                }),
-                        )
-                    })
-                })
-                .when(!line.text.is_empty(), |row| {
-                    let (shell, team_id, id) = (shell.clone(), team.id, line.id.clone());
-                    let answers_replies = frame.answers_replies;
-                    let clear_msg = selectable.clone();
-                    row.child(
-                        Button::new(format!("room-quote-{}", line.id), quote_label)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Compact)
-                            .on_click(move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.quote_room_line(
-                                        team_id,
-                                        RoomQuoteTarget {
-                                            line: id.clone(),
-                                            speaker: "You".to_owned(),
-                                            excerpt: quote_source.clone(),
-                                            answers_replies,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                                if let Some(msg) = &clear_msg {
-                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
-                                }
-                            }),
-                    )
-                });
+                .children(action_icons);
             div()
                 .flex()
                 .flex_col()
@@ -1455,21 +1578,20 @@ fn line_view(
                 .map_or(palette.text.primary, |brand| {
                     brand_name_color(brand, palette.surface.canvas)
                 });
-            let quote_source = selected_text
-                .as_deref()
-                .unwrap_or(line.text.as_str())
-                .to_owned();
-            let quote_label = if has_selection {
-                "Quote selection"
-            } else {
-                "Quote"
-            };
+            let action_icons = message_action_icons(
+                line,
+                name.clone(),
+                selected_text.as_deref(),
+                selectable.clone(),
+                frame,
+            );
             let meta = div()
                 .flex()
                 .items_center()
-                .gap(px(SPACE_2))
+                .gap(px(SPACE_1))
                 .child(
                     div()
+                        .mr(px(SPACE_1))
                         .text_style(TYPE_BODY_STRONG)
                         .text_color(name_color)
                         .debug_selector({
@@ -1479,85 +1601,16 @@ fn line_view(
                         .child(name.clone()),
                 )
                 .when_some(badge, |meta, (tag, tone)| {
-                    meta.child(Badge::tag(tag).tone(tone))
+                    meta.child(div().mr(px(SPACE_1)).child(Badge::tag(tag).tone(tone)))
                 })
                 .child(
                     div()
+                        .mr(px(SPACE_1))
                         .text_style(TYPE_CAPTION)
                         .text_color(palette.text.tertiary)
                         .child(line.time.clone()),
                 )
-                .when_some(selectable.clone(), |meta, msg| {
-                    meta.when(has_selection, |meta| {
-                        let copy_msg = msg.clone();
-                        meta.child(
-                            Button::new(format!("room-copy-{}", line.id), "Copy")
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Compact)
-                                .on_click(move |_, cx| {
-                                    copy_msg.read(cx).copy_selection(cx);
-                                }),
-                        )
-                    })
-                });
-            // A bot or Swarm participant's line can be replied to (decision 0122).
-            let reply = matches!(speaker, Speaker::Bot { .. } | Speaker::Swarm { .. })
-                && frame.answers_replies;
-            let meta = meta
-                .when(reply, |meta| {
-                    let (shell, team_id, id) = (shell.clone(), team.id, line.id.clone());
-                    let quote = format!("{name}: {quote_source}");
-                    let clear_msg = selectable.clone();
-                    meta.child(
-                        Button::new(format!("room-reply-{}", line.id), "Reply")
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Compact)
-                            .on_click(move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.reply_to_room_line(
-                                        team_id,
-                                        id.clone(),
-                                        quote.clone(),
-                                        cx,
-                                    );
-                                    shell.focus_room_composer(team_id, window, cx);
-                                });
-                                if let Some(msg) = &clear_msg {
-                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
-                                }
-                            }),
-                    )
-                })
-                .when(!line.text.is_empty(), |meta| {
-                    let (shell, team_id, id, speaker_name) =
-                        (shell.clone(), team.id, line.id.clone(), name.clone());
-                    let answers_replies = frame.answers_replies;
-                    let clear_msg = selectable.clone();
-                    let quote_excerpt = quote_source.clone();
-                    meta.child(
-                        Button::new(format!("room-quote-{}", line.id), quote_label)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Compact)
-                            .on_click(move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.quote_room_line(
-                                        team_id,
-                                        RoomQuoteTarget {
-                                            line: id.clone(),
-                                            speaker: speaker_name.clone(),
-                                            excerpt: quote_excerpt.clone(),
-                                            answers_replies,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                                if let Some(msg) = &clear_msg {
-                                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
-                                }
-                            }),
-                    )
-                });
+                .children(action_icons);
             let body = div()
                 .flex()
                 .flex_1()
@@ -2449,7 +2502,7 @@ mod tests {
         assert!(cx.debug_bounds("room-typing-dots-0").is_some());
         assert!(cx.debug_bounds("room-ask").is_none());
 
-        click(cx, "button:room-reply-Parsed");
+        click(cx, "icon-button:room-reply-Parsed");
         assert!(cx.debug_bounds("room-replying").is_some());
         type_line(&rig, cx, "Why so slow?");
         click(cx, "composer-primary");
@@ -2465,7 +2518,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_host_without_replies_offers_no_reply_and_no_just_ask(cx: &mut TestAppContext) {
+    fn a_host_without_replies_quotes_into_composer_without_reply_banner_and_offers_no_just_ask(
+        cx: &mut TestAppContext,
+    ) {
         let (rig, cx) = open_room(cx);
         rig.updates
             .send(replies_read(false, &[]))
@@ -2473,13 +2528,22 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("room-bot-line").is_some());
+        assert!(cx.debug_bounds("icon-button:room-copy-Parsed").is_some());
+        assert!(cx.debug_bounds("icon-button:room-reply-Parsed").is_some());
         assert!(cx.debug_bounds("button:room-reply-Parsed").is_none());
         assert!(cx.debug_bounds("room-ask").is_none());
         assert!(cx.debug_bounds("room-typing").is_none());
+
+        click(cx, "icon-button:room-reply-Parsed");
+        assert!(cx.debug_bounds("room-replying").is_none());
+        rig.shell.read_with(cx, |shell, cx| {
+            let composer = shell.room_composer_entity(TeamId(1)).expect("composer");
+            assert_eq!(composer.read(cx).draft(cx), "> Mara: Parsed\n");
+        });
     }
 
     #[gpui::test]
-    fn an_at_word_inserts_visual_mention_chips_and_sends_structured_tokens(
+    fn an_at_word_inserts_inline_mention_pills_and_sends_structured_tokens(
         cx: &mut TestAppContext,
     ) {
         use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, RoomMentions};
@@ -2533,64 +2597,62 @@ mod tests {
         assert!(cx.debug_bounds("composer-mention-bot-char-1").is_none());
         assert!(cx.debug_bounds("composer-mention-file-icon-2").is_some());
 
-        // Pick Mara -> removes `@ma` from TextArea and adds chip 1 with TeamCharacterMark + detail.
+        // Pick Mara -> inserts `@Mara ` inline at cursor inside TextArea (no top tag row).
         click(cx, "composer-mention-row-0");
         cx.run_until_parked();
         draw(cx);
         rig.shell.read_with(cx, |shell, cx| {
             let composer = shell.room_composer_entity(TeamId(1)).expect("the composer");
-            assert_eq!(composer.read(cx).draft(cx), "ask ");
+            assert_eq!(composer.read(cx).draft(cx), "ask @Mara ");
             assert_eq!(composer.read(cx).mention_chips().len(), 1);
         });
         assert!(cx.debug_bounds("composer-mention-menu").is_none());
-        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
-        assert!(cx.debug_bounds("composer-mention-chip-char-1").is_some());
-        assert!(cx.debug_bounds("composer-mention-chip-detail-1").is_some());
-        assert!(cx.debug_bounds("composer-mention-remove-1").is_some());
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
+        assert!(cx.debug_bounds("composer-inline-mention-1").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-char-1").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-kind-1").is_some());
 
-        // Add a Project mention chip as well while preserving existing chips.
-        rig.shell.update(cx, |shell, cx| {
-            let composer = shell.room_composer_entity(TeamId(1)).expect("the composer");
-            composer.update(cx, |composer, cx| {
-                let mut text = composer.draft(cx);
-                text.push_str("@du");
-                composer.set_draft(&text, cx);
-            });
-        });
+        // Add a Project mention pill inline after typing further.
+        let composer = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_composer_entity(TeamId(1)))
+            .expect("the composer");
+        composer.update_in(cx, |composer, window, cx| composer.focus(window, cx));
         cx.run_until_parked();
-        let Some(Command::Room(RoomCommand::Mentions { reply, .. })) = rig.script.next() else {
-            panic!("second @ word asks for suggestions");
-        };
-        let _ = reply.send(Ok(RoomMentions {
-            mentions: vec![RoomMention {
-                kind: RoomMentionKind::Project,
-                id: "p1".into(),
-                label: "duwest".into(),
-                insert: "@project:duwest".into(),
-                project: None,
-            }],
-        }));
+        cx.simulate_input("about @du");
+        cx.run_until_parked();
+        let mut answered_mentions = false;
+        while let Some(cmd) = rig.script.next() {
+            if let Command::Room(RoomCommand::Mentions { reply, .. }) = cmd {
+                answered_mentions = true;
+                let _ = reply.send(Ok(RoomMentions {
+                    mentions: vec![RoomMention {
+                        kind: RoomMentionKind::Project,
+                        id: "p1".into(),
+                        label: "duwest".into(),
+                        insert: "@project:duwest".into(),
+                        project: None,
+                    }],
+                }));
+            }
+        }
+        assert!(answered_mentions, "second @ word asks for suggestions");
         cx.run_until_parked();
         draw(cx);
         click(cx, "composer-mention-row-0");
         cx.run_until_parked();
         draw(cx);
-        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
-        assert!(cx.debug_bounds("composer-mention-chip-icon-2").is_some());
-        assert!(cx.debug_bounds("composer-mention-chip-detail-2").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-1").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-2").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-icon-2").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-kind-2").is_some());
 
-        // Remove chip 1 (`@Mara`) via its `×` button and send with remaining `@project:duwest` chip.
-        click(cx, "composer-mention-remove-1");
-        cx.run_until_parked();
-        draw(cx);
-        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
-        assert!(cx.debug_bounds("composer-mention-chip-2").is_some());
-
+        // Sending preserves both inline structured tokens in place.
         click(cx, "composer-primary");
         let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
-            panic!("Send posts the serialized mention tokens");
+            panic!("Send posts the serialized inline mention tokens");
         };
-        assert_eq!(params.text, "@project:duwest ask");
+        assert_eq!(params.text, "ask @Mara about @project:duwest");
     }
 
     fn swarm_snapshot(running: bool) -> TeamSwarmState {
@@ -3032,7 +3094,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn message_bodies_are_selectable_copyable_with_ctrl_c_and_quotable_preserving_reply_to(
+    fn message_bodies_are_selectable_copyable_with_ctrl_c_and_always_show_copy_and_reply_icon_buttons(
         cx: &mut TestAppContext,
     ) {
         let (mut rig, cx) = open_room(cx);
@@ -3044,6 +3106,46 @@ mod tests {
             .expect("the store listens");
         cx.run_until_parked();
         draw(cx);
+
+        // Always-visible compact Copy & Reply icon buttons exist from the start on user and bot bubbles,
+        // with no loose Copy / Reply / Quote text buttons.
+        assert!(
+            cx.debug_bounds("icon-button:room-copy-alpha beta gamma")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("icon-button:room-reply-alpha beta gamma")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("icon-button:room-copy-hello world snippet")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("icon-button:room-reply-hello world snippet")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("button:room-copy-hello world snippet")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("button:room-reply-hello world snippet")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("button:room-quote-hello world snippet")
+                .is_none()
+        );
+
+        // Clicking Copy without an active selection copies the full message text.
+        click(cx, "icon-button:room-copy-hello world snippet");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("hello world snippet")
+        );
 
         let bot_text_bounds = cx
             .debug_bounds("room-message-text-hello world snippet")
@@ -3072,11 +3174,6 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
 
-        assert!(
-            cx.debug_bounds("button:room-copy-hello world snippet")
-                .is_some(),
-            "selecting text surfaces Copy action"
-        );
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-c"
         } else {
@@ -3090,7 +3187,7 @@ mod tests {
         assert!("hello world snippet".starts_with(&copied));
 
         // Quote selection into the composer preserving `reply_to` and the quote banner.
-        click(cx, "button:room-quote-hello world snippet");
+        click(cx, "icon-button:room-reply-hello world snippet");
         assert!(cx.debug_bounds("room-replying").is_some());
         let banner_quote = rig
             .shell
@@ -3115,12 +3212,12 @@ mod tests {
         }));
         cx.run_until_parked();
 
-        // Quoting a person's message without selection also populates the quote banner & reply_to.
+        // Replying to a person's message without selection also populates the quote banner & reply_to.
         assert!(
             cx.debug_bounds("room-message-text-alpha beta gamma")
                 .is_some()
         );
-        click(cx, "button:room-quote-alpha beta gamma");
+        click(cx, "icon-button:room-reply-alpha beta gamma");
         let person_quote = rig
             .shell
             .read_with(cx, |shell, _| shell.room_page.reply.clone());
@@ -3132,6 +3229,183 @@ mod tests {
                 "You: alpha beta gamma".to_owned()
             ))
         );
+    }
+
+    #[gpui::test]
+    fn multiline_and_paragraph_drag_selection_copies_full_selection_and_renders_inline_mention_pills(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[]);
+        let mut record = team("t1", "Desarrollo");
+        record.team.character = TeamCharacter::Blob;
+        record.bots = vec![bot("b1", "Mara", false)];
+        let mut swarm = swarm_snapshot(true);
+        swarm.system_roles[0].character = SwarmCharacter::Hexagon;
+
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Conference(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        let multiline_body = "First line with @project:duwest and @Mara.\n\nSecond paragraph mentions @file:src/main.rs, @team:Core, @Coordinator, @Monitor, and @parser-worker across multiple lines.";
+        let mut coord_msg = line(RoomAuthor::Bot, None, multiline_body);
+        coord_msg.id = "coord-msg".into();
+        let mut monitor_msg = line(RoomAuthor::Bot, None, "Monitor status OK");
+        monitor_msg.id = "monitor-msg".into();
+        monitor_msg.bot_name = Some("Monitor".into());
+
+        rig.updates
+            .send(StoreUpdate::TeamRoom(TeamRoomRead {
+                team: "t1".into(),
+                number: 1,
+                answers_cards: true,
+                answers_replies: true,
+                typing: Vec::new(),
+                delegations: Vec::new(),
+                room: Ok(vec![coord_msg, monitor_msg]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        // Team header character resolves consistently from Coordinator character (`Hexagon`).
+        assert!(cx.debug_bounds("team-pill").is_some());
+        rig.shell.read_with(cx, |shell, _| {
+            let t = shell.model.teams().team(TeamId(1)).expect("team");
+            assert_eq!(team_effective_character(t), TeamCharacter::Hexagon);
+        });
+
+        // Copy & Reply icon buttons appear on Coordinator and Monitor bubbles too.
+        assert!(cx.debug_bounds("icon-button:room-copy-coord-msg").is_some());
+        assert!(
+            cx.debug_bounds("icon-button:room-reply-coord-msg")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("icon-button:room-copy-monitor-msg")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("icon-button:room-reply-monitor-msg")
+                .is_some()
+        );
+
+        // Rich inline mention pills render inside the Coordinator bubble.
+        for (pill_sel, kind_sel) in [
+            (
+                "room-inline-mention-coord-msg-0",
+                "room-inline-mention-kind-coord-msg-0",
+            ),
+            (
+                "room-inline-mention-coord-msg-1",
+                "room-inline-mention-kind-coord-msg-1",
+            ),
+            (
+                "room-inline-mention-coord-msg-2",
+                "room-inline-mention-kind-coord-msg-2",
+            ),
+            (
+                "room-inline-mention-coord-msg-3",
+                "room-inline-mention-kind-coord-msg-3",
+            ),
+            (
+                "room-inline-mention-coord-msg-4",
+                "room-inline-mention-kind-coord-msg-4",
+            ),
+            (
+                "room-inline-mention-coord-msg-5",
+                "room-inline-mention-kind-coord-msg-5",
+            ),
+            (
+                "room-inline-mention-coord-msg-6",
+                "room-inline-mention-kind-coord-msg-6",
+            ),
+        ] {
+            assert!(
+                cx.debug_bounds(pill_sel).is_some(),
+                "inline pill {pill_sel} renders"
+            );
+            assert!(
+                cx.debug_bounds(kind_sel).is_some(),
+                "inline pill {kind_sel} renders kind label"
+            );
+        }
+        assert!(
+            cx.debug_bounds("room-inline-mention-icon-coord-msg-0")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-char-coord-msg-1")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-file-icon-coord-msg-2")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-icon-coord-msg-3")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-char-coord-msg-4")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-char-coord-msg-5")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("room-inline-mention-char-coord-msg-6")
+                .is_some()
+        );
+
+        // Drag vertically from top-left of multiline message down past the bottom of the last paragraph.
+        let bounds = cx
+            .debug_bounds("room-message-text-coord-msg")
+            .expect("multiline message bounds");
+        assert!(f32::from(bounds.size.height) >= 40.0);
+        let drag_start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+        let drag_end = point(bounds.right() + px(24.0), bounds.bottom() + px(18.0));
+        cx.simulate_mouse_move(drag_start, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            drag_end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_up(drag_end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("Ctrl+C / Cmd+C copies full multiline selection");
+        assert_eq!(copied, multiline_body);
     }
 
     #[gpui::test]

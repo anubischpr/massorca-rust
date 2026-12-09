@@ -10,8 +10,7 @@ use gpui::{
 };
 
 use super::policy::{
-    MentionChip, MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name,
-    visible_attachments,
+    MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name, visible_attachments,
 };
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize};
@@ -35,19 +34,12 @@ use crate::tokens::{
 const CHIP_NAME_MAX: usize = 24;
 
 struct ChipSpec {
-    id: u64,
     key: (&'static str, usize),
-    chip_id: Option<(&'static str, usize)>,
     group_name: SharedString,
-    chip_selector: Option<String>,
-    detail_selector: Option<String>,
     remove_selector: String,
     leading: AnyElement,
     label: String,
-    detail: Option<String>,
-    always_show_remove: bool,
     remove_label: &'static str,
-    tooltip_text: Option<SharedString>,
 }
 
 impl Composer {
@@ -342,7 +334,7 @@ impl Composer {
         let remove_focused = remove_focus.is_focused(window);
         let group_name = spec.group_name;
         let remove_selector = spec.remove_selector;
-        let mut chip = div()
+        let chip = div()
             .group(group_name.clone())
             .flex()
             .flex_none()
@@ -357,28 +349,11 @@ impl Composer {
             .border_color(p.border.subtle)
             .text_style(TYPE_LABEL)
             .text_color(p.text.primary)
-            .when_some(spec.chip_selector, |el, selector| {
-                el.debug_selector(move || selector.clone())
-            })
-            .child(spec.leading);
-        chip = chip.child(div().min_w_0().child(spec.label));
-        if let Some(detail) = spec.detail {
-            let detail_selector = spec.detail_selector;
-            chip = chip.child(
-                div()
-                    .min_w_0()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.text.tertiary)
-                    .when_some(detail_selector, |el, selector| {
-                        el.debug_selector(move || selector.clone())
-                    })
-                    .child(detail),
-            );
-        }
-        let always_show = spec.always_show_remove;
+            .child(spec.leading)
+            .child(div().min_w_0().child(spec.label));
         let remove_slot = div()
             .debug_selector(move || remove_selector.clone())
-            .when(!always_show && !remove_focused, |slot| {
+            .when(!remove_focused, |slot| {
                 slot.opacity(0.)
                     .group_hover(group_name.clone(), |slot| slot.opacity(1.))
             })
@@ -393,18 +368,7 @@ impl Composer {
                         });
                     }),
             );
-        let chip = chip.child(remove_slot);
-        match (spec.chip_id, spec.tooltip_text) {
-            (Some((tip_id, _)), Some(tip)) => {
-                let id_usize = spec.id as usize;
-                div()
-                    .id((tip_id, id_usize))
-                    .tooltip(tooltip_view(Tooltip::new(tip)))
-                    .child(chip)
-                    .into_any_element()
-            }
-            _ => chip.into_any_element(),
-        }
+        chip.child(remove_slot).into_any_element()
     }
 
     fn attachment_chip(
@@ -418,22 +382,15 @@ impl Composer {
         let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
         self.removable_chip(
             ChipSpec {
-                id,
                 key: ("composer-chip-focus", id as usize),
-                chip_id: None,
                 group_name: format!("composer-chip-{id}").into(),
-                chip_selector: None,
-                detail_selector: None,
                 remove_selector: format!("chip-remove-{id}"),
                 leading: Icon::new(IconName::File)
                     .size(IconSize::Small)
                     .color(p.text.secondary)
                     .into_any_element(),
                 label,
-                detail: None,
-                always_show_remove: false,
                 remove_label: "Remove attachment",
-                tooltip_text: None,
             },
             move |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)),
             window,
@@ -441,88 +398,12 @@ impl Composer {
         )
     }
 
-    fn mention_chip(
-        &self,
-        chip: &MentionChip,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = cx.theme().palette;
-        let id = chip.id;
-        let leading: AnyElement = if let Some(agent) = chip.agent {
-            div()
-                .flex_none()
-                .debug_selector(move || format!("composer-mention-chip-agent-{id}"))
-                .child(AgentIcon::new(agent).size(AgentIconSize::XSmall))
-                .into_any_element()
-        } else if let MentionKind::Bot(Some(character)) = chip.kind {
-            div()
-                .flex_none()
-                .debug_selector(move || format!("composer-mention-chip-char-{id}"))
-                .child(
-                    TeamCharacterMark::new(character.shape, chip.label.clone())
-                        .id(format!("composer-mention-chip-char-{id}"))
-                        .size(SIZE_ICON_SM)
-                        .state(character.state),
-                )
-                .into_any_element()
-        } else if chip.kind == MentionKind::File {
-            div()
-                .flex_none()
-                .debug_selector(move || format!("composer-mention-chip-file-icon-{id}"))
-                .child(file_icon::file_glyph(&chip.label, &p))
-                .into_any_element()
-        } else {
-            let (icon, icon_color) = mention_kind_icon(chip.kind, &p);
-            div()
-                .flex_none()
-                .debug_selector(move || format!("composer-mention-chip-icon-{id}"))
-                .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
-                .into_any_element()
-        };
-        let label = truncate_name(&chip.label, CHIP_NAME_MAX);
-        let detail = chip
-            .detail
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| truncate_name(text, CHIP_NAME_MAX));
-        let tip: SharedString = match &chip.detail {
-            Some(detail) if !detail.trim().is_empty() => {
-                format!("{}: {} · {detail}", chip.kind.label(), chip.insert).into()
-            }
-            _ => format!("{}: {}", chip.kind.label(), chip.insert).into(),
-        };
-        self.removable_chip(
-            ChipSpec {
-                id,
-                key: ("composer-mention-chip-focus", id as usize),
-                chip_id: Some(("composer-mention-chip", id as usize)),
-                group_name: format!("composer-mention-chip-{id}").into(),
-                chip_selector: Some(format!("composer-mention-chip-{id}")),
-                detail_selector: Some(format!("composer-mention-chip-detail-{id}")),
-                remove_selector: format!("composer-mention-remove-{id}"),
-                leading,
-                label,
-                detail,
-                always_show_remove: true,
-                remove_label: "Remove mention",
-                tooltip_text: Some(tip),
-            },
-            move |this, cx| this.remove_mention_chip(id, cx),
-            window,
-            cx,
-        )
-    }
-
-    /// The chip row: typed mention chips plus file attachments; attachments collapse past four.
+    /// The attachment chip row; collapses past four. Inline `@` mentions render directly inside `TextArea`.
     fn chips(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.attachments.is_empty() && self.mention_chips.is_empty() {
+        if self.attachments.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_wrap().gap(px(SPACE_1));
-        for chip in &self.mention_chips {
-            row = row.child(self.mention_chip(chip, window, cx));
-        }
         let (shown, hidden) = visible_attachments(self.attachments.len());
         for attachment in self.attachments.iter().take(shown) {
             row = row.child(self.attachment_chip(attachment, window, cx));

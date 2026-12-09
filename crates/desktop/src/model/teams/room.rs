@@ -232,7 +232,7 @@ fn swarm_speaker(message: &TeamRoomMessage, team: &Team) -> Option<Speaker> {
             kind: SwarmSenderKind::Coordinator,
             sender_id: role.map(|r| r.id.clone()),
             name: "Coordinator".to_owned(),
-            character: role.map_or(team.character, |r| swarm_to_team_character(r.character)),
+            character: effective_team_character(team),
         });
     }
     if name.eq_ignore_ascii_case("monitor") {
@@ -241,12 +241,21 @@ fn swarm_speaker(message: &TeamRoomMessage, team: &Team) -> Option<Speaker> {
             kind: SwarmSenderKind::Monitor,
             sender_id: role.map(|r| r.id.clone()),
             name: "Monitor".to_owned(),
-            character: role.map_or(TeamCharacter::Diamond, |r| {
-                swarm_to_team_character(r.character)
-            }),
+            character: role
+                .map(|r| swarm_to_team_character(r.character))
+                .filter(|c| *c != TeamCharacter::Unknown)
+                .unwrap_or(TeamCharacter::Diamond),
         });
     }
     None
+}
+
+/// Effective character for `team`, governed by its Coordinator system role when present.
+fn effective_team_character(team: &Team) -> TeamCharacter {
+    team.system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(team.character)
 }
 
 /// A quoted line as a reply shows it: who wrote it, then its text.

@@ -8,6 +8,7 @@ mod pointer;
 mod render;
 mod shaping;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -17,8 +18,9 @@ use gpui::{
 };
 
 use super::input::{self, InputHost, impl_input_handler};
-use super::layout::Shaped;
+use super::layout::InlineLayout;
 use super::{TextBuffer, normalize_line_breaks};
+use crate::components::composer::MentionChip;
 use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
@@ -59,6 +61,13 @@ pub(crate) const KEY_CONTEXT: &str = "TextArea";
 /// Binds the text area keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
     key_table::bind_group(cx, KeyGroup::TextArea);
+}
+
+/// An inline mention token tracked at a UTF-8 byte range inside a [`TextArea`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineMention {
+    pub range: Range<usize>,
+    pub chip: MentionChip,
 }
 
 /// A key the owner decides about: sending, queueing, leaving the editor, or driving an open popup menu.
@@ -103,7 +112,7 @@ pub struct TextArea {
     max_height: f32,
     disabled: bool,
     /// The last paint, for hit tests, the caret and IME geometry.
-    shaped: Option<Rc<Shaped>>,
+    shaped: Option<Rc<InlineLayout>>,
     bounds: Option<Bounds<Pixels>>,
     scroll: Pixels,
     /// Scroll so the caret row is in view on the next paint; set by edits and caret moves.
@@ -113,6 +122,12 @@ pub struct TextArea {
     highlight_mentions: bool,
     /// When true, Up/Down/Tab emit [`TextAreaKey`] events instead of moving the caret or tabbing away.
     intercept_menu_keys: bool,
+    /// Tracked inline mention pills embedded directly in `buffer`.
+    mentions: Vec<InlineMention>,
+    /// Catalog of known mention chips keyed by their `insert` token for undo/redo and draft restore.
+    mention_catalog: BTreeMap<String, MentionChip>,
+    /// Snapshot of text captured right before a `TextBuffer` edit to reconcile inline mention ranges.
+    pre_edit_text: Option<String>,
 }
 
 impl EventEmitter<TextAreaEvent> for TextArea {}
@@ -141,6 +156,9 @@ impl TextArea {
             selecting: false,
             highlight_mentions: false,
             intercept_menu_keys: false,
+            mentions: Vec::new(),
+            mention_catalog: BTreeMap::new(),
+            pre_edit_text: None,
         }
     }
 
@@ -209,6 +227,108 @@ impl TextArea {
         self.buffer.cursor()
     }
 
+    /// Active inline mentions currently embedded in the text, ordered by byte start.
+    pub fn inline_mentions(&self) -> &[InlineMention] {
+        &self.mentions
+    }
+
+    /// Active mention chips currently embedded in the text, ordered by byte start.
+    pub fn mention_chips(&self) -> Vec<MentionChip> {
+        self.mentions.iter().map(|m| m.chip.clone()).collect()
+    }
+
+    /// Whether any inline mention overlaps UTF-8 byte `range`.
+    pub fn has_mention_overlapping(&self, range: &Range<usize>) -> bool {
+        self.mentions
+            .iter()
+            .any(|m| m.range.start < range.end && m.range.end > range.start)
+    }
+
+    /// Replaces UTF-8 byte `range` with `chip.insert` (plus a trailing space when not already
+    /// followed by whitespace) and registers `chip` as an atomic inline mention pill.
+    pub fn insert_mention_at_range(
+        &mut self,
+        range: Range<usize>,
+        chip: MentionChip,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editable() {
+            return;
+        }
+        let text = self.buffer.text();
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len()).max(start);
+        let followed_by_space = text
+            .get(end..)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+        let token = chip.insert.as_ref();
+        let replacement = if followed_by_space {
+            token.to_owned()
+        } else {
+            format!("{token} ")
+        };
+        let token_range = start..start + token.len();
+
+        let old_text = text.to_owned();
+        self.input_will_edit();
+        let changed = self.buffer.replace_byte_range(start..end, &replacement);
+        if followed_by_space {
+            // Advance caret past the single existing space so typing continues smoothly.
+            let next_pos = token_range.end
+                + self.buffer.text()[token_range.end..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+            self.buffer.move_to(next_pos);
+        }
+        self.reconcile_mentions(&old_text, false);
+        self.mentions
+            .retain(|m| m.range.end <= token_range.start || m.range.start >= token_range.end);
+        self.mention_catalog
+            .insert(chip.insert.to_string(), chip.clone());
+        self.mentions.push(InlineMention {
+            range: token_range,
+            chip,
+        });
+        self.mentions.sort_by_key(|m| m.range.start);
+        if changed {
+            cx.emit(TextAreaEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    /// Removes the inline mention with `id` from the buffer, returning `true` if removed.
+    pub fn remove_mention_by_id(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if !self.editable() {
+            return false;
+        }
+        let Some(pos) = self.mentions.iter().position(|m| m.chip.id == id) else {
+            return false;
+        };
+        let range = self.mentions[pos].range.clone();
+        let text = self.buffer.text();
+        let delete_end = if text
+            .get(range.end..)
+            .is_some_and(|rest| rest.starts_with(' '))
+        {
+            range.end + 1
+        } else {
+            range.end
+        };
+        let delete_range = range.start..delete_end;
+        self.edit_in_place(|buffer| buffer.replace_byte_range(delete_range, ""), cx);
+        true
+    }
+
+    /// Clears tracked inline mention pills without changing plain text.
+    pub fn clear_mentions(&mut self, cx: &mut Context<Self>) {
+        if !self.mentions.is_empty() || !self.mention_catalog.is_empty() {
+            self.mentions.clear();
+            self.mention_catalog.clear();
+            cx.notify();
+        }
+    }
+
     /// Whether an IME composition is in progress; Enter then confirms it.
     pub fn is_composing(&self) -> bool {
         self.buffer.marked().is_some()
@@ -217,7 +337,19 @@ impl TextArea {
     /// Replaces the whole text without a window; emits `Changed` when the text differed.
     pub fn set_text_in_place(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = normalize_line_breaks(text);
-        self.edit_in_place(|buffer| buffer.set_text(&text), cx);
+        if text.is_empty() {
+            self.mentions.clear();
+            self.mention_catalog.clear();
+        }
+        let old_text = self.buffer.text().to_owned();
+        if self.editable() {
+            self.input_will_edit();
+            if self.buffer.set_text(&text) {
+                self.reconcile_mentions(&old_text, !text.is_empty());
+                cx.emit(TextAreaEvent::Changed);
+            }
+            cx.notify();
+        }
     }
 
     /// Empties the area without a window, as after a send.
@@ -248,9 +380,13 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         if self.editable() {
+            let old_text = self.buffer.text().to_owned();
             self.input_will_edit();
             if change(&mut self.buffer) {
+                self.reconcile_mentions(&old_text, false);
                 cx.emit(TextAreaEvent::Changed);
+            } else {
+                self.pre_edit_text = None;
             }
             cx.notify();
         }
@@ -264,8 +400,18 @@ impl TextArea {
     /// Replaces the text and puts the caret at its end; emits `Changed` only when it differs.
     pub fn set_text(&mut self, text: impl AsRef<str>, window: &mut Window, cx: &mut Context<Self>) {
         let text = normalize_line_breaks(text.as_ref());
+        if text.is_empty() {
+            self.mentions.clear();
+            self.mention_catalog.clear();
+        }
+        let old_text = self.buffer.text().to_owned();
         self.input_will_edit();
         let changed = self.buffer.set_text(&text);
+        if changed {
+            self.reconcile_mentions(&old_text, !text.is_empty());
+        } else {
+            self.pre_edit_text = None;
+        }
         input::after_edit(self, changed, window, cx);
     }
 
@@ -295,6 +441,101 @@ impl TextArea {
     ) {
         input::edit(self, window, cx, change);
     }
+
+    /// Updates tracked inline mention byte ranges after `buffer.text()` changes from `old_text`.
+    /// When `restore_catalog` is true (undo, redo, or non-empty `set_text`), restores any
+    /// previously cataloged mention tokens present in the newly inserted/restored regions.
+    pub(super) fn reconcile_mentions(&mut self, old_text: &str, restore_catalog: bool) {
+        self.pre_edit_text = None;
+        let new_text = self.buffer.text();
+        if old_text == new_text {
+            self.mentions.retain(|m| {
+                m.range.end <= new_text.len()
+                    && new_text.get(m.range.clone()) == Some(m.chip.insert.as_ref())
+            });
+            return;
+        }
+
+        let mut prefix = 0usize;
+        for (a, b) in old_text.char_indices().zip(new_text.chars()) {
+            if old_text[a.0..].starts_with(b) {
+                prefix = a.0 + b.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let old_rem = &old_text[prefix..];
+        let new_rem = &new_text[prefix..];
+        let mut suffix = 0usize;
+        for (ca, cb) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
+            if ca == cb {
+                suffix += ca.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let old_edit = prefix..old_text.len() - suffix;
+        let new_edit = prefix..new_text.len() - suffix;
+        let delta = new_text.len() as isize - old_text.len() as isize;
+
+        let mut updated = Vec::with_capacity(self.mentions.len());
+        for mut mention in self.mentions.drain(..) {
+            if mention.range.end <= old_edit.start {
+                if new_text.get(mention.range.clone()) == Some(mention.chip.insert.as_ref()) {
+                    updated.push(mention);
+                }
+            } else if mention.range.start >= old_edit.end {
+                let start = (mention.range.start as isize + delta) as usize;
+                let end = (mention.range.end as isize + delta) as usize;
+                let shifted = start..end;
+                if new_text.get(shifted.clone()) == Some(mention.chip.insert.as_ref()) {
+                    mention.range = shifted;
+                    updated.push(mention);
+                }
+            }
+        }
+
+        if restore_catalog && !self.mention_catalog.is_empty() {
+            for (token, chip) in &self.mention_catalog {
+                if token.is_empty() {
+                    continue;
+                }
+                let mut search_from = 0usize;
+                while let Some(rel) = new_text[search_from..].find(token.as_str()) {
+                    let start = search_from + rel;
+                    let end = start + token.len();
+                    search_from = end;
+                    let overlaps_existing = updated
+                        .iter()
+                        .any(|m| m.range.start < end && m.range.end > start);
+                    if overlaps_existing {
+                        continue;
+                    }
+                    let leading_ok = start == 0
+                        || new_text[..start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_');
+                    let trailing_ok = end == new_text.len()
+                        || new_text[end..].chars().next().is_some_and(|ch| {
+                            ch.is_whitespace()
+                                || matches!(ch, ',' | '.' | ';' | ':' | ')' | ']' | '!' | '?')
+                        });
+                    let touches_edit = start < new_edit.end && end > new_edit.start;
+                    if leading_ok && trailing_ok && (touches_edit || old_text.is_empty()) {
+                        updated.push(InlineMention {
+                            range: start..end,
+                            chip: chip.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        updated.sort_by_key(|m| m.range.start);
+        self.mentions = updated;
+    }
 }
 
 impl InputHost for TextArea {
@@ -315,6 +556,9 @@ impl InputHost for TextArea {
     }
 
     fn input_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_text) = self.pre_edit_text.take() {
+            self.reconcile_mentions(&old_text, false);
+        }
         cx.emit(TextAreaEvent::Changed);
     }
 
@@ -324,6 +568,7 @@ impl InputHost for TextArea {
 
     fn input_will_edit(&mut self) {
         self.ensure_caret = true;
+        self.pre_edit_text = Some(self.buffer.text().to_owned());
     }
 
     fn layout_bounds(
@@ -360,6 +605,9 @@ impl_input_handler!(TextArea);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::agent_icon::AgentKind;
+    use crate::components::composer::MentionKind;
+    use crate::components::team_character::{CharacterState, TeamShape};
     use crate::key_table::{REDO_KEYS, UNDO_KEYS, platform_keys};
     use gpui::{
         ClipboardItem, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
@@ -613,5 +861,76 @@ mod tests {
         area.update_in(cx, |area, window, cx| {
             assert!(!area.accepts_text_input(window, cx));
         });
+    }
+
+    #[gpui::test]
+    fn inline_mention_renders_pill_navigates_atomically_and_deletes_atomically_on_backspace(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::composer::MentionCharacter;
+
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx));
+        focus_and_draw(&area, cx);
+        cx.simulate_input("ask @ma");
+
+        let mara_chip = MentionChip {
+            id: 7,
+            kind: MentionKind::Bot(Some(MentionCharacter {
+                shape: TeamShape::Hexagon,
+                state: CharacterState::Idle,
+            })),
+            agent: Some(AgentKind::Claude),
+            key: "b1".into(),
+            label: "Mara".into(),
+            detail: Some("Reviewer".into()),
+            insert: "@Mara".into(),
+        };
+
+        area.update(cx, |area, cx| {
+            area.insert_mention_at_range(4..7, mara_chip.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(text_of(&area, cx), "ask @Mara ");
+        assert_eq!(area.read_with(cx, |a, _| a.inline_mentions().len()), 1);
+        assert_eq!(
+            area.read_with(cx, |a, _| a.inline_mentions()[0].range.clone()),
+            4..9
+        );
+        assert!(cx.debug_bounds("composer-inline-mention-7").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-agent-7").is_some());
+        assert!(cx.debug_bounds("composer-inline-mention-kind-7").is_some());
+
+        // Left from after space -> `9` (`|@Mara ` -> `@Mara|`), Left again jumps atomically to `4`.
+        cx.simulate_keystrokes("left");
+        assert_eq!(area.read_with(cx, |a, _| a.cursor()), 9);
+        cx.simulate_keystrokes("left");
+        assert_eq!(area.read_with(cx, |a, _| a.cursor()), 4);
+        cx.simulate_keystrokes("right");
+        assert_eq!(area.read_with(cx, |a, _| a.cursor()), 9);
+
+        // Single Backspace at `9` deletes the entire `@Mara` pill atomically, leaving `"ask  "`.
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text_of(&area, cx), "ask  ");
+        assert!(area.read_with(cx, |a, _| a.inline_mentions().is_empty()));
+        assert!(cx.debug_bounds("composer-inline-mention-7").is_none());
+
+        // Undo restores `@Mara` and re-links its inline mention pill.
+        cx.simulate_keystrokes(UNDO_KEYS);
+        cx.run_until_parked();
+        assert_eq!(text_of(&area, cx), "ask @Mara ");
+        assert_eq!(area.read_with(cx, |a, _| a.inline_mentions().len()), 1);
+        assert!(cx.debug_bounds("composer-inline-mention-7").is_some());
+
+        // Editing before the pill shifts its range without breaking it.
+        cx.simulate_keystrokes(platform_keys("cmd-up", "ctrl-home"));
+        cx.simulate_input("please ");
+        cx.run_until_parked();
+        assert_eq!(text_of(&area, cx), "please ask @Mara ");
+        assert_eq!(
+            area.read_with(cx, |a, _| a.inline_mentions()[0].range.clone()),
+            11..16
+        );
     }
 }

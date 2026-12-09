@@ -1,12 +1,19 @@
-//! Shaping and measuring the multi-line text: the wrapped lines at a width, the runs that carry
-//! the text colour and the IME underline, and the height the text needs.
+//! Shaping and measuring the multi-line text: the wrapped rows at a width, inline mention
+//! pill specs, the runs that carry text colour and IME underline, and the height the text needs.
 
 use std::ops::Range;
 
-use gpui::{App, Font, Hsla, Pixels, SharedString, TextRun, UnderlineStyle, Window, px};
+use gpui::{App, Hsla, Pixels, SharedString, Size, UnderlineStyle, Window, px};
+#[cfg(test)]
+use gpui::{Font, TextRun};
 
 use super::TextArea;
-use crate::components::text_editing::layout::Shaped;
+use crate::components::composer::MentionKind;
+use crate::components::text_editing::layout::{
+    InlineLayout, InlinePillIcon, InlinePillSpec, InlinePillTone, InlineShapeRequest,
+    InlineTextSpan,
+};
+use crate::icon::IconName;
 use crate::theme::ActiveTheme;
 use crate::tokens::Palette;
 
@@ -59,8 +66,72 @@ fn classify_mention_token(token: &str) -> Option<InlineMentionKind> {
 }
 
 impl TextArea {
-    /// The text as lines wrapped to `width`; empty text shows the placeholder.
-    pub(super) fn shape(&self, width: Pixels, window: &Window, cx: &App) -> Shaped {
+    /// Builds [`InlinePillSpec`] descriptors for all active inline mentions in the buffer.
+    pub(super) fn pill_specs(&self) -> Vec<InlinePillSpec> {
+        self.mentions
+            .iter()
+            .map(|mention| {
+                let chip = &mention.chip;
+                let id = chip.id;
+                let (icon, icon_selector) = if let Some(agent) = chip.agent {
+                    (
+                        InlinePillIcon::Agent(agent),
+                        Some(format!("composer-inline-mention-agent-{id}").into()),
+                    )
+                } else if let MentionKind::Bot(Some(character)) = chip.kind {
+                    (
+                        InlinePillIcon::Character {
+                            shape: character.shape,
+                            state: character.state,
+                        },
+                        Some(format!("composer-inline-mention-char-{id}").into()),
+                    )
+                } else if chip.kind == MentionKind::File {
+                    (
+                        InlinePillIcon::File(chip.label.clone()),
+                        Some(format!("composer-inline-mention-file-icon-{id}").into()),
+                    )
+                } else {
+                    let icon_name = match chip.kind {
+                        MentionKind::Agent | MentionKind::Bot(_) => IconName::Bot,
+                        MentionKind::File => IconName::File,
+                        MentionKind::Session => IconName::MessageSquare,
+                        MentionKind::Team => IconName::Users,
+                        MentionKind::Project => IconName::Folder,
+                    };
+                    (
+                        InlinePillIcon::Icon(icon_name),
+                        Some(format!("composer-inline-mention-icon-{id}").into()),
+                    )
+                };
+                let tone = match chip.kind {
+                    MentionKind::Agent | MentionKind::Bot(_) => InlinePillTone::Accent,
+                    MentionKind::Session | MentionKind::Team => InlinePillTone::Info,
+                    MentionKind::File | MentionKind::Project => InlinePillTone::Neutral,
+                };
+                InlinePillSpec {
+                    range: mention.range.clone(),
+                    id: SharedString::from(format!("composer-{id}")),
+                    icon,
+                    name: chip.label.clone(),
+                    kind: chip.kind.label().into(),
+                    tone,
+                    pill_selector: Some(format!("composer-inline-mention-{id}").into()),
+                    icon_selector,
+                    kind_selector: Some(format!("composer-inline-mention-kind-{id}").into()),
+                }
+            })
+            .collect()
+    }
+
+    /// Shapes the text (or placeholder when empty) alongside measured inline mention pills.
+    pub(super) fn shape_inline(
+        &self,
+        width: Pixels,
+        pills: &[(Range<usize>, Size<Pixels>)],
+        window: &Window,
+        cx: &App,
+    ) -> InlineLayout {
         let palette = cx.theme().palette;
         let empty = self.buffer.is_empty();
         let text = if empty {
@@ -79,16 +150,75 @@ impl TextArea {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let highlight_palette = (!empty && self.highlight_mentions).then_some(&palette);
-        let runs = self.runs(&text, color, style.font(), highlight_palette);
-        let lines = window
-            .text_system()
-            .shape_text(text, font_size, &runs, Some(width), None)
-            .map(|lines| lines.into_vec())
-            .unwrap_or_default();
-        Shaped::new(lines, line_height, width)
+        let spans = if empty {
+            Vec::new()
+        } else {
+            self.inline_spans(&text, highlight_palette)
+        };
+        let pill_slices = if empty { &[][..] } else { pills };
+        InlineLayout::shape(
+            InlineShapeRequest {
+                text: &text,
+                font: style.font(),
+                font_size,
+                line_height,
+                color,
+                wrap_width: Some(width),
+                spans: &spans,
+                pills: pill_slices,
+            },
+            window,
+        )
+    }
+
+    fn inline_spans(&self, text: &str, palette: Option<&Palette>) -> Vec<InlineTextSpan> {
+        let mut out = Vec::new();
+        if let Some(p) = palette {
+            for (range, kind) in inline_mention_spans(text) {
+                if self
+                    .mentions
+                    .iter()
+                    .any(|m| m.range.start < range.end && m.range.end > range.start)
+                {
+                    continue;
+                }
+                let (color, bg) = match kind {
+                    InlineMentionKind::Agent => (p.accent.fg.into(), p.accent.subtle_raised.into()),
+                    InlineMentionKind::Session => {
+                        (p.status.info_fg.into(), p.status.info_bg.into())
+                    }
+                    InlineMentionKind::File => (p.text.primary.into(), p.surface.overlay.into()),
+                };
+                out.push(InlineTextSpan {
+                    range,
+                    color: Some(color),
+                    background_color: Some(bg),
+                    underline: None,
+                });
+            }
+        }
+        if let Some(marked) = self
+            .buffer
+            .marked()
+            .filter(|_| !self.buffer.is_empty())
+            .map(|range| range.start.min(text.len())..range.end.min(text.len()))
+        {
+            out.push(InlineTextSpan {
+                range: marked,
+                color: None,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    color: None,
+                    thickness: px(1.),
+                    wavy: false,
+                }),
+            });
+        }
+        out
     }
 
     /// Runs for the shaped text: splits across inline `@` mentions and any active IME composition.
+    #[cfg(test)]
     fn runs(&self, text: &str, color: Hsla, font: Font, palette: Option<&Palette>) -> Vec<TextRun> {
         let len = text.len();
         let marked = self
@@ -169,9 +299,20 @@ impl TextArea {
     }
 
     /// The height the text needs at `width`, held between the minimum and the maximum.
-    pub(super) fn height_for(&self, width: Pixels, window: &Window, cx: &App) -> Pixels {
-        let content = f32::from(self.shape(width, window, cx).content_height);
+    pub(super) fn height_for_pills(
+        &self,
+        width: Pixels,
+        pills: &[(Range<usize>, Size<Pixels>)],
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
+        let content = f32::from(self.shape_inline(width, pills, window, cx).content_height);
         px(content.clamp(self.min_height, self.max_height))
+    }
+
+    #[cfg(test)]
+    pub(super) fn height_for(&self, width: Pixels, window: &Window, cx: &App) -> Pixels {
+        self.height_for_pills(width, &[], window, cx)
     }
 }
 

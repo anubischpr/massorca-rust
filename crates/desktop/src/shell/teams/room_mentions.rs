@@ -2,19 +2,252 @@
 //! starts with `@`, the service's `team.room_mentions` and local Swarm roles/workers name what it can reach
 //! (bots, teams, projects and files), rendered through the shared `Composer` `@` mentions popover.
 
-use gpui::{App, Context, Entity};
+use std::ops::Range;
+
+use gpui::{App, Context, Entity, SharedString};
 use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, TeamRoomMentionsParams};
-use massorca_protocol::methods::teams::{SwarmWorkerStatus, SystemRoleKind};
+use massorca_protocol::methods::teams::{SwarmWorkerStatus, SystemRoleKind, TeamCharacter};
+use massorca_ui::IconName;
 use massorca_ui::components::composer::{Composer, MentionItem, MentionKind};
 use massorca_ui::components::team_character::{CharacterState, TeamShape};
+use massorca_ui::components::text_editing::layout::{
+    InlinePillIcon, InlinePillSpec, InlinePillTone,
+};
 
 use super::super::Shell;
 use super::{
     bot_character_state, coordinator_character_state, monitor_character_state, swarm_shape,
     swarm_worker_character_state, team_shape,
 };
-use crate::model::teams::{BotId, Team, TeamId};
+use crate::model::teams::{BotId, Team, TeamId, swarm_to_team_character};
 use crate::service::TeamIds;
+
+/// Effective character for `team`, governed by its Coordinator system role when present.
+pub(super) fn effective_team_character(team: &Team) -> TeamCharacter {
+    team.system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(team.character)
+}
+
+/// Kind of inline `@` mention recognized inside a Conference Room message body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RoomInlineMentionKind {
+    Project,
+    File,
+    Team,
+    Coordinator {
+        character: TeamCharacter,
+    },
+    Monitor {
+        character: TeamCharacter,
+    },
+    Bot {
+        bot_id: Option<BotId>,
+        character: TeamCharacter,
+    },
+    Worker {
+        worker_id: Option<String>,
+        character: TeamCharacter,
+    },
+}
+
+/// One parsed inline `@` mention token inside a Conference Room message body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParsedRoomMention {
+    pub(super) range: Range<usize>,
+    pub(super) name: String,
+    pub(super) kind: RoomInlineMentionKind,
+}
+
+/// Parses recognized inline `@` mentions (`@project:<name>`, `@file:<path>`, `@team:<name>`,
+/// `@Coordinator`, `@Monitor`, `@<bot>`, `@<worker>`) from `text` against `team`.
+pub(super) fn parse_room_inline_mentions(text: &str, team: &Team) -> Vec<ParsedRoomMention> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel_at) = text[cursor..].find('@') {
+        let at = cursor + rel_at;
+        let leading_ok = at == 0
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '-' | '/'));
+        if !leading_ok {
+            cursor = at + 1;
+            continue;
+        }
+
+        let after_at = &text[at + 1..];
+        let raw_len = after_at.find(char::is_whitespace).unwrap_or(after_at.len());
+        let trimmed = after_at[..raw_len]
+            .trim_end_matches([',', ';', ':', ')', ']', '"', '\'', '!', '?', '.']);
+        if trimmed.is_empty() {
+            cursor = at + 1;
+            continue;
+        }
+
+        if let Some((name, kind)) = classify_room_mention_body(trimmed, team) {
+            let end = at + 1 + trimmed.len();
+            out.push(ParsedRoomMention {
+                range: at..end,
+                name,
+                kind,
+            });
+            cursor = end;
+            continue;
+        }
+
+        if let Some((matched_len, name, kind)) = match_multiword_participant(after_at, team) {
+            let end = at + 1 + matched_len;
+            out.push(ParsedRoomMention {
+                range: at..end,
+                name,
+                kind,
+            });
+            cursor = end;
+            continue;
+        }
+
+        cursor = at + 1;
+    }
+
+    out
+}
+
+fn strip_prefix_ascii_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() < prefix.len() {
+        return None;
+    }
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn monitor_character(team: &Team) -> TeamCharacter {
+    team.system_role(SystemRoleKind::Monitor)
+        .map(|r| swarm_to_team_character(r.character))
+        .filter(|c| *c != TeamCharacter::Unknown)
+        .unwrap_or(TeamCharacter::Diamond)
+}
+
+fn find_swarm_worker<'a>(
+    team: &'a Team,
+    name: &str,
+) -> Option<&'a massorca_protocol::methods::teams::SwarmWorker> {
+    let swarm = team.swarm.as_ref()?;
+    swarm
+        .active_workers
+        .iter()
+        .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+        .find(|w| w.name.eq_ignore_ascii_case(name))
+}
+
+fn classify_room_mention_body(body: &str, team: &Team) -> Option<(String, RoomInlineMentionKind)> {
+    if let Some(name) = strip_prefix_ascii_ci(body, "project:").filter(|n| !n.is_empty()) {
+        return Some((name.to_owned(), RoomInlineMentionKind::Project));
+    }
+    if let Some(path) = strip_prefix_ascii_ci(body, "file:").filter(|p| !p.is_empty()) {
+        return Some((path.to_owned(), RoomInlineMentionKind::File));
+    }
+    if let Some(name) = strip_prefix_ascii_ci(body, "team:").filter(|n| !n.is_empty()) {
+        return Some((name.to_owned(), RoomInlineMentionKind::Team));
+    }
+    if body.eq_ignore_ascii_case("coordinator") {
+        return Some((
+            "Coordinator".to_owned(),
+            RoomInlineMentionKind::Coordinator {
+                character: effective_team_character(team),
+            },
+        ));
+    }
+    if body.eq_ignore_ascii_case("monitor") {
+        return Some((
+            "Monitor".to_owned(),
+            RoomInlineMentionKind::Monitor {
+                character: monitor_character(team),
+            },
+        ));
+    }
+    if let Some(bot) = team.bots.iter().find(|b| b.name.eq_ignore_ascii_case(body)) {
+        return Some((
+            bot.name.clone(),
+            RoomInlineMentionKind::Bot {
+                bot_id: Some(bot.id),
+                character: bot.character,
+            },
+        ));
+    }
+    if let Some(worker) = find_swarm_worker(team, body) {
+        return Some((
+            worker.name.clone(),
+            RoomInlineMentionKind::Worker {
+                worker_id: Some(worker.id.clone()),
+                character: swarm_to_team_character(worker.character),
+            },
+        ));
+    }
+    None
+}
+
+fn match_multiword_participant(
+    after_at: &str,
+    team: &Team,
+) -> Option<(usize, String, RoomInlineMentionKind)> {
+    let mut best: Option<(usize, String, RoomInlineMentionKind)> = None;
+    let is_boundary = |rest: &str| {
+        rest.is_empty()
+            || rest.chars().next().is_some_and(|ch| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        ',' | ';' | ':' | ')' | ']' | '"' | '\'' | '!' | '?' | '.'
+                    )
+            })
+    };
+
+    for bot in &team.bots {
+        if let Some(rest) = strip_prefix_ascii_ci(after_at, &bot.name)
+            && is_boundary(rest)
+            && best
+                .as_ref()
+                .is_none_or(|(len, _, _)| bot.name.len() > *len)
+        {
+            best = Some((
+                bot.name.len(),
+                bot.name.clone(),
+                RoomInlineMentionKind::Bot {
+                    bot_id: Some(bot.id),
+                    character: bot.character,
+                },
+            ));
+        }
+    }
+    if let Some(swarm) = &team.swarm {
+        for worker in swarm
+            .active_workers
+            .iter()
+            .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+        {
+            if let Some(rest) = strip_prefix_ascii_ci(after_at, &worker.name)
+                && is_boundary(rest)
+                && best
+                    .as_ref()
+                    .is_none_or(|(len, _, _)| worker.name.len() > *len)
+            {
+                best = Some((
+                    worker.name.len(),
+                    worker.name.clone(),
+                    RoomInlineMentionKind::Worker {
+                        worker_id: Some(worker.id.clone()),
+                        character: swarm_to_team_character(worker.character),
+                    },
+                ));
+            }
+        }
+    }
+    best
+}
 
 /// Tracks the last mention query sent for a team so stale RPC answers are dropped.
 #[derive(Debug, Default)]
@@ -250,16 +483,7 @@ fn resolve_bot_character(
     if mention.id.eq_ignore_ascii_case("coordinator")
         || mention.insert.eq_ignore_ascii_case("@Coordinator")
     {
-        let shape = team
-            .system_role(SystemRoleKind::Coordinator)
-            .map(|r| swarm_shape(r.character))
-            .filter(|_| {
-                team.system_role(SystemRoleKind::Coordinator)
-                    .is_some_and(|r| {
-                        r.character != massorca_protocol::methods::teams::SwarmCharacter::Unknown
-                    })
-            })
-            .unwrap_or_else(|| team_shape(team.character));
+        let shape = team_shape(effective_team_character(team));
         return Some((
             shape,
             coordinator_character_state(team),
@@ -317,6 +541,127 @@ fn resolve_bot_character(
         bot_character_state(team, bot.id),
         detail,
     ))
+}
+
+/// Converts parsed Conference Room inline mentions into shared [`InlinePillSpec`] pills.
+pub(in crate::shell) fn room_inline_pill_specs(
+    line_id: &str,
+    mentions: &[ParsedRoomMention],
+    team: &Team,
+) -> Vec<InlinePillSpec> {
+    mentions
+        .iter()
+        .enumerate()
+        .map(|(idx, mention)| {
+            let id = SharedString::from(format!("room-{line_id}-{idx}"));
+            let pill_selector = Some(SharedString::from(format!(
+                "room-inline-mention-{line_id}-{idx}"
+            )));
+            let kind_selector = Some(SharedString::from(format!(
+                "room-inline-mention-kind-{line_id}-{idx}"
+            )));
+            let char_selector = || {
+                Some(SharedString::from(format!(
+                    "room-inline-mention-char-{line_id}-{idx}"
+                )))
+            };
+            let icon_selector = || {
+                Some(SharedString::from(format!(
+                    "room-inline-mention-icon-{line_id}-{idx}"
+                )))
+            };
+            let (icon, icon_sel, kind, tone) = match &mention.kind {
+                RoomInlineMentionKind::Project => (
+                    InlinePillIcon::Icon(IconName::Folder),
+                    icon_selector(),
+                    "Project",
+                    InlinePillTone::Neutral,
+                ),
+                RoomInlineMentionKind::File => (
+                    InlinePillIcon::File(mention.name.clone().into()),
+                    Some(SharedString::from(format!(
+                        "room-inline-mention-file-icon-{line_id}-{idx}"
+                    ))),
+                    "File",
+                    InlinePillTone::Neutral,
+                ),
+                RoomInlineMentionKind::Team => (
+                    InlinePillIcon::Icon(IconName::Users),
+                    icon_selector(),
+                    "Team",
+                    InlinePillTone::Info,
+                ),
+                RoomInlineMentionKind::Coordinator { character } => (
+                    InlinePillIcon::Character {
+                        shape: team_shape(*character),
+                        state: coordinator_character_state(team),
+                    },
+                    char_selector(),
+                    "Swarm",
+                    InlinePillTone::Accent,
+                ),
+                RoomInlineMentionKind::Monitor { character } => (
+                    InlinePillIcon::Character {
+                        shape: team_shape(*character),
+                        state: monitor_character_state(team),
+                    },
+                    char_selector(),
+                    "Swarm",
+                    InlinePillTone::Info,
+                ),
+                RoomInlineMentionKind::Bot { bot_id, character } => (
+                    InlinePillIcon::Character {
+                        shape: team_shape(*character),
+                        state: bot_id
+                            .map_or(CharacterState::Idle, |id| bot_character_state(team, id)),
+                    },
+                    char_selector(),
+                    "Bot",
+                    InlinePillTone::Accent,
+                ),
+                RoomInlineMentionKind::Worker {
+                    worker_id,
+                    character,
+                } => {
+                    let state = team
+                        .swarm
+                        .as_ref()
+                        .and_then(|swarm| {
+                            swarm
+                                .active_workers
+                                .iter()
+                                .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                                .find(|w| {
+                                    worker_id.as_deref().is_some_and(|wid| w.id == wid)
+                                        || w.name.eq_ignore_ascii_case(&mention.name)
+                                })
+                                .map(|w| swarm_worker_character_state(w.status, team.reach))
+                        })
+                        .unwrap_or(CharacterState::Idle);
+                    (
+                        InlinePillIcon::Character {
+                            shape: team_shape(*character),
+                            state,
+                        },
+                        char_selector(),
+                        "Worker",
+                        InlinePillTone::Neutral,
+                    )
+                }
+            };
+            InlinePillSpec {
+                range: mention.range.clone(),
+                id,
+                icon,
+                name: mention.name.clone().into(),
+                kind: kind.into(),
+                tone,
+                pill_selector,
+                icon_selector: icon_sel,
+                kind_selector,
+            }
+        })
+        .collect()
 }
 
 /// Merges server-returned mentions with local Swarm mentions without duplicate inserts.
@@ -571,5 +916,65 @@ mod tests {
         );
         assert_eq!(file_item.kind, MentionKind::File);
         assert_eq!(file_item.detail.as_deref(), Some("API"));
+    }
+
+    #[test]
+    fn parse_room_inline_mentions_extracts_all_kinds_and_ignores_emails_and_unknown_handles() {
+        let mut team = sample_team();
+        let bot_name = team.bots[0].name.clone();
+        let bot_id = team.bots[0].id;
+        let bot_char = team.bots[0].character;
+        team.swarm.as_mut().unwrap().system_roles[0].character = SwarmCharacter::Hexagon;
+
+        let text = format!(
+            "Check @project:duwest, (@file:src/main.rs), @team:Core, @Coordinator: ask @{bot_name}, @Monitor, and @parser-worker.\nIgnore user@example.com and @unknown."
+        );
+        let parsed = parse_room_inline_mentions(&text, &team);
+        let extracted: Vec<(&str, &str, RoomInlineMentionKind)> = parsed
+            .iter()
+            .map(|m| (&text[m.range.clone()], m.name.as_str(), m.kind.clone()))
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("@project:duwest", "duwest", RoomInlineMentionKind::Project),
+                (
+                    "@file:src/main.rs",
+                    "src/main.rs",
+                    RoomInlineMentionKind::File
+                ),
+                ("@team:Core", "Core", RoomInlineMentionKind::Team),
+                (
+                    "@Coordinator",
+                    "Coordinator",
+                    RoomInlineMentionKind::Coordinator {
+                        character: TeamCharacter::Hexagon
+                    }
+                ),
+                (
+                    &format!("@{bot_name}") as &str,
+                    bot_name.as_str(),
+                    RoomInlineMentionKind::Bot {
+                        bot_id: Some(bot_id),
+                        character: bot_char
+                    }
+                ),
+                (
+                    "@Monitor",
+                    "Monitor",
+                    RoomInlineMentionKind::Monitor {
+                        character: TeamCharacter::Diamond
+                    }
+                ),
+                (
+                    "@parser-worker",
+                    "parser-worker",
+                    RoomInlineMentionKind::Worker {
+                        worker_id: Some("w1".into()),
+                        character: TeamCharacter::Square
+                    }
+                ),
+            ]
+        );
     }
 }
