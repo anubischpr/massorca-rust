@@ -3,7 +3,8 @@
 //! key handler to each card and draws the lifted card through `lifted`.
 
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
-use crate::components::badge::Badge;
+use crate::components::badge::{Badge, BadgeTone};
+use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
@@ -29,6 +30,15 @@ const CARD_GAP: f32 = SPACE_1 + SPACE_HALF;
 
 /// A card's key handler, which the Board uses to move cards.
 type CardKeys = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+/// An interactive button handler on a Board card (e.g. bring-back retry).
+type CardActionHandler = Box<dyn Fn(&mut Window, &mut App)>;
+
+struct CardAction {
+    id: ElementId,
+    label: SharedString,
+    loading: bool,
+    on_click: CardActionHandler,
+}
 
 /// One card: its title, the bot working on it, a status with its word, the time and a note.
 #[derive(IntoElement)]
@@ -41,6 +51,7 @@ pub struct BoardCard {
     /// No bot works on the card: its meta row shows the Unassigned chip.
     unassigned: bool,
     status: Option<(AgentState, SharedString)>,
+    badges: Vec<(SharedString, BadgeTone)>,
     time: Option<SharedString>,
     note: Option<SharedString>,
     unavailable: Option<SharedString>,
@@ -49,6 +60,7 @@ pub struct BoardCard {
     /// Drawn as the dashed slot the lifted card left behind.
     slot: bool,
     on_key: Option<CardKeys>,
+    action: Option<CardAction>,
 }
 
 impl fmt::Debug for BoardCard {
@@ -75,6 +87,7 @@ impl BoardCard {
             bot_character: None,
             unassigned: false,
             status: None,
+            badges: Vec::new(),
             time: None,
             note: None,
             unavailable: None,
@@ -82,7 +95,31 @@ impl BoardCard {
             lifted: false,
             slot: false,
             on_key: None,
+            action: None,
         }
+    }
+
+    /// Adds a status/queue/bring-back badge chip on the card's meta row.
+    pub fn badge(mut self, label: impl Into<SharedString>, tone: BadgeTone) -> Self {
+        self.badges.push((label.into(), tone));
+        self
+    }
+
+    /// Adds an action button on the card (for example retrying worktree bring-back).
+    pub fn action(
+        mut self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        loading: bool,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.action = Some(CardAction {
+            id: id.into(),
+            label: label.into(),
+            loading,
+            on_click: Box::new(on_click),
+        });
+        self
     }
 
     /// The bot's name, after the status.
@@ -205,6 +242,14 @@ impl BoardCard {
                     .into_any_element(),
             );
         }
+        for (label, tone) in &self.badges {
+            meta_items.push(
+                div()
+                    .debug_selector(|| "board-card-badge".into())
+                    .child(Badge::tag(label.clone()).tone(*tone))
+                    .into_any_element(),
+            );
+        }
         // The status, the bot and the time share one row that wraps (bt-board `.bmeta`).
         if !meta_items.is_empty() {
             lines.push(
@@ -279,7 +324,20 @@ impl RenderOnce for BoardCard {
         if let Some(listener) = self.on_key {
             card = card.on_key_down(move |event, window, cx| listener(event, window, cx));
         }
-        card.children(lines).into_any_element()
+        card = card.children(lines);
+        if let Some(action) = self.action {
+            card = card.child(
+                div().debug_selector(|| "board-card-action".into()).child(
+                    Button::new(action.id, action.label)
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .loading(action.loading)
+                        .disabled(action.loading)
+                        .on_click(move |window, cx| (action.on_click)(window, cx)),
+                ),
+            );
+        }
+        card.into_any_element()
     }
 }
 
