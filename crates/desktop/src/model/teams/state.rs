@@ -1,9 +1,9 @@
 //! The Bot Teams state and the changes made to it. Changes land here, in the sample store today;
 //! nothing in this module talks to a host, and every refusal names its reason.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use massorca_protocol::methods::teams::{TeamAccess, TeamCharacter};
+use massorca_protocol::methods::teams::{CodeSource, TeamAccess, TeamCharacter};
 
 use super::bot_edit::BotChange;
 use super::filters::ProjectFilter;
@@ -110,6 +110,10 @@ pub struct TeamsState {
     board_filters: BTreeMap<TeamId, ProjectFilter>,
     /// Whether the Sidebar leaves out the projects whose cards are all Done.
     hide_finished_projects: bool,
+    /// Whether the Sidebar also displays archived projects.
+    show_archived_projects: bool,
+    /// Wire ids for teams (`TeamId` -> `team.id`), used when linking teams or resolving `owner_team_id`.
+    team_keys: BTreeMap<TeamId, String>,
     /// The run history of the routine page that is open, if one is.
     routine_history: Option<RoutineHistory>,
     /// Whether the connected service offers Bot Teams Swarm Mode (`team-swarm/1`).
@@ -126,6 +130,23 @@ impl TeamsState {
     /// A connected state holding these teams. Ids handed out later never repeat one in use.
     pub fn connected(hosts: Vec<HostChoice>, teams: Vec<Team>) -> Self {
         let next_id = highest_id(&teams) + 1;
+        let team_keys = teams
+            .iter()
+            .map(|team| {
+                let key = team
+                    .swarm
+                    .as_ref()
+                    .map(|s| s.team_id.clone())
+                    .or_else(|| {
+                        team.projects
+                            .first()
+                            .map(|p| p.owner_team_id.clone())
+                            .filter(|id| !id.is_empty())
+                    })
+                    .unwrap_or_else(|| format!("t{}", team.id.0));
+                (team.id, key)
+            })
+            .collect();
         Self {
             connected: true,
             hosts,
@@ -141,6 +162,8 @@ impl TeamsState {
             routine_run_notice: None,
             board_filters: BTreeMap::new(),
             hide_finished_projects: false,
+            show_archived_projects: false,
+            team_keys,
             routine_history: None,
             swarm_offered: false,
             next_id,
@@ -210,6 +233,7 @@ impl TeamsState {
         fresh.routine_run_notice = self.routine_run_notice.clone();
         fresh.board_filters = self.board_filters.clone();
         fresh.hide_finished_projects = self.hide_finished_projects;
+        fresh.show_archived_projects = self.show_archived_projects;
         fresh.routine_history = self.routine_history.clone();
         fresh
     }
@@ -248,6 +272,93 @@ impl TeamsState {
 
     pub fn set_hide_finished_projects(&mut self, hidden: bool) {
         self.hide_finished_projects = hidden;
+    }
+
+    /// Whether the Sidebar also lists archived projects.
+    pub fn shows_archived_projects(&self) -> bool {
+        self.show_archived_projects
+    }
+
+    pub fn set_show_archived_projects(&mut self, show: bool) {
+        self.show_archived_projects = show;
+    }
+
+    /// Sets the wire id map for teams loaded from the service.
+    pub fn set_team_keys(&mut self, keys: BTreeMap<TeamId, String>) {
+        self.team_keys = keys;
+    }
+
+    /// Wire id for `team`, if known.
+    pub fn team_wire_key(&self, team: TeamId) -> Option<&str> {
+        self.team_keys.get(&team).map(String::as_str)
+    }
+
+    /// Finds the team whose wire id matches `key`.
+    pub fn team_by_wire_key(&self, key: &str) -> Option<&Team> {
+        self.team_keys
+            .iter()
+            .find(|(_, wire)| wire.as_str() == key)
+            .and_then(|(id, _)| self.team(*id))
+    }
+
+    /// Resolves `(owner_team, project)` for `project`, checking `team` first and then any project
+    /// owned by another team and linked to `team`.
+    pub fn project_owner(&self, team: TeamId, project: ProjectId) -> Option<(&Team, &Project)> {
+        if let Some(team_data) = self.team(team)
+            && let Some(found) = team_data.project(project)
+        {
+            if !found.owner_team_id.is_empty()
+                && let Some(owner) = self.team_by_wire_key(&found.owner_team_id)
+                && let Some(owner_project) = owner.project(project)
+            {
+                return Some((owner, owner_project));
+            }
+            return Some((team_data, found));
+        }
+        let target_key = self.team_wire_key(team)?;
+        self.teams.iter().find_map(|owner| {
+            owner
+                .project(project)
+                .filter(|item| item.linked_team_ids.iter().any(|id| id == target_key))
+                .map(|item| (owner, item))
+        })
+    }
+
+    /// All projects visible in `team`'s `PROJECTS` section: owned projects first, followed by
+    /// projects owned by other teams linked to `team` (deduplicated by `ProjectId`).
+    pub fn team_projects(&self, team: TeamId) -> Vec<(TeamId, &Project)> {
+        let Some(team_data) = self.team(team) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for project in &team_data.projects {
+            if seen.insert(project.id) {
+                let owner_id = if !project.owner_team_id.is_empty() {
+                    self.team_by_wire_key(&project.owner_team_id)
+                        .map(|t| t.id)
+                        .unwrap_or(team)
+                } else {
+                    team
+                };
+                out.push((owner_id, project));
+            }
+        }
+        if let Some(target_key) = self.team_wire_key(team) {
+            for owner in &self.teams {
+                if owner.id == team {
+                    continue;
+                }
+                for project in &owner.projects {
+                    if project.linked_team_ids.iter().any(|id| id == target_key)
+                        && seen.insert(project.id)
+                    {
+                        out.push((owner.id, project));
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn pick(&self) -> Option<&Pick> {
@@ -342,6 +453,7 @@ impl TeamsState {
             files: Vec::new(),
             swarm: None,
         });
+        self.team_keys.insert(id, format!("t{}", id.0));
         self.selected = Some(id);
         Ok(id)
     }
@@ -383,10 +495,18 @@ impl TeamsState {
         let index = self.index_of(team)?;
         let name = check_name(name)?;
         let id = ProjectId(self.fresh());
+        let owner_team_id = self
+            .team_wire_key(team)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("t{}", team.0));
         self.teams[index].projects.push(Project {
             id,
             name,
+            goal: String::new(),
             brief: String::new(),
+            owner_team_id,
+            linked_team_ids: Vec::new(),
+            archived: false,
             source_project: None,
             link: None,
             link_saved: true,
@@ -404,6 +524,122 @@ impl TeamsState {
     ) -> Result<(), TeamError> {
         self.require_connected()?;
         self.project_mut(team, project)?.brief = brief.trim().to_owned();
+        Ok(())
+    }
+
+    /// Updates a project's `name` and `goal` locally.
+    pub fn save_project_details(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        name: &str,
+        goal: &str,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let name = check_name(name)?;
+        let item = self.project_mut(team, project)?;
+        item.name = name;
+        item.goal = goal.trim().to_owned();
+        Ok(())
+    }
+
+    /// Replaces the project's linked host team wire ids (deduplicated, excluding the owner team).
+    pub fn set_project_linked_teams(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        linked_team_ids: Vec<String>,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let owner_host = self.team(team).ok_or(TeamError::Missing)?.host.clone();
+        let owner_key = self.team_wire_key(team).map(str::to_owned);
+        let mut filtered = Vec::new();
+        for key in linked_team_ids {
+            if key.trim().is_empty()
+                || owner_key.as_deref() == Some(key.as_str())
+                || !self
+                    .team_by_wire_key(&key)
+                    .is_some_and(|candidate| candidate.id != team && candidate.host == owner_host)
+            {
+                continue;
+            }
+            if !filtered.contains(&key) {
+                filtered.push(key);
+            }
+        }
+        let item = self.project_mut(team, project)?;
+        let owner_wire = item.owner_team_id.clone();
+        filtered.retain(|key| key != &owner_wire);
+        item.linked_team_ids = filtered;
+        Ok(())
+    }
+
+    /// Links another host team (`target_team_key`) to `project`.
+    pub fn link_project_team(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        target_team_key: &str,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let owner_host = self.team(team).ok_or(TeamError::Missing)?.host.clone();
+        let valid_target = self
+            .team_by_wire_key(target_team_key)
+            .is_some_and(|candidate| candidate.id != team && candidate.host == owner_host);
+        if !valid_target {
+            return Err(TeamError::Missing);
+        }
+        let item = self.project_mut(team, project)?;
+        if item.owner_team_id != target_team_key
+            && !item.linked_team_ids.iter().any(|id| id == target_team_key)
+        {
+            item.linked_team_ids.push(target_team_key.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Unlinks `target_team_key` from `project`.
+    pub fn unlink_project_team(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        target_team_key: &str,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let item = self.project_mut(team, project)?;
+        item.linked_team_ids.retain(|id| id != target_team_key);
+        Ok(())
+    }
+
+    /// Sets whether `project` is archived.
+    pub fn set_project_archived(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        archived: bool,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        self.project_mut(team, project)?.archived = archived;
+        Ok(())
+    }
+
+    /// Updates a project's linked Workspaces project and code source locally.
+    pub fn set_project_source(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        source_project: Option<String>,
+        link: Option<String>,
+        code_source: Option<CodeSource>,
+    ) -> Result<(), TeamError> {
+        self.require_connected()?;
+        let item = self.project_mut(team, project)?;
+        if !item.link_saved && (source_project != item.source_project || link != item.link) {
+            return Err(TeamError::LinkNotSaved);
+        }
+        item.source_project = source_project;
+        item.link = link;
+        item.code_source = code_source;
         Ok(())
     }
 
@@ -586,9 +822,8 @@ impl TeamsState {
         match board {
             BoardOwner::Team(team) => self.team(team).map(|team| team.tasks.as_slice()),
             BoardOwner::Project(team, project) => self
-                .team(team)?
-                .project(project)
-                .map(|project| project.tasks.as_slice()),
+                .project_owner(team, project)
+                .map(|(_, project)| project.tasks.as_slice()),
         }
     }
 
@@ -599,7 +834,8 @@ impl TeamsState {
                 Some(&mut self.teams[index].tasks)
             }
             BoardOwner::Project(team, project) => {
-                let index = self.index_of(team).ok()?;
+                let owner_team = self.project_owner(team, project)?.0.id;
+                let index = self.index_of(owner_team).ok()?;
                 let at = self.teams[index]
                     .projects
                     .iter()
@@ -683,6 +919,7 @@ impl TeamsState {
         self.require_connected()?;
         let index = self.index_of(team)?;
         self.teams.remove(index);
+        self.team_keys.remove(&team);
         if self.selected == Some(team) {
             self.selected = None;
             self.highlighted_task = None;
@@ -1385,5 +1622,60 @@ mod tests {
         state.open_board_task(TeamId(1), "task-77".into());
         state.clear_highlighted_task();
         assert_eq!(state.highlighted_task(), None);
+    }
+
+    #[test]
+    fn linking_unlinking_archiving_and_updating_project_details() {
+        let mut state = SampleTeamsSource.teams();
+        let ops = state
+            .create_team(new_team("Operaciones", 1))
+            .expect("second team on VPS");
+        let ops_key = state.team_wire_key(ops).unwrap().to_owned();
+        let pc_team = state
+            .create_team(new_team("Local", 0))
+            .expect("team on This PC");
+        let pc_key = state.team_wire_key(pc_team).unwrap().to_owned();
+
+        // Linking a team on another host is refused; same host succeeds.
+        assert_eq!(
+            state.link_project_team(TeamId(1), ProjectId(1), &pc_key),
+            Err(TeamError::Missing)
+        );
+        state
+            .link_project_team(TeamId(1), ProjectId(1), &ops_key)
+            .expect("links same-host team");
+        let ops_projects = state.team_projects(ops);
+        assert_eq!(ops_projects.len(), 1);
+        assert_eq!(ops_projects[0].0, TeamId(1));
+
+        // Tasks on a linked project resolve through project_owner.
+        assert!(
+            state
+                .tasks(BoardOwner::Project(ops, ProjectId(1)))
+                .is_some()
+        );
+
+        // Details, archiving, and unlinking update cleanly.
+        state
+            .save_project_details(TeamId(1), ProjectId(1), " Onboarding v2 ", "  Ship faster ")
+            .unwrap();
+        state
+            .set_project_archived(TeamId(1), ProjectId(1), true)
+            .unwrap();
+        let proj = state
+            .team(TeamId(1))
+            .unwrap()
+            .project(ProjectId(1))
+            .unwrap();
+        assert_eq!(
+            (proj.name.as_str(), proj.goal.as_str()),
+            ("Onboarding v2", "Ship faster")
+        );
+        assert!(proj.archived);
+
+        state
+            .unlink_project_team(TeamId(1), ProjectId(1), &ops_key)
+            .unwrap();
+        assert!(state.team_projects(ops).is_empty());
     }
 }

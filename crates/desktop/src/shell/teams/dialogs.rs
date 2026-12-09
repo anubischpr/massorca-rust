@@ -5,44 +5,57 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::Shell;
+use super::super::workspace_dialog_views::flow_dialog;
 use super::bot_choice::{BotPickerCatalog, OpenedBotChoice, bot_picker, kind_id, sent_values};
 use super::bot_skills::{SkillChips, skills_view};
 use super::character_picker::character_picker;
+use super::home::team_character;
 use super::new_project::{NewProjectDialog, new_project_view};
+use super::project::{CODE_CHOICES, WORKSPACES_OFF, code_index};
 use super::system_role_dialog::{SystemRoleDialog, system_role_dialog_view};
 use super::team_bots::{bots_section, system_roles_section};
+use super::team_shape;
 use crate::model::agent_kinds::{
     KindChoice, bot_kind_choices, sample_bot_kind_choices, session_kind_choices,
 };
 use crate::model::agent_models::{featured_rows, listing_reasons};
 use crate::model::marketplace::MarketplaceItemId;
 use crate::model::navigation::MarketplacePage;
+use crate::model::service_view::LOCAL_HOST;
+use crate::model::shell::HostReach;
 use crate::model::teams::{
-    Bot, BotChange, BotForm, BotId, MemoryId, NewBot, NewTeam, ProjectId, TeamChange, TeamError,
-    TeamForm, TeamId, TeamPage, TeamsState, check_name, new_team_access_hint,
+    Bot, BotChange, BotForm, BotId, LINK_NOT_SAVED, MemoryId, NewBot, NewTeam, ProjectId,
+    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, check_name,
+    new_team_access_hint,
 };
+use crate::model::workspace_flow::{DialogCopy, DialogKind};
 use crate::service::ServiceHandle;
 use crate::shell::start_page::agent_brands;
 use gpui::{
-    App, Context, Entity, Focusable, SharedString, Subscription, WeakEntity, Window, div,
+    App, Context, Entity, Focusable, Role, SharedString, Subscription, WeakEntity, Window, div,
     prelude::*, px,
 };
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::teams::{
-    BotAddParams, BotRemoveParams, BotUpdateParams, TeamCharacter, TeamCreateParams,
+    BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, TeamCharacter, TeamCreateParams,
     TeamSwarmConfigUpdateParams, TeamUpdateParams,
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant, DialogWidth};
+use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::model_picker::{AgentBrand, ModelPicker};
-use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::picker::{PickerEvent, PickerItem, PickerState, PickerView};
+use massorca_ui::components::popover::{OverlayLayer, PopoverWidth};
+use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
+use massorca_ui::components::team_character::TeamCharacterMark;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::tokens::{
-    SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_LABEL,
+    RADIUS_FULL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM, TYPE_BODY_STRONG,
+    TYPE_CAPTION, TYPE_LABEL,
 };
-use massorca_ui::{ActiveTheme, TextStyled, Theme};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 /// Why an Add bot form cannot be sent when the service lists no kind a bot can run on.
 const NO_AGENT_KIND: &str = "No agent kind is installed on this service.";
@@ -186,6 +199,52 @@ pub(in crate::shell) struct EditBriefDialog {
     _subscriptions: Vec<Subscription>,
 }
 
+/// One Workspaces project option offered inside `Edit project` -> `Advanced options`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceLinkChoice {
+    id: String,
+    name: String,
+    detail: String,
+}
+
+/// The `Edit project` modal opened from the sidebar project context menu.
+#[derive(Debug)]
+pub(in crate::shell) struct EditProjectDialog {
+    team: TeamId,
+    project: ProjectId,
+    name: Entity<TextField>,
+    goal: Entity<TextField>,
+    owner_team_id: String,
+    linked_team_ids: Vec<String>,
+    link_team_picker: Entity<PickerView>,
+    workspaces: bool,
+    reach: HostReach,
+    link_saved: bool,
+    advanced_open: bool,
+    workspace_options: Vec<WorkspaceLinkChoice>,
+    workspace_picker: Entity<PickerView>,
+    source_project: Option<String>,
+    opened_source_project: Option<String>,
+    link_name: Option<String>,
+    code_source: CodeSource,
+    opened_code_source: Option<CodeSource>,
+    error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Quick picker modal opened by `Link team` in the sidebar project context menu.
+#[derive(Debug)]
+pub(in crate::shell) struct LinkTeamDialog {
+    team: TeamId,
+    project: ProjectId,
+    project_name: String,
+    picker: Entity<PickerView>,
+    selected_team_key: Option<String>,
+    has_candidates: bool,
+    error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
 /// The team dialog on screen, if any.
 #[derive(Debug)]
 pub(in crate::shell) enum TeamDialog {
@@ -196,6 +255,10 @@ pub(in crate::shell) enum TeamDialog {
     EditBrief(EditBriefDialog),
     /// The New project form of a team.
     NewProject(NewProjectDialog),
+    /// The Edit project modal (Name, Goal, Teams, Connected to code, Advanced options).
+    EditProject(Box<EditProjectDialog>),
+    /// Quick action dialog to link another host Team to a project.
+    LinkTeam(LinkTeamDialog),
     /// Edit modal for fixed Swarm system roles (`Coordinator`, `Monitor`).
     SystemRole(Box<SystemRoleDialog>),
 }
@@ -592,6 +655,12 @@ impl Shell {
             (TeamDialog::NewProject(dialog), Some(service)) => {
                 return self.send_new_project(service, dialog, cx);
             }
+            (TeamDialog::EditProject(dialog), Some(service)) => {
+                return self.send_edit_project(service, *dialog, cx);
+            }
+            (TeamDialog::LinkTeam(dialog), Some(service)) => {
+                return self.send_link_team(service, dialog, cx);
+            }
             (TeamDialog::SystemRole(dialog), Some(service)) => {
                 return self.send_system_role_update(service, *dialog, cx);
             }
@@ -624,6 +693,22 @@ impl Shell {
                 Err(error) => {
                     dialog.error = Some(error.message().into());
                     Some(TeamDialog::NewProject(dialog))
+                }
+            },
+            TeamDialog::EditProject(mut dialog) => {
+                match self.save_edit_project_locally(&dialog, cx) {
+                    Ok(()) => None,
+                    Err(error) => {
+                        dialog.error = Some(error.message().into());
+                        Some(TeamDialog::EditProject(dialog))
+                    }
+                }
+            }
+            TeamDialog::LinkTeam(mut dialog) => match self.save_link_team_locally(&dialog) {
+                Ok(()) => None,
+                Err(error) => {
+                    dialog.error = Some(error.message().into());
+                    Some(TeamDialog::LinkTeam(dialog))
                 }
             },
             TeamDialog::AddBot(mut dialog) => match self.save_bot_locally(&dialog, cx) {
@@ -1103,6 +1188,8 @@ impl Shell {
             TeamDialog::AddBot(dialog) => dialog.error = Some(message),
             TeamDialog::EditBrief(dialog) => dialog.error = Some(message),
             TeamDialog::NewProject(dialog) => dialog.error = Some(message),
+            TeamDialog::EditProject(dialog) => dialog.error = Some(message),
+            TeamDialog::LinkTeam(dialog) => dialog.error = Some(message),
             TeamDialog::SystemRole(dialog) => dialog.error = Some(message),
         }
         self.team_dialog = Some(form);
@@ -1184,6 +1271,516 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the `Edit project` dialog for `(owner_team, project)` from the project context menu.
+    pub(super) fn open_edit_project(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((owner_team, project_data)) = self.model.teams().project_owner(team, project)
+        else {
+            return;
+        };
+        let owner_team_id = owner_team.id;
+        let owner_wire_id = if project_data.owner_team_id.is_empty() {
+            self.project_team_wire_key(owner_team_id, cx)
+        } else {
+            project_data.owner_team_id.clone()
+        };
+        let project_snapshot = project_data.clone();
+        let owner_host = owner_team.host.clone();
+        let workspaces = owner_team.workspaces;
+        let reach = owner_team.reach;
+
+        let (name, name_events) = watched_field("Name", "Project name", window, cx);
+        name.update(cx, |field, cx| {
+            field.set_text(&project_snapshot.name, window, cx)
+        });
+        let (goal, goal_events) =
+            watched_field("Goal", "What the project is for (optional)", window, cx);
+        goal.update(cx, |field, cx| {
+            field.set_text(&project_snapshot.goal, window, cx)
+        });
+
+        let linked_team_ids = project_snapshot.linked_team_ids.clone();
+        let link_items = self.linkable_team_picker_items(
+            owner_team_id,
+            &owner_wire_id,
+            &linked_team_ids,
+            &owner_host,
+            cx,
+        );
+        let link_disabled = link_items.is_empty();
+        let link_reason = link_disabled.then_some(SharedString::from(
+            "No other teams on this host available to link",
+        ));
+        let link_state =
+            PickerState::new("Link team", link_items).empty_match_title("No matching teams");
+        let link_team_picker = cx.new(|cx| {
+            PickerView::new(
+                "edit-project-link-team",
+                "Link team",
+                "+ Link team",
+                link_state,
+                cx,
+            )
+            .layer(OverlayLayer::Dialog)
+            .chip_trigger()
+            .clear_on_open()
+            .max_height(260.0)
+            .width(PopoverWidth::Medium)
+            .disabled(link_disabled)
+            .disabled_reason(link_reason)
+            .trigger_selector("edit-project-link-team-trigger")
+        });
+        let link_team_events =
+            cx.subscribe(&link_team_picker, |shell, _, event: &PickerEvent, cx| {
+                if let PickerEvent::Chosen(team_key) = event {
+                    shell.add_edit_project_linked_team(team_key.as_ref(), cx);
+                }
+            });
+
+        let workspace_options = self.workspace_link_choices(&owner_host, cx);
+        let workspace_items = workspace_link_picker_items(&workspace_options);
+        let searchable = workspace_options.len() > 1;
+        let selected_source = project_snapshot.source_project.clone();
+        let picker_state = PickerState::new("Workspaces projects", workspace_items)
+            .empty_match_title("No matching Workspaces projects");
+        let workspace_picker = cx.new(|cx| {
+            let mut picker = PickerView::new(
+                "edit-project-workspace",
+                "Workspaces project",
+                "Choose a Workspaces project (optional)",
+                picker_state,
+                cx,
+            )
+            .layer(OverlayLayer::Dialog)
+            .searchable(searchable)
+            .clear_on_open()
+            .max_height(260.0)
+            .width(PopoverWidth::Large)
+            .trigger_selector("edit-project-workspace-trigger");
+            if let Some(selected) = selected_source.as_deref() {
+                picker.set_selected(Some(selected), cx);
+            }
+            picker
+        });
+        let workspace_events = cx.subscribe_in(
+            &workspace_picker,
+            window,
+            |shell, picker, event: &PickerEvent, _, cx| {
+                if let PickerEvent::Chosen(key) = event {
+                    if key.is_empty() {
+                        picker.update(cx, |p, cx| p.set_selected(None, cx));
+                        shell.set_edit_project_workspace(None, cx);
+                    } else {
+                        shell.set_edit_project_workspace(Some(key.as_ref()), cx);
+                    }
+                }
+            },
+        );
+
+        let code_source = project_snapshot.code_source.unwrap_or(CodeSource::None);
+        self.team_dialog = Some(TeamDialog::EditProject(Box::new(EditProjectDialog {
+            team: owner_team_id,
+            project,
+            name,
+            goal,
+            owner_team_id: owner_wire_id,
+            linked_team_ids,
+            link_team_picker,
+            workspaces,
+            reach,
+            link_saved: project_snapshot.link_saved,
+            advanced_open: false,
+            workspace_options,
+            workspace_picker,
+            opened_source_project: project_snapshot.source_project.clone(),
+            source_project: project_snapshot.source_project,
+            link_name: project_snapshot.link,
+            opened_code_source: project_snapshot.code_source,
+            code_source,
+            error: None,
+            _subscriptions: vec![name_events, goal_events, link_team_events, workspace_events],
+        })));
+        cx.notify();
+    }
+
+    /// Opens the quick `Link team` picker dialog for `(owner_team, project)`.
+    pub(super) fn open_link_project_team(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((owner_team, project_data)) = self.model.teams().project_owner(team, project)
+        else {
+            return;
+        };
+        let owner_id = owner_team.id;
+        let owner_wire_id = if project_data.owner_team_id.is_empty() {
+            self.project_team_wire_key(owner_id, cx)
+        } else {
+            project_data.owner_team_id.clone()
+        };
+        let owner_host = owner_team.host.clone();
+        let project_name = project_data.name.clone();
+        let items = self.linkable_team_picker_items(
+            owner_id,
+            &owner_wire_id,
+            &project_data.linked_team_ids,
+            &owner_host,
+            cx,
+        );
+        let has_candidates = !items.is_empty();
+        let searchable = items.len() > 1;
+        let state =
+            PickerState::new("Host teams", items).empty_match_title("No other teams on this host");
+        let picker = cx.new(|cx| {
+            PickerView::new(
+                "link-team-picker",
+                "Team",
+                "Choose a team on this host",
+                state,
+                cx,
+            )
+            .layer(OverlayLayer::Dialog)
+            .searchable(searchable)
+            .clear_on_open()
+            .max_height(260.0)
+            .width(PopoverWidth::Medium)
+            .disabled(!has_candidates)
+            .disabled_reason((!has_candidates).then_some(SharedString::from(
+                "No other teams on this host available to link",
+            )))
+            .trigger_selector("link-team-picker-trigger")
+        });
+        let subscription = cx.subscribe(&picker, |shell, _, event: &PickerEvent, cx| {
+            if let PickerEvent::Chosen(team_key) = event {
+                if let Some(TeamDialog::LinkTeam(dialog)) = &mut shell.team_dialog {
+                    dialog.selected_team_key = Some(team_key.to_string());
+                    dialog.error = None;
+                }
+                cx.notify();
+            }
+        });
+        self.team_dialog = Some(TeamDialog::LinkTeam(LinkTeamDialog {
+            team: owner_id,
+            project,
+            project_name,
+            picker,
+            selected_team_key: None,
+            has_candidates,
+            error: None,
+            _subscriptions: vec![subscription],
+        }));
+        cx.notify();
+    }
+
+    /// Toggles `archived` on `project` locally (and ready for service RPC wiring at the seam).
+    pub(super) fn toggle_project_archived(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((owner_team, project_data)) = self.model.teams().project_owner(team, project)
+        else {
+            return;
+        };
+        let owner_id = owner_team.id;
+        let next_archived = !project_data.archived;
+        // Integration seam: when `w6-backend` exposes `service.set_project_archived`, invoke it here when `self.service.is_some()`.
+        let _ = self
+            .model
+            .teams_mut()
+            .set_project_archived(owner_id, project, next_archived);
+        cx.notify();
+    }
+
+    fn project_team_wire_key(&self, team: TeamId, cx: &App) -> String {
+        self.team_key(team, cx)
+            .or_else(|| self.model.teams().team_wire_key(team).map(str::to_owned))
+            .unwrap_or_else(|| format!("t{}", team.0))
+    }
+
+    fn linkable_team_picker_items(
+        &self,
+        owner_team: TeamId,
+        owner_wire_id: &str,
+        linked_team_ids: &[String],
+        host: &str,
+        cx: &App,
+    ) -> Vec<PickerItem> {
+        self.model
+            .teams()
+            .teams()
+            .iter()
+            .filter(|candidate| candidate.id != owner_team && candidate.host == host)
+            .filter_map(|candidate| {
+                let key = self.project_team_wire_key(candidate.id, cx);
+                if key == owner_wire_id || linked_team_ids.iter().any(|id| id == &key) {
+                    return None;
+                }
+                Some(PickerItem::new(key, candidate.name.clone()).detail(candidate.host.clone()))
+            })
+            .collect()
+    }
+
+    fn workspace_link_choices(&self, host: &str, cx: &App) -> Vec<WorkspaceLinkChoice> {
+        let mut choices = Vec::new();
+        if host == LOCAL_HOST {
+            for project in &self.store.read(cx).state().projects {
+                let is_internal = std::path::Path::new(&project.path)
+                    .file_name()
+                    .is_some_and(|name| name == "bot-teams");
+                if !is_internal
+                    && !choices
+                        .iter()
+                        .any(|c: &WorkspaceLinkChoice| c.id == project.id)
+                {
+                    choices.push(WorkspaceLinkChoice {
+                        id: project.id.clone(),
+                        name: project.name.clone(),
+                        detail: project.path.clone(),
+                    });
+                }
+            }
+        }
+        if choices.is_empty() {
+            for project in &self.model.snapshot().projects {
+                if project.hosts.iter().any(|item| item.name == host)
+                    && !choices.iter().any(|c| c.id == project.id)
+                {
+                    choices.push(WorkspaceLinkChoice {
+                        id: project.id.clone(),
+                        name: project.name.clone(),
+                        detail: host.to_owned(),
+                    });
+                }
+            }
+        }
+        choices
+    }
+
+    fn toggle_edit_project_advanced(&mut self, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::EditProject(dialog)) = &mut self.team_dialog {
+            dialog.advanced_open = !dialog.advanced_open;
+        }
+        cx.notify();
+    }
+
+    fn add_edit_project_linked_team(&mut self, team_key: &str, cx: &mut Context<Self>) {
+        let Some(TeamDialog::EditProject(dialog)) = &mut self.team_dialog else {
+            return;
+        };
+        if team_key != dialog.owner_team_id
+            && !dialog.linked_team_ids.iter().any(|id| id == team_key)
+        {
+            dialog.linked_team_ids.push(team_key.to_owned());
+        }
+        self.refresh_edit_project_team_picker(cx);
+        cx.notify();
+    }
+
+    fn remove_edit_project_linked_team(&mut self, team_key: &str, cx: &mut Context<Self>) {
+        let Some(TeamDialog::EditProject(dialog)) = &mut self.team_dialog else {
+            return;
+        };
+        dialog.linked_team_ids.retain(|id| id != team_key);
+        self.refresh_edit_project_team_picker(cx);
+        cx.notify();
+    }
+
+    fn refresh_edit_project_team_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(TeamDialog::EditProject(dialog)) = &self.team_dialog else {
+            return;
+        };
+        let Some(host) = self.model.teams().team(dialog.team).map(|t| t.host.clone()) else {
+            return;
+        };
+        let items = self.linkable_team_picker_items(
+            dialog.team,
+            &dialog.owner_team_id,
+            &dialog.linked_team_ids,
+            &host,
+            cx,
+        );
+        let disabled = items.is_empty();
+        let reason = disabled.then_some(SharedString::from(
+            "No other teams on this host available to link",
+        ));
+        dialog.link_team_picker.update(cx, |picker, cx| {
+            picker.set_items(items, cx);
+            picker.set_selected(None, cx);
+            picker.set_disabled(disabled, reason, cx);
+        });
+    }
+
+    fn set_edit_project_workspace(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::EditProject(dialog)) = &mut self.team_dialog {
+            let chosen = id.and_then(|target| {
+                dialog
+                    .workspace_options
+                    .iter()
+                    .find(|opt| opt.id == target)
+                    .cloned()
+            });
+            dialog.source_project = chosen.as_ref().map(|opt| opt.id.clone());
+            dialog.link_name = chosen.map(|opt| opt.name);
+        }
+        cx.notify();
+    }
+
+    fn set_edit_project_code_source(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::EditProject(dialog)) = &mut self.team_dialog
+            && let Some(source) = CODE_CHOICES.get(index).copied()
+            && (dialog.workspaces || index == 0)
+        {
+            dialog.code_source = source;
+        }
+        cx.notify();
+    }
+
+    fn save_edit_project_locally(
+        &mut self,
+        dialog: &EditProjectDialog,
+        cx: &App,
+    ) -> Result<(), TeamError> {
+        let name = dialog.name.read(cx).text().to_owned();
+        let goal = dialog.goal.read(cx).text().to_owned();
+        self.model
+            .teams_mut()
+            .save_project_details(dialog.team, dialog.project, &name, &goal)?;
+        self.model.teams_mut().set_project_linked_teams(
+            dialog.team,
+            dialog.project,
+            dialog.linked_team_ids.clone(),
+        )?;
+        self.model.teams_mut().set_project_source(
+            dialog.team,
+            dialog.project,
+            dialog.source_project.clone(),
+            dialog.link_name.clone(),
+            Some(dialog.code_source),
+        )?;
+        Ok(())
+    }
+
+    fn send_edit_project(
+        &mut self,
+        service: ServiceHandle,
+        dialog: EditProjectDialog,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let name = dialog.name.read(cx).text().to_owned();
+        let goal = dialog.goal.read(cx).text().trim().to_owned();
+        let checked_name = match check_name(&name) {
+            Ok(name) => name,
+            Err(error) => {
+                return self.finish_team_dialog(
+                    TeamDialog::EditProject(Box::new(dialog)),
+                    Some(error.message().into()),
+                    cx,
+                );
+            }
+        };
+        let (Some(team_key), Some(project_key)) = (
+            self.team_key(dialog.team, cx),
+            self.service_key(dialog.project.0, cx),
+        ) else {
+            return self.finish_team_dialog(
+                TeamDialog::EditProject(Box::new(dialog)),
+                Some(TeamError::Missing.message().into()),
+                cx,
+            );
+        };
+
+        // Apply local updates ready for backend wire sync (`team.project_update`, `team.project_link_team`, `team.project_unlink_team`).
+        let _ = self.model.teams_mut().save_project_details(
+            dialog.team,
+            dialog.project,
+            &checked_name,
+            &goal,
+        );
+        let _ = self.model.teams_mut().set_project_linked_teams(
+            dialog.team,
+            dialog.project,
+            dialog.linked_team_ids.clone(),
+        );
+        let _ = self.model.teams_mut().set_project_source(
+            dialog.team,
+            dialog.project,
+            dialog.source_project.clone(),
+            dialog.link_name.clone(),
+            Some(dialog.code_source),
+        );
+
+        let source_changed = dialog.source_project != dialog.opened_source_project;
+        let next_source = dialog.source_project.clone();
+        let code_changed = Some(dialog.code_source) != dialog.opened_code_source
+            && !(dialog.opened_code_source.is_none() && dialog.code_source == CodeSource::None);
+        let next_code = dialog.code_source;
+        let form = TeamDialog::EditProject(Box::new(dialog));
+        if !source_changed && !code_changed {
+            return cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let mut err = None;
+            if source_changed
+                && let Err(refusal) = service
+                    .set_project_source_project(team_key.clone(), project_key.clone(), next_source)
+                    .await
+            {
+                err = Some(refusal.message().into());
+            }
+            if err.is_none()
+                && code_changed
+                && let Err(refusal) = service
+                    .set_project_code_source(team_key, project_key, next_code)
+                    .await
+            {
+                err = Some(refusal.message().into());
+            }
+            this.update(cx, |shell, cx| {
+                shell.finish_team_dialog(form, err, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_link_team_locally(&mut self, dialog: &LinkTeamDialog) -> Result<(), TeamError> {
+        let Some(target) = dialog.selected_team_key.as_deref() else {
+            return Err(TeamError::Missing);
+        };
+        self.model
+            .teams_mut()
+            .link_project_team(dialog.team, dialog.project, target)
+    }
+
+    fn send_link_team(
+        &mut self,
+        _service: ServiceHandle,
+        dialog: LinkTeamDialog,
+        cx: &mut Context<Self>,
+    ) {
+        // Integration seam: call `service.link_project_team(...)` when `w6-backend` lands.
+        let mut dialog = dialog;
+        match self.save_link_team_locally(&dialog) {
+            Ok(()) => self.finish_team_dialog(TeamDialog::LinkTeam(dialog), None, cx),
+            Err(error) => {
+                dialog.error = Some(error.message().into());
+                self.team_dialog = Some(TeamDialog::LinkTeam(dialog));
+                cx.notify();
+            }
+        }
+    }
+
     /// "Edit team" on a team card: the form opens with the team's name, purpose, shape and Workspaces flag.
     pub(super) fn open_team_edit(
         &mut self,
@@ -1241,6 +1838,7 @@ impl Shell {
     }
 
     /// Links a project's Board to a Workspaces project by `source_id` (and sample `link_name`), or unlinks when `None`.
+    #[cfg(test)]
     pub(super) fn set_project_source_link(
         &mut self,
         team: TeamId,
@@ -1345,6 +1943,8 @@ pub(in crate::shell) fn team_dialog_view(
         TeamDialog::AddBot(form) => add_bot_view(form, shell, cx),
         TeamDialog::EditBrief(form) => edit_brief_view(form, shell, cx),
         TeamDialog::NewProject(form) => new_project_view(form, shell, cx),
+        TeamDialog::EditProject(form) => edit_project_view(form, teams, shell, cx),
+        TeamDialog::LinkTeam(form) => link_team_view(form, shell, cx),
         TeamDialog::SystemRole(form) => system_role_dialog_view(form, shell, cx),
     }
 }
@@ -1620,6 +2220,384 @@ fn edit_brief_view(form: &EditBriefDialog, shell: &WeakEntity<Shell>, cx: &App) 
         dialog = dialog.error(error);
     }
     dialog
+}
+
+fn workspace_link_picker_items(options: &[WorkspaceLinkChoice]) -> Vec<PickerItem> {
+    if options.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::with_capacity(options.len() + 1);
+    items.push(PickerItem::new("", "None (do not link)"));
+    items.extend(
+        options.iter().map(|opt| {
+            PickerItem::new(opt.id.clone(), opt.name.clone()).detail(opt.detail.clone())
+        }),
+    );
+    items
+}
+
+fn connected_to_code_summary(
+    workspaces: bool,
+    link_name: Option<&str>,
+    code_source: CodeSource,
+) -> String {
+    if !workspaces {
+        return "Off (Workspaces is disabled for this team)".to_owned();
+    }
+    match (link_name, code_source) {
+        (Some(name), CodeSource::ExistingRepository) => {
+            format!("Connected to {name} (existing repository)")
+        }
+        (Some(name), _) => format!("Connected to {name}"),
+        (None, CodeSource::ExistingRepository) => {
+            "Existing repository (no Workspaces project linked)".to_owned()
+        }
+        (None, CodeSource::NewFolderWithGit) => "New folder with Git".to_owned(),
+        (None, CodeSource::None | CodeSource::Unknown) => "Not connected to code".to_owned(),
+    }
+}
+
+fn resolve_team_display(
+    teams: &TeamsState,
+    wire_id: &str,
+    fallback_id: Option<TeamId>,
+) -> (String, TeamCharacter) {
+    if let Some(team) = teams
+        .team_by_wire_key(wire_id)
+        .or_else(|| fallback_id.and_then(|id| teams.team(id)))
+    {
+        (team.name.clone(), team_character(team))
+    } else {
+        (wire_id.to_owned(), TeamCharacter::Triangle)
+    }
+}
+
+fn edit_project_view(
+    form: &EditProjectDialog,
+    teams: &TeamsState,
+    shell: &WeakEntity<Shell>,
+    cx: &App,
+) -> Dialog {
+    let theme = *cx.theme();
+    let p = theme.palette;
+    let (owner_name, owner_char) =
+        resolve_team_display(teams, &form.owner_team_id, Some(form.team));
+
+    let owner_chip = div()
+        .debug_selector(|| "edit-project-owner-team-chip".to_owned())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(24.0))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_FULL))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .child(
+            TeamCharacterMark::new(team_shape(owner_char), owner_name.clone())
+                .id("edit-project-owner-char")
+                .size(16.0),
+        )
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.primary)
+                .child(format!("{owner_name}, owner")),
+        )
+        .child(
+            Icon::new(IconName::Lock)
+                .size(IconSize::XSmall)
+                .color(p.text.tertiary),
+        );
+
+    let linked_chips = form.linked_team_ids.iter().enumerate().map(|(index, key)| {
+        let (linked_name, linked_char) = resolve_team_display(teams, key, None);
+        let remove_shell = shell.clone();
+        let remove_key = key.clone();
+        let selector = format!("edit-project-linked-team-chip-{index}");
+        div()
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .h(px(24.0))
+            .pl(px(SPACE_2))
+            .pr(px(SPACE_HALF))
+            .rounded(px(RADIUS_FULL))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .child(
+                TeamCharacterMark::new(team_shape(linked_char), linked_name.clone())
+                    .id(format!("edit-project-linked-char-{index}"))
+                    .size(16.0),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_LABEL)
+                    .text_color(p.text.primary)
+                    .child(linked_name.clone()),
+            )
+            .child(
+                IconButton::new(
+                    format!("edit-project-linked-team-remove-{index}"),
+                    IconName::X,
+                    format!("Unlink {linked_name}"),
+                )
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = remove_shell.update(cx, |shell, cx| {
+                        shell.remove_edit_project_linked_team(&remove_key, cx)
+                    });
+                }),
+            )
+    });
+
+    let teams_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.secondary)
+                .child("Teams"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_1 + SPACE_HALF))
+                .debug_selector(|| "edit-project-teams-chips".to_owned())
+                .child(owner_chip)
+                .children(linked_chips)
+                .child(form.link_team_picker.clone()),
+        );
+
+    let code_summary_text =
+        connected_to_code_summary(form.workspaces, form.link_name.as_deref(), form.code_source);
+    let code_summary = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.secondary)
+                .child("Connected to code"),
+        )
+        .child(
+            div()
+                .debug_selector(|| "edit-project-code-summary".to_owned())
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.primary)
+                .child(code_summary_text),
+        );
+
+    let adv_toggle_shell = shell.clone();
+    let adv_chevron = if form.advanced_open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let advanced_toggle = div()
+        .id("edit-project-advanced-toggle")
+        .debug_selector(|| "edit-project-advanced-toggle".to_owned())
+        .role(Role::Button)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .hover(move |style| style.bg(p.fill.hover_canvas))
+        .on_click(move |_, _, cx| {
+            let _ = adv_toggle_shell.update(cx, |shell, cx| shell.toggle_edit_project_advanced(cx));
+        })
+        .child(
+            Icon::new(adv_chevron)
+                .size(IconSize::Small)
+                .color(p.text.secondary),
+        )
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.primary)
+                .child("Advanced options"),
+        );
+
+    let mut advanced_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .child(advanced_toggle);
+
+    if form.advanced_open {
+        let code_shell = shell.clone();
+        let code_segments = CODE_CHOICES
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                let seg = Segment::text(choice.label());
+                if form.workspaces || index == 0 {
+                    seg
+                } else {
+                    seg.disabled(true).tooltip(WORKSPACES_OFF)
+                }
+            })
+            .collect();
+        let code_control =
+            SegmentedControl::new("edit-project-code-source", "Code source", code_segments)
+                .selected(code_index(Some(form.code_source)))
+                .on_change(move |index, _, cx| {
+                    let _ = code_shell.update(cx, |shell, cx| {
+                        shell.set_edit_project_code_source(index, cx);
+                    });
+                });
+
+        let workspace_field: gpui::AnyElement = if !form.workspaces {
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child(WORKSPACES_OFF)
+                .into_any_element()
+        } else if !form.link_saved {
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child(LINK_NOT_SAVED)
+                .into_any_element()
+        } else if !matches!(form.reach, HostReach::Connected) {
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child("This host can't link projects. Connect it, or leave the link off.")
+                .into_any_element()
+        } else if form.workspace_options.is_empty() {
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child("No Workspaces projects on this host yet")
+                .into_any_element()
+        } else {
+            labeled_field(
+                "Link to a Workspaces project",
+                form.workspace_picker.clone(),
+                &theme,
+            )
+            .into_any_element()
+        };
+
+        advanced_section = advanced_section.child(
+            div()
+                .debug_selector(|| "edit-project-advanced-body".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_3))
+                .pl(px(SPACE_3))
+                .child(workspace_field)
+                .children(form.link_name.as_deref().map(|linked| {
+                    div()
+                        .debug_selector(|| "project-linked-workspaces".to_owned())
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.secondary)
+                        .child(format!("Linked Workspaces project: {linked}"))
+                }))
+                .child(labeled_field("Code source", code_control, &theme))
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(if form.workspaces {
+                            "Records where the code is. Nothing is cloned or created."
+                        } else {
+                            WORKSPACES_OFF
+                        }),
+                ),
+        );
+    }
+
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .child(form.name.clone())
+        .child(form.goal.clone())
+        .child(teams_section)
+        .child(code_summary)
+        .child(advanced_section);
+
+    let can_submit = !form.name.read(cx).text().trim().is_empty();
+    let (on_action, on_dismiss) = (shell.clone(), shell.clone());
+    flow_dialog(
+        "edit-project",
+        DialogCopy {
+            kind: DialogKind::Confirm,
+            title: "Edit project".to_owned(),
+            body: "Update project details, linked teams, and code settings.".to_owned(),
+            loss: Vec::new(),
+            action: "Save",
+        },
+        false,
+        form.error.as_deref(),
+        cx,
+        (
+            move |_, cx| {
+                let _ = on_action.update(cx, |shell, cx| shell.submit_team_dialog(cx));
+            },
+            move |_, cx| {
+                let _ = on_dismiss.update(cx, |shell, cx| shell.close_team_dialog(cx));
+            },
+        ),
+        Some(body.into_any_element()),
+    )
+    .width(DialogWidth::Large)
+    .field(form.name.read(cx).focus_handle(cx))
+    .action_disabled(!can_submit)
+}
+
+fn link_team_view(form: &LinkTeamDialog, shell: &WeakEntity<Shell>, cx: &App) -> Dialog {
+    let theme = *cx.theme();
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .child(labeled_field("Team", form.picker.clone(), &theme))
+        .when(!form.has_candidates, |col| {
+            col.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.tertiary)
+                    .child("Every other team on this host is already linked to this project."),
+            )
+        });
+    let can_submit = form.selected_team_key.is_some();
+    let (on_action, on_dismiss) = (shell.clone(), shell.clone());
+    flow_dialog(
+        "link-project-team",
+        DialogCopy {
+            kind: DialogKind::Confirm,
+            title: format!("Link team to {}", form.project_name),
+            body: "Show this project in another host team's Projects list.".to_owned(),
+            loss: Vec::new(),
+            action: "Link team",
+        },
+        false,
+        form.error.as_deref(),
+        cx,
+        (
+            move |_, cx| {
+                let _ = on_action.update(cx, |shell, cx| shell.submit_team_dialog(cx));
+            },
+            move |_, cx| {
+                let _ = on_dismiss.update(cx, |shell, cx| shell.close_team_dialog(cx));
+            },
+        ),
+        Some(body.into_any_element()),
+    )
+    .action_disabled(!can_submit)
 }
 
 /// What a confirm says the item takes with it, under its title (X-DLG-01).
@@ -3490,5 +4468,136 @@ mod tests {
                 "User bot name renders in {appearance:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn edit_project_dialog_renders_owner_lock_and_removable_linked_team_chips(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, cx) = shell(cx);
+        let ops = shell.update(cx, |shell, cx| {
+            let ops = shell
+                .model
+                .teams_mut()
+                .create_team(NewTeam {
+                    name: "Operaciones".into(),
+                    purpose: String::new(),
+                    host: 1,
+                    workspaces: false,
+                })
+                .expect("create second team on VPS");
+            let ops_key = shell
+                .model
+                .teams()
+                .team_wire_key(ops)
+                .expect("ops wire key")
+                .to_owned();
+            shell
+                .model
+                .teams_mut()
+                .link_project_team(TeamId(1), ProjectId(1), &ops_key)
+                .expect("link Operaciones to project");
+            cx.notify();
+            ops
+        });
+        shell.update_in(cx, |shell, window, cx| {
+            shell.open_edit_project(TeamId(1), ProjectId(1), window, cx);
+        });
+        draw(cx);
+
+        assert!(
+            cx.debug_bounds("edit-project-owner-team-chip").is_some(),
+            "owner team chip with lock must render"
+        );
+        assert!(
+            cx.debug_bounds("edit-project-linked-team-chip-0").is_some(),
+            "linked team chip must render"
+        );
+
+        // Remove linked team via chip X button, update Name and Goal, and save.
+        click(cx, "icon-button:edit-project-linked-team-remove-0");
+        draw(cx);
+        assert!(cx.debug_bounds("edit-project-linked-team-chip-0").is_none());
+
+        let (name_field, goal_field) = shell.read_with(cx, |shell, _| match &shell.team_dialog {
+            Some(TeamDialog::EditProject(form)) => (form.name.clone(), form.goal.clone()),
+            other => panic!("expected EditProject dialog, found {other:?}"),
+        });
+        name_field.update_in(cx, |field, window, cx| {
+            field.set_text("Onboarding v2", window, cx);
+        });
+        goal_field.update_in(cx, |field, window, cx| {
+            field.set_text("Ramp new bots fast", window, cx);
+        });
+        shell.update(cx, |shell, cx| shell.submit_team_dialog(cx));
+
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.team_dialog.is_none());
+            let project = shell
+                .model()
+                .teams()
+                .team(TeamId(1))
+                .and_then(|t| t.project(ProjectId(1)))
+                .expect("project exists");
+            assert_eq!(project.name, "Onboarding v2");
+            assert_eq!(project.goal, "Ramp new bots fast");
+            assert!(project.linked_team_ids.is_empty());
+            assert!(shell.model().teams().team_projects(ops).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn link_team_dialog_links_another_host_team_to_project(cx: &mut TestAppContext) {
+        let (shell, cx) = shell(cx);
+        let ops = shell.update(cx, |shell, cx| {
+            let ops = shell
+                .model
+                .teams_mut()
+                .create_team(NewTeam {
+                    name: "Operaciones".into(),
+                    purpose: String::new(),
+                    host: 1,
+                    workspaces: false,
+                })
+                .expect("create second team on VPS");
+            cx.notify();
+            ops
+        });
+        shell.update_in(cx, |shell, window, cx| {
+            shell.open_link_project_team(TeamId(1), ProjectId(1), window, cx);
+        });
+        draw(cx);
+        click(cx, "link-team-picker-trigger");
+        draw(cx);
+        click(cx, "picker-row-0");
+        draw(cx);
+        shell.update(cx, |shell, cx| shell.submit_team_dialog(cx));
+
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.team_dialog.is_none());
+            let linked = shell.model().teams().team_projects(ops);
+            assert_eq!(linked.len(), 1);
+            assert_eq!(linked[0].1.id, ProjectId(1));
+        });
+    }
+
+    #[test]
+    fn connected_to_code_summary_formats_workspaces_and_code_source_states() {
+        assert_eq!(
+            connected_to_code_summary(false, Some("alpha"), CodeSource::ExistingRepository),
+            "Off (Workspaces is disabled for this team)"
+        );
+        assert_eq!(
+            connected_to_code_summary(true, Some("alpha"), CodeSource::ExistingRepository),
+            "Connected to alpha (existing repository)"
+        );
+        assert_eq!(
+            connected_to_code_summary(true, None, CodeSource::NewFolderWithGit),
+            "New folder with Git"
+        );
+        assert_eq!(
+            connected_to_code_summary(true, None, CodeSource::None),
+            "Not connected to code"
+        );
     }
 }

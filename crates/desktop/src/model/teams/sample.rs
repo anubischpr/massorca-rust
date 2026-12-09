@@ -221,8 +221,12 @@ fn desarrollo() -> Team {
         projects: vec![Project {
             id: ProjectId(1),
             name: "Desarrollo onboarding".into(),
+            goal: String::new(),
             brief: "How a new bot picks up a task from the Board, and where it reports back."
                 .into(),
+            owner_team_id: "t1".into(),
+            linked_team_ids: Vec::new(),
+            archived: false,
             source_project: None,
             link: None,
             link_saved: true,

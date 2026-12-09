@@ -8,6 +8,8 @@ use massorca_protocol::methods::teams::{
     RoutineWeekday as WireWeekday, TeamSwarmState,
 };
 
+use std::collections::BTreeMap;
+
 use super::state::TeamsState;
 use super::types::{
     Bot, BotId, Cadence, Column, HostChoice, Project, ProjectId, Routine, RoutineId, Task, TaskId,
@@ -41,16 +43,20 @@ pub fn live_teams_with_swarm(
         name: host.to_owned(),
         reach: HostReach::Connected,
     }];
-    let teams = records
+    let mut team_keys = BTreeMap::new();
+    let teams: Vec<Team> = records
         .iter()
         .filter_map(|record| {
             let swarm = swarms
                 .and_then(|map| map.get(&record.team.id))
                 .and_then(|read| read.state.as_ref().ok());
-            live_team(ids, host, record, kinds, swarm)
+            let team = live_team(ids, host, record, kinds, swarm)?;
+            team_keys.insert(team.id, record.team.id.clone());
+            Some(team)
         })
         .collect();
     let mut state = TeamsState::connected(hosts, teams);
+    state.set_team_keys(team_keys);
     state.set_swarm_offered(swarm_offered);
     state
 }
@@ -172,7 +178,12 @@ fn live_project(
     Some(Project {
         id: ProjectId(ids.get(&record.project.id)?),
         name: record.project.name.clone(),
+        goal: record.project.goal.clone(),
         brief: record.project.brief.clone(),
+        owner_team_id: record.project.team_id.clone(),
+        // Integration seam: wire `record.project.linked_team_ids` and `record.project.archived` when backend fields land.
+        linked_team_ids: Vec::new(),
+        archived: false,
         source_project: record.project.source_project.clone(),
         link: record
             .project

@@ -36,7 +36,7 @@ macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
         $(
             $(#[$doc])*
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
             pub struct $name(pub u32);
         )*
     };
@@ -177,11 +177,18 @@ pub struct Task {
 }
 
 /// A Bot Teams project: a brief, its own Board and an optional link to a Workspaces project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
+    pub goal: String,
     pub brief: String,
+    /// Wire id of the owning team (`team_id`).
+    pub owner_team_id: String,
+    /// Wire ids of additional host teams linked to this project.
+    pub linked_team_ids: Vec<String>,
+    /// Whether this project is archived and hidden by default.
+    pub archived: bool,
     /// The linked Workspaces project id (`source_project`) when backed by the service.
     pub source_project: Option<String>,
     /// The Workspaces project the Board links to (D-WS-31), by name.

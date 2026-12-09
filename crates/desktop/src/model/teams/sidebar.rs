@@ -16,6 +16,8 @@ pub struct TeamsSidebar {
     pub connected: bool,
     /// The bot teams page is on screen, so the "All teams" row is selected.
     pub all_teams_selected: bool,
+    /// Whether archived Bot Teams projects are currently listed in `PROJECTS`.
+    pub show_archived_projects: bool,
     pub teams: Vec<TeamRow>,
     /// The Projects section of the team in view, if there is one.
     pub projects: Option<ProjectsSection>,
@@ -60,6 +62,9 @@ pub struct ProjectRow {
     pub label: String,
     pub page: TeamPage,
     pub selected: bool,
+    pub archived: bool,
+    /// When this project is owned by another team and linked here, that owner team's name.
+    pub linked_from: Option<String>,
 }
 
 /// What a Projects row stands for; the view maps each kind to its icon.
@@ -82,6 +87,7 @@ pub fn teams_sidebar(state: &TeamsState, page: Page) -> TeamsSidebar {
     TeamsSidebar {
         connected: state.is_connected(),
         all_teams_selected: page == Page::Home,
+        show_archived_projects: state.shows_archived_projects(),
         teams: state
             .teams()
             .iter()
@@ -89,7 +95,7 @@ pub fn teams_sidebar(state: &TeamsState, page: Page) -> TeamsSidebar {
             .collect(),
         projects: context
             .and_then(|id| state.team(id))
-            .map(|team| projects_section(team, current, state.hides_finished_projects())),
+            .map(|team| projects_section(state, team, current)),
     }
 }
 
@@ -156,13 +162,11 @@ fn board_hint(team: &Team) -> String {
     }
 }
 
-/// The Projects section of a team. Finished projects are left out while `hide_finished` is set, except the one
-/// whose page is on screen.
-fn projects_section(
-    team: &Team,
-    current: Option<TeamPage>,
-    hide_finished: bool,
-) -> ProjectsSection {
+/// The Projects section of a team. Finished and archived projects are left out while hidden,
+/// except the one whose page is on screen. Includes projects owned by other teams linked here.
+fn projects_section(state: &TeamsState, team: &Team, current: Option<TeamPage>) -> ProjectsSection {
+    let hide_finished = state.hides_finished_projects();
+    let show_archived = state.shows_archived_projects();
     let fixed = [
         (ProjectRowKind::Files, "Files", TeamPage::Files(team.id)),
         (ProjectRowKind::Memory, "Memory", TeamPage::Memory(team.id)),
@@ -179,23 +183,32 @@ fn projects_section(
             label: label.into(),
             page,
             selected: current == Some(page),
+            archived: false,
+            linked_from: None,
         })
         .collect();
     rows.extend(
-        team.projects
-            .iter()
-            .filter(|project| {
-                !hide_finished
-                    || !is_finished_project(project)
-                    || current == Some(TeamPage::Project(team.id, project.id))
+        state
+            .team_projects(team.id)
+            .into_iter()
+            .filter(|(_, project)| {
+                let open = current == Some(TeamPage::Project(team.id, project.id));
+                let keep_finished = !hide_finished || !is_finished_project(project) || open;
+                let keep_archived = show_archived || !project.archived || open;
+                keep_finished && keep_archived
             })
-            .map(|project| {
+            .map(|(owner_team, project)| {
                 let page = TeamPage::Project(team.id, project.id);
+                let linked_from = (owner_team != team.id)
+                    .then(|| state.team(owner_team).map(|owner| owner.name.clone()))
+                    .flatten();
                 ProjectRow {
                     kind: ProjectRowKind::Project(project.id),
                     label: project.name.clone(),
                     page,
                     selected: current == Some(page),
+                    archived: project.archived,
+                    linked_from,
                 }
             }),
     );
@@ -320,5 +333,69 @@ mod tests {
         let state = TeamsState::connected(Vec::new(), vec![team]);
         let sidebar = teams_sidebar(&state, Page::Home);
         assert_eq!(sidebar.teams[0].character, TeamCharacter::Circle);
+    }
+
+    #[test]
+    fn linked_projects_appear_in_linked_team_projects_section_and_archived_respect_toggle() {
+        let mut state = SampleTeamsSource.teams();
+        let ops = state
+            .create_team(super::super::state::NewTeam {
+                name: "Operaciones".into(),
+                purpose: String::new(),
+                host: 1,
+                workspaces: false,
+            })
+            .expect("second team on VPS");
+        state
+            .link_project_team(TeamId(1), ProjectId(1), "t8")
+            .expect("links project to Operaciones");
+
+        let ops_memory = Page::Team(TeamPage::Memory(ops));
+        let sidebar = teams_sidebar(&state, ops_memory);
+        let section = sidebar.projects.expect("Operaciones has Projects section");
+        let linked_row = section
+            .rows
+            .iter()
+            .find(|row| row.kind == ProjectRowKind::Project(ProjectId(1)))
+            .expect("linked project shows in Operaciones");
+        assert_eq!(linked_row.linked_from.as_deref(), Some("Desarrollo"));
+        assert_eq!(linked_row.page, TeamPage::Project(ops, ProjectId(1)));
+        assert!(!linked_row.archived);
+
+        // Archiving hides the project from both owner and linked teams until shown or opened.
+        state
+            .set_project_archived(TeamId(1), ProjectId(1), true)
+            .expect("archives project");
+        let hidden_sidebar = teams_sidebar(&state, ops_memory);
+        assert!(
+            hidden_sidebar
+                .projects
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| !matches!(row.kind, ProjectRowKind::Project(_)))
+        );
+
+        let open_archived = Page::Team(TeamPage::Project(ops, ProjectId(1)));
+        let open_sidebar = teams_sidebar(&state, open_archived);
+        assert!(
+            open_sidebar
+                .projects
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.kind == ProjectRowKind::Project(ProjectId(1)) && row.archived)
+        );
+
+        state.set_show_archived_projects(true);
+        let shown_sidebar = teams_sidebar(&state, ops_memory);
+        let archived_row = shown_sidebar
+            .projects
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.kind == ProjectRowKind::Project(ProjectId(1)))
+            .expect("archived project appears when show_archived_projects is on");
+        assert!(archived_row.archived);
     }
 }

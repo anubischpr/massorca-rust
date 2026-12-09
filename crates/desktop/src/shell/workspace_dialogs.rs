@@ -15,6 +15,7 @@ use crate::model::session_menu::{
     SessionFacts, SessionMenuFacts, SessionMenuId, SessionMenuRow, session_menu,
 };
 use crate::model::status_items::{StatusItem, visibility_menu_items};
+use crate::model::teams::{ProjectId, TeamId};
 use crate::model::workspace_flow::{
     ProjectChoice, ProjectIcon, RemoveFlow, RemoveStage, WorkspaceMenuEntry, WorkspaceMenuId,
     chosen_workspace_item, project_menu_rows, workspace_menu,
@@ -114,6 +115,12 @@ pub(super) enum MenuTarget {
     MarketplaceItem {
         item: crate::model::marketplace::MarketplaceItemId,
         rows: Vec<crate::model::marketplace::ItemMenuId>,
+    },
+    /// A Bot Teams project row's context menu in the Sidebar.
+    TeamProject {
+        team: TeamId,
+        project: ProjectId,
+        rows: Vec<Option<crate::shell::teams::ProjectMenuRow>>,
     },
 }
 
@@ -898,6 +905,15 @@ impl Shell {
             MenuTarget::MarketplaceItem { item, rows } => {
                 if let Some(action) = rows.get(row).copied() {
                     self.run_item_menu(item, action, cx);
+                }
+            }
+            MenuTarget::TeamProject {
+                team,
+                project,
+                rows,
+            } => {
+                if let Some(action) = rows.get(row).copied().flatten() {
+                    self.run_project_menu_action(team, project, action, window, cx);
                 }
             }
         }

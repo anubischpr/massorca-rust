@@ -63,7 +63,7 @@ pub(super) use routine_form_page::routine_form_page;
 pub(super) use routine_history::routine_history_page;
 pub(super) use routine_menu::OpenRoutineMenu;
 pub(super) use routines::routines_page;
-pub(super) use sidebar::teams_list;
+pub(super) use sidebar::{ProjectMenuRow, teams_list};
 pub(super) use team_switch::OpenTeamSwitch;
 
 /// The team pill of a team page: the team's character, its name and a chevron, as bt-board draws it

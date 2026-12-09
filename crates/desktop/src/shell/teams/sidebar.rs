@@ -4,21 +4,39 @@
 use super::super::Shell;
 use super::super::change;
 use super::super::sidebar::row_focus;
+use super::super::tooltip::with_tooltip;
+use super::super::workspace_dialogs::MenuTarget;
+use super::dialogs::TeamConfirm;
 use super::filters::sidebar_filters_button;
 use super::new_project::new_project_button;
 use super::team_shape;
 use crate::model::navigation::Page;
 use crate::model::shell::HostReach;
 use crate::model::teams::{
-    ChildRow, ProjectRow, ProjectRowKind, ProjectsSection, TeamId, TeamPage, TeamRow, TeamsSidebar,
+    ChildRow, ProjectId, ProjectRow, ProjectRowKind, ProjectsSection, TeamId, TeamPage, TeamRow,
+    TeamsSidebar,
 };
-use gpui::{App, Div, FocusHandle, WeakEntity, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Context, Div, FocusHandle, WeakEntity, Window, div, prelude::*, px};
+use massorca_ui::components::badge::{Badge, BadgeTone};
+use massorca_ui::components::button::ButtonSize;
+use massorca_ui::components::icon_button::IconButton;
+use massorca_ui::components::menu::{MenuEntry, MenuItem};
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark};
 use massorca_ui::tokens::{
     SPACE_1, SPACE_2, SPACE_HALF, TYPE_BODY_SM, TYPE_CAPTION, TYPE_OVERLINE,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
+
+/// Actions in the right-click context menu of a Bot Teams project row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum ProjectMenuRow {
+    Edit,
+    LinkTeam,
+    ToggleArchive,
+    Delete,
+}
 
 /// Appends the Bot Teams rows to the Sidebar column, below its search field.
 pub(in crate::shell) fn teams_list(
@@ -41,18 +59,45 @@ pub(in crate::shell) fn teams_list(
     }
     match &sidebar.projects {
         Some(section) => column
-            .child(teams_projects_header(section.team, shell, &theme))
+            .child(teams_projects_header(
+                section.team,
+                sidebar.show_archived_projects,
+                shell,
+                &theme,
+            ))
             .child(projects_rows(section, shell, window, cx)),
         None => column,
     }
 }
 
-/// The PROJECTS header of the team in view: Filters and New project (4.1).
+/// The PROJECTS header of the team in view: Filters, Show archived, and New project (4.1).
 fn teams_projects_header(
     team: TeamId,
+    show_archived: bool,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
+    let toggle_shell = shell.clone();
+    let archive_icon = if show_archived {
+        IconName::Eye
+    } else {
+        IconName::EyeOff
+    };
+    let archive_toggle = div()
+        .debug_selector(|| "teams-show-archived".to_owned())
+        .child(with_tooltip(
+            IconButton::new("teams-show-archived", archive_icon, "Show archived")
+                .size(ButtonSize::Compact)
+                .toggle(show_archived)
+                .on_click(move |_, cx| {
+                    let _ = toggle_shell.update(cx, |shell, cx| {
+                        let shown = shell.model.teams().shows_archived_projects();
+                        shell.model.teams_mut().set_show_archived_projects(!shown);
+                        cx.notify();
+                    });
+                }),
+            "Show archived",
+        ));
     div()
         .flex()
         .flex_row()
@@ -74,6 +119,7 @@ fn teams_projects_header(
                 .items_center()
                 .gap(px(SPACE_HALF))
                 .child(sidebar_filters_button(shell))
+                .child(archive_toggle)
                 .child(new_project_button(team, shell)),
         )
 }
@@ -186,17 +232,18 @@ fn projects_rows(
     let mut column = div().flex().flex_col().gap(px(SPACE_HALF));
     for (index, row) in section.rows.iter().enumerate() {
         let focus = row_focus(window, cx, format!("project-row-{index}"));
-        column = column.child(project_row(row, index, focus, shell));
+        column = column.child(project_row(section.team, row, index, focus, shell));
     }
     column
 }
 
 fn project_row(
+    section_team: TeamId,
     row: &ProjectRow,
     index: usize,
     focus: FocusHandle,
     shell: &WeakEntity<Shell>,
-) -> impl IntoElement {
+) -> AnyElement {
     let icon = match row.kind {
         ProjectRowKind::Files => IconName::Folder,
         ProjectRowKind::Memory => IconName::Brain,
@@ -204,12 +251,131 @@ fn project_row(
         ProjectRowKind::Project(_) => IconName::FolderTree,
     };
     let page = row.page;
-    let shell = shell.clone();
-    SidebarRow::nav(format!("project-{index}"), icon, row.label.clone())
+    let click_shell = shell.clone();
+    let mut item = SidebarRow::nav(format!("project-{index}"), icon, row.label.clone())
         .focus_handle(focus)
         .tab_stop(true)
         .selected(row.selected)
-        .on_click(move |_, _, cx| change(&shell, cx, move |shell| shell.model.open_team_page(page)))
+        .on_click(move |_, _, cx| {
+            change(&click_shell, cx, move |shell| {
+                shell.model.open_team_page(page)
+            })
+        });
+    if row.archived {
+        item = item
+            .dimmed(true)
+            .trailing(Badge::text("Archived").tone(BadgeTone::Neutral));
+    }
+    if let Some(owner) = &row.linked_from {
+        item = item.secondary(format!("From {owner}"));
+    }
+    if let ProjectRowKind::Project(project_id) = row.kind {
+        let menu_shell = shell.clone();
+        item = item.on_context_menu(move |window, cx| {
+            let _ = menu_shell.update(cx, |shell, cx| {
+                shell.open_team_project_menu(section_team, project_id, window, cx);
+            });
+        });
+        return div()
+            .debug_selector(move || format!("sidebar-team-project-{}", project_id.0))
+            .child(item)
+            .into_any_element();
+    }
+    item.into_any_element()
+}
+
+impl Shell {
+    /// Opens the right-click context menu for a Bot Teams project row in the Sidebar.
+    pub(super) fn open_team_project_menu(
+        &mut self,
+        team: TeamId,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((owner_team, project_data)) = self.model.teams().project_owner(team, project)
+        else {
+            return;
+        };
+        let owner_id = owner_team.id;
+        let archive_label = if project_data.archived {
+            "Unarchive"
+        } else {
+            "Archive"
+        };
+        let archive_icon = if project_data.archived {
+            IconName::Eye
+        } else {
+            IconName::EyeOff
+        };
+        let entries = vec![
+            MenuItem::new("Edit").icon(IconName::Pencil).into(),
+            MenuItem::new("Link team").icon(IconName::Users).into(),
+            MenuItem::new(archive_label).icon(archive_icon).into(),
+            MenuEntry::Separator,
+            MenuItem::new("Delete")
+                .icon(IconName::Trash2)
+                .destructive()
+                .into(),
+        ];
+        let rows = vec![
+            Some(ProjectMenuRow::Edit),
+            Some(ProjectMenuRow::LinkTeam),
+            Some(ProjectMenuRow::ToggleArchive),
+            None,
+            Some(ProjectMenuRow::Delete),
+        ];
+        self.open_menu(
+            entries,
+            MenuTarget::TeamProject {
+                team: owner_id,
+                project,
+                rows,
+            },
+            OverlayLayer::Page,
+            window.mouse_position(),
+            window,
+            cx,
+        );
+    }
+
+    /// Dispatches a chosen row from a Bot Teams project context menu.
+    pub(in crate::shell) fn run_project_menu_action(
+        &mut self,
+        owner_team: TeamId,
+        project: ProjectId,
+        action: ProjectMenuRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ProjectMenuRow::Edit => self.open_edit_project(owner_team, project, window, cx),
+            ProjectMenuRow::LinkTeam => {
+                self.open_link_project_team(owner_team, project, window, cx)
+            }
+            ProjectMenuRow::ToggleArchive => self.toggle_project_archived(owner_team, project, cx),
+            ProjectMenuRow::Delete => {
+                let Some(name) = self
+                    .model
+                    .teams()
+                    .team(owner_team)
+                    .and_then(|t| t.project(project))
+                    .map(|p| p.name.clone())
+                else {
+                    return;
+                };
+                self.open_team_confirm(
+                    TeamConfirm::DeleteProject {
+                        team: owner_team,
+                        project,
+                        name,
+                        error: None,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
 }
 
 fn note(text: &'static str, theme: &massorca_ui::Theme) -> impl IntoElement {
@@ -296,5 +462,119 @@ mod tests {
             assert_eq!(sidebar.teams[0].character, TeamCharacter::Circle);
         });
         assert!(cx.debug_bounds("team-character").is_some());
+    }
+
+    #[gpui::test]
+    fn right_clicking_project_row_opens_context_menu_and_runs_actions(cx: &mut TestAppContext) {
+        use super::ProjectMenuRow;
+        use crate::data::SampleDataSource;
+        use crate::model::teams::{ProjectId, SampleTeamsSource, TeamId, TeamPage};
+        use crate::shell::Shell;
+        use crate::shell::service_tests::click;
+        use crate::shell::teams::dialogs::{TeamConfirm, TeamDialog};
+        use gpui::{Modifiers, MouseButton};
+        use massorca_ui::{Appearance, Theme};
+
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            crate::shell::bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell.model.open_team_page(TeamPage::Board(TeamId(1)));
+            cx.notify();
+        });
+        draw(cx);
+
+        let row = cx
+            .debug_bounds("sidebar-team-project-1")
+            .expect("project row renders in Bot Teams sidebar");
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::default());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("menu-panel").is_some(),
+            "right-clicking project row must open context menu"
+        );
+
+        // Edit opens Edit project dialog.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.dialogs.menu = None;
+            shell.run_project_menu_action(
+                TeamId(1),
+                ProjectId(1),
+                ProjectMenuRow::Edit,
+                window,
+                cx,
+            );
+        });
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(
+                shell.team_dialog,
+                Some(TeamDialog::EditProject(_))
+            ));
+        });
+        shell.update(cx, |shell, cx| shell.close_team_dialog(cx));
+
+        // Link team opens LinkTeam dialog.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.run_project_menu_action(
+                TeamId(1),
+                ProjectId(1),
+                ProjectMenuRow::LinkTeam,
+                window,
+                cx,
+            );
+        });
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(shell.team_dialog, Some(TeamDialog::LinkTeam(_))));
+        });
+        shell.update(cx, |shell, cx| shell.close_team_dialog(cx));
+
+        // Archive hides the project until Show archived is toggled on, then Unarchive restores it.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.run_project_menu_action(
+                TeamId(1),
+                ProjectId(1),
+                ProjectMenuRow::ToggleArchive,
+                window,
+                cx,
+            );
+        });
+        draw(cx);
+        assert!(
+            cx.debug_bounds("sidebar-team-project-1").is_none(),
+            "archived project is hidden from sidebar by default"
+        );
+        click(cx, "icon-button:teams-show-archived");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("sidebar-team-project-1").is_some(),
+            "archived project shows when Show archived is toggled on"
+        );
+
+        // Delete opens DeleteProject confirmation.
+        shell.update_in(cx, |shell, window, cx| {
+            shell.run_project_menu_action(
+                TeamId(1),
+                ProjectId(1),
+                ProjectMenuRow::Delete,
+                window,
+                cx,
+            );
+        });
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(
+                shell.team_confirm,
+                Some(TeamConfirm::DeleteProject {
+                    team: TeamId(1),
+                    project: ProjectId(1),
+                    ..
+                })
+            ));
+        });
     }
 }
