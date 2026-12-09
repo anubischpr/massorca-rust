@@ -355,7 +355,18 @@ fn region_column(
     theme: &Theme,
     body: Option<AnyElement>,
 ) -> impl IntoElement {
+    region_column_div(region, focus, theme, body)
+}
+
+fn region_column_div(
+    region: Region,
+    focus: FocusHandle,
+    theme: &Theme,
+    body: Option<AnyElement>,
+) -> Div {
+    let selector = format!("region-column-{}", region.name());
     div()
+        .debug_selector(move || selector.clone())
         .track_focus(&focus)
         .focus_visible(|style| style.shadow(region_focus_ring(theme)))
         .flex_none()
@@ -364,8 +375,10 @@ fn region_column(
         .h_full()
         .flex()
         .flex_col()
-        .border_l_1()
-        .border_color(theme.palette.border.subtle)
+        // Session summary integrates visually with the chat without a vertical divider.
+        .when(region != Region::SessionSummary, |el| {
+            el.border_l_1().border_color(theme.palette.border.subtle)
+        })
         .child(region_header(region, theme))
         .children(body)
 }
@@ -400,7 +413,9 @@ fn overlay_panel(
 }
 
 fn region_header(region: Region, theme: &Theme) -> impl IntoElement {
+    let selector = format!("region-header-{}", region.name());
     div()
+        .debug_selector(move || selector.clone())
         .flex()
         .items_center()
         .h(px(SIZE_TOOLBAR))
@@ -409,4 +424,92 @@ fn region_header(region: Region, theme: &Theme) -> impl IntoElement {
         .text_color(theme.palette.text.primary)
         .truncate()
         .child(region.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::SampleDataSource;
+    use crate::model::teams::SampleTeamsSource;
+    use crate::shell::bind_keys;
+    use gpui::{TestAppContext, size};
+    use massorca_ui::Appearance;
+
+    #[gpui::test]
+    fn session_summary_omits_left_divider_while_other_inline_regions_keep_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (focus_summary, focus_work, focus_project, theme) = cx.update(|cx| {
+            (
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                *cx.theme(),
+            )
+        });
+        let mut summary_col =
+            region_column_div(Region::SessionSummary, focus_summary, &theme, None);
+        assert!(
+            summary_col.style().border_widths.left.is_none(),
+            "Session summary must omit the left border width"
+        );
+        assert!(
+            summary_col.style().border_color.is_none(),
+            "Session summary must omit the left border color"
+        );
+
+        let mut work_col = region_column_div(Region::WorkPanel, focus_work, &theme, None);
+        assert_eq!(
+            work_col.style().border_widths.left,
+            Some(px(1.).into()),
+            "Work panel keeps its 1px left divider"
+        );
+
+        let mut project_col =
+            region_column_div(Region::ProjectSidebar, focus_project, &theme, None);
+        assert_eq!(
+            project_col.style().border_widths.left,
+            Some(px(1.).into()),
+            "Project sidebar keeps its 1px left divider"
+        );
+
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        // Wide enough for both WorkPanel and SessionSummary to dock inline (SessionSummary gives way below 1408px).
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        shell.update(cx, |shell, cx| {
+            shell.model.show_region(Region::SessionSummary);
+            shell.model.show_region(Region::WorkPanel);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let summary_bounds = cx
+            .debug_bounds("region-column-Session summary")
+            .expect("Session summary inline column is drawn");
+        let summary_header_bounds = cx
+            .debug_bounds("region-header-Session summary")
+            .expect("Session summary header is drawn");
+        assert_eq!(
+            summary_header_bounds.origin.x, summary_bounds.origin.x,
+            "Session summary has no 1px left border inset"
+        );
+
+        let work_bounds = cx
+            .debug_bounds("region-column-Work panel")
+            .expect("Work panel inline column is drawn");
+        let work_header_bounds = cx
+            .debug_bounds("region-header-Work panel")
+            .expect("Work panel header is drawn");
+        assert_eq!(
+            work_header_bounds.origin.x,
+            work_bounds.origin.x + px(1.),
+            "Work panel preserves its 1px left border inset"
+        );
+    }
 }

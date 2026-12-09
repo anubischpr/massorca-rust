@@ -176,3 +176,75 @@ fn a_refused_thread_is_an_error_and_the_waiting_turn_ends_failed() {
         }
     );
 }
+
+#[test]
+fn set_mode_updates_thread_before_open_and_overrides_subsequent_turns_after_open() {
+    use crate::kind::PermissionModeDecl;
+
+    let mode = |id: &str, args: &[&str]| PermissionModeDecl {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: None,
+        args: args.iter().map(|&s| s.to_owned()).collect(),
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: id == "full-access",
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+
+    // Before the thread opens, encode_set_mode updates thread/start params directly.
+    let mut pre_open = CodexAdapter::new();
+    pre_open.launch_args(vec![
+        "--sandbox".to_owned(),
+        "workspace-write".to_owned(),
+        "--ask-for-approval".to_owned(),
+        "on-request".to_owned(),
+    ]);
+    pre_open.opening();
+    assert_eq!(
+        pre_open.encode_set_mode(&mode(
+            "read-only-never",
+            &["--sandbox", "read-only", "--ask-for-approval", "never"]
+        )),
+        Some(Vec::new())
+    );
+    let ops = feed(&mut pre_open, json!({ "id": 1, "result": {} }));
+    let thread_start = &sent(&ops)[1];
+    assert_eq!(thread_start["method"], "thread/start");
+    assert_eq!(thread_start["params"]["sandbox"], "read-only");
+    assert_eq!(thread_start["params"]["approvalPolicy"], "never");
+
+    // Once the thread is open, encode_set_mode overrides approvalPolicy/sandboxPolicy/approvalsReviewer on turn/start.
+    let mut adapter = CodexAdapter::new();
+    adapter.launch_args(vec!["--approve-for-me".to_owned()]);
+    adapter.opening();
+    feed(&mut adapter, json!({ "id": 1, "result": {} }));
+    feed(
+        &mut adapter,
+        json!({ "id": 2, "result": { "thread": { "id": "thr-1" } } }),
+    );
+    assert_eq!(
+        adapter.encode_set_mode(&mode(
+            "full-access",
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        )),
+        Some(Vec::new())
+    );
+    let turn = &lines(&adapter.encode_prompt("run it"))[0];
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        turn["params"]["sandboxPolicy"],
+        json!({ "type": "dangerFullAccess" })
+    );
+    assert_eq!(
+        turn["params"]["approvalsReviewer"], "user",
+        "switching away from auto-review explicitly resets approvalsReviewer to user"
+    );
+
+    // A mode without Codex policy flags is not live-switchable.
+    assert_eq!(adapter.encode_set_mode(&mode("empty", &[])), None);
+}

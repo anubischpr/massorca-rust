@@ -1992,6 +1992,24 @@ impl Agents {
         let row = self.resolve(selector)?;
         let decl = self.declared_kind(&row.kind)?;
         let declared = modes::declared(&decl, mode)?;
+        if self.run_type_of(&row.id)? == RunType::Chat
+            && self.set_chat_mode(&row.id, declared)?.is_some()
+        {
+            let switched = RunMode {
+                permission_mode: Some(mode.to_owned()),
+                source: Some(modes::SOURCE_CHOSEN.to_owned()),
+                confirmed: false,
+            };
+            self.store().set_agent_session_mode(&row.id, &switched)?;
+            let mut live = lock(&self.inner.status);
+            let session = self.view_with(&mut live, self.reload(&row.id)?)?;
+            drop(live);
+            self.notify(Change::Updated(Box::new(session.clone())));
+            return Ok(AgentModeSet {
+                applied: ModeApplied::Live,
+                session,
+            });
+        }
         let live_text = declared
             .live_switch
             .as_ref()
@@ -5788,5 +5806,189 @@ mod extension_runtime_tests {
         assert_eq!(events[0].event, ExtensionHookEvent::PostToolUse);
         assert_eq!(events[0].tool_name.as_deref(), Some("Bash"));
         assert!(!events[0].may_access_secrets);
+    }
+
+    fn spawn_stdin_sink(log_path: &Path) -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        {
+            let script = format!(
+                "while (($l = [Console]::In.ReadLine()) -ne $null) {{ [IO.File]::AppendAllText('{}', $l + \"`n\") }}",
+                log_path.display().to_string().replace('\'', "''")
+            );
+            (
+                PathBuf::from("powershell.exe"),
+                vec!["-NoProfile".to_owned(), "-Command".to_owned(), script],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let script = format!(
+                "cat > '{}'",
+                log_path.display().to_string().replace('\'', "'\\''")
+            );
+            (PathBuf::from("sh"), vec!["-c".to_owned(), script])
+        }
+    }
+
+    fn insert_live_chat_row(agents: &Agents, workspace_id: &str, kind: &str) -> String {
+        let session_id = new_id();
+        agents
+            .store()
+            .insert_agent_session_with_origin(
+                &AgentSessionRow {
+                    id: session_id.clone(),
+                    kind: kind.to_owned(),
+                    workspace_id: workspace_id.to_owned(),
+                    parent_id: None,
+                    title: None,
+                    read_only: false,
+                    agent_ref: Some("ref-1".to_owned()),
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode {
+                        permission_mode: None,
+                        source: Some(modes::SOURCE_VENDOR_DEFAULT.to_owned()),
+                        confirmed: false,
+                    },
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-1"),
+            )
+            .unwrap();
+        session_id
+    }
+
+    fn wait_for_log_match(path: &Path, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && text.contains(needle)
+            {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for {needle:?} in {}; got: {:?}",
+            path.display(),
+            std::fs::read_to_string(path)
+        );
+    }
+
+    #[test]
+    fn live_chat_sessions_switch_permission_mode_without_restart_and_fallback_when_unsupported() {
+        use crate::chat::adapter::ChatAdapter;
+
+        let (agents, workspace_id, profile) = super::tests::service();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        agents.set_listener(Box::new(move |change| {
+            let _ = events_tx.send(change);
+        }));
+
+        // 1. Live Claude chat session switches permission mode via control_request without NextResume.
+        let claude_log = profile.path().join("claude-stdin.log");
+        let (program, args) = spawn_stdin_sink(&claude_log);
+        let claude_session = insert_live_chat_row(&agents, &workspace_id, "claude");
+        let _claude_run = agents.spawn_test_chat_run(
+            &claude_session,
+            program,
+            args,
+            profile.path().to_path_buf(),
+            Box::new(crate::chat::ClaudeAdapter::new()),
+        );
+        let res = agents
+            .set_mode(&claude_session, "bypassPermissions", false)
+            .expect("live claude chat switches mode");
+        assert_eq!(res.applied, ModeApplied::Live);
+        assert_eq!(
+            res.session.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(res.session.mode_source, Some(ModeSource::Chosen));
+        assert!(!res.session.mode_confirmed);
+        assert_eq!(res.session.pending_permission_mode, None);
+
+        let log_text = wait_for_log_match(&claude_log, "\"set_permission_mode\"");
+        assert!(
+            log_text.contains("\"mode\":\"bypassPermissions\""),
+            "expected bypassPermissions control_request in {log_text}"
+        );
+
+        let updated = events_rx
+            .try_iter()
+            .filter_map(|c| match c {
+                Change::Updated(s) if s.id == claude_session => Some(s),
+                _ => None,
+            })
+            .last()
+            .expect("Change::Updated emitted for live chat mode switch");
+        assert_eq!(
+            updated.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+        agents.stop(&claude_session, true).unwrap();
+
+        // 2. Live Codex chat session switches permission mode in adapter state for next turn/start.
+        let codex_log = profile.path().join("codex-stdin.log");
+        let (program, args) = spawn_stdin_sink(&codex_log);
+        let codex_session = insert_live_chat_row(&agents, &workspace_id, "codex");
+        let mut codex_adapter = crate::chat::CodexAdapter::new();
+        codex_adapter.launch_args(Vec::new());
+        // Simulate an already-open thread on the adapter.
+        codex_adapter.opening();
+        codex_adapter.translate(r#"{"id":1,"result":{}}"#);
+        codex_adapter.translate(r#"{"id":2,"result":{"thread":{"id":"thr-live"}}}"#);
+        let _codex_run = agents.spawn_test_chat_run(
+            &codex_session,
+            program,
+            args,
+            profile.path().to_path_buf(),
+            Box::new(codex_adapter),
+        );
+        let res = agents
+            .set_mode(&codex_session, "full-access", false)
+            .expect("live codex chat switches mode");
+        assert_eq!(res.applied, ModeApplied::Live);
+        assert_eq!(res.session.permission_mode.as_deref(), Some("full-access"));
+        assert_eq!(res.session.pending_permission_mode, None);
+
+        agents
+            .prompt(&codex_session, "after mode switch", false)
+            .expect("prompt after codex mode switch");
+        let codex_text = wait_for_log_match(&codex_log, "turn/start");
+        assert!(
+            codex_text.contains("\"approvalPolicy\":\"never\"")
+                && codex_text.contains("\"type\":\"dangerFullAccess\""),
+            "turn/start should carry updated Codex policy: {codex_text}"
+        );
+        agents.stop(&codex_session, true).unwrap();
+
+        // 3. Adapter returning None from encode_set_mode falls back to NextResume cleanly.
+        let fallback_log = profile.path().join("fallback-stdin.log");
+        let (program, args) = spawn_stdin_sink(&fallback_log);
+        let fallback_session = insert_live_chat_row(&agents, &workspace_id, "claude");
+        let _fallback_run = agents.spawn_test_chat_run(
+            &fallback_session,
+            program,
+            args,
+            profile.path().to_path_buf(),
+            Box::new(crate::chat::TestAdapter::default()),
+        );
+        let res = agents
+            .set_mode(&fallback_session, "plan", false)
+            .expect("unsupported live switch falls back to NextResume");
+        assert_eq!(res.applied, ModeApplied::NextResume);
+        assert_eq!(res.session.permission_mode, None);
+        assert_eq!(res.session.pending_permission_mode.as_deref(), Some("plan"));
+        agents.stop(&fallback_session, true).unwrap();
     }
 }

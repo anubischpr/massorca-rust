@@ -120,3 +120,60 @@ fn a_turn_end_forgets_its_partial_messages_and_unfinished_calls() {
         adapter.calls.is_empty() && adapter.streamed.is_empty() && adapter.streaming.is_empty()
     );
 }
+
+#[test]
+fn set_mode_emits_control_request_and_error_response_warns() {
+    use crate::kind::PermissionModeDecl;
+
+    let mut adapter = adapter();
+    let mode = |id: &str| PermissionModeDecl {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: None,
+        args: vec!["--permission-mode".to_owned(), id.to_owned()],
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: id == "bypassPermissions",
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+
+    for id in [
+        "auto",
+        "default",
+        "acceptEdits",
+        "plan",
+        "bypassPermissions",
+        "dontAsk",
+    ] {
+        let bytes = adapter
+            .encode_set_mode(&mode(id))
+            .expect("claude supports live mode switch");
+        let sent = line(&bytes);
+        assert_eq!(sent["type"], "control_request");
+        assert!(
+            sent["request_id"]
+                .as_str()
+                .is_some_and(|req| req.starts_with("massorca-mode-"))
+        );
+        assert_eq!(
+            sent["request"],
+            json!({ "subtype": "set_permission_mode", "mode": id })
+        );
+    }
+
+    assert_eq!(
+        adapter.translate(&frame(json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": "massorca-mode-1", "response": { "mode": "auto" } }
+        }))),
+        []
+    );
+    let err = adapter.translate(&frame(json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": "massorca-mode-2", "error": "auto mode is disabled" }
+    })));
+    assert_eq!(notice_level(&err), [NoticeLevel::Warning]);
+}

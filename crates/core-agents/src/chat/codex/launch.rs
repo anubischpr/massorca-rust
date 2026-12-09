@@ -40,6 +40,26 @@ pub(super) struct ThreadPlan {
     pub approvals_reviewer: Option<String>,
 }
 
+impl ThreadPlan {
+    /// Applies a permission mode's launch arguments to this thread plan. Returns `false` if the
+    /// arguments carry no Codex permission policy flags.
+    pub(super) fn apply_mode(&mut self, mode_args: &[String]) -> bool {
+        let (_, parsed) = plan(mode_args.to_vec());
+        if parsed.sandbox.is_none()
+            && parsed.approval_policy.is_none()
+            && parsed.approvals_reviewer.is_none()
+        {
+            return false;
+        }
+        self.sandbox = parsed.sandbox.or_else(|| Some(DEFAULT_SANDBOX.to_owned()));
+        self.approval_policy = parsed
+            .approval_policy
+            .or_else(|| Some(DEFAULT_APPROVAL_POLICY.to_owned()));
+        self.approvals_reviewer = parsed.approvals_reviewer;
+        true
+    }
+}
+
 /// The arguments of `app-server`, and the thread to open, from the arguments the kind's launch plan built.
 pub(super) fn plan(planned: Vec<String>) -> (Vec<String>, ThreadPlan) {
     let mut args = vec![APP_SERVER_ARG.to_owned()];
@@ -146,4 +166,31 @@ pub(super) fn open_thread(plan: &ThreadPlan) -> (&'static str, Value) {
 /// The `turn/start` params that send `text` to `thread`.
 pub(super) fn turn_params(thread: &str, text: &str) -> Value {
     json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] })
+}
+
+/// Maps a Codex CLI `--sandbox` flag value to the `app-server` `SandboxPolicy` object.
+fn sandbox_policy(sandbox: &str) -> Value {
+    match sandbox {
+        "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+        "read-only" => json!({ "type": "readOnly" }),
+        _ => json!({ "type": "workspaceWrite" }),
+    }
+}
+
+/// The `turn/start` params that send `text` to `thread` while overriding its permission policy for
+/// this turn and subsequent turns.
+pub(super) fn turn_params_with_mode(thread: &str, text: &str, plan: &ThreadPlan) -> Value {
+    let sandbox = plan.sandbox.as_deref().unwrap_or(DEFAULT_SANDBOX);
+    let approval = plan
+        .approval_policy
+        .as_deref()
+        .unwrap_or(DEFAULT_APPROVAL_POLICY);
+    let reviewer = plan.approvals_reviewer.as_deref().unwrap_or("user");
+    json!({
+        "threadId": thread,
+        "input": [{ "type": "text", "text": text }],
+        "approvalPolicy": approval,
+        "approvalsReviewer": reviewer,
+        "sandboxPolicy": sandbox_policy(sandbox),
+    })
 }

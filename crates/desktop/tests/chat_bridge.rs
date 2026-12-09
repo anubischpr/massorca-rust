@@ -13,7 +13,9 @@ use massorca_desktop::service::{
     ServiceBridge, ServiceHandle, StoreState, StoreUpdate, connect_options,
 };
 use massorca_profile::Profile;
-use massorca_protocol::methods::agents::{AgentPromptParams, AgentStartParams, ReceiptKind};
+use massorca_protocol::methods::agents::{
+    AgentPromptParams, AgentSetModeParams, AgentStartParams, ModeApplied, ReceiptKind,
+};
 use massorca_protocol::methods::chat::{
     ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams, ChatItem,
     ChatItemBody, RunType, TurnState,
@@ -70,7 +72,13 @@ fn declare_fake_claude(home: &Path, fake: &Path) {
         "prompt": { "mode": "none" },
         "session_ref": { "assign": ["--session-id", "{ref}"] },
         "resume": ["--resume", "{ref}"],
-        "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 }
+        "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+        "permission_modes": [
+            { "id": "auto", "label": "Auto", "args": ["--permission-mode", "auto"] },
+            { "id": "plan", "label": "Plan", "args": ["--permission-mode", "plan"] },
+            { "id": "bypassPermissions", "label": "Bypass permissions", "args": ["--permission-mode", "bypassPermissions"], "bypass": true }
+        ],
+        "default_permission_mode": "auto"
     });
     std::fs::write(dir.join("fakeclaude.json"), kind.to_string()).expect("the kind file");
 }
@@ -212,6 +220,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "initial"]);
     let script_path = temp.path().join("script.jsonl");
+    let stdin_log_path = temp.path().join("stdin.jsonl");
     let text: String = script().iter().map(|step| format!("{step}\n")).collect();
     std::fs::write(&script_path, text).expect("the script");
 
@@ -273,10 +282,16 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
                 workspace: Some(workspace.id),
                 kind: "fakeclaude".to_owned(),
                 prompt: Some("say hello".to_owned()),
-                env: BTreeMap::from([(
-                    "FAKE_CLAUDE_SCRIPT".to_owned(),
-                    script_path.display().to_string(),
-                )]),
+                env: BTreeMap::from([
+                    (
+                        "FAKE_CLAUDE_SCRIPT".to_owned(),
+                        script_path.display().to_string(),
+                    ),
+                    (
+                        "FAKE_CLAUDE_STDIN_LOG".to_owned(),
+                        stdin_log_path.display().to_string(),
+                    ),
+                ]),
                 cols: Some(120),
                 rows: Some(40),
                 ..base_agent_start_params()
@@ -359,6 +374,53 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
         |items| (turn_states(items) == [TurnState::Completed]).then_some(()),
     )
     .await;
+
+    // Live permission mode switching on an already-started chat session updates session state immediately
+    // and writes set_permission_mode control_request to the running CLI without restart/resume.
+    let mode_set = handle
+        .agent_set_mode(AgentSetModeParams {
+            session: session.clone(),
+            permission_mode: "bypassPermissions".to_owned(),
+            force: false,
+        })
+        .await
+        .expect("live chat mode switch succeeds");
+    assert_eq!(mode_set.applied, ModeApplied::Live);
+    assert_eq!(
+        mode_set.session.permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(mode_set.session.pending_permission_mode, None);
+
+    timeout(WAIT, async {
+        loop {
+            if state
+                .agents
+                .iter()
+                .find(|s| s.id == session)
+                .and_then(|s| s.permission_mode.as_deref())
+                == Some("bypassPermissions")
+            {
+                return;
+            }
+            let update = updates.recv().await.expect("the bridge is alive");
+            state.apply(update, Instant::now());
+        }
+    })
+    .await
+    .expect("StoreState reflects updated permission_mode live");
+
+    timeout(WAIT, async {
+        loop {
+            let log = std::fs::read_to_string(&stdin_log_path).unwrap_or_default();
+            if log.contains("\"set_permission_mode\"") && log.contains("\"bypassPermissions\"") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("fake claude stdin received set_permission_mode control_request");
 
     // A second prompt goes to the chat, and the turn it opens is interrupted; the session stays.
     let receipt = handle

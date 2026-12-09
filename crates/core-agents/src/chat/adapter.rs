@@ -6,6 +6,8 @@ use massorca_protocol::methods::chat::{
     ApprovalDecision, ApprovalScope, ChatItemBody, TokenUsage, TurnState,
 };
 
+use crate::kind::PermissionModeDecl;
+
 /// A change an adapter asks of the journal for one line of output. Items are named by `key`s the adapter chooses (a
 /// vendor's message or tool call id); the journal maps each to a stable item id for the rest of the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,4 +119,11 @@ pub trait ChatAdapter: Send {
     /// The bytes that interrupt the running turn and keep the run; `None` when the dialect has no interrupt. Every
     /// request the adapter holds is forgotten: an interrupt cancels it, and nothing answers it afterwards.
     fn encode_interrupt(&mut self) -> Option<Vec<u8>>;
+
+    /// The bytes that switch the running chat session's permission mode to `mode`, or `None` when the dialect
+    /// cannot switch permission modes live (falling back to `NextResume`). Returning `Some(Vec::new())` marks the
+    /// switch as applied live in the adapter state for subsequent turns without writing bytes immediately.
+    fn encode_set_mode(&mut self, _mode: &PermissionModeDecl) -> Option<Vec<u8>> {
+        None
+    }
 }
