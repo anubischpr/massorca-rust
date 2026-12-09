@@ -34,7 +34,7 @@ use massorca_protocol::methods::teams::{
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant, DialogWidth};
-use massorca_ui::components::model_picker::ModelPicker;
+use massorca_ui::components::model_picker::{AgentBrand, ModelPicker};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
@@ -71,9 +71,9 @@ pub(in crate::shell) enum TeamFormMode {
     },
     Edit {
         team: TeamId,
-        character: TeamCharacter,
         /// The values the form opened with; the edit sends only what differs from them.
         opened: TeamForm,
+        brands: BTreeMap<String, AgentBrand>,
         max_concurrent_workers: u32,
         opened_max_workers: u32,
     },
@@ -92,17 +92,17 @@ impl TeamFormDialog {
             TeamFormMode::New { .. } => None,
             TeamFormMode::Edit {
                 team,
-                character,
                 opened,
                 max_concurrent_workers,
                 opened_max_workers,
+                ..
             } => Some((
                 *team,
                 opened.clone(),
                 TeamForm {
                     name: self.name.read(cx).text().to_owned(),
                     purpose: self.purpose.read(cx).text().to_owned(),
-                    character: *character,
+                    character: opened.character,
                     workspaces: self.workspaces,
                 },
                 (*max_concurrent_workers != *opened_max_workers).then_some(*max_concurrent_workers),
@@ -130,6 +130,7 @@ pub(in crate::shell) struct AddBotDialog {
     /// The offered kinds this host cannot run, each with the Marketplace item its link opens.
     unavailable: Vec<UnavailableKind>,
     pub(super) skills: SkillChips,
+    return_to_team_edit: Option<Box<TeamFormDialog>>,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -197,6 +198,18 @@ pub(in crate::shell) enum TeamDialog {
     NewProject(NewProjectDialog),
     /// Edit modal for fixed Swarm system roles (`Coordinator`, `Monitor`).
     SystemRole(Box<SystemRoleDialog>),
+}
+
+impl TeamDialog {
+    fn take_return_to_team_edit(&mut self) -> Option<TeamFormDialog> {
+        match self {
+            TeamDialog::AddBot(dialog) => dialog.return_to_team_edit.take().map(|parent| *parent),
+            TeamDialog::SystemRole(dialog) => {
+                dialog.return_to_team_edit.take().map(|parent| *parent)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A confirm before a Bot Teams item is deleted (X-DLG-01, destructive where it loses data).
@@ -329,6 +342,38 @@ impl Shell {
         self.open_bot_form(team, Some(current), window, cx);
     }
 
+    /// Brand colours of each agent kind from the extension store, or empty when disconnected.
+    pub(super) fn current_agent_brands(&self, cx: &App) -> BTreeMap<String, AgentBrand> {
+        match &self.service {
+            Some(_) => {
+                let state = self.store.read(cx).state();
+                let (installed, catalogue) = state.extension_lists();
+                agent_brands(installed, catalogue)
+            }
+            None => BTreeMap::new(),
+        }
+    }
+
+    /// Takes an open `Edit team` draft for `team` so a child dialog can return to it cleanly.
+    pub(super) fn take_parent_team_edit(&mut self, team: TeamId) -> Option<Box<TeamFormDialog>> {
+        match self.team_dialog.take() {
+            Some(TeamDialog::Team(parent))
+                if matches!(
+                    &parent.mode,
+                    TeamFormMode::Edit {
+                        team: parent_team, ..
+                    } if *parent_team == team
+                ) =>
+            {
+                Some(Box::new(parent))
+            }
+            other => {
+                self.team_dialog = other;
+                None
+            }
+        }
+    }
+
     /// The Add bot form, or the Edit bot form when `bot` is given.
     fn open_bot_form(
         &mut self,
@@ -340,6 +385,7 @@ impl Shell {
         if !self.model.teams().is_connected() {
             return;
         }
+        let return_to_team_edit = self.take_parent_team_edit(team);
         let (name, name_events) = watched_field("Name", "Bot name", window, cx);
         let (role, role_events) =
             watched_field("Role", "What this bot is responsible for", window, cx);
@@ -352,13 +398,13 @@ impl Shell {
         let (kinds, offered, catalogue, brands, reasons, reading, featured, fast_offered) =
             match &self.service {
                 Some(_) => {
+                    let brands = self.current_agent_brands(cx);
                     let state = self.store.read(cx).state();
-                    let (installed, catalogue) = state.extension_lists();
                     (
                         bot_kind_choices(&state.agent_kinds),
                         session_kind_choices(&state.agent_kinds),
                         state.agent_kinds.clone(),
-                        agent_brands(installed, catalogue),
+                        brands,
                         listing_reasons(&state.agent_model_listings),
                         state.agent_model_reading.clone(),
                         featured_rows(&state.agent_model_listings),
@@ -472,6 +518,7 @@ impl Shell {
             host_select,
             unavailable,
             skills,
+            return_to_team_edit,
             error: None,
             _subscriptions: vec![name_events, role_events],
         })));
@@ -492,18 +539,6 @@ impl Shell {
     pub(super) fn set_team_workspaces(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(TeamDialog::Team(dialog)) = &mut self.team_dialog {
             dialog.workspaces = on;
-        }
-        cx.notify();
-    }
-
-    /// Chooses the character on the Edit team form.
-    pub(super) fn set_edit_team_character(&mut self, next: TeamCharacter, cx: &mut Context<Self>) {
-        if let Some(TeamDialog::Team(TeamFormDialog {
-            mode: TeamFormMode::Edit { character, .. },
-            ..
-        })) = &mut self.team_dialog
-        {
-            *character = next;
         }
         cx.notify();
     }
@@ -592,13 +627,19 @@ impl Shell {
                 }
             },
             TeamDialog::AddBot(mut dialog) => match self.save_bot_locally(&dialog, cx) {
-                Ok(()) => None,
+                Ok(()) => dialog
+                    .return_to_team_edit
+                    .take()
+                    .map(|parent| TeamDialog::Team(*parent)),
                 Err(error) => {
                     dialog.error = Some(error.message().into());
                     Some(TeamDialog::AddBot(dialog))
                 }
             },
-            TeamDialog::SystemRole(_) => None,
+            TeamDialog::SystemRole(mut dialog) => dialog
+                .return_to_team_edit
+                .take()
+                .map(|parent| TeamDialog::Team(*parent)),
         };
         cx.notify();
     }
@@ -845,7 +886,7 @@ impl Shell {
             Err(error) => return self.finish_team_dialog(form, Some(error.message().into()), cx),
         };
         if change.is_empty() {
-            return cx.notify();
+            return self.finish_team_dialog(form, None, cx);
         }
         let (Some(team_key), Some(bot_key)) =
             (self.team_key(team, cx), self.service_key(edit.bot.0, cx))
@@ -1047,6 +1088,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(message) = message else {
+            if self.team_dialog.is_none()
+                && let Some(parent) = form.take_return_to_team_edit()
+            {
+                self.team_dialog = Some(TeamDialog::Team(parent));
+            }
             return cx.notify();
         };
         if self.team_dialog.is_some() {
@@ -1085,6 +1131,15 @@ impl Shell {
     }
 
     pub(super) fn close_team_dialog(&mut self, cx: &mut Context<Self>) {
+        self.team_dialog = self
+            .team_dialog
+            .take()
+            .and_then(|mut dialog| dialog.take_return_to_team_edit())
+            .map(TeamDialog::Team);
+        cx.notify();
+    }
+
+    fn close_all_team_dialogs(&mut self, cx: &mut Context<Self>) {
         self.team_dialog = None;
         cx.notify();
     }
@@ -1154,13 +1209,14 @@ impl Shell {
         let (purpose, purpose_events) =
             watched_field("Purpose", "What the team is for (optional)", window, cx);
         purpose.update(cx, |field, cx| field.set_text(&current.purpose, window, cx));
+        let brands = self.current_agent_brands(cx);
         self.team_dialog = Some(TeamDialog::Team(TeamFormDialog {
             name,
             purpose,
             mode: TeamFormMode::Edit {
                 team,
-                character: current.character,
                 opened: TeamForm::of(&current),
+                brands,
                 max_concurrent_workers,
                 opened_max_workers: max_concurrent_workers,
             },
@@ -1328,26 +1384,15 @@ fn team_form_view(
             .child(labeled_field("Host", host_select.clone(), &theme)),
         TeamFormMode::Edit {
             team,
-            character,
+            brands,
             max_concurrent_workers,
             ..
         } => {
-            let pick_shell = shell.clone();
             let swarm_visible =
                 teams.is_swarm_offered() || teams.team(*team).is_some_and(|t| t.swarm.is_some());
             body = body
-                .child(character_picker(
-                    "edit-team",
-                    *character,
-                    move |next, cx| {
-                        let _ = pick_shell.update(cx, |shell, cx| {
-                            shell.set_edit_team_character(next, cx);
-                        });
-                    },
-                    cx,
-                ))
-                .children(system_roles_section(*team, teams, shell, cx))
-                .child(bots_section(*team, teams, shell, cx));
+                .children(system_roles_section(*team, teams, brands, shell, cx))
+                .child(bots_section(*team, teams, brands, shell, cx));
             if swarm_visible {
                 body = body.child(swarm_concurrency_control(
                     *max_concurrent_workers,
@@ -1552,7 +1597,7 @@ fn unavailable_link(kind: &UnavailableKind, shell: &WeakEntity<Shell>) -> impl I
     .variant(ButtonVariant::Ghost)
     .on_click(move |_, cx| {
         let _ = shell.update(cx, |shell, cx| {
-            shell.close_team_dialog(cx);
+            shell.close_all_team_dialogs(cx);
             shell.open_marketplace(MarketplacePage::Item(item), cx);
         });
     })
@@ -2226,7 +2271,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_team_saved_with_a_new_shape_and_workspaces_sends_both(cx: &mut TestAppContext) {
+    fn edit_team_hides_character_picker_and_saves_workspaces_only(cx: &mut TestAppContext) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         rig.updates
             .send(StoreUpdate::Teams(TeamsRead {
@@ -2240,7 +2285,10 @@ mod tests {
         });
         cx.run_until_parked();
         draw(cx);
-        click(cx, "char-option-square");
+        assert!(
+            cx.debug_bounds("char-option-square").is_none(),
+            "Edit team no longer renders a separate Team character picker"
+        );
         rig.shell.update(cx, |shell, cx| {
             shell.set_team_workspaces(true, cx);
         });
@@ -2258,7 +2306,7 @@ mod tests {
                 params.character,
                 params.workspaces
             ),
-            (None, None, Some(TeamCharacter::Square), Some(true))
+            (None, None, None, Some(true))
         );
     }
 
@@ -2884,27 +2932,15 @@ mod tests {
             .expect("store listens");
         cx.run_until_parked();
 
-        // Changing team.character via Edit team and resyncing must never overwrite user bot's character.
-        rig.shell.update_in(cx, |shell, window, cx| {
-            shell.open_team_edit(TeamId(1), window, cx);
-        });
-        cx.run_until_parked();
-        draw(cx);
-        click(cx, "char-option-blob");
-        rig.shell
-            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
-        cx.run_until_parked();
-        let Some(Command::Team(TeamCommand::UpdateTeam { params, reply })) = next_call(&mut rig)
-        else {
-            panic!("team edit goes to the service");
-        };
-        assert_eq!(params.character, Some(TeamCharacter::Blob));
-        record.team.character = TeamCharacter::Blob;
-        let _ = reply.send(Ok(record.team.clone()));
+        // Coordinator character updates never overwrite user bot's character.
         rig.updates
             .send(StoreUpdate::Teams(TeamsRead {
                 number: 3,
-                teams: Ok(vec![record]),
+                teams: Ok(vec![{
+                    let mut updated = record;
+                    updated.team.character = TeamCharacter::Blob;
+                    updated
+                }]),
             }))
             .expect("store listens");
         cx.run_until_parked();
@@ -3050,5 +3086,329 @@ mod tests {
         };
         assert_eq!(params.role, SystemRoleKind::Coordinator);
         assert_eq!(params.character, Some(SwarmCharacter::Blob));
+    }
+
+    #[gpui::test]
+    fn add_bot_antigravity_orchestrator_variant_renders_above_dialog_and_persists(
+        cx: &mut TestAppContext,
+    ) {
+        use massorca_protocol::methods::agents::ModelVariant;
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let variant = |id: &str, planner: &str| ModelVariant {
+            id: id.into(),
+            label: planner.into(),
+            planner: Some(planner.into()),
+        };
+        let listed = |id: &str, efforts: &[&str]| KindModelChoice {
+            id: id.into(),
+            label: id.into(),
+            efforts: Some(efforts.iter().map(|e| (*e).to_owned()).collect()),
+            ..crate::service::fixtures::base_kind_model_choice()
+        };
+        let mut antigravity = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+        antigravity.effort = Some(KindEffort {
+            levels: ["low", "medium", "high"]
+                .into_iter()
+                .map(|id| level(id, id))
+                .collect(),
+            default: Some("high".into()),
+        });
+        antigravity.model = Some(KindModel {
+            listing: None,
+            choices: vec![
+                KindModelChoice {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    label: "Orchestrator".into(),
+                    variants: vec![
+                        variant("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+                        variant("gemini-pro-orchestrator", "gemini-4-carbon"),
+                    ],
+                    ..crate::service::fixtures::base_kind_model_choice()
+                },
+                listed("gemini-4-neon", &["low", "high"]),
+                listed("gemini-4-carbon", &["low", "medium", "high"]),
+            ],
+        });
+
+        connect(&rig, vec![antigravity], team("t1", "Desarrollo"), cx);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_add_bot(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        let name = bot_form(&rig.shell, cx, |form| form.name.clone());
+        name.update_in(cx, |field, window, cx| field.set_text("Orb", window, cx));
+
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        // Clicking grouped Orchestrator row opens VariantMenu on OverlayLayer::Dialog.
+        click(cx, "model-row-0");
+        draw(cx);
+        // Choosing the second variant ("gemini-4-carbon") must work above the Dialog scrim.
+        click(cx, "menu-item-1");
+        draw(cx);
+
+        let picker = bot_form(&rig.shell, cx, |form| form.picker.clone());
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().choice().model.to_string()),
+            "gemini-pro-orchestrator"
+        );
+        assert!(
+            picker.read_with(cx, |picker, _| picker.is_open()),
+            "clicking variant keeps ModelPicker open"
+        );
+
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::AddBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the bot goes to the service");
+        };
+        assert_eq!(params.kind, "antigravity");
+        assert_eq!(params.model.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+    }
+
+    #[gpui::test]
+    fn child_dialogs_preserve_and_restore_edit_team_draft_on_cancel_and_save(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::{SwarmCommand, TeamSwarmRead};
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, SystemRoleKind, TeamLaneQueue, TeamSwarmConfig,
+            TeamSwarmState, TeamSystemRole,
+        };
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let record = team_with_nora();
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Triangle,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        connect(&rig, vec![claude_options()], record, cx);
+
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        // Make unsaved edits on Edit team.
+        let (name_field, purpose_field) =
+            rig.shell
+                .read_with(cx, |shell, _| match &shell.team_dialog {
+                    Some(TeamDialog::Team(form)) => (form.name.clone(), form.purpose.clone()),
+                    other => panic!("expected Edit team, got {other:?}"),
+                });
+        name_field.update_in(cx, |f, w, cx| f.set_text("Draft Name", w, cx));
+        purpose_field.update_in(cx, |f, w, cx| f.set_text("Draft Purpose", w, cx));
+        rig.shell.update(cx, |shell, cx| {
+            shell.set_team_workspaces(true, cx);
+            shell.set_edit_team_max_workers(1, cx);
+        });
+
+        let assert_draft_intact = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+            shell.read_with(cx, |shell, app| match &shell.team_dialog {
+                Some(TeamDialog::Team(form)) => {
+                    assert!(form.is_edit());
+                    assert_eq!(form.name.read(app).text(), "Draft Name");
+                    assert_eq!(form.purpose.read(app).text(), "Draft Purpose");
+                    assert!(form.workspaces);
+                    match &form.mode {
+                        TeamFormMode::Edit {
+                            max_concurrent_workers,
+                            ..
+                        } => assert_eq!(*max_concurrent_workers, 6),
+                        _ => panic!("expected Edit mode"),
+                    }
+                }
+                other => panic!("expected Edit team restored, got {other:?}"),
+            });
+        };
+
+        // 1. Open Add bot -> Cancel -> returns to Edit team with draft intact.
+        click(cx, "button:team-form-add-bot");
+        draw(cx);
+        assert!(rig.shell.read_with(cx, |shell, _| matches!(
+            shell.team_dialog,
+            Some(TeamDialog::AddBot(ref f)) if !f.is_edit()
+        )));
+        click(cx, "dialog-cancel");
+        draw(cx);
+        assert_draft_intact(&rig.shell, cx);
+
+        // 2. Open Edit bot -> Cancel -> returns to Edit team with draft intact.
+        let bot = first_bot(&rig.shell, cx);
+        let edit_bot_selector: &'static str =
+            Box::leak(format!("icon-button:team-form-bot-edit-{}", bot.0).into_boxed_str());
+        click(cx, edit_bot_selector);
+        draw(cx);
+        assert!(rig.shell.read_with(cx, |shell, _| matches!(
+            shell.team_dialog,
+            Some(TeamDialog::AddBot(ref f)) if f.is_edit()
+        )));
+        click(cx, "dialog-cancel");
+        draw(cx);
+        assert_draft_intact(&rig.shell, cx);
+
+        // 3. Open Edit bot -> Save (no-op) -> returns to Edit team with draft intact.
+        click(cx, edit_bot_selector);
+        draw(cx);
+        click(cx, "dialog-action");
+        draw(cx);
+        assert_draft_intact(&rig.shell, cx);
+
+        // 4. Open SystemRole -> Cancel -> returns to Edit team with draft intact.
+        click(cx, "icon-button:team-form-system-role-edit-coordinator");
+        draw(cx);
+        assert!(rig.shell.read_with(cx, |shell, _| matches!(
+            shell.team_dialog,
+            Some(TeamDialog::SystemRole(_))
+        )));
+        click(cx, "dialog-cancel");
+        draw(cx);
+        assert_draft_intact(&rig.shell, cx);
+
+        // 5. Open SystemRole -> change character & Save -> returns to Edit team with draft intact.
+        click(cx, "icon-button:team-form-system-role-edit-coordinator");
+        draw(cx);
+        click(cx, "char-option-blob");
+        click(cx, "dialog-action");
+        cx.run_until_parked();
+        let Some(Command::Swarm(SwarmCommand::UpdateSystemRole { params, reply })) =
+            next_call(&mut rig)
+        else {
+            panic!("expected UpdateSystemRole");
+        };
+        assert_eq!(params.character, Some(SwarmCharacter::Blob));
+        let _ = reply.send(Ok(TeamSystemRole {
+            id: "t1:coordinator".into(),
+            team_id: "t1".into(),
+            role: SystemRoleKind::Coordinator,
+            character: SwarmCharacter::Blob,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            enabled: true,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        assert_draft_intact(&rig.shell, cx);
+    }
+
+    #[gpui::test]
+    fn edit_team_renders_brand_colored_bot_and_system_role_names_in_light_and_dark_themes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::TeamSwarmRead;
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, SystemRoleKind, TeamLaneQueue, TeamSwarmConfig,
+            TeamSwarmState, TeamSystemRole,
+        };
+
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let record = team_with_nora();
+        rig.updates
+            .send(StoreUpdate::TeamSwarmOffered(true))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Hexagon,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        connect(&rig, vec![claude_options()], record, cx);
+
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            cx.update(|_, cx| Theme::set(appearance, cx));
+            draw(cx);
+            assert!(
+                cx.debug_bounds("team-system-role-name-coordinator")
+                    .is_some(),
+                "Coordinator name renders in {appearance:?}"
+            );
+            let bot = first_bot(&rig.shell, cx);
+            let bot_name_selector: &'static str =
+                Box::leak(format!("team-form-bot-name-{}", bot.0).into_boxed_str());
+            assert!(
+                cx.debug_bounds(bot_name_selector).is_some(),
+                "User bot name renders in {appearance:?}"
+            );
+        }
     }
 }

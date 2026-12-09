@@ -8,7 +8,7 @@ use super::super::Shell;
 use super::super::workspace_dialog_views::flow_dialog;
 use super::bot_choice::{BotPickerCatalog, OpenedBotChoice, bot_picker, kind_id, sent_values};
 use super::character_picker::character_picker;
-use super::dialogs::TeamDialog;
+use super::dialogs::{TeamDialog, TeamFormDialog};
 use crate::model::agent_kinds::{bot_kind_choices, sample_bot_kind_choices, session_kind_choices};
 use crate::model::agent_models::{featured_rows, listing_reasons};
 use crate::model::teams::{TeamError, TeamId, swarm_to_team_character, team_to_swarm_character};
@@ -45,6 +45,7 @@ pub(in crate::shell) struct SystemRoleDialog {
     pub(super) opened_effort: Option<String>,
     pub(super) enabled: bool,
     pub(super) opened_enabled: bool,
+    pub(super) return_to_team_edit: Option<Box<TeamFormDialog>>,
     pub(super) error: Option<SharedString>,
 }
 
@@ -112,6 +113,7 @@ impl Shell {
                 .layer(OverlayLayer::Dialog)
         });
         let character = swarm_to_team_character(role.character);
+        let return_to_team_edit = self.take_parent_team_edit(team);
         self.team_dialog = Some(TeamDialog::SystemRole(Box::new(SystemRoleDialog {
             team,
             role: role.role,
@@ -125,6 +127,7 @@ impl Shell {
             opened_effort: role.effort,
             enabled: role.enabled,
             opened_enabled: role.enabled,
+            return_to_team_edit,
             error: None,
         })));
         cx.notify();
@@ -166,7 +169,7 @@ impl Shell {
         };
         let Some(mut params) = params else {
             // Nothing changed; return to Edit Team or close cleanly.
-            return cx.notify();
+            return self.finish_team_dialog(TeamDialog::SystemRole(Box::new(dialog)), None, cx);
         };
         params.team = team_key;
         let form = TeamDialog::SystemRole(Box::new(dialog));

@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use massorca_client::{Client, ClientError};
 use massorca_protocol::methods::teams::{
-    MissionTask, TeamMission, TeamMissionList, TeamMissionListParams, TeamMissionRef, TeamRef,
-    TeamSwarmBringBackParams, TeamSwarmConfig, TeamSwarmConfigUpdateParams, TeamSwarmState,
-    TeamSwarmWorkerList, TeamSwarmWorkerListParams, TeamSystemRole, TeamSystemRoleList,
-    TeamSystemRoleUpdateParams,
+    MissionTask, SystemRoleKind, TeamMission, TeamMissionList, TeamMissionListParams,
+    TeamMissionRef, TeamRef, TeamSwarmBringBackParams, TeamSwarmConfig,
+    TeamSwarmConfigUpdateParams, TeamSwarmState, TeamSwarmWorkerList, TeamSwarmWorkerListParams,
+    TeamSystemRole, TeamSystemRoleList, TeamSystemRoleUpdateParams,
 };
 use massorca_protocol::{capabilities, codes};
 use tokio::sync::{mpsc, oneshot};
@@ -247,6 +247,8 @@ pub(super) fn spawn_call(
             }
             SwarmCommand::UpdateSystemRole { params, reply } => {
                 let team = params.team.clone();
+                let sync_team =
+                    params.role == SystemRoleKind::Coordinator && params.character.is_some();
                 let answer = if client.has_capability(capabilities::TEAM_SWARM) {
                     client
                         .team_system_role_update(&params)
@@ -255,6 +257,7 @@ pub(super) fn spawn_call(
                 } else {
                     Err(no_swarm())
                 };
+                refresh_teams = sync_team && answer.is_ok();
                 let _ = reply.send(answer);
                 Some(team)
             }

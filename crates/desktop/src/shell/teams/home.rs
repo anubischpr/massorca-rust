@@ -6,11 +6,12 @@ use super::super::change;
 use super::{bot_character_state, team_character_state, team_shape};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
-use crate::model::teams::{Column, Team, TeamError, TeamPage, TeamsState};
+use crate::model::teams::{Column, Team, TeamError, TeamPage, TeamsState, swarm_to_team_character};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, WeakEntity, div, px,
 };
+use massorca_protocol::methods::teams::SystemRoleKind;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::empty_state::EmptyState;
@@ -172,6 +173,11 @@ fn team_card(
             let _ = edit_shell.update(cx, |shell, cx| shell.open_team_edit(id, window, cx));
         });
 
+    let team_character = team
+        .system_role(SystemRoleKind::Coordinator)
+        .map_or(team.character, |role| {
+            swarm_to_team_character(role.character)
+        });
     let top_row = div()
         .flex()
         .items_start()
@@ -179,9 +185,10 @@ fn team_card(
         .child(
             div()
                 .relative()
+                .debug_selector(move || format!("home-team-char-{}", id.0))
                 .group_hover(card_group.clone(), |style| style.top(px(-2.0)))
                 .child(
-                    TeamCharacterMark::new(team_shape(team.character), team.name.clone())
+                    TeamCharacterMark::new(team_shape(team_character), team.name.clone())
                         .id(format!("home-team-char-{}", id.0))
                         .size(COORDINATOR_CHAR_SIZE)
                         .state(team_character_state(team)),
@@ -531,5 +538,69 @@ mod tests {
             ..crate::service::fixtures::base_board()
         };
         assert_eq!(record.board.columns[0].cards.len(), 2);
+    }
+
+    #[gpui::test]
+    fn team_card_uses_coordinator_character_when_swarm_role_is_present(cx: &mut TestAppContext) {
+        use crate::service::TeamSwarmRead;
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, TeamLaneQueue, TeamSwarmConfig, TeamSwarmState,
+            TeamSystemRole,
+        };
+
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = rich_team_record();
+        record.team.character = TeamCharacter::Square;
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t1".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t1".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: vec![TeamSystemRole {
+                        id: "t1:coordinator".into(),
+                        team_id: "t1".into(),
+                        role: SystemRoleKind::Coordinator,
+                        character: SwarmCharacter::Blob,
+                        kind: "claude".into(),
+                        model: None,
+                        effort: None,
+                        enabled: true,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    monitor_state: MonitorState::Sleeping,
+                    missions: Vec::new(),
+                    active_workers: Vec::new(),
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 0,
+                        queued_count: 0,
+                        running: Vec::new(),
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("home-team-char-1").is_some());
     }
 }

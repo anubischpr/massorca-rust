@@ -11,7 +11,7 @@ mod columns;
 mod frame_renders_tests;
 pub(crate) mod reasoning_slider;
 
-pub use reasoning_slider::AgentBrand;
+pub use reasoning_slider::{AgentBrand, BrandColours, brand_colours, name_colour};
 pub use state::{
     AgentAvailability, AgentOption, Choice, ModelList, ModelOption, PickerState, PickerView,
     RowRef, VariantOption,
@@ -319,6 +319,7 @@ impl ModelPicker {
             return;
         }
         self.open = false;
+        self.variant_menu = None;
         window.focus(&self.trigger_focus, cx);
         cx.notify();
     }
@@ -364,7 +365,7 @@ impl ModelPicker {
             })
             .collect();
         let at = window.mouse_position();
-        let menu = cx.new(|cx| MenuView::new(entries, window, cx));
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(self.layer));
         let events = cx.subscribe(&menu, move |this: &mut Self, _, event: &MenuEvent, cx| {
             if let MenuEvent::Chosen(choice) = event {
                 this.choose_variant(row, choice.row, cx);
@@ -709,12 +710,14 @@ impl ModelPicker {
             .overflow_hidden()
             .text_color(p.text.primary)
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                // A click on the trigger is the trigger's own toggle.
+                // A click on the trigger is the trigger's own toggle; while a variant sub-menu is
+                // open, keep the popover alive so clicks on the sub-menu can complete.
                 let on_trigger = trigger
                     .get()
                     .is_some_and(|bounds| bounds.contains(&event.position));
-                if !on_trigger && this.open {
+                if !on_trigger && this.open && this.variant_menu.is_none() {
                     this.open = false;
+                    this.variant_menu = None;
                     cx.notify();
                 }
             }))
@@ -1527,5 +1530,126 @@ mod tests {
                 "at {scale}x the thumb centre is {offset} px off the track axis"
             );
         }
+    }
+
+    #[gpui::test]
+    fn variant_menu_inherits_dialog_layer_and_accepts_clicks_and_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let variant = |id: &str, name: &str, efforts: &[&str], default: usize| VariantOption {
+            id: id.into(),
+            name: name.into(),
+            efforts: efforts.iter().map(|level| (*level).into()).collect(),
+            default_effort: default,
+        };
+        let mut state = PickerState::new(
+            vec![AgentOption {
+                kind: AgentKind::Antigravity,
+                availability: AgentAvailability::Ready,
+                list: ModelList::Loaded,
+                models: vec![ModelOption {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    name: "Orchestrator".into(),
+                    efforts: Vec::new(),
+                    default_effort: 0,
+                    variants: vec![
+                        variant(
+                            "gemini-pro-orchestrator-neon",
+                            "Gemini 4 Neon",
+                            &["Low", "High"],
+                            1,
+                        ),
+                        variant(
+                            "gemini-pro-orchestrator",
+                            "Gemini 4 Carbon",
+                            &["Low", "Medium", "High"],
+                            2,
+                        ),
+                    ],
+                    fast: false,
+                    fast_reason: None,
+                }],
+                brand: None,
+                listing_reason: None,
+                featured_rows: None,
+            }],
+            Choice {
+                model: SharedString::default(),
+                effort: None,
+                fast: false,
+            },
+        )
+        .with_unset("Picked from the job".into())
+        .without_fast();
+        state.set_agent(0);
+        let (picker, cx) = cx.add_window_view(|_, cx| {
+            ModelPicker::new(state, cx)
+                .field_style()
+                .layer(OverlayLayer::Dialog)
+        });
+        let choices = record_choices(&picker, cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+
+        // Clicking the grouped Orchestrator row opens VariantMenu on OverlayLayer::Dialog.
+        click(cx, "model-row-0");
+        draw(cx);
+        let layer = picker.read_with(cx, |picker, cx| {
+            picker
+                .variant_menu
+                .as_ref()
+                .map(|open| open.menu.read(cx).layer())
+        });
+        assert_eq!(layer, Some(OverlayLayer::Dialog));
+
+        // Clicking a variant item chooses it and keeps the ModelPicker open.
+        click(cx, "menu-item-1");
+        draw(cx);
+        assert!(
+            picker.read_with(cx, |picker, _| picker.variant_menu.is_none()),
+            "choosing a variant closes the variant menu"
+        );
+        assert!(
+            picker.read_with(cx, |picker, _| picker.is_open()),
+            "ModelPicker remains open so effort can also be adjusted"
+        );
+        assert_eq!(
+            choices.borrow().last().map(|c| c.model.as_ref()),
+            Some("gemini-pro-orchestrator")
+        );
+
+        // Re-opening VariantMenu supports keyboard navigation (Up/Down/Enter) and Escape dismissal.
+        click(cx, "model-row-0");
+        draw(cx);
+        assert!(picker.read_with(cx, |picker, _| picker.variant_menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(picker.read_with(cx, |picker, _| picker.variant_menu.is_none()));
+
+        click(cx, "model-row-0");
+        draw(cx);
+        cx.simulate_keystrokes("down up enter");
+        draw(cx);
+        assert_eq!(
+            choices.borrow().last().map(|c| c.model.as_ref()),
+            Some("gemini-pro-orchestrator-neon")
+        );
+    }
+
+    #[test]
+    fn model_picker_reexports_brand_colours_and_name_colour() {
+        let light = crate::tokens::Color::rgba8(244, 244, 247, 1.0);
+        let deep = crate::tokens::Color::rgba8(181, 83, 47, 1.0);
+        let brand = AgentBrand {
+            first: deep,
+            second: Some(light),
+        };
+        let colours = brand_colours(Some(&brand), (deep, light));
+        assert_eq!(
+            name_colour(colours, crate::tokens::Color::rgba8(37, 37, 40, 1.0)),
+            light
+        );
     }
 }

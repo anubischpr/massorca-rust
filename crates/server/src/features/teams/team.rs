@@ -2,7 +2,9 @@
 
 use massorca_core_agents::Agents;
 use massorca_core_store::{Store, TeamRow, new_id, now_ms};
-use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED};
+use massorca_protocol::methods::events::{
+    TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
+};
 use massorca_protocol::methods::teams::{
     self, Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamList, TeamRef, TeamRemoveParams,
     TeamUpdateParams,
@@ -122,12 +124,16 @@ async fn update(ctx: RequestCtx, params: TeamUpdateParams) -> Result<Team, Error
     if let Some(access) = params.access {
         checked_access(&ctx, access)?;
     }
+    let sync_swarm = params.character.is_some();
     let principal = ctx.principal.clone();
     let team = blocking(&ctx, move |store, _agents| {
         update_team(store, &principal, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &team.id);
+    if sync_swarm {
+        publish(&ctx, TOPIC_TEAM_SWARM_CHANGED, &team.id);
+    }
     Ok(team)
 }
 
@@ -162,17 +168,21 @@ pub(super) fn create_team(
     }
     let name = non_blank(&params.name, "the team name")?;
     refuse_name_taken_ignoring_case(store, None, &name)?;
+    let explicit_character = params.character.map(character_name).transpose()?;
     let row = TeamRow {
         id: new_id(),
         name,
         purpose: optional_text(params.purpose).unwrap_or_default(),
-        character: character_name(params.character.unwrap_or_default())?.to_owned(),
+        character: explicit_character.unwrap_or("hexagon").to_owned(),
         access: access_name(params.access.unwrap_or_default())?.to_owned(),
         workspaces: params.workspaces.unwrap_or(false),
         created_at: now_ms(),
     };
     store.insert_team(&row).map_err(store_error)?;
     super::swarm::ensure_defaults(store, &row.id, row.created_at)?;
+    if let Some(character) = explicit_character {
+        super::swarm::sync_coordinator_character(store, &row.id, character, row.created_at)?;
+    }
     Ok(team_view(&row))
 }
 
@@ -195,8 +205,9 @@ pub(super) fn update_team(
     if let Some(purpose) = params.purpose {
         row.purpose = purpose.trim().to_owned();
     }
-    if let Some(character) = params.character {
-        row.character = character_name(character)?.to_owned();
+    let sync_character = params.character.map(character_name).transpose()?;
+    if let Some(character) = sync_character {
+        row.character = character.to_owned();
     }
     if let Some(access) = params.access {
         row.access = access_name(access)?.to_owned();
@@ -206,6 +217,9 @@ pub(super) fn update_team(
     }
     if !store.update_team(&row).map_err(store_error)? {
         return Err(removed_meanwhile("team"));
+    }
+    if let Some(character) = sync_character {
+        super::swarm::sync_coordinator_character(store, &row.id, character, now_ms())?;
     }
     Ok(team_view(&row))
 }

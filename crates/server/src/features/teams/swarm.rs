@@ -10,7 +10,7 @@ use massorca_core_store::{
     TeamMissionTaskRow, TeamRoomMessageRow, TeamRoomSwarmSenderRow, TeamRow, TeamSwarmConfigRow,
     TeamSwarmWorkerRow, TeamSystemRoleRow, new_id, now_ms,
 };
-use massorca_protocol::methods::events::TOPIC_TEAM_SWARM_CHANGED;
+use massorca_protocol::methods::events::{TOPIC_TEAM_CHANGED, TOPIC_TEAM_SWARM_CHANGED};
 use massorca_protocol::methods::teams::{
     self, BringBackReport, BringBackStatus, MissionStatus, MissionTask, MissionTaskQueueState,
     MonitorState, SwarmCharacter, SwarmSenderKind, SwarmWorker, SwarmWorkerStatus, SystemRoleKind,
@@ -119,8 +119,31 @@ pub(super) fn default_monitor_model(kind: &str) -> Option<&'static str> {
     }
 }
 
+/// Keeps the Coordinator system role character in sync with the team's character.
+pub(super) fn sync_coordinator_character(
+    store: &Store,
+    team_id: &str,
+    character: &str,
+    now: i64,
+) -> Result<(), ErrorBody> {
+    if let Some(mut coord) = store
+        .get_team_system_role(team_id, "coordinator")
+        .map_err(store_error)?
+        && coord.character != character
+    {
+        coord.character = character.to_owned();
+        coord.updated_at = now;
+        store.update_team_system_role(&coord).map_err(store_error)?;
+    }
+    Ok(())
+}
+
 /// Ensures `team_id` has deterministic `Coordinator`, `Monitor`, and concurrency config rows.
 pub(super) fn ensure_defaults(store: &Store, team_id: &str, now: i64) -> Result<(), ErrorBody> {
+    let had_coordinator = store
+        .get_team_system_role(team_id, "coordinator")
+        .map_err(store_error)?
+        .is_some();
     let default_kind = agent_routing::default_kind(store)?;
     store
         .ensure_team_swarm_defaults(
@@ -129,7 +152,14 @@ pub(super) fn ensure_defaults(store: &Store, team_id: &str, now: i64) -> Result<
             default_monitor_model(&default_kind),
             now,
         )
-        .map_err(store_error)
+        .map_err(store_error)?;
+    if !had_coordinator
+        && let Some(team) = store.get_team(team_id).map_err(store_error)?
+        && let Ok(character) = character_name(character_of(&team.character))
+    {
+        sync_coordinator_character(store, team_id, character, now)?;
+    }
+    Ok(())
 }
 
 /// True when `name` matches a reserved system role (`Coordinator` or `Monitor`), ignoring ASCII case and spaces.
@@ -260,12 +290,16 @@ async fn system_role_update_handler(
     ctx: RequestCtx,
     params: TeamSystemRoleUpdateParams,
 ) -> Result<TeamSystemRole, ErrorBody> {
+    let sync_team = params.role == SystemRoleKind::Coordinator && params.character.is_some();
     let principal = ctx.principal.clone();
     let role = blocking(&ctx, move |store, _agents| {
         update_system_role(store, &principal, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_SWARM_CHANGED, &role.team_id);
+    if sync_team {
+        publish(&ctx, TOPIC_TEAM_CHANGED, &role.team_id);
+    }
     Ok(role)
 }
 
@@ -466,6 +500,13 @@ pub(super) fn update_system_role(
     }
     row.updated_at = now_ms();
     store.update_team_system_role(&row).map_err(store_error)?;
+    if params.role == SystemRoleKind::Coordinator && params.character.is_some() {
+        let mut team_row = team;
+        if team_row.character != row.character {
+            team_row.character = row.character.clone();
+            store.update_team(&team_row).map_err(store_error)?;
+        }
+    }
     Ok(system_role_view(row))
 }
 
@@ -792,5 +833,114 @@ fn queue_state_of(state: &str) -> MissionTaskQueueState {
         "failed" => MissionTaskQueueState::Failed,
         "cancelled" => MissionTaskQueueState::Cancelled,
         _ => MissionTaskQueueState::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod character_sync_tests {
+    use super::*;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+    use crate::features::teams::team::{create_team, show_team, update_team};
+    use massorca_protocol::methods::teams::{TeamCharacter, TeamCreateParams, TeamUpdateParams};
+
+    #[test]
+    fn team_and_coordinator_character_stay_in_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        let created = create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: "SyncTeam".into(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("create team");
+        let roles = list_system_roles(&store, &agents, &created.id).expect("roles");
+        let coord = roles
+            .roles
+            .iter()
+            .find(|r| r.role == SystemRoleKind::Coordinator)
+            .expect("coordinator");
+        assert_eq!(created.character, TeamCharacter::Hexagon);
+        assert_eq!(coord.character, SwarmCharacter::Hexagon);
+
+        // Editing Coordinator character updates team.character 1:1.
+        let updated_coord = update_system_role(
+            &store,
+            &Principal::Owner,
+            TeamSystemRoleUpdateParams {
+                team: created.id.clone(),
+                role: SystemRoleKind::Coordinator,
+                character: Some(SwarmCharacter::Blob),
+                kind: None,
+                model: None,
+                effort: None,
+                enabled: None,
+            },
+        )
+        .expect("update coordinator");
+        assert_eq!(updated_coord.character, SwarmCharacter::Blob);
+        let team_after_coord = show_team(
+            &store,
+            &agents,
+            &TeamRef {
+                team: created.id.clone(),
+            },
+        )
+        .expect("show team");
+        assert_eq!(team_after_coord.character, TeamCharacter::Blob);
+
+        // Editing Monitor character leaves team.character and Coordinator untouched.
+        update_system_role(
+            &store,
+            &Principal::Owner,
+            TeamSystemRoleUpdateParams {
+                team: created.id.clone(),
+                role: SystemRoleKind::Monitor,
+                character: Some(SwarmCharacter::Square),
+                kind: None,
+                model: None,
+                effort: None,
+                enabled: None,
+            },
+        )
+        .expect("update monitor");
+        let team_after_monitor = show_team(
+            &store,
+            &agents,
+            &TeamRef {
+                team: created.id.clone(),
+            },
+        )
+        .expect("show team");
+        assert_eq!(team_after_monitor.character, TeamCharacter::Blob);
+
+        // Calling team.update with character also syncs Coordinator's character.
+        update_team(
+            &store,
+            &Principal::Owner,
+            TeamUpdateParams {
+                team: created.id.clone(),
+                name: None,
+                purpose: None,
+                character: Some(TeamCharacter::Diamond),
+                access: None,
+                workspaces: None,
+            },
+        )
+        .expect("update team");
+        let roles_after_team = list_system_roles(&store, &agents, &created.id).expect("roles");
+        let coord_after_team = roles_after_team
+            .roles
+            .iter()
+            .find(|r| r.role == SystemRoleKind::Coordinator)
+            .expect("coordinator");
+        assert_eq!(coord_after_team.character, SwarmCharacter::Diamond);
     }
 }

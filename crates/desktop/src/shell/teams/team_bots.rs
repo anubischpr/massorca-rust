@@ -1,5 +1,7 @@
 //! The Bots section of the Edit team form (pv96): each bot with Edit bot and Remove bot, then Add a bot.
 
+use std::collections::BTreeMap;
+
 use super::super::Shell;
 use super::dialogs::TeamConfirm;
 use super::system_role_dialog::{role_model_summary, role_title};
@@ -10,14 +12,33 @@ use massorca_protocol::methods::teams::{SystemRoleKind, TeamSystemRole};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::icon_button::IconButton;
+use massorca_ui::components::model_picker::{AgentBrand, brand_colours, name_colour};
 use massorca_ui::components::team_character::TeamCharacterMark;
-use massorca_ui::tokens::{SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION};
+use massorca_ui::tokens::{Color, SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION};
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
+
+/// Contrast-checked brand colour for a bot or system role name against `surface`.
+pub(super) fn bot_name_colour(
+    kind: &str,
+    brands: &BTreeMap<String, AgentBrand>,
+    theme: &Theme,
+    surface: Color,
+) -> Color {
+    let p = &theme.palette;
+    let colours = brand_colours(brands.get(kind), (p.accent.default, p.accent.fg));
+    let chosen = name_colour(colours, surface);
+    if chosen.contrast(surface) >= 3.0 {
+        chosen
+    } else {
+        p.text.primary
+    }
+}
 
 /// Fixed non-deletable system roles (`Coordinator` and `Monitor`) shown separately from user bots.
 pub(super) fn system_roles_section(
     team: TeamId,
     teams: &TeamsState,
+    brands: &BTreeMap<String, AgentBrand>,
     shell: &WeakEntity<Shell>,
     cx: &App,
 ) -> Option<impl IntoElement> {
@@ -70,7 +91,7 @@ pub(super) fn system_roles_section(
         );
     } else {
         for role in roles {
-            section = section.child(system_role_row(team, role, shell, &theme));
+            section = section.child(system_role_row(team, role, brands, shell, &theme));
         }
     }
     Some(section)
@@ -80,12 +101,14 @@ pub(super) fn system_roles_section(
 fn system_role_row(
     team: TeamId,
     role: &TeamSystemRole,
+    brands: &BTreeMap<String, AgentBrand>,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
     let role_kind = role.role;
     let role_name = role_title(role_kind);
     let key = role_kind.as_str();
+    let name_color = bot_name_colour(&role.kind, brands, theme, theme.palette.surface.sunken);
     let edit_shell = shell.clone();
     let edit = IconButton::new(
         format!("team-form-system-role-edit-{key}"),
@@ -124,7 +147,8 @@ fn system_role_row(
                         .child(
                             div()
                                 .text_style(TYPE_BODY_STRONG)
-                                .text_color(theme.palette.text.primary)
+                                .text_color(name_color)
+                                .debug_selector(move || format!("team-system-role-name-{key}"))
                                 .child(role_name),
                         )
                         .when(!role.enabled, |row| {
@@ -145,6 +169,7 @@ fn system_role_row(
 pub(super) fn bots_section(
     team: TeamId,
     teams: &TeamsState,
+    brands: &BTreeMap<String, AgentBrand>,
     shell: &WeakEntity<Shell>,
     cx: &App,
 ) -> impl IntoElement {
@@ -175,13 +200,20 @@ pub(super) fn bots_section(
         .child(add);
     bots.iter().fold(
         div().flex().flex_col().gap(px(SPACE_1)).child(header),
-        |section, bot| section.child(bot_row(team, bot, shell, &theme)),
+        |section, bot| section.child(bot_row(team, bot, brands, shell, &theme)),
     )
 }
 
 /// One bot of the section: its name and job, with Edit bot and Remove bot.
-fn bot_row(team: TeamId, bot: &Bot, shell: &WeakEntity<Shell>, theme: &Theme) -> impl IntoElement {
+fn bot_row(
+    team: TeamId,
+    bot: &Bot,
+    brands: &BTreeMap<String, AgentBrand>,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> impl IntoElement {
     let (id, name) = (bot.id, bot.name.clone());
+    let name_color = bot_name_colour(&bot.kind, brands, theme, theme.palette.surface.sunken);
     let edit = {
         let shell = shell.clone();
         IconButton::new(
@@ -231,7 +263,8 @@ fn bot_row(team: TeamId, bot: &Bot, shell: &WeakEntity<Shell>, theme: &Theme) ->
                 .child(
                     div()
                         .text_style(TYPE_BODY_STRONG)
-                        .text_color(theme.palette.text.primary)
+                        .text_color(name_color)
+                        .debug_selector(move || format!("team-form-bot-name-{}", id.0))
                         .child(bot.name.clone()),
                 )
                 .child(
@@ -243,4 +276,57 @@ fn bot_row(team: TeamId, bot: &Bot, shell: &WeakEntity<Shell>, theme: &Theme) ->
         )
         .child(edit)
         .child(remove)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use massorca_ui::{Appearance, Theme};
+
+    #[test]
+    fn bot_name_colour_adapts_contrast_for_light_and_dark_themes() {
+        let deep = Color::rgba8(181, 83, 47, 1.0);
+        let light_brand = Color::rgba8(244, 244, 247, 1.0);
+        let mut brands = BTreeMap::new();
+        brands.insert(
+            "claude".to_owned(),
+            AgentBrand {
+                first: deep,
+                second: Some(light_brand),
+            },
+        );
+        brands.insert(
+            "dim".to_owned(),
+            AgentBrand {
+                first: Color::rgba8(24, 24, 26, 1.0),
+                second: None,
+            },
+        );
+
+        let dark = Theme::new(Appearance::Dark);
+        let light = Theme::new(Appearance::Light);
+
+        // Two-color brand picks the high-contrast variant on each surface.
+        assert_eq!(
+            bot_name_colour("claude", &brands, &dark, dark.palette.surface.sunken),
+            light_brand
+        );
+        assert_eq!(
+            bot_name_colour("claude", &brands, &light, light.palette.surface.sunken),
+            deep
+        );
+
+        // Unlisted agent falls back to the theme's accent pair with >= 3.0 contrast.
+        let fallback_dark = bot_name_colour("unknown", &brands, &dark, dark.palette.surface.sunken);
+        assert!(fallback_dark.contrast(dark.palette.surface.sunken) >= 3.0);
+        let fallback_light =
+            bot_name_colour("unknown", &brands, &light, light.palette.surface.sunken);
+        assert!(fallback_light.contrast(light.palette.surface.sunken) >= 3.0);
+
+        // Single unreadable dark brand color on dark surface falls back to primary text.
+        assert_eq!(
+            bot_name_colour("dim", &brands, &dark, dark.palette.surface.sunken),
+            dark.palette.text.primary
+        );
+    }
 }
