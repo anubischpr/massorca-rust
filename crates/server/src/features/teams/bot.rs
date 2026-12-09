@@ -117,11 +117,18 @@ pub(super) fn add_bot(
 ) -> Result<Bot, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     super::require_team_in_scope(store, principal, teams::BOT_ADD, &team)?;
+    let name = non_blank(&params.name, "the bot name")?;
+    if super::swarm::is_reserved_role_name(&name) {
+        return Err(ErrorBody::new(
+            codes::TEAM_SYSTEM_ROLE_FIXED,
+            "Coordinator and Monitor are fixed system roles and cannot be added as user bots",
+        ));
+    }
     let skills = skill_names(params.skills)?;
     let row = BotRow {
         id: new_id(),
         team_id: team.id.clone(),
-        name: non_blank(&params.name, "the bot name")?,
+        name,
         job: non_blank(&params.job, "the bot's job")?,
         kind: non_blank(&params.kind, "the agent kind")?,
         model: optional_text(params.model),
@@ -158,7 +165,14 @@ pub(super) fn update_bot(
     let mut row = selectors::bot(store, &team, &params.bot)?;
     let skills = params.skills.map(skill_names).transpose()?;
     if let Some(name) = params.name {
-        row.name = non_blank(&name, "the bot name")?;
+        let name = non_blank(&name, "the bot name")?;
+        if super::swarm::is_reserved_role_name(&name) {
+            return Err(ErrorBody::new(
+                codes::TEAM_SYSTEM_ROLE_FIXED,
+                "Coordinator and Monitor are fixed system roles and cannot be used as a user bot name",
+            ));
+        }
+        row.name = name;
     }
     if let Some(job) = params.job {
         row.job = non_blank(&job, "the bot's job")?;
@@ -203,7 +217,17 @@ pub(super) fn remove_bot(
 ) -> Result<(Bot, Vec<String>), ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     super::require_team_in_scope(store, principal, teams::BOT_REMOVE, &team)?;
-    let row = selectors::bot(store, &team, &params.bot)?;
+    let row = match selectors::bot(store, &team, &params.bot) {
+        Ok(row) => row,
+        Err(err) if super::swarm::is_system_role_selector(&team.id, &params.bot) => {
+            let _ = err;
+            return Err(ErrorBody::new(
+                codes::TEAM_SYSTEM_ROLE_FIXED,
+                "Coordinator and Monitor are fixed system roles and cannot be removed",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let skills = store.bot_skills(&row.id).map_err(store_error)?;
     let linked = store.list_tasks_of_bot(&row.id).map_err(store_error)?;
     let mut open = 0;

@@ -519,5 +519,112 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "team.delegation_tree",
             selector("task"),
         ),
+        command(
+            "team.swarm.show",
+            "Show a team's Swarm state (system roles, config, missions, workers, queue)",
+            "team.swarm_show",
+            selector("team"),
+        ),
+        command(
+            "team.swarm.config",
+            "Configure a team's Swarm concurrency cap",
+            "team.swarm_config_update",
+            json!({
+                "type": "object",
+                "required": ["team", "max_concurrent_workers"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "max_concurrent_workers": { "type": "integer", "minimum": 1, "maximum": 64 }
+                }
+            }),
+        ),
+        command(
+            "team.swarm.roles",
+            "List a team's fixed system roles (Coordinator and Monitor)",
+            "team.system_role_list",
+            selector("team"),
+        ),
+        command(
+            "team.swarm.role-update",
+            "Update a team's fixed system role (Coordinator or Monitor)",
+            "team.system_role_update",
+            json!({
+                "type": "object",
+                "required": ["team", "role"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "role": { "enum": ["coordinator", "monitor"] },
+                    "character": { "enum": ["square", "circle", "triangle", "hexagon", "diamond", "blob"] },
+                    "kind": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "team.swarm.missions",
+            "List Swarm missions of a team",
+            "team.mission_list",
+            json!({
+                "type": "object",
+                "required": ["team"],
+                "properties": { "team": { "type": "string" }, "include_closed": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "team.swarm.mission",
+            "Show a Swarm mission and its tasks/workers",
+            "team.mission_show",
+            json!({
+                "type": "object",
+                "required": ["mission"],
+                "properties": { "mission": { "type": "string" } }
+            }),
+        ),
+        command(
+            "team.swarm.cancel",
+            "Cancel an active Swarm mission",
+            "team.mission_cancel",
+            json!({
+                "type": "object",
+                "required": ["mission"],
+                "properties": { "mission": { "type": "string" } }
+            }),
+        ),
+        command(
+            "team.swarm.workers",
+            "List ephemeral dynamic workers of a team",
+            "team.swarm_worker_list",
+            json!({
+                "type": "object",
+                "required": ["team"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "mission": { "type": "string" },
+                    "include_archived": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "team.swarm.escalate",
+            "Escalate a bot run's work to Coordinator for Swarm decomposition",
+            "team.swarm_escalate",
+            json!({
+                "type": "object",
+                "required": ["text"],
+                "properties": { "text": { "type": "string" } }
+            }),
+        ),
+        command(
+            "team.swarm.bring-back",
+            "Merge or retry bring-back of a finished mission task's isolated worktree",
+            "team.swarm_bring_back",
+            json!({
+                "type": "object",
+                "required": ["mission_task"],
+                "properties": { "mission_task": { "type": "string" } }
+            }),
+        ),
     ]
 }

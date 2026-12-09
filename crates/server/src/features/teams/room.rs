@@ -13,14 +13,14 @@ use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{BotRow, Store, TeamRoomMessageRow, TeamRow, new_id, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{
-    TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
+    TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
 };
 use massorca_protocol::methods::tasks::{TaskCreateParams, TaskOrigin};
 use massorca_protocol::methods::team_room::{
     self, RoomAuthor, TeamRoomList, TeamRoomListParams, TeamRoomMessage, TeamRoomPostParams,
     TeamRoomPosted,
 };
-use massorca_protocol::methods::teams::{RoutineAddParams, RoutineCadence};
+use massorca_protocol::methods::teams::{RoutineAddParams, RoutineCadence, SwarmSenderKind};
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
@@ -31,12 +31,13 @@ use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 
-use super::room_card::{self, card_lines, card_view};
+use super::room_card::{self, card_view};
 use super::room_mention::{self, Mentions, Projects};
 use super::room_reply::{self, Conversation};
-use super::room_route;
 use super::room_schedule::{Moment, scheduled_moment};
 use super::routines::{HostZone, add_routine, routine_view};
+use super::swarm::{insert_swarm_room_line, sender_names_for_room};
+use super::swarm_route::{mentions_coordinator, mentions_monitor, route_to_coordinator};
 use super::task::{create_task, view_of};
 use super::task_start::{Changes, publish_changes, start_task};
 use super::{blocking, invalid, non_blank, selectors, store_error, task_state};
@@ -48,8 +49,6 @@ const MAX_TEXT_CHARS: usize = 4000;
 const MAX_TITLE_CHARS: usize = 80;
 /// Lines `team.room_list` returns without a limit: the newest that many.
 const DEFAULT_LIMIT: usize = 200;
-/// What a person's line answers when the team has no bot to take it.
-pub(super) const NO_BOTS: &str = "Add a bot to this team first.";
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let methods = &registries.methods;
@@ -180,7 +179,6 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
                     to: params.to.clone(),
                     reply_to: params.reply_to.clone(),
                     ask: params.ask,
-                    route: params.route,
                 }),
                 start: Start {
                     workspaces: for_mutation(&ctx).await?,
@@ -191,7 +189,7 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
         },
     };
     let principal = ctx.principal.clone();
-    let (team_id, changes, messages) = blocking(&ctx, move |store, agents| {
+    let (team_id, changes, messages, wake_monitor) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
         let team = selectors::team(store, &params.team)?;
         let text = room_text(&params.text)?;
@@ -205,6 +203,7 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
                 &team,
             )?;
         }
+        let mut wake_monitor = false;
         let rows = match poster {
             Poster::Bot(bot) => {
                 let bot = selectors::bot(store, &team, &bot)?;
@@ -214,11 +213,14 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
                 vec![agent_line(store, &team, &session, bot.as_deref(), text)?]
             }
             Poster::Person { asked, start } => {
-                person_line(store, agents, start, &team, &asked, text, &mut changes)?
+                let (rows, wake) =
+                    person_line(store, agents, start, &team, &asked, text, &mut changes)?;
+                wake_monitor = wake;
+                rows
             }
         };
         let messages = views(store, agents, &team, &rows)?;
-        Ok((team.id, changes, messages))
+        Ok((team.id, changes, messages, wake_monitor))
     })
     .await?;
     publish_changes(&ctx.state, &changes);
@@ -227,6 +229,12 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
     }
     if messages.iter().any(|line| line.routine.is_some()) {
         publish(&ctx, TOPIC_TEAM_CHANGED, &team_id);
+    }
+    if wake_monitor || changes.task.is_some() {
+        publish(&ctx, TOPIC_TEAM_SWARM_CHANGED, &team_id);
+    }
+    if wake_monitor {
+        ctx.state.swarm_wakeup.notify_one();
     }
     publish(&ctx, TOPIC_TEAM_ROOM_CHANGED, &team_id);
     Ok(TeamRoomPosted { messages })
@@ -255,12 +263,34 @@ fn agent_line(
         return room_reply_end::bot_answer(store, team, session, named, &text)?
             .ok_or_else(not_a_bot);
     };
-    let own = task
-        .bot_id
-        .as_deref()
-        .map(|bot| selectors::bot(store, team, bot))
-        .transpose()?
-        .ok_or_else(not_a_bot)?;
+    let Some(bot_id) = task.bot_id.as_deref() else {
+        if let Some(worker) = store
+            .find_team_swarm_worker_by_session(session)
+            .map_err(store_error)?
+            .filter(|worker| worker.team_id == team.id)
+        {
+            if let Some(named) = named
+                && !named.eq_ignore_ascii_case(&worker.name)
+            {
+                return Err(ErrorBody::new(
+                    codes::PERMISSION_DENIED,
+                    format!("an agent run posts only as its own worker, {}", worker.name),
+                ));
+            }
+            return insert_swarm_room_line(
+                store,
+                team,
+                SwarmSenderKind::Worker,
+                Some(worker.id),
+                &worker.name,
+                &worker.character,
+                text,
+                Some(task.id),
+            );
+        }
+        return Err(not_a_bot());
+    };
+    let own = selectors::bot(store, team, bot_id)?;
     if let Some(named) = named
         && selectors::bot(store, team, named)?.id != own.id
     {
@@ -278,8 +308,6 @@ struct PersonAsk {
     to: Option<String>,
     reply_to: Option<String>,
     ask: Option<bool>,
-    /// The routing query places a line nothing else addresses (AUTO-13).
-    route: Option<bool>,
 }
 
 /// Stores a person's line, makes it a task for the bot it names (else `to`, else the lead, else the only bot), starts
@@ -295,11 +323,8 @@ fn person_line(
     asked: &PersonAsk,
     text: String,
     changes: &mut Changes,
-) -> Result<Vec<TeamRoomMessageRow>, ErrorBody> {
+) -> Result<(Vec<TeamRoomMessageRow>, bool), ErrorBody> {
     let bots = store.list_bots(&team.id).map_err(store_error)?;
-    if bots.is_empty() {
-        return Err(ErrorBody::new(codes::TASK_NO_BOT, NO_BOTS));
-    }
     let to = asked
         .to
         .as_deref()
@@ -313,57 +338,81 @@ fn person_line(
     let projects = Projects::of(store, &start.workspaces, team)?;
     let mentions = room_mention::resolve(store, team, &bots, &projects, &text)?;
     let notes = mentions.notes();
-    if room_reply::is_conversation(asked.ask, quoted.as_ref()) {
-        let bot = room_reply::answering_bot(
-            &bots,
-            mentioned_bot(&bots, &text),
-            quoted.as_ref(),
-            to.as_ref(),
-        );
-        let room = Conversation {
+
+    let coordinator_targeted = mentions_coordinator(&text) || mentions_monitor(&text);
+    let direct_bot = if coordinator_targeted {
+        None
+    } else {
+        mentioned_bot(&bots, &text)
+            .or(to.as_ref())
+            .or_else(|| room_quote::replied_bot(&bots, quoted.as_ref()))
+    };
+
+    if let Some(bot) = direct_bot {
+        if room_reply::is_conversation(asked.ask, quoted.as_ref()) {
+            let room = Conversation {
+                store,
+                agents,
+                workspaces: &start.workspaces,
+                team,
+                bots: &bots,
+                notes: notes.as_deref(),
+            };
+            return Ok((
+                room_reply::converse(&room, bot, text, quoted.as_ref(), changes)?,
+                false,
+            ));
+        }
+        let room = Room {
             store,
             agents,
-            workspaces: &start.workspaces,
             team,
             bots: &bots,
-            notes: notes.as_deref(),
+            saved: &Cell::new(false),
         };
-        return room_reply::converse(&room, bot, text, quoted.as_ref(), changes);
+        return Ok((
+            deliver(
+                &room,
+                start,
+                bot,
+                Request {
+                    context: quoted.as_ref().map(|line| room_quote::context(line, &bots)),
+                    reply_to: quoted.map(|line| line.id),
+                    text,
+                    posted: false,
+                    mentions,
+                },
+                changes,
+            )?,
+            false,
+        ));
     }
-    // A team the line names takes it, unless the line also names a bot of this team (AUTO-13).
+
+    // A team the line names takes it, unless Coordinator/Monitor or a bot of this team was named (AUTO-13).
     if let Some(other) = mentions.team.as_ref()
-        && mentioned_bot(&bots, &text).is_none()
+        && !coordinator_targeted
     {
-        return room_card::send_to_team(store, team, other, text, notes);
+        return Ok((
+            room_card::send_to_team(store, team, other, text, notes)?,
+            false,
+        ));
     }
-    // A task asked in reply to a bot's line goes to that bot unless the line names another.
-    let receiver = room_quote::replied_bot(&bots, quoted.as_ref()).or(to.as_ref());
-    let room = Room {
+
+    // No @ or @Coordinator / @Monitor: natural Coordinator routing (works even with zero user bots).
+    route_to_coordinator(
         store,
         agents,
+        start,
         team,
-        bots: &bots,
-        saved: &Cell::new(false),
-    };
-    if asked.route == Some(true) && receiver.is_none() && mentioned_bot(&bots, &text).is_none() {
-        return room_route::route(&room, start, new_line(team, None, text, None), changes);
-    }
-    match addressed_bot(&bots, &text, receiver) {
-        Some(bot) => deliver(
-            &room,
-            start,
-            bot,
-            Request {
-                context: quoted.as_ref().map(|line| room_quote::context(line, &bots)),
-                reply_to: quoted.map(|line| line.id),
-                text,
-                posted: false,
-                mentions,
-            },
-            changes,
-        ),
-        None => card_lines(store, team, &bots, text, start.at_once, start.admin()),
-    }
+        &bots,
+        super::swarm_route::CoordinatorRequest {
+            mentions: &mentions,
+            quoted: quoted.as_ref(),
+            ask: asked.ask,
+            text,
+        },
+        changes,
+    )
 }
 
 /// The room a request is delivered in: the store, the agents, the team and its bots. `saved` turns true once the
@@ -565,6 +614,7 @@ fn host_today(now: i64) -> Option<Date> {
 
 /// The bot a line names with `@name` at the start of a word (the longest name wins), else `to`, else the lead, else the
 /// only bot. `None` when the team has several bots and none of those picks one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn addressed_bot<'a>(
     bots: &'a [BotRow],
     text: &str,
@@ -708,6 +758,7 @@ pub(super) fn views(
     rows: &[TeamRoomMessageRow],
 ) -> Result<Vec<TeamRoomMessage>, ErrorBody> {
     let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let swarm_senders = sender_names_for_room(store, &team.id)?;
     let host = HostZone::read();
     rows.iter()
         .map(|row| {
@@ -732,6 +783,15 @@ pub(super) fn views(
                     .map(|line| room_quote::quote(&line, &bots)),
                 None => None,
             };
+            let bot_name = row
+                .bot_id
+                .as_deref()
+                .and_then(|id| {
+                    bots.iter()
+                        .find(|bot| bot.id == id)
+                        .map(|bot| bot.name.clone())
+                })
+                .or_else(|| swarm_senders.get(&row.id).cloned());
             Ok(TeamRoomMessage {
                 id: row.id.clone(),
                 team_id: row.team_id.clone(),
@@ -741,11 +801,7 @@ pub(super) fn views(
                     _ => RoomAuthor::Unknown,
                 },
                 bot_id: row.bot_id.clone(),
-                bot_name: row.bot_id.as_deref().and_then(|id| {
-                    bots.iter()
-                        .find(|bot| bot.id == id)
-                        .map(|bot| bot.name.clone())
-                }),
+                bot_name,
                 text: row.text.clone(),
                 task,
                 routine,

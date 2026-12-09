@@ -172,6 +172,7 @@ pub(super) fn create_team(
         created_at: now_ms(),
     };
     store.insert_team(&row).map_err(store_error)?;
+    super::swarm::ensure_defaults(store, &row.id, row.created_at)?;
     Ok(team_view(&row))
 }
 

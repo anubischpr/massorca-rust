@@ -1,0 +1,432 @@
+//! Lightweight `swarm_monitor`-style observer (decision 0250):
+//! - Asleep (0 cost) when no active missions exist across any team; wakes on mission start; sleeps when all tasks close.
+//! - Periodically checks Board / room / session state; NEVER edits code and NEVER kills processes.
+//! - On stall or blocker, posts an `@mention` in Conference Room calling the responsible bot/worker or `@Coordinator`.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use massorca_core_agents::Agents;
+use massorca_core_store::{Store, TeamMissionTaskRow, now_ms};
+use massorca_protocol::ErrorBody;
+use massorca_protocol::methods::events::{
+    ChangeEvent, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
+};
+use massorca_protocol::methods::tasks::CardState;
+use massorca_protocol::methods::teams::SwarmSenderKind;
+use tokio::time::MissedTickBehavior;
+
+use crate::context::AppState;
+use crate::shutdown::ShutdownSignal;
+
+use super::swarm::{ensure_defaults, insert_swarm_room_line};
+use super::task_state;
+use super::{blocking_state, selectors, store_error};
+
+/// How often the monitor checks active missions when awake.
+const MONITOR_INTERVAL: Duration = Duration::from_secs(20);
+/// Default time a running task can sit Waiting/Idle before Monitor flags it as stalled.
+pub(super) const DEFAULT_STALL_THRESHOLD_MS: i64 = 120_000;
+/// Minimum interval before Monitor posts another nudge for the same stalled task.
+const ALERT_COOLDOWN_MS: i64 = 300_000;
+
+/// Background Monitor task: sleeps at 0 cost when no active missions exist, wakes on `swarm_wakeup`,
+/// and sleeps again as soon as all mission tasks close.
+pub(crate) async fn follow_swarm_monitor(state: Arc<AppState>, mut signal: ShutdownSignal) {
+    loop {
+        let has_active = blocking_state(&state, |store, _agents| {
+            store.has_active_team_missions().map_err(store_error)
+        })
+        .await
+        .unwrap_or(false);
+
+        if !has_active {
+            tokio::select! {
+                biased;
+                () = signal.wait() => return,
+                () = state.swarm_wakeup.notified() => continue,
+            }
+        }
+
+        run_check(&state).await;
+
+        let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Consume the immediate first tick so we wait `MONITOR_INTERVAL` before checking again.
+        ticker.tick().await;
+        tokio::select! {
+            biased;
+            () = signal.wait() => return,
+            () = state.swarm_wakeup.notified() => {}
+            _ = ticker.tick() => {}
+        }
+    }
+}
+
+async fn run_check(state: &Arc<AppState>) {
+    let outcome = blocking_state(state, |store, agents| {
+        check_active_missions(store, agents, now_ms(), DEFAULT_STALL_THRESHOLD_MS)
+    })
+    .await;
+    match outcome {
+        Ok(changed_teams) => {
+            for team_id in changed_teams {
+                state.events.publish(ChangeEvent {
+                    topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
+                    id: team_id.clone(),
+                });
+                state.events.publish(ChangeEvent {
+                    topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
+                    id: team_id,
+                });
+            }
+        }
+        Err(error) => {
+            tracing::warn!(code = %error.code, "swarm monitor check error: {}", error.message);
+        }
+    }
+}
+
+/// Inspects active missions in read-only fashion, records check timestamp / sleep state, and posts `@mention`
+/// nudges for any stalled or conflicted tasks. Never edits code and never kills or stops any process.
+pub(super) fn check_active_missions(
+    store: &Store,
+    agents: &Agents,
+    now: i64,
+    stall_threshold_ms: i64,
+) -> Result<Vec<String>, ErrorBody> {
+    let active = store.list_active_missions().map_err(store_error)?;
+    let mut alerted_teams = Vec::new();
+
+    for mission in active {
+        ensure_defaults(store, &mission.team_id, now)?;
+        let monitor_role = store
+            .get_team_system_role(&mission.team_id, "monitor")
+            .map_err(store_error)?;
+        let Some(monitor) = monitor_role else {
+            continue;
+        };
+        if !monitor.enabled {
+            if mission.monitor_state != "sleeping" {
+                let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
+            }
+            continue;
+        }
+
+        let tasks = store
+            .list_team_mission_tasks(&mission.id)
+            .map_err(store_error)?;
+        let has_open = tasks
+            .iter()
+            .any(|mt| matches!(mt.queue_state.as_str(), "queued" | "running"));
+        if !has_open {
+            let _ = store.set_team_mission_monitor_check(&mission.id, "sleeping", now);
+            continue;
+        }
+
+        let _ = store.set_team_mission_monitor_check(&mission.id, "awake", now);
+
+        let team = selectors::team(store, &mission.team_id)?;
+        let bots = store.list_bots(&team.id).map_err(store_error)?;
+        let workers = store
+            .list_team_swarm_workers(&team.id, Some(&mission.id), true)
+            .map_err(store_error)?;
+        let recent_room = store
+            .list_team_room(&team.id, Some(30))
+            .map_err(store_error)?;
+        let monitor_message_ids: HashSet<String> = store
+            .list_team_room_swarm_senders(&team.id)
+            .map_err(store_error)?
+            .into_iter()
+            .filter(|s| s.sender_kind == "monitor")
+            .map(|s| s.message_id)
+            .collect();
+
+        for mt in &tasks {
+            let Some(reason) = detect_stall(store, agents, mt, now, stall_threshold_ms)? else {
+                continue;
+            };
+            if already_alerted_recently(
+                &recent_room,
+                &monitor_message_ids,
+                mt.task_id.as_deref(),
+                now,
+            ) {
+                continue;
+            }
+            let target = responsible_mention(&bots, &workers, mt);
+            let model_note = monitor
+                .model
+                .as_deref()
+                .map(|m| format!(" [monitor:{m}]"))
+                .unwrap_or_default();
+            let text = format!("{target} {reason}{model_note}");
+            insert_swarm_room_line(
+                store,
+                &team,
+                SwarmSenderKind::Monitor,
+                Some(monitor.id.clone()),
+                "Monitor",
+                &monitor.character,
+                text,
+                mt.task_id.clone(),
+            )?;
+            if !alerted_teams.contains(&team.id) {
+                alerted_teams.push(team.id.clone());
+            }
+        }
+    }
+
+    Ok(alerted_teams)
+}
+
+fn detect_stall(
+    store: &Store,
+    agents: &Agents,
+    mt: &TeamMissionTaskRow,
+    now: i64,
+    stall_threshold_ms: i64,
+) -> Result<Option<String>, ErrorBody> {
+    if mt.bring_back_status.as_deref() == Some("conflict") {
+        return Ok(Some(format!(
+            "Bring-back merge conflict on `{}` needs resolution.",
+            mt.branch.as_deref().unwrap_or(&mt.role)
+        )));
+    }
+    if mt.queue_state != "running" {
+        return Ok(None);
+    }
+    let Some(task_id) = mt.task_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some(task) = store.get_task(task_id).map_err(store_error)? else {
+        return Ok(None);
+    };
+    let session = task_state::load(agents, &task)?;
+    let standing = task_state::standing(&task, &session);
+    let age_ms = now.saturating_sub(task.updated_at);
+    match standing.state {
+        CardState::Stuck => Ok(Some(format!(
+            "Subtask \"{}\" is stuck; please inspect and unblock.",
+            task.title
+        ))),
+        CardState::Stopped => Ok(Some(format!(
+            "Subtask \"{}\" stopped without completing; please review.",
+            task.title
+        ))),
+        CardState::Waiting if age_ms >= stall_threshold_ms => Ok(Some(format!(
+            "Subtask \"{}\" has been waiting without progress for {}s.",
+            task.title,
+            age_ms / 1000
+        ))),
+        CardState::Working | CardState::NotStarted if age_ms >= stall_threshold_ms * 3 => {
+            Ok(Some(format!(
+                "Subtask \"{}\" has had no activity update for {}s; checking in.",
+                task.title,
+                age_ms / 1000
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn already_alerted_recently(
+    recent: &[massorca_core_store::TeamRoomMessageRow],
+    monitor_message_ids: &HashSet<String>,
+    task_id: Option<&str>,
+    now: i64,
+) -> bool {
+    let Some(task_id) = task_id else {
+        return false;
+    };
+    recent.iter().any(|line| {
+        monitor_message_ids.contains(&line.id)
+            && line.task_id.as_deref() == Some(task_id)
+            && now.saturating_sub(line.created_at) < ALERT_COOLDOWN_MS
+    })
+}
+
+fn responsible_mention(
+    bots: &[massorca_core_store::BotRow],
+    workers: &[massorca_core_store::TeamSwarmWorkerRow],
+    mt: &TeamMissionTaskRow,
+) -> String {
+    if mt.bring_back_status.as_deref() == Some("conflict") {
+        return "@Coordinator".to_owned();
+    }
+    if let Some(bot_id) = mt.bot_id.as_deref()
+        && let Some(bot) = bots.iter().find(|b| b.id == bot_id)
+    {
+        return format!("@{}", bot.name);
+    }
+    if let Some(worker_id) = mt.worker_id.as_deref()
+        && let Some(worker) = workers.iter().find(|w| w.id == worker_id)
+    {
+        return format!("@{}", worker.name);
+    }
+    "@Coordinator".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_core_store::{
+        TaskOrigin, TaskRow, TeamMissionRow, TeamMissionTaskRow, TeamRow, TeamSwarmWorkerRow,
+        new_id,
+    };
+
+    use super::*;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+
+    #[test]
+    fn monitor_nudges_stalled_worker_without_killing_and_sleeps_when_done() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        let team = TeamRow {
+            id: new_id(),
+            name: "alpha".to_owned(),
+            purpose: String::new(),
+            character: "triangle".to_owned(),
+            access: "full".to_owned(),
+            workspaces: false,
+            created_at: 1_000,
+        };
+        store.insert_team(&team).expect("insert team");
+
+        let mission = TeamMissionRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            room_message_id: None,
+            title: "Build feature".to_owned(),
+            goal: "Build feature".to_owned(),
+            status: "active".to_owned(),
+            coordinator_session_id: None,
+            monitor_state: "awake".to_owned(),
+            monitor_last_check_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store.insert_team_mission(&mission).expect("insert mission");
+
+        let task = TaskRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            project_id: None,
+            bot_id: None,
+            title: "Write parser".to_owned(),
+            body: "Write parser".to_owned(),
+            origin: TaskOrigin::Room,
+            session_id: None,
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.insert_task(&task).expect("insert task");
+
+        let worker = TeamSwarmWorkerRow {
+            id: new_id(),
+            team_id: team.id.clone(),
+            mission_id: mission.id.clone(),
+            name: "implementer".to_owned(),
+            role: "Implementer".to_owned(),
+            brief: "Write parser".to_owned(),
+            character: "square".to_owned(),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: "running".to_owned(),
+            task_id: Some(task.id.clone()),
+            session_id: None,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+            closed_at: None,
+        };
+        store
+            .insert_team_swarm_worker(&worker)
+            .expect("insert worker");
+
+        let mt = TeamMissionTaskRow {
+            id: new_id(),
+            mission_id: mission.id.clone(),
+            team_id: team.id.clone(),
+            task_id: Some(task.id.clone()),
+            bot_id: None,
+            worker_id: Some(worker.id.clone()),
+            role: "Implementer".to_owned(),
+            brief: "Write parser".to_owned(),
+            read_only: false,
+            queue_state: "running".to_owned(),
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back_status: None,
+            bring_back_commit: None,
+            bring_back_conflicts: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store
+            .insert_team_mission_task(&mt)
+            .expect("insert mission task");
+
+        // Running task with no activity update for > 3x stall threshold triggers @mention nudge,
+        // without changing queue_state ("running") or killing anything.
+        let now = 400_000;
+        let alerted = check_active_missions(&store, &agents, now, DEFAULT_STALL_THRESHOLD_MS)
+            .expect("check_active_missions");
+        assert_eq!(alerted, vec![team.id.clone()]);
+
+        let room = store.list_team_room(&team.id, Some(10)).expect("room");
+        assert_eq!(room.len(), 1);
+        assert!(
+            room[0].text.starts_with("@implementer "),
+            "{}",
+            room[0].text
+        );
+        assert!(room[0].text.contains("[monitor:haiku]"), "{}", room[0].text);
+
+        let unchanged = store
+            .get_team_mission_task(&mt.id)
+            .expect("get mt")
+            .expect("mt");
+        assert_eq!(unchanged.queue_state, "running");
+
+        // Second check inside cooldown window does not spam another room message.
+        let repeat =
+            check_active_missions(&store, &agents, now + 10_000, DEFAULT_STALL_THRESHOLD_MS)
+                .expect("repeat check");
+        assert!(repeat.is_empty());
+        assert_eq!(
+            store
+                .list_team_room(&team.id, Some(10))
+                .expect("room")
+                .len(),
+            1
+        );
+
+        // Once tasks settle, Monitor transitions back to sleeping.
+        store
+            .update_team_mission_task_queue(&mt.id, "done", None, None, now + 20_000)
+            .expect("mark done");
+        check_active_missions(&store, &agents, now + 20_000, DEFAULT_STALL_THRESHOLD_MS)
+            .expect("sleep check");
+        let after = store
+            .get_team_mission(&mission.id)
+            .expect("get mission")
+            .expect("mission");
+        assert_eq!(after.monitor_state, "sleeping");
+    }
+}

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use massorca_core_agents::{Agents, SecretGrant};
-use massorca_core_store::{BotRow, Store, TeamRoomMessageRow, TeamRoomRouteRow, TeamRow, now_ms};
+use massorca_core_store::{BotRow, Store, TeamRoomMessageRow, TeamRoomRouteRow, TeamRow};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::ErrorBody;
 use massorca_protocol::methods::events::{
@@ -17,14 +17,14 @@ use massorca_protocol::methods::events::{
 use crate::context::AppState;
 use crate::features::workspace_domain::for_mutation_in;
 
-use super::room::{Request, Room, Start, deliver, insert_row};
+use super::room::{Request, Room, Start, deliver};
 use super::room_card;
 use super::room_mention::{self, Projects};
 use super::room_reply::{self, Conversation};
 use super::room_reply_end::{ReplyEnd, reply_end, stop_run};
-use super::task_start::{Changes, RoomRun, publish_changes, start_room_run};
-use super::task_state::{self, Session};
-use super::team_delegate::read_only_mode_of;
+#[cfg(test)]
+use super::task_start::RoomRun;
+use super::task_start::{Changes, publish_changes};
 use super::{blocking_state, selectors, store_error};
 
 /// The setting that names the default agent and its old name (used by tests; canonical logic lives in `agent_routing`).
@@ -32,8 +32,6 @@ use super::{blocking_state, selectors, store_error};
 const KIND_SETTING: &str = "agents.default_kind";
 #[cfg(test)]
 const LEGACY_KIND_SETTING: &str = "agents.default";
-/// The routing query never gets vault variables.
-const NO_SECRETS: &str = "the Conference room routing query runs without vault variables";
 /// Why a routed request's bot runs without vault variables when its author was not a host admin.
 const AUTHOR_NOT_ADMIN: &str =
     "vault secrets go only to runs a host-admin caller asked for; this request's author is not one";
@@ -44,6 +42,7 @@ bots, another team, or keep it in this team's Todo.";
 const TOKEN: &str = "route=";
 
 /// The kind Settings names as the default agent, else `claude`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn default_kind(store: &Store) -> Result<String, ErrorBody> {
     crate::features::agent_routing::default_kind(store)
 }
@@ -112,6 +111,7 @@ fn parse<'a>(answer: &str, bots: &'a [BotRow], teams: &'a [TeamRow]) -> Route<'a
 }
 
 /// The routing query: the team, its bots, the other teams, the answer it must give, and the request last.
+#[cfg_attr(not(test), allow(dead_code))]
 fn prompt(team: &TeamRow, bots: &[BotRow], teams: &[TeamRow], text: &str) -> String {
     let mut prompt = format!(
         "You route one request posted in the Conference room of the team {}. Do not do the work, do not change \
@@ -143,111 +143,9 @@ fn prompt(team: &TeamRow, bots: &[BotRow], teams: &[TeamRow], text: &str) -> Str
     prompt
 }
 
-/// Stores the person's line, waiting for its route, and starts the routing query in its kind's read-only mode. A query
-/// that cannot start, a kind with no read-only mode, or a failure after the line is stored gives a choice card at once,
-/// so a stored line is never left without a place and never returns an error a retry would duplicate. A query that
-/// already ended is acted on at once. Returns the lines it stored.
-pub(super) fn route(
-    room: &Room<'_>,
-    start: Start,
-    line: TeamRoomMessageRow,
-    changes: &mut Changes,
-) -> Result<Vec<TeamRoomMessageRow>, ErrorBody> {
-    let Room { store, team, .. } = *room;
-    insert_row(store, &line)?;
-    let mut lines = vec![line.clone()];
-    let opened = store.insert_team_room_route(&TeamRoomRouteRow::open(
-        &line.id,
-        &team.id,
-        start.at_once,
-        start.admin(),
-        now_ms(),
-    ));
-    if opened.is_err() {
-        // No route row: the card is the line's place.
-        lines.extend(card_or_nothing(
-            store,
-            team,
-            &line.id,
-            (start.at_once, start.admin()),
-        ));
-        return Ok(lines);
-    }
-    let (ended, session) = match begin(room, &start, &line, changes) {
-        Ok(Some(started)) => started,
-        Ok(None) => (Some(None), None),
-        Err(error) => {
-            tracing::warn!(code = %error.code, "the routing query did not start: {}", error.message);
-            (Some(None), None)
-        }
-    };
-    if let Some(answer) = ended
-        && let Ok(Some(route)) = claim(store, &line.id)
-    {
-        stop_run(room.agents, session.as_deref());
-        let made = act_or_card(
-            store,
-            room.agents,
-            start.workspaces,
-            &route,
-            answer.as_deref(),
-            changes,
-        );
-        lines.extend(made.lines);
-    }
-    Ok(lines)
-}
-
-/// A started routing query: its answer when its turn already ended (`Some(None)`: ended with no answer), and its run.
-type Begun = (Option<Option<String>>, Option<String>);
-
-/// Starts the routing query and names its run on the route. `None` when the kind has no read-only mode.
-fn begin(
-    room: &Room<'_>,
-    start: &Start,
-    line: &TeamRoomMessageRow,
-    changes: &mut Changes,
-) -> Result<Option<Begun>, ErrorBody> {
-    let Room {
-        store,
-        agents,
-        team,
-        bots,
-        ..
-    } = *room;
-    let kind = default_kind(store)?;
-    let Some(run) = routing_run(
-        &kind,
-        read_only_mode_of(agents, &kind),
-        prompt(team, bots, &other_teams(store, team)?, &line.text),
-        &line.id,
-    ) else {
-        tracing::info!(%kind, "the routing query needs a read-only mode, and the default agent declares none");
-        return Ok(None);
-    };
-    let session = start_room_run(
-        store,
-        agents,
-        &start.workspaces,
-        team,
-        run,
-        SecretGrant::Withhold(NO_SECRETS),
-        changes,
-    )?;
-    store
-        .set_team_room_route_session(&line.id, &session)
-        .map_err(store_error)?;
-    let ended = match task_state::load_id(agents, &session) {
-        Ok(Session::Known(shown)) => {
-            reply_end(&shown).map(|end| answer_of(&end).map(str::to_owned))
-        }
-        _ => None,
-    };
-    Ok(Some((ended, Some(session))))
-}
-
 /// The routing query's run: the default agent in `mode`, its read-only mode. `None` without one: the query fails
 /// closed rather than run in a mode that can change files.
+#[cfg(test)]
 fn routing_run(kind: &str, mode: Option<String>, prompt: String, line: &str) -> Option<RoomRun> {
     Some(RoomRun {
         kind: kind.to_owned(),

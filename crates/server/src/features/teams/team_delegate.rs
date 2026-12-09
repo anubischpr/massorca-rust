@@ -563,7 +563,10 @@ fn target_workspaces_project(
     Ok(None)
 }
 
-fn profile_words(bot: &BotRow, skills: &HashMap<String, Vec<String>>) -> BTreeSet<String> {
+pub(super) fn profile_words(
+    bot: &BotRow,
+    skills: &HashMap<String, Vec<String>>,
+) -> BTreeSet<String> {
     let mut words = words_of(&bot.job);
     for skill in skills.get(&bot.id).into_iter().flatten() {
         words.extend(words_of(skill));
@@ -586,7 +589,7 @@ fn pick_by_words<'a>(
 }
 
 /// The distinct words of `text` that can name a job: lowercase, at least three letters, and not a stop word.
-fn words_of(text: &str) -> BTreeSet<String> {
+pub(super) fn words_of(text: &str) -> BTreeSet<String> {
     text.split(|ch: char| !ch.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|word| word.chars().count() >= 3 && !STOP_WORDS.contains(&word.as_str()))

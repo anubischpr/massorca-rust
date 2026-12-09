@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{
-    BotRow, Store, TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, TaskRow,
-    TeamProjectRow, TeamRow, new_id, now_ms,
+    BotRow, Store, TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, TaskOutcome, TaskRow,
+    TeamProjectRow, TeamRow, TeamSwarmWorkerRow, new_id, now_ms,
 };
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::AgentStartParams;
@@ -128,6 +128,50 @@ fn start_checked(
     start_task(store, agents, workspaces, selector, grant, changes)
 }
 
+/// Who runs a task: a permanent user bot or an ephemeral Swarm worker.
+#[derive(Clone, Copy)]
+pub(super) enum TaskActor<'a> {
+    Bot(&'a BotRow),
+    Worker(&'a TeamSwarmWorkerRow),
+}
+
+impl<'a> TaskActor<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Self::Bot(bot) => &bot.name,
+            Self::Worker(worker) => &worker.name,
+        }
+    }
+
+    fn job(self) -> &'a str {
+        match self {
+            Self::Bot(bot) => &bot.job,
+            Self::Worker(worker) => &worker.role,
+        }
+    }
+
+    fn kind(self) -> &'a str {
+        match self {
+            Self::Bot(bot) => &bot.kind,
+            Self::Worker(worker) => &worker.kind,
+        }
+    }
+
+    fn model(self) -> Option<&'a str> {
+        match self {
+            Self::Bot(bot) => bot.model.as_deref(),
+            Self::Worker(worker) => worker.model.as_deref(),
+        }
+    }
+
+    fn effort(self) -> Option<&'a str> {
+        match self {
+            Self::Bot(bot) => bot.effort.as_deref(),
+            Self::Worker(worker) => worker.effort.as_deref(),
+        }
+    }
+}
+
 pub(super) fn start_task(
     store: &Store,
     agents: &Agents,
@@ -136,6 +180,46 @@ pub(super) fn start_task(
     grant: SecretGrant,
     changes: &mut Changes,
 ) -> Result<Task, ErrorBody> {
+    start_task_inner(
+        store, agents, workspaces, selector, None, false, grant, changes,
+    )
+    .map(|(task, _)| task)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_swarm_task(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    selector: &str,
+    actor: TaskActor<'_>,
+    read_only: bool,
+    grant: SecretGrant,
+    changes: &mut Changes,
+) -> Result<(Task, Option<TaskOutcome>), ErrorBody> {
+    start_task_inner(
+        store,
+        agents,
+        workspaces,
+        selector,
+        Some(actor),
+        read_only,
+        grant,
+        changes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_task_inner(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    selector: &str,
+    actor_override: Option<TaskActor<'_>>,
+    force_read_only: bool,
+    grant: SecretGrant,
+    changes: &mut Changes,
+) -> Result<(Task, Option<TaskOutcome>), ErrorBody> {
     // One start at a time, so two starts for one bot cannot both find it free.
     let _gate = start_gate();
     let row = selectors::task(store, selector)?;
@@ -158,17 +242,30 @@ pub(super) fn start_task(
         ));
     }
     let team = selectors::team(store, &row.team_id)?;
-    let bot = match row.bot_id.as_deref() {
-        Some(bot) => selectors::bot(store, &team, bot)?,
+    let owned_bot;
+    let actor = match actor_override {
+        Some(actor) => actor,
         None => {
-            return Err(ErrorBody::new(
-                codes::TASK_NO_BOT,
-                format!("task {} has no bot; give it one before starting it", row.id),
-            ));
+            owned_bot = match row.bot_id.as_deref() {
+                Some(bot) => selectors::bot(store, &team, bot)?,
+                None => {
+                    return Err(ErrorBody::new(
+                        codes::TASK_NO_BOT,
+                        format!("task {} has no bot; give it one before starting it", row.id),
+                    ));
+                }
+            };
+            TaskActor::Bot(&owned_bot)
         }
     };
     // Read before the attempt opens, so a refused mode leaves no attempt behind.
-    let mode = super::team_delegate::child_mode(store, agents, &team, &bot, &row)?;
+    let mode = if force_read_only {
+        super::team_delegate::read_only_mode_of(agents, actor.kind())
+    } else if let TaskActor::Bot(bot) = actor {
+        super::team_delegate::child_mode(store, agents, &team, bot, &row)?
+    } else {
+        team_mode_for_kind(agents, &team, actor.kind())
+    };
     let attempt = store
         .begin_task_start_attempt(&row.id, &new_id())
         .map_err(store_error)?
@@ -179,7 +276,12 @@ pub(super) fn start_task(
             .map(drop)
             .map_err(ErrorBody::from)
     };
-    let place = match prepare(store, workspaces, &team, &row, &attempt, changes) {
+    let place_res = if force_read_only {
+        prepare_read_only(store, workspaces, &team, &row, changes)
+    } else {
+        prepare(store, workspaces, &team, &row, &attempt, changes)
+    };
+    let place = match place_res {
         Ok(place) => place,
         Err(error) => {
             // Nothing was spawned, so the attempt is settled.
@@ -203,14 +305,25 @@ pub(super) fn start_task(
         Some(id) => store.get_team_project(id).map_err(store_error)?,
         None => None,
     };
-    let text = prompt(
+    let text = actor_prompt(
         &team,
-        &bot,
+        actor,
         &row,
         project.as_ref(),
         place.branch().map(String::as_str),
+        force_read_only,
     );
-    let session = match spawn(agents, &place, mode, &bot, &row, text, &request, grant) {
+    let session = match spawn_actor(
+        agents,
+        &place,
+        mode,
+        actor,
+        &row,
+        text,
+        &request,
+        force_read_only,
+        grant,
+    ) {
         Ok(session) => session,
         Err(error) => {
             return Err(after_failed_start(
@@ -224,11 +337,14 @@ pub(super) fn start_task(
     let shown = task_state::load(agents, &current)?;
     // The agent may have finished before the link, when the listener could not find the task yet.
     let (latched, room) = latch_at_link(store, &current, &shown).map_err(store_error)?;
-    if latched {
+    let latched_outcome = if latched {
         changes.room = room;
         current = selectors::task(store, &current.id)?;
-    }
-    Ok(view_of(&current, &shown))
+        current.outcome
+    } else {
+        None
+    };
+    Ok((view_of(&current, &shown), latched_outcome))
 }
 
 /// The agent request a start attempt is keyed by.
@@ -270,6 +386,55 @@ impl Place {
     fn branch(&self) -> Option<&String> {
         self.workspace.branch.as_ref().filter(|_| self.own_worktree)
     }
+}
+
+fn prepare_read_only(
+    store: &Store,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    task: &TaskRow,
+    changes: &mut Changes,
+) -> Result<Place, ErrorBody> {
+    if let Some(workspace) = super::team_delegate::read_only_workspace(store, workspaces, task)? {
+        return Ok(Place {
+            workspace,
+            own_worktree: false,
+        });
+    }
+    if let Some(project_id) = task.project_id.as_deref()
+        && let Some(source) = store
+            .get_team_project(project_id)
+            .map_err(store_error)?
+            .and_then(|project| project.source_project_id)
+        && let Some(project) =
+            unless_missing(workspaces.show_project(&source), codes::PROJECT_NOT_FOUND)?
+    {
+        match project.kind {
+            ProjectKind::Folder => {
+                return Ok(Place {
+                    workspace: linked_folder(workspaces, &project.id, &project.path, changes)?,
+                    own_worktree: false,
+                });
+            }
+            ProjectKind::Git => {
+                if let Some(existing) = workspaces
+                    .list_workspaces(Some(&project.id))?
+                    .into_iter()
+                    .find(|ws| ws.in_place)
+                {
+                    return Ok(Place {
+                        workspace: existing,
+                        own_worktree: false,
+                    });
+                }
+            }
+            ProjectKind::Unknown => {}
+        }
+    }
+    Ok(Place {
+        workspace: team_folder(store, workspaces, team, changes)?,
+        own_worktree: false,
+    })
 }
 
 /// The workspace the task runs in: its own worktree of a linked git project, a linked folder, or the team's folder when
@@ -512,33 +677,29 @@ fn offered_options(
     )
 }
 
-/// Starts the bot's agent. A failure here is a start that spawned nothing.
+/// Starts the actor's agent. A failure here is a start that spawned nothing.
 #[allow(clippy::too_many_arguments)]
-fn spawn(
+fn spawn_actor(
     agents: &Agents,
     place: &Place,
     mode: Option<String>,
-    bot: &BotRow,
+    actor: TaskActor<'_>,
     task: &TaskRow,
     prompt: String,
     request: &str,
+    read_only: bool,
     grant: SecretGrant,
 ) -> Result<String, ErrorBody> {
-    let (model, effort) = bot_options(
-        agents,
-        &bot.kind,
-        bot.model.as_deref(),
-        bot.effort.as_deref(),
-    );
+    let (model, effort) = bot_options(agents, actor.kind(), actor.model(), actor.effort());
     let session = agents.start(
         AgentStartParams {
             account: None,
             workspace: Some(place.workspace.id.clone()),
-            kind: bot.kind.clone(),
+            kind: actor.kind().to_owned(),
             prompt: Some(prompt),
             args: Vec::new(),
             env: BTreeMap::new(),
-            read_only: false,
+            read_only,
             title: Some(task.title.clone()),
             cols: None,
             rows: None,
@@ -664,13 +825,17 @@ fn start_room_session(
 /// first bypass mode its kind declares that a start can apply; a team with default access, or a kind with no such mode,
 /// passes none, so the vendor CLI starts in its own default.
 pub(super) fn team_mode(agents: &Agents, team: &TeamRow, bot: &BotRow) -> Option<String> {
+    team_mode_for_kind(agents, team, &bot.kind)
+}
+
+fn team_mode_for_kind(agents: &Agents, team: &TeamRow, kind: &str) -> Option<String> {
     if team.access != ACCESS_FULL {
         return None;
     }
-    let mode = agents.startable_bypass_mode(&bot.kind);
+    let mode = agents.startable_bypass_mode(kind);
     if mode.is_none() {
         tracing::info!(
-            kind = %bot.kind,
+            kind = %kind,
             "a full-access team's bot runs in its agent's default mode: the kind has no bypass mode a start can apply"
         );
     }
@@ -874,6 +1039,7 @@ fn path_text(path: &Path) -> Result<String, ErrorBody> {
 
 /// The bot's first prompt: who it is, its team and job, the task, then the project's goal and brief when the task is in a
 /// project (as pv96 gives them), and the branch when it works in its own worktree.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prompt(
     team: &TeamRow,
     bot: &BotRow,
@@ -881,10 +1047,30 @@ pub(crate) fn prompt(
     project: Option<&TeamProjectRow>,
     branch: Option<&str>,
 ) -> String {
+    actor_prompt(team, TaskActor::Bot(bot), task, project, branch, false)
+}
+
+fn actor_prompt(
+    team: &TeamRow,
+    actor: TaskActor<'_>,
+    task: &TaskRow,
+    project: Option<&TeamProjectRow>,
+    branch: Option<&str>,
+    read_only: bool,
+) -> String {
+    let role_label = match actor {
+        TaskActor::Bot(_) => "a bot",
+        TaskActor::Worker(_) => "an ephemeral Swarm worker",
+    };
     let mut text = format!(
-        "You are {}, a bot in the team {}.\nYour job: {}\n",
-        bot.name, team.name, bot.job
+        "You are {}, {role_label} in the team {}.\nYour job: {}\n",
+        actor.name(),
+        team.name,
+        actor.job()
     );
+    if read_only {
+        text.push_str("You are running in read-only mode. Do not modify files.\n");
+    }
     if !team.purpose.is_empty() {
         text.push_str(&format!("The team's purpose: {}\n", team.purpose));
     }

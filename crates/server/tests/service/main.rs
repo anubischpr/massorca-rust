@@ -68,6 +68,7 @@ mod team_messages;
 mod team_project_code;
 mod team_room;
 mod team_room_mentions;
+mod team_swarm;
 mod teams;
 mod terminal_refs;
 mod terminal_secrets;
