@@ -88,10 +88,18 @@ impl Render for TextArea {
                 this.move_caret(TextBuffer::select_right, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                this.move_vertical(false, false, window, cx);
+                if this.intercept_menu_keys {
+                    cx.emit(TextAreaEvent::Key(TextAreaKey::Up));
+                } else {
+                    this.move_vertical(false, false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                this.move_vertical(true, false, window, cx);
+                if this.intercept_menu_keys {
+                    cx.emit(TextAreaEvent::Key(TextAreaKey::Down));
+                } else {
+                    this.move_vertical(true, false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
                 this.move_vertical(false, true, window, cx);
@@ -134,6 +142,18 @@ impl Render for TextArea {
             }))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| {
                 cx.emit(TextAreaEvent::Key(TextAreaKey::Escape));
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if this.intercept_menu_keys
+                    && event.keystroke.key == "tab"
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                {
+                    cx.emit(TextAreaEvent::Key(TextAreaKey::Tab));
+                    cx.stop_propagation();
+                }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))

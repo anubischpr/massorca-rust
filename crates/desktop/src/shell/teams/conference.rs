@@ -2,11 +2,13 @@
 //! the bots, the thread of the room with its task, routine and choice cards, and a composer whose receiver picks the
 //! bot a line naming none goes to.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::rc::Rc;
 
 use super::super::Shell;
-use super::room_mentions::{MentionSuggestions, suggestions_row};
+use super::room_mentions::MentionSuggestions;
 use super::swarm_panel::active_work_groups_panel;
 use super::{
     bot_character_state, coordinator_character_state, monitor_character_state,
@@ -17,26 +19,26 @@ use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
     TeamPage, receiver, room_view,
 };
-use crate::service::{NO_CARDS, Refusal};
+use crate::service::NO_CARDS;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Pixels, Point,
-    Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
+    SharedString, Styled, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use jiff::tz::TimeZone;
 use massorca_protocol::methods::team_room::{RoomCard, TeamRoomAnswerParams, TeamRoomPostParams};
-use massorca_protocol::methods::teams::{SwarmSenderKind, SwarmWorkerStatus};
+use massorca_protocol::methods::teams::{SwarmSenderKind, SwarmWorkerStatus, TeamAccess};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::card::{Card, CardPadding};
-use massorca_ui::components::checkbox::Checkbox;
+use massorca_ui::components::composer::{AccessMode, Composer, ComposerEvent};
 use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
+use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark};
-use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::tokens::{
-    RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TYPE_BODY,
-    TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
+    LAYOUT_CONVERSATION_READING, RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    SPACE_5, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -45,24 +47,18 @@ const NO_SERVICE: &str = "The Conference room needs a connected MassOrca service
 /// The name a choice card is posted under.
 const ROOM_SPEAKER: &str = "Conference room";
 
-/// The room's state the shell keeps: the composer of the team on screen, each team's picked receiver, and why the
-/// last line was refused.
+/// The room's state the shell keeps: the composer of the team on screen, each team's picked receiver, and any
+/// non-send refusal notice.
 #[derive(Default)]
 pub(in crate::shell) struct RoomPage {
     composer: Option<RoomComposer>,
     picks: BTreeMap<TeamId, BotId>,
     sending: bool,
     notice: Option<(TeamId, String)>,
-    /// A refused line's text, put back in the field on the next draw.
-    restore: Option<String>,
     /// The choice card whose answer is on its way.
     answering: Option<String>,
-    /// Start at once is off: a person's next task waits in Todo.
-    hold: bool,
     /// The bot line the next line replies to: its team, its id and its quote (decision 0122).
     reply: Option<(TeamId, String, String)>,
-    /// Just ask is on: the next line asks a bot without making a task.
-    ask: bool,
     /// The room reads asked for, by the service's team id, so each team is read once per open page.
     requested: Option<String>,
     /// The Swarm reads asked for, by the service's team id, when Swarm Mode is offered.
@@ -88,9 +84,7 @@ impl fmt::Debug for RoomPage {
             .field("picks", &self.picks)
             .field("sending", &self.sending)
             .field("notice", &self.notice)
-            .field("hold", &self.hold)
             .field("reply", &self.reply)
-            .field("ask", &self.ask)
             .field("answering", &self.answering)
             .field("receiver_menu", &self.receiver_menu.is_some())
             .finish_non_exhaustive()
@@ -99,8 +93,15 @@ impl fmt::Debug for RoomPage {
 
 struct RoomComposer {
     team: TeamId,
-    field: Entity<TextField>,
+    composer: Entity<Composer>,
+    receiver: Rc<RefCell<ReceiverControlState>>,
     _events: Subscription,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReceiverControlState {
+    label: String,
+    enabled: bool,
 }
 
 /// The receiver menu on screen: the team's bots, and where it opened.
@@ -114,13 +115,8 @@ pub(in crate::shell) struct OpenReceiverMenu {
 pub(in crate::shell) struct RoomFrame {
     pub(super) team: Team,
     view: RoomView,
-    field: Entity<TextField>,
-    /// The bot a line naming none goes to, and whether it is the lead.
-    receiver: Option<(String, bool)>,
-    sending: bool,
+    composer: Entity<Composer>,
     notice: Option<String>,
-    /// Whether a person's task starts at once.
-    at_once: bool,
     /// The choice card whose answer is on its way.
     answering: Option<String>,
     /// The host answers choice cards (`team-room/2`).
@@ -131,10 +127,6 @@ pub(in crate::shell) struct RoomFrame {
     typing: Option<String>,
     /// The quote of the bot line the next line replies to.
     replying: Option<String>,
-    /// Whether Just ask is on.
-    ask: bool,
-    /// What the composer's last `@` word can name.
-    mentions: Vec<massorca_protocol::methods::team_room::RoomMention>,
     /// Whether Swarm Mode (`team-swarm/1` / Coordinator & Monitor) is available.
     pub(super) swarm_offered: bool,
     /// Whether the Active Work Groups panel is collapsed for this team.
@@ -151,7 +143,7 @@ impl Shell {
     /// service's `team.room_changed` keeps it fresh.
     pub(in crate::shell) fn room_frame(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<RoomFrame> {
         let Canvas::Team(TeamPage::Conference(team_id)) = self.model.canvas() else {
@@ -191,14 +183,54 @@ impl Shell {
             }
             _ => RoomView::Unavailable(NO_SERVICE.to_owned()),
         };
-        let field = self.room_field(team_id, window, cx);
-        if let Some(text) = self.room_page.restore.take() {
-            field.update(cx, |field, cx| field.set_text(text, window, cx));
-        }
+        let (composer, receiver_state) = self.room_composer(team_id, cx);
+        let ready = matches!(view, RoomView::Lines(_)) && (!team.bots.is_empty() || swarm_offered);
         let picked = self.room_page.picks.get(&team_id).copied();
         let receiver = receiver(&team, picked)
             .and_then(|bot| team.bot(bot))
             .map(|bot| (bot.name.clone(), team.lead == Some(bot.id)));
+        let receiver_label = match &receiver {
+            Some((name, true)) => format!("Lead bot: {name}"),
+            Some((name, false)) => format!("To: {name}"),
+            None if swarm_offered && team.bots.is_empty() => "To: Coordinator".to_owned(),
+            None if !team.bots.is_empty() => "To: choose on a card".to_owned(),
+            None => "No bot".to_owned(),
+        };
+        let next_receiver = ReceiverControlState {
+            label: receiver_label,
+            enabled: ready && !team.bots.is_empty(),
+        };
+        let receiver_changed = {
+            let mut current = receiver_state.borrow_mut();
+            if *current == next_receiver {
+                false
+            } else {
+                *current = next_receiver;
+                true
+            }
+        };
+        let (access_modes, access_selected, access_details) = team_access_options(team.access);
+        composer.update(cx, |composer, cx| {
+            // Keep the Conference Room composer always unlocked while background tasks run.
+            composer.set_busy(false, cx);
+            composer.set_access_modes(access_modes, access_selected, cx);
+            composer.set_access_details(access_details, cx);
+            if team.bots.is_empty() && !swarm_offered {
+                composer.set_disabled_reason(Some(NO_BOTS.into()), cx);
+                composer.set_send_unavailable(None, cx);
+            } else {
+                composer.set_disabled_reason(None, cx);
+                let unavailable = match &view {
+                    RoomView::Lines(_) => None,
+                    RoomView::Loading => Some(SharedString::from("Reading the room…")),
+                    RoomView::Unavailable(sentence) => Some(SharedString::from(sentence.clone())),
+                };
+                composer.set_send_unavailable(unavailable, cx);
+            }
+            if receiver_changed {
+                cx.notify();
+            }
+        });
         let notice = self
             .room_page
             .notice
@@ -208,11 +240,8 @@ impl Shell {
         Some(RoomFrame {
             team,
             view,
-            field,
-            receiver,
-            sending: self.room_page.sending,
+            composer,
             notice,
-            at_once: !self.room_page.hold,
             answering: self.room_page.answering.clone(),
             answers_cards,
             answers_replies,
@@ -223,8 +252,6 @@ impl Shell {
                 .as_ref()
                 .filter(|(team, _, _)| *team == team_id && answers_replies)
                 .map(|(_, _, quote)| quote.clone()),
-            ask: self.room_page.ask && answers_replies,
-            mentions: self.mentions_of(team_id),
             swarm_offered,
             work_groups_collapsed: self.room_page.collapsed_work_groups.contains(&team_id),
             cancelling_mission: self.room_page.cancelling_mission.clone(),
@@ -315,72 +342,110 @@ impl Shell {
         cx.notify();
     }
 
-    /// The composer field of `team`'s room, once it has one.
-    pub(in crate::shell) fn room_composer_field(&self, team: TeamId) -> Option<Entity<TextField>> {
+    /// The shared `Composer` entity of `team`'s room, once created.
+    #[cfg(test)]
+    pub(in crate::shell) fn room_composer_entity(&self, team: TeamId) -> Option<Entity<Composer>> {
         self.room_page
             .composer
             .as_ref()
             .filter(|composer| composer.team == team)
-            .map(|composer| composer.field.clone())
+            .map(|composer| composer.composer.clone())
     }
 
-    /// The composer field of `team`'s room; a new team gets a new field.
-    fn room_field(
+    /// The shared `Composer` of `team`'s room; a new team gets a fresh composer.
+    fn room_composer(
         &mut self,
         team: TeamId,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<TextField> {
+    ) -> (Entity<Composer>, Rc<RefCell<ReceiverControlState>>) {
         if let Some(composer) = self
             .room_page
             .composer
             .as_ref()
             .filter(|composer| composer.team == team)
         {
-            return composer.field.clone();
+            return (composer.composer.clone(), composer.receiver.clone());
         }
-        let field = cx.new(|cx| {
-            TextField::new(cx)
-                .label("Message the team")
-                .placeholder("Ask the team, or name a bot with @")
+        let picker = PickerState::new(
+            Vec::new(),
+            Choice {
+                model: SharedString::default(),
+                effort: None,
+                fast: false,
+            },
+        );
+        let receiver = Rc::new(RefCell::new(ReceiverControlState::default()));
+        let receiver_control = receiver.clone();
+        let pick_shell = cx.entity().downgrade();
+        let composer = cx.new(|cx| {
+            Composer::new(picker, team_access_modes(), cx)
+                .placeholder("Ask the team, or name a bot with @", cx)
+                .label("Message the team", cx)
+                .mention_labels(
+                    "Mention bots, teams, projects, or files",
+                    "Searching team bots, projects, and files…",
+                    "No matching bots, teams, projects, or files",
+                )
+                .attach(false)
+                .model_picker(false)
+                .voice(false)
+                .queueing(false)
+                .leading_control(move |_, _| {
+                    let state = receiver_control.borrow();
+                    let label = state.label.clone();
+                    let enabled = state.enabled;
+                    let pick = pick_shell.clone();
+                    Button::new("room-receiver", label)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Compact)
+                        .trailing_icon(IconName::ChevronDown)
+                        .disabled(!enabled)
+                        .on_click(move |window, cx| {
+                            let _ = pick.update(cx, |shell, cx| {
+                                shell.open_receiver_menu(team, window, cx);
+                            });
+                        })
+                        .into_any_element()
+                })
         });
-        let events =
-            cx.subscribe_in(
-                &field,
-                window,
-                move |shell, field, event, window, cx| match event {
-                    TextFieldEvent::Submitted => shell.send_room_line(team, window, cx),
-                    TextFieldEvent::Changed => {
-                        let text = field.read(cx).text().to_owned();
-                        shell.suggest_mentions(team, &text, cx);
-                    }
-                },
-            );
+        let events = cx.subscribe(
+            &composer,
+            move |shell, composer, event: &ComposerEvent, cx| match event {
+                ComposerEvent::Send(text) => {
+                    shell.send_room_line(team, text.clone(), composer.clone(), cx);
+                }
+                ComposerEvent::RetrySend => {
+                    let text = composer.read(cx).draft(cx);
+                    shell.send_room_line(team, text, composer.clone(), cx);
+                }
+                ComposerEvent::AccessChanged(index) => {
+                    shell.set_team_access(team, team_access_from_index(*index), cx);
+                }
+                ComposerEvent::MentionQuery(query) => {
+                    shell.suggest_mentions(team, query.clone(), &composer, cx);
+                }
+                _ => {}
+            },
+        );
         self.room_page.composer = Some(RoomComposer {
             team,
-            field: field.clone(),
+            composer: composer.clone(),
+            receiver: receiver.clone(),
             _events: events,
         });
-        field
+        (composer, receiver)
     }
 
-    /// Posts the composer's text to `team`'s room. The field empties at once and takes the text back if the service
-    /// refuses it.
+    /// Posts the composer's text to `team`'s room. The draft stays until the service accepts it; a refusal
+    /// shows directly inside the composer with Retry.
     pub(in crate::shell) fn send_room_line(
         &mut self,
         team: TeamId,
-        window: &mut Window,
+        raw_text: String,
+        composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        let Some(composer) = self
-            .room_page
-            .composer
-            .as_ref()
-            .filter(|composer| composer.team == team)
-        else {
-            return;
-        };
-        let text = composer.field.read(cx).text().trim().to_owned();
+        let text = raw_text.trim().to_owned();
         if text.is_empty() || self.room_page.sending {
             return;
         }
@@ -400,10 +465,7 @@ impl Shell {
                 .key(bot.0)
                 .map(str::to_owned)
         });
-        composer
-            .field
-            .clone()
-            .update(cx, |field, cx| field.clear_text(window, cx));
+        composer.update(cx, |composer, cx| composer.set_error(None, cx));
         self.room_page.sending = true;
         self.room_page.notice = None;
         cx.notify();
@@ -423,25 +485,30 @@ impl Shell {
             .map(|(_, line, _)| line);
         let params = TeamRoomPostParams {
             team: key,
-            text: text.clone(),
+            text,
             bot: None,
             to,
             session: None,
             agent_token: None,
-            start: self.room_page.hold.then_some(false),
+            start: None,
             reply_to,
-            ask: (self.room_page.ask && replies).then_some(true),
+            ask: None,
             // Without a receiver picked, a host that routes places the line; the lead is only the fallback (AUTO-13).
-            route: (picked.is_none() && !self.room_page.ask).then_some(true),
+            route: picked.is_none().then_some(true),
         };
         cx.spawn(async move |this, cx| {
             let answer = service.post_to_team_room(params).await;
             this.update(cx, |shell, cx| {
                 shell.room_page.sending = false;
-                if let Err(refusal) = answer {
-                    shell.room_page.notice = Some((team, refusal_text(&refusal)));
-                    shell.room_page.restore = Some(text);
-                }
+                composer.update(cx, |composer, cx| match answer {
+                    Ok(_) => {
+                        composer.set_error(None, cx);
+                        composer.set_draft("", cx);
+                    }
+                    Err(refusal) => {
+                        composer.set_error(Some(refusal.sentence().into()), cx);
+                    }
+                });
                 cx.notify();
             })
             .ok();
@@ -545,9 +612,39 @@ impl Shell {
     }
 }
 
-/// The sentence a refused line shows above the composer.
-fn refusal_text(refusal: &Refusal) -> String {
-    format!("Not sent: {}", refusal.sentence())
+fn team_access_modes() -> Vec<AccessMode> {
+    vec![
+        AccessMode {
+            name: "Ask for permission".into(),
+            icon: IconName::Shield,
+            bypass: false,
+        },
+        AccessMode {
+            name: "Full access".into(),
+            icon: IconName::Shield,
+            bypass: true,
+        },
+    ]
+}
+
+fn team_access_options(access: TeamAccess) -> (Vec<AccessMode>, usize, Vec<Option<SharedString>>) {
+    if access == TeamAccess::Unknown {
+        return (Vec::new(), 0, Vec::new());
+    }
+    let selected = usize::from(access == TeamAccess::Full);
+    let details = vec![
+        Some("Bots may ask for permission".into()),
+        Some("Bots run without asking for permission".into()),
+    ];
+    (team_access_modes(), selected, details)
+}
+
+fn team_access_from_index(index: usize) -> TeamAccess {
+    if index == 1 {
+        TeamAccess::Full
+    } else {
+        TeamAccess::Default
+    }
 }
 
 /// The room's typing line: "Mara is typing…", "Mara and Bruno are typing…"; none while no bot works.
@@ -611,8 +708,6 @@ pub(in crate::shell) fn conference_page(
                 }))
                 .into_any_element(),
         };
-    let ready = matches!(frame.view, RoomView::Lines(_))
-        && (!frame.team.bots.is_empty() || frame.swarm_offered);
     let show_work_groups = frame.swarm_offered || frame.team.swarm.is_some();
     div()
         .size_full()
@@ -629,7 +724,7 @@ pub(in crate::shell) fn conference_page(
                     .child(div().px(px(SPACE_5)).py(px(SPACE_4)).child(thread)),
             ),
         )
-        .child(composer(&frame, ready, &theme))
+        .child(composer_dock(&frame, &theme))
         .into_any_element()
 }
 
@@ -995,45 +1090,32 @@ fn choice_card(
     )
 }
 
-/// The composer: the refusal of the last line, the line it replies to, the field, the receiver, Start at once, Just ask
-/// and Send.
-fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
-    let team = frame.team.id;
-    let (send, pick, hold) = (
-        frame.shell.clone(),
-        frame.shell.clone(),
-        frame.shell.clone(),
-    );
-    let reason = if frame.team.bots.is_empty() && !frame.swarm_offered {
-        Some(NO_BOTS.to_owned())
-    } else {
-        frame.notice.clone()
-    };
-    let receiver = match &frame.receiver {
-        Some((name, true)) => format!("Lead bot: {name}"),
-        Some((name, false)) => format!("To: {name}"),
-        None if frame.swarm_offered && frame.team.bots.is_empty() => "To: Coordinator".to_owned(),
-        None if !frame.team.bots.is_empty() => "To: choose on a card".to_owned(),
-        None => "No bot".to_owned(),
-    };
-    div()
+/// The Conference room composer dock: optional non-send notice or reply banner centered above the shared
+/// Workspaces `Composer`.
+fn composer_dock(frame: &RoomFrame, theme: &Theme) -> impl IntoElement {
+    let mut strip = div()
+        .w_full()
+        .max_w(px(LAYOUT_CONVERSATION_READING))
+        .mx_auto()
+        .px(px(SPACE_4))
         .flex()
-        .flex_none()
         .flex_col()
-        .gap(px(SPACE_2))
-        .px(px(SPACE_5))
-        .py(px(SPACE_3))
-        .border_t_1()
-        .border_color(theme.palette.border.subtle)
-        .children(reason.map(|text| {
+        .gap(px(SPACE_2));
+    let mut has_strip = false;
+    if let Some(text) = &frame.notice {
+        has_strip = true;
+        strip = strip.child(
             div()
                 .text_style(TYPE_BODY_SM)
-                .text_color(theme.palette.text.secondary)
+                .text_color(theme.palette.status.danger_fg)
                 .debug_selector(|| "room-notice".to_owned())
-                .child(text)
-        }))
-        .children(frame.replying.clone().map(|quote| {
-            let cancel = frame.shell.clone();
+                .child(text.clone()),
+        );
+    }
+    if let Some(quote) = &frame.replying {
+        has_strip = true;
+        let cancel = frame.shell.clone();
+        strip = strip.child(
             div()
                 .flex()
                 .items_center()
@@ -1057,72 +1139,17 @@ fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
                                 cx.notify();
                             });
                         }),
-                )
-        }))
-        .children(suggestions_row(team, &frame.mentions, &frame.shell, theme))
-        .child(frame.field.clone())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_2))
-                .child(
-                    Button::new("room-receiver", receiver)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .trailing_icon(IconName::ChevronDown)
-                        .disabled(!ready || frame.team.bots.is_empty())
-                        .on_click(move |window, cx| {
-                            let _ = pick.update(cx, |shell, cx| {
-                                shell.open_receiver_menu(team, window, cx);
-                            });
-                        }),
-                )
-                .child(
-                    div().debug_selector(|| "room-start".to_owned()).child(
-                        Checkbox::new("room-start", frame.at_once)
-                            .label("Start at once")
-                            .disabled(!ready)
-                            .on_change(move |checked, _, cx| {
-                                let _ = hold.update(cx, |shell, cx| {
-                                    shell.room_page.hold = !checked;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-                )
-                .when(frame.answers_replies, |row| {
-                    let ask = frame.shell.clone();
-                    row.child(
-                        div().debug_selector(|| "room-ask".to_owned()).child(
-                            Checkbox::new("room-ask", frame.ask)
-                                .label("Just ask")
-                                .disabled(!ready)
-                                .on_change(move |checked, _, cx| {
-                                    let _ = ask.update(cx, |shell, cx| {
-                                        shell.room_page.ask = checked;
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                    )
-                })
-                .child(div().flex_1())
-                .child(
-                    div().debug_selector(|| "room-send".to_owned()).child(
-                        Button::new("room-send", "Send")
-                            .variant(ButtonVariant::Primary)
-                            .size(ButtonSize::Compact)
-                            .loading(frame.sending)
-                            .disabled(!ready || frame.sending)
-                            .on_click(move |window, cx| {
-                                let _ = send.update(cx, |shell, cx| {
-                                    shell.send_room_line(team, window, cx);
-                                });
-                            }),
-                    ),
                 ),
-        )
+        );
+    }
+    div()
+        .flex_none()
+        .pb(px(SPACE_3))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .when(has_strip, |dock| dock.child(strip))
+        .child(frame.composer.clone())
 }
 
 fn note(text: &str, theme: &Theme) -> gpui::Div {
@@ -1138,7 +1165,8 @@ mod tests {
     use crate::model::teams::TeamPage;
     use crate::service::fixtures::team;
     use crate::service::{
-        Command, RoomCommand, StoreUpdate, SwarmCommand, TeamRoomRead, TeamSwarmRead, TeamsRead,
+        Command, Refusal, RoomCommand, StoreUpdate, SwarmCommand, TeamRoomRead, TeamSwarmRead,
+        TeamsRead,
     };
     use crate::shell::service_tests::{click, draw, rig};
     use gpui::{TestAppContext, VisualTestContext};
@@ -1205,29 +1233,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn start_at_once_off_sends_a_line_whose_task_waits_in_todo(cx: &mut TestAppContext) {
+    fn conference_uses_shared_composer_without_start_at_once_or_just_ask(cx: &mut TestAppContext) {
+        use crate::service::TeamCommand;
+
         let (mut rig, cx) = open_room(cx);
         rig.updates
             .send(room_read(Vec::new()))
             .expect("the store listens");
         cx.run_until_parked();
-        click(cx, "room-start");
-        rig.shell.update_in(cx, |shell, window, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
-                .expect("the room has its composer");
-            field.update(cx, |field, cx| {
-                field.set_text("Parse the headers", window, cx)
-            });
+        draw(cx);
+        assert!(cx.debug_bounds("composer-column").is_some());
+        assert!(cx.debug_bounds("composer-primary").is_some());
+        assert!(cx.debug_bounds("composer-access").is_some());
+        assert!(cx.debug_bounds("button:room-receiver").is_some());
+        assert!(
+            cx.debug_bounds("room-start").is_none(),
+            "Start at once checkbox is removed"
+        );
+        assert!(
+            cx.debug_bounds("room-ask").is_none(),
+            "Just ask checkbox is removed"
+        );
+        let composer = rig
+            .shell
+            .read_with(cx, |shell, _| shell.room_composer_entity(TeamId(1)))
+            .expect("room has shared Composer");
+        composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::AccessChanged(0));
         });
-        click(cx, "room-send");
-        let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
-            panic!("Send posts the line");
-        };
-        assert_eq!(params.start, Some(false));
+        cx.run_until_parked();
+        let set_access = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
+            Command::Team(TeamCommand::SetAccess { team, access, .. }) => Some((team, access)),
+            _ => None,
+        });
+        assert_eq!(set_access, Some(("t1".into(), TeamAccess::Default)));
     }
 
     #[gpui::test]
@@ -1332,18 +1371,8 @@ mod tests {
             .expect("the store listens");
         cx.run_until_parked();
         draw(cx);
-        rig.shell.update_in(cx, |shell, window, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
-                .expect("the room has its composer");
-            field.update(cx, |field, cx| {
-                field.set_text("Add magic link sign-in", window, cx)
-            });
-        });
-        click(cx, "room-send");
+        type_line(&rig, cx, "Add magic link sign-in");
+        click(cx, "composer-primary");
         let Some(Command::Room(RoomCommand::Post { params, reply })) = rig.script.next() else {
             panic!("Send posts the line");
         };
@@ -1360,20 +1389,17 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(
-            cx.debug_bounds("room-notice").is_some(),
-            "the refusal shows"
+            cx.debug_bounds("composer-error").is_some(),
+            "the refusal shows inside the composer"
         );
         rig.shell.read_with(cx, |shell, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
+            let composer = shell
+                .room_composer_entity(TeamId(1))
                 .expect("the room has its composer");
             assert_eq!(
-                field.read(cx).text(),
+                composer.read(cx).draft(cx),
                 "Add magic link sign-in",
-                "the text comes back"
+                "the text stays in the composer"
             );
         });
     }
@@ -1397,7 +1423,7 @@ mod tests {
             .expect("the store listens");
         cx.run_until_parked();
         draw(cx);
-        click(cx, "room-send");
+        click(cx, "composer-primary");
         while let Some(command) = rig.script.next() {
             assert!(
                 !matches!(command, Command::Room(RoomCommand::Post { .. })),
@@ -1434,16 +1460,8 @@ mod tests {
             ));
         });
         cx.run_until_parked();
-        rig.shell.update_in(cx, |shell, window, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
-                .expect("the room has its composer");
-            field.update(cx, |field, cx| field.set_text("Check the logs", window, cx));
-        });
-        click(cx, "room-send");
+        type_line(&rig, cx, "Check the logs");
+        click(cx, "composer-primary");
         let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
             panic!("Send posts the line");
         };
@@ -1545,16 +1563,8 @@ mod tests {
             .expect("the store listens");
         cx.run_until_parked();
         draw(cx);
-        rig.shell.update_in(cx, |shell, window, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
-                .expect("the room has its composer");
-            field.update(cx, |field, cx| field.set_text("Check the logs", window, cx));
-        });
-        click(cx, "room-send");
+        type_line(&rig, cx, "Check the logs");
+        click(cx, "composer-primary");
         let params = loop {
             match rig.script.next() {
                 Some(Command::Room(RoomCommand::Post { params, .. })) => break params,
@@ -1613,19 +1623,16 @@ mod tests {
     }
 
     fn type_line(rig: &crate::shell::service_tests::Rig, cx: &mut VisualTestContext, text: &str) {
-        rig.shell.update_in(cx, |shell, window, cx| {
-            let field = shell
-                .room_page
-                .composer
-                .as_ref()
-                .map(|composer| composer.field.clone())
+        rig.shell.update(cx, |shell, cx| {
+            let composer = shell
+                .room_composer_entity(TeamId(1))
                 .expect("the room has its composer");
-            field.update(cx, |field, cx| field.set_text(text, window, cx));
+            composer.update(cx, |composer, cx| composer.set_draft(text, cx));
         });
     }
 
     #[gpui::test]
-    fn a_working_bot_types_and_a_reply_to_its_line_or_just_ask_asks_without_a_task(
+    fn a_working_bot_types_and_a_reply_to_its_line_sends_reply_without_just_ask(
         cx: &mut TestAppContext,
     ) {
         let (mut rig, cx) = open_room(cx);
@@ -1635,11 +1642,12 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("room-typing").is_some(), "Mara is typing…");
+        assert!(cx.debug_bounds("room-ask").is_none());
 
         click(cx, "button:room-reply-Parsed");
         assert!(cx.debug_bounds("room-replying").is_some());
         type_line(&rig, cx, "Why so slow?");
-        click(cx, "room-send");
+        click(cx, "composer-primary");
         let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
             panic!("Send posts the reply");
         };
@@ -1649,13 +1657,6 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("room-replying").is_none(), "sent once");
-        click(cx, "room-ask");
-        type_line(&rig, cx, "What is left?");
-        click(cx, "room-send");
-        let Some(Command::Room(RoomCommand::Post { params, .. })) = rig.script.next() else {
-            panic!("Send posts the question");
-        };
-        assert_eq!((params.reply_to, params.ask), (None, Some(true)));
     }
 
     #[gpui::test]
@@ -1673,7 +1674,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_at_word_asks_what_it_can_name_and_a_picked_mention_replaces_it(cx: &mut TestAppContext) {
+    fn an_at_word_asks_shared_composer_popover_with_bot_character_marks_and_replaces_on_pick(
+        cx: &mut TestAppContext,
+    ) {
         use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, RoomMentions};
         let (mut rig, cx) = open_room(cx);
         rig.updates
@@ -1688,32 +1691,53 @@ mod tests {
         };
         assert_eq!((params.team.as_str(), params.query.as_str()), ("t1", "ma"));
         let _ = reply.send(Ok(RoomMentions {
-            mentions: vec![RoomMention {
-                kind: RoomMentionKind::Bot,
-                id: "b1".into(),
-                label: "Mara".into(),
-                insert: "@Mara".into(),
-                project: None,
-            }],
+            mentions: vec![
+                RoomMention {
+                    kind: RoomMentionKind::Bot,
+                    id: "b1".into(),
+                    label: "Mara".into(),
+                    insert: "@Mara".into(),
+                    project: None,
+                },
+                RoomMention {
+                    kind: RoomMentionKind::Team,
+                    id: "t2".into(),
+                    label: "Design".into(),
+                    insert: "@team:Design".into(),
+                    project: None,
+                },
+                RoomMention {
+                    kind: RoomMentionKind::File,
+                    id: "src/lib.rs".into(),
+                    label: "src/lib.rs".into(),
+                    insert: "@file:src/lib.rs".into(),
+                    project: Some("Core".into()),
+                },
+            ],
         }));
         cx.run_until_parked();
         draw(cx);
         assert!(
-            cx.debug_bounds("room-mentions").is_some(),
-            "the suggestions show"
+            cx.debug_bounds("composer-mention-menu").is_some(),
+            "shared Composer mention popover opens"
         );
-        rig.shell.update_in(cx, |shell, window, cx| {
-            shell.pick_mention(TeamId(1), "@Mara", window, cx);
-        });
+        assert!(
+            cx.debug_bounds("composer-mention-bot-char-0").is_some(),
+            "bot row renders its TeamCharacterMark icon"
+        );
+        assert!(cx.debug_bounds("composer-mention-bot-char-1").is_none());
+        assert!(cx.debug_bounds("composer-mention-file-icon-2").is_some());
+
+        click(cx, "composer-mention-row-0");
         cx.run_until_parked();
         draw(cx);
         rig.shell.read_with(cx, |shell, cx| {
-            let field = shell.room_composer_field(TeamId(1)).expect("the composer");
-            assert_eq!(field.read(cx).text(), "ask @Mara ");
+            let composer = shell.room_composer_entity(TeamId(1)).expect("the composer");
+            assert_eq!(composer.read(cx).draft(cx), "ask @Mara ");
         });
         assert!(
-            cx.debug_bounds("room-mentions").is_none(),
-            "a space ends the word"
+            cx.debug_bounds("composer-mention-menu").is_none(),
+            "picking a bot closes the popover and inserts a trailing space"
         );
     }
 
@@ -1921,11 +1945,15 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(
-            cx.debug_bounds("room-mentions").is_some(),
-            "@Coordinator mention suggestion renders immediately"
+            cx.debug_bounds("composer-mention-menu").is_some(),
+            "@Coordinator mention suggestion renders immediately in shared popover"
+        );
+        assert!(
+            cx.debug_bounds("composer-mention-bot-char-0").is_some(),
+            "@Coordinator renders its TeamCharacterMark"
         );
         type_line(&rig, cx, "@Coordinator status?");
-        click(cx, "room-send");
+        click(cx, "composer-primary");
         let posted = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
             Command::Room(RoomCommand::Post { params, .. }) => Some(params),
             _ => None,

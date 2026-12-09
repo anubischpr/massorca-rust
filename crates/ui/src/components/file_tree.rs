@@ -5,9 +5,9 @@
 //! file. `FileTreeView` draws them: the search field with its Names and Content scope, and
 //! the rows. Paths use `/` and carry no leading slash.
 
-use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use crate::components::empty_state::{EmptyState, EmptyStateVariant};
 use crate::components::error_state::{ErrorState, ErrorStateVariant};
+use crate::components::file_icon::file_glyph;
 use crate::components::list_row::{
     ListMove, RowDensity, RowLines, TREE_INDENT, list_move, move_index, row_height,
 };
@@ -19,8 +19,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
 use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
-    BORDER_WIDTH_THICK, Color, Palette, RADIUS_MD, RADIUS_XS, SIZE_ICON_SM, SIZE_ICON_XS,
-    SIZE_ROW_TWO_LINE, SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_LABEL, TYPE_MONO_SM,
+    BORDER_WIDTH_THICK, Color, Palette, RADIUS_MD, SIZE_ICON_SM, SIZE_ICON_XS, SIZE_ROW_TWO_LINE,
+    SPACE_1, SPACE_2, TYPE_BODY, TYPE_LABEL, TYPE_MONO_SM,
 };
 use gpui::{
     AnyElement, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, HighlightStyle,
@@ -539,81 +539,6 @@ impl FileTreeState {
     fn clamp_cursor(&mut self) {
         self.cursor = self.cursor.min(self.visible().len().saturating_sub(1));
     }
-}
-
-/// The icon before a file name: the agent mark for CLAUDE.md and AGENTS.md, a typed badge
-/// for the file types with a colour, and a grey document for every other file (A46 to A48).
-fn file_glyph(name: &str, p: &Palette) -> AnyElement {
-    let agent = match name {
-        "CLAUDE.md" => Some(AgentKind::Claude),
-        "AGENTS.md" => Some(AgentKind::Codex),
-        _ => None,
-    };
-    if let Some(kind) = agent {
-        return AgentIcon::new(kind)
-            .size(AgentIconSize::Small)
-            .into_any_element();
-    }
-    let badge = name
-        .rsplit_once('.')
-        .and_then(|(_, extension)| typed_badge(&extension.to_ascii_lowercase()));
-    match badge {
-        Some(badge) => {
-            let ink = colour(badge.ink);
-            let tile = div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_none()
-                .min_w(px(SIZE_ICON_SM))
-                .h(px(SIZE_ICON_SM))
-                .px(px(SPACE_1))
-                .rounded(px(RADIUS_XS))
-                .text_style(TYPE_CAPTION)
-                .text_color(ink)
-                .child(badge.label);
-            match badge.fill {
-                Some(fill) => tile.bg(colour(fill)),
-                None => tile.border_1().border_color(ink),
-            }
-            .into_any_element()
-        }
-        None => div()
-            .flex_none()
-            .w(px(SIZE_ICON_XS))
-            .h(px(SIZE_ICON_SM))
-            .rounded(px(RADIUS_XS))
-            .bg(p.text.tertiary)
-            .into_any_element(),
-    }
-}
-
-/// A typed file's badge: its short name, its colour and an optional fill behind it.
-struct TypedBadge {
-    label: &'static str,
-    ink: u32,
-    fill: Option<u32>,
-}
-
-/// Representative colours of the file types (A47). They are literal values, not tokens yet
-/// (decision 0027).
-fn typed_badge(extension: &str) -> Option<TypedBadge> {
-    let (label, ink, fill) = match extension {
-        "ts" => ("TS", 0x3178c6, None),
-        "tsx" => ("TSX", 0x61dafb, None),
-        "js" => ("JS", 0xf7df1e, None),
-        "jsx" => ("JSX", 0x61dafb, None),
-        "rs" => ("RS", 0xdea584, None),
-        "py" => ("PY", 0xffd43b, Some(0x3776ab)),
-        "css" => ("CSS", 0x663399, None),
-        "json" => ("{}", 0xcbcb41, None),
-        _ => return None,
-    };
-    Some(TypedBadge { label, ink, fill })
-}
-
-fn colour(rgb: u32) -> Color {
-    Color::rgba8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 1.0)
 }
 
 /// The git letter's colour (FileTree.md, Anatomy).

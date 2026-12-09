@@ -211,9 +211,7 @@ fn swarm_speaker(message: &TeamRoomMessage, team: &Team) -> Option<Speaker> {
             kind: SwarmSenderKind::Coordinator,
             sender_id: role.map(|r| r.id.clone()),
             name: "Coordinator".to_owned(),
-            character: role.map_or(TeamCharacter::Triangle, |r| {
-                swarm_to_team_character(r.character)
-            }),
+            character: role.map_or(team.character, |r| swarm_to_team_character(r.character)),
         });
     }
     if name.eq_ignore_ascii_case("monitor") {

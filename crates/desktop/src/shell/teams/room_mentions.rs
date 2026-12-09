@@ -1,61 +1,42 @@
-//! Mention suggestions of the Conference room composer (bt-conference-room, AUTO-13): while the last word of the field
-//! starts with `@`, the service's `team.room_mentions` names what it can reach (bots, teams, projects and files), and
-//! picking one puts its text in place of that word.
+//! Mention suggestions of the Conference room composer (bt-conference-room, AUTO-13): while the active word
+//! starts with `@`, the service's `team.room_mentions` and local Swarm roles/workers name what it can reach
+//! (bots, teams, projects and files), rendered through the shared `Composer` `@` mentions popover.
 
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, WeakEntity,
-    Window, div, px,
-};
+use gpui::{App, Context, Entity};
 use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, TeamRoomMentionsParams};
-use massorca_protocol::methods::teams::SwarmWorkerStatus;
-use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
-use massorca_ui::tokens::SPACE_1;
-use massorca_ui::{IconName, Theme};
+use massorca_protocol::methods::teams::{SwarmWorkerStatus, SystemRoleKind};
+use massorca_ui::components::composer::{Composer, MentionItem, MentionKind};
+use massorca_ui::components::team_character::{CharacterState, TeamShape};
 
 use super::super::Shell;
-use crate::model::teams::TeamId;
+use super::{
+    bot_character_state, coordinator_character_state, monitor_character_state, swarm_shape,
+    swarm_worker_character_state, team_shape,
+};
+use crate::model::teams::{BotId, Team, TeamId};
+use crate::service::TeamIds;
 
-/// The suggestions on screen: the team, the word they are for, and what it can name.
+/// Tracks the last mention query sent for a team so stale RPC answers are dropped.
 #[derive(Debug, Default)]
 pub(in crate::shell) struct MentionSuggestions {
     asked: Option<(TeamId, String)>,
-    shown: Vec<RoomMention>,
-}
-
-/// The text after the `@` of the field's last word, while that word starts with `@` and no space follows it.
-pub(in crate::shell) fn mention_query(text: &str) -> Option<&str> {
-    if text.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let word = text.rsplit(char::is_whitespace).next()?;
-    word.strip_prefix('@')
-}
-
-/// `text` with its last word replaced by `insert`, then a space unless `insert` asks for more (`@file:`, a folder).
-pub(in crate::shell) fn with_mention(text: &str, insert: &str) -> String {
-    let start = text.rfind(char::is_whitespace).map_or(0, |at| {
-        at + text[at..].chars().next().map_or(1, char::len_utf8)
-    });
-    let mut next = format!("{}{insert}", &text[..start]);
-    if !insert.ends_with([':', '/']) {
-        next.push(' ');
-    }
-    next
 }
 
 impl Shell {
-    /// Asks the service what the field's last `@` word of `team`'s room can name; another word clears the suggestions.
+    /// Drives the shared `Composer` mentions popover for `team`'s room while an `@` query is active.
     pub(in crate::shell) fn suggest_mentions(
         &mut self,
         team: TeamId,
-        text: &str,
+        query: Option<String>,
+        composer: &Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        let Some(query) = mention_query(text).map(str::to_owned) else {
-            if self.room_page.mentions.asked.take().is_some() {
-                self.room_page.mentions.shown.clear();
-                cx.notify();
-            }
+        let Some(query) = query else {
+            self.room_page.mentions.asked = None;
+            composer.update(cx, |composer, cx| {
+                composer.set_mention_loading(false, cx);
+                composer.set_mention_suggestions(Vec::new(), cx);
+            });
             return;
         };
         let asked = Some((team, query.clone()));
@@ -63,10 +44,25 @@ impl Shell {
             return;
         }
         self.room_page.mentions.asked = asked.clone();
+
         let swarm_mentions = self.swarm_mention_suggestions(team, &query);
-        self.room_page.mentions.shown = swarm_mentions.clone();
+        let immediate_mentions = if self.service.is_none() {
+            merge_mentions(
+                self.local_bot_mentions(team, &query),
+                swarm_mentions.clone(),
+            )
+        } else {
+            swarm_mentions.clone()
+        };
+        let immediate_items = self.room_mention_items(team, &immediate_mentions, cx);
+        let has_service = self.service.is_some() && self.team_key(team, cx).is_some();
+        let loading = has_service && immediate_items.is_empty();
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_loading(loading, cx);
+            composer.set_mention_suggestions(immediate_items, cx);
+        });
+
         let (Some(service), Some(key)) = (self.service.clone(), self.team_key(team, cx)) else {
-            cx.notify();
             return;
         };
         let params = TeamRoomMentionsParams {
@@ -74,19 +70,51 @@ impl Shell {
             query,
             limit: Some(8),
         };
+        let composer = composer.clone();
         cx.spawn(async move |this, cx| {
             let answer = service.team_room_mentions(params).await;
             this.update(cx, |shell, cx| {
                 // An answer for a word no longer typed is dropped.
                 if shell.room_page.mentions.asked == asked {
                     let server = answer.map(|found| found.mentions).unwrap_or_default();
-                    shell.room_page.mentions.shown = merge_mentions(server, swarm_mentions);
-                    cx.notify();
+                    let merged = merge_mentions(server, swarm_mentions);
+                    let items = shell.room_mention_items(team, &merged, cx);
+                    composer.update(cx, |composer, cx| {
+                        composer.set_mention_loading(false, cx);
+                        composer.set_mention_suggestions(items, cx);
+                    });
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Permanent user bots matching `query` when no connected service is backing the room.
+    fn local_bot_mentions(&self, team: TeamId, query: &str) -> Vec<RoomMention> {
+        let Some(team_data) = self.model.teams().team(team) else {
+            return Vec::new();
+        };
+        let lower = query.to_ascii_lowercase();
+        if lower.starts_with("team:") || lower.starts_with("project:") || lower.starts_with("file:")
+        {
+            return Vec::new();
+        }
+        team_data
+            .bots
+            .iter()
+            .filter(|bot| {
+                bot.name.to_ascii_lowercase().contains(&lower)
+                    || bot.role.to_ascii_lowercase().contains(&lower)
+            })
+            .map(|bot| RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: format!("local-bot-{}", bot.id.0),
+                label: bot.name.clone(),
+                insert: format!("@{}", bot.name),
+                project: None,
+            })
+            .collect()
     }
 
     /// Swarm participants (`@Coordinator`, `@Monitor`, active ephemeral workers) matching `query`.
@@ -139,33 +167,150 @@ impl Shell {
         out
     }
 
-    /// Puts `insert` in place of the field's last `@` word.
-    pub(in crate::shell) fn pick_mention(
-        &mut self,
-        team: TeamId,
-        insert: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(field) = self.room_composer_field(team) else {
-            return;
-        };
-        let next = with_mention(field.read(cx).text(), insert);
-        self.room_page.mentions = MentionSuggestions::default();
-        field.update(cx, |field, cx| {
-            field.set_text(next, window, cx);
-            field.focus(window, cx);
-        });
-        cx.notify();
+    fn room_mention_items(
+        &self,
+        team_id: TeamId,
+        mentions: &[RoomMention],
+        cx: &App,
+    ) -> Vec<MentionItem> {
+        let team = self.model.teams().team(team_id);
+        let ids = &self.store.read(cx).state().team_ids;
+        mentions
+            .iter()
+            .map(|mention| room_mention_to_item(mention, team, ids))
+            .collect()
     }
+}
 
-    /// The suggestions shown for `team`'s composer.
-    pub(in crate::shell) fn mentions_of(&self, team: TeamId) -> Vec<RoomMention> {
-        match &self.room_page.mentions.asked {
-            Some((asked, _)) if *asked == team => self.room_page.mentions.shown.clone(),
-            _ => Vec::new(),
+/// Converts a protocol `RoomMention` into a `Composer` [`MentionItem`], attaching the bot/role's
+/// `TeamCharacterMark` shape and live state when referencing a bot, Coordinator, Monitor, or worker.
+pub(in crate::shell) fn room_mention_to_item(
+    mention: &RoomMention,
+    team: Option<&Team>,
+    ids: &TeamIds,
+) -> MentionItem {
+    match mention.kind {
+        RoomMentionKind::Bot => {
+            if let Some((shape, state, detail)) = resolve_bot_character(mention, team, ids) {
+                let mut item = MentionItem::bot(
+                    mention.id.clone(),
+                    mention.label.clone(),
+                    mention.insert.clone(),
+                    shape,
+                    state,
+                );
+                if let Some(detail) = detail {
+                    item = item.detail(detail);
+                }
+                item
+            } else {
+                MentionItem::new(
+                    mention.id.clone(),
+                    MentionKind::Bot(None),
+                    mention.label.clone(),
+                    mention.insert.clone(),
+                )
+            }
+        }
+        RoomMentionKind::Team => MentionItem::new(
+            mention.id.clone(),
+            MentionKind::Team,
+            mention.label.clone(),
+            mention.insert.clone(),
+        )
+        .detail("Team"),
+        RoomMentionKind::Project => MentionItem::new(
+            mention.id.clone(),
+            MentionKind::Project,
+            mention.label.clone(),
+            mention.insert.clone(),
+        )
+        .detail("Project"),
+        RoomMentionKind::File | RoomMentionKind::Unknown => {
+            let mut item = MentionItem::new(
+                mention.id.clone(),
+                MentionKind::File,
+                mention.label.clone(),
+                mention.insert.clone(),
+            );
+            if let Some(project) = &mention.project {
+                item = item.detail(project.clone());
+            }
+            item
         }
     }
+}
+
+fn resolve_bot_character(
+    mention: &RoomMention,
+    team: Option<&Team>,
+    ids: &TeamIds,
+) -> Option<(TeamShape, CharacterState, Option<String>)> {
+    let team = team?;
+    if mention.id.eq_ignore_ascii_case("coordinator")
+        || mention.insert.eq_ignore_ascii_case("@Coordinator")
+    {
+        let shape = team
+            .system_role(SystemRoleKind::Coordinator)
+            .map(|r| swarm_shape(r.character))
+            .unwrap_or_else(|| team_shape(team.character));
+        return Some((
+            shape,
+            coordinator_character_state(team),
+            Some("Coordinator".to_owned()),
+        ));
+    }
+    if mention.id.eq_ignore_ascii_case("monitor") || mention.insert.eq_ignore_ascii_case("@Monitor")
+    {
+        let shape = team
+            .system_role(SystemRoleKind::Monitor)
+            .map(|r| swarm_shape(r.character))
+            .unwrap_or(TeamShape::Diamond);
+        return Some((
+            shape,
+            monitor_character_state(team),
+            Some("Monitor".to_owned()),
+        ));
+    }
+    if let Some(worker) = team.swarm.as_ref().and_then(|swarm| {
+        let handle = mention.insert.trim_start_matches('@');
+        swarm
+            .active_workers
+            .iter()
+            .find(|w| w.id == mention.id || w.name.eq_ignore_ascii_case(handle))
+    }) {
+        return Some((
+            swarm_shape(worker.character),
+            swarm_worker_character_state(worker.status, team.reach),
+            Some(format!("Worker · {}", worker.role)),
+        ));
+    }
+    let bot = ids
+        .get(&mention.id)
+        .map(BotId)
+        .and_then(|id| team.bot(id))
+        .or_else(|| {
+            let handle = mention.insert.trim_start_matches('@');
+            team.bots.iter().find(|b| {
+                b.name.eq_ignore_ascii_case(&mention.label) || b.name.eq_ignore_ascii_case(handle)
+            })
+        })?;
+    let detail = if team.lead == Some(bot.id) {
+        if bot.role.is_empty() {
+            Some("Lead bot".to_owned())
+        } else {
+            Some(format!("Lead bot · {}", bot.role))
+        }
+    } else if !bot.role.is_empty() {
+        Some(bot.role.clone())
+    } else {
+        None
+    };
+    Some((
+        team_shape(bot.character),
+        bot_character_state(team, bot.id),
+        detail,
+    ))
 }
 
 /// Merges server-returned mentions with local Swarm mentions without duplicate inserts.
@@ -181,63 +326,244 @@ fn merge_mentions(mut server: Vec<RoomMention>, swarm: Vec<RoomMention>) -> Vec<
     server
 }
 
-/// The row of suggestions above the composer's field; nothing while there are none.
-pub(in crate::shell) fn suggestions_row(
-    team: TeamId,
-    mentions: &[RoomMention],
-    shell: &WeakEntity<Shell>,
-    _theme: &Theme,
-) -> Option<AnyElement> {
-    if mentions.is_empty() {
-        return None;
-    }
-    let chips = mentions.iter().enumerate().map(|(index, mention)| {
-        let (shell, insert) = (shell.clone(), mention.insert.clone());
-        let icon = match mention.kind {
-            RoomMentionKind::Bot => IconName::Bot,
-            RoomMentionKind::Team => IconName::Users,
-            RoomMentionKind::Project => IconName::Folder,
-            RoomMentionKind::File | RoomMentionKind::Unknown => IconName::File,
-        };
-        Button::new(("room-mention", index), mention.insert.clone())
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .leading_icon(icon)
-            .on_click(move |window, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.pick_mention(team, &insert, window, cx)
-                });
-            })
-    });
-    Some(
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(SPACE_1))
-            .debug_selector(|| "room-mentions".to_owned())
-            .children(chips)
-            .into_any_element(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::shell::HostReach;
+    use crate::model::teams::{Bot, SampleTeamsSource, TeamsSource};
+    use massorca_protocol::methods::teams::{
+        MonitorState, SwarmCharacter, SwarmWorker, TeamCharacter, TeamLaneQueue, TeamSwarmConfig,
+        TeamSwarmState, TeamSystemRole,
+    };
+    use massorca_ui::components::composer::MentionCharacter;
 
-    #[test]
-    fn the_last_word_starting_with_an_at_is_the_query() {
-        assert_eq!(mention_query("ask @ma"), Some("ma"));
-        assert_eq!(mention_query("@"), Some(""));
-        assert_eq!(mention_query("see @file:src/"), Some("file:src/"));
-        assert_eq!(mention_query("ask @mara "), None, "a space ends the word");
-        assert_eq!(mention_query("mail me@x"), None);
-        assert_eq!(mention_query(""), None);
+    fn sample_team() -> Team {
+        let mut team = SampleTeamsSource.teams().teams()[0].clone();
+        team.character = TeamCharacter::Blob;
+        team.tasks.clear();
+        team.projects.clear();
+        team.bots = vec![Bot {
+            id: BotId(1),
+            name: "Mara".into(),
+            role: "Reviewer".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            agent: None,
+            kind_unavailable: None,
+            skills: Vec::new(),
+            character: TeamCharacter::Hexagon,
+        }];
+        team.lead = Some(BotId(1));
+        team.reach = HostReach::Connected;
+        team.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 3,
+                updated_at_ms: 1,
+            },
+            system_roles: vec![
+                TeamSystemRole {
+                    id: "t1:coordinator".into(),
+                    team_id: "t1".into(),
+                    role: SystemRoleKind::Coordinator,
+                    character: SwarmCharacter::Triangle,
+                    kind: "claude".into(),
+                    model: None,
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                TeamSystemRole {
+                    id: "t1:monitor".into(),
+                    team_id: "t1".into(),
+                    role: SystemRoleKind::Monitor,
+                    character: SwarmCharacter::Diamond,
+                    kind: "claude".into(),
+                    model: None,
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+            monitor_state: MonitorState::Awake,
+            missions: Vec::new(),
+            active_workers: vec![SwarmWorker {
+                id: "w1".into(),
+                team_id: "t1".into(),
+                mission_id: "m1".into(),
+                name: "parser-worker".into(),
+                role: "Parser".into(),
+                brief: "Parse logs".into(),
+                character: SwarmCharacter::Square,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                read_only: false,
+                status: SwarmWorkerStatus::Running,
+                task_id: None,
+                session_id: None,
+                workspace_id: None,
+                branch: None,
+                bring_back: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: Vec::new(),
+        });
+        team
     }
 
     #[test]
-    fn a_picked_mention_replaces_the_word_and_a_folder_waits_for_more() {
-        assert_eq!(with_mention("ask @ma", "@Mara"), "ask @Mara ");
-        assert_eq!(with_mention("@fi", "@file:"), "@file:");
-        assert_eq!(with_mention("see @file:sr", "@file:src/"), "see @file:src/");
+    fn maps_bot_coordinator_monitor_worker_team_project_and_file_mentions() {
+        let team = sample_team();
+        let mut ids = TeamIds::default();
+        let mut record = crate::service::fixtures::team("t1", "Desarrollo");
+        record.bots.push(massorca_protocol::methods::teams::Bot {
+            id: "b1".into(),
+            team_id: "t1".into(),
+            name: "Mara".into(),
+            job: "Reviewer".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            lead: true,
+            created_at_ms: 1,
+            skills: Vec::new(),
+            character: TeamCharacter::Hexagon,
+        });
+        ids.register(&record);
+        let mapped_bot_id = ids.get("b1").expect("registered bot id");
+        let mut team = team;
+        team.bots[0].id = BotId(mapped_bot_id);
+        team.lead = Some(BotId(mapped_bot_id));
+
+        let coord = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: "coordinator".into(),
+                label: "Coordinator".into(),
+                insert: "@Coordinator".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(
+            coord.kind,
+            MentionKind::Bot(Some(MentionCharacter {
+                shape: TeamShape::Triangle,
+                state: CharacterState::Working,
+            }))
+        );
+
+        let monitor = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: "monitor".into(),
+                label: "Monitor".into(),
+                insert: "@Monitor".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(
+            monitor.kind,
+            MentionKind::Bot(Some(MentionCharacter {
+                shape: TeamShape::Diamond,
+                state: CharacterState::Working,
+            }))
+        );
+
+        let bot = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: "b1".into(),
+                label: "Mara".into(),
+                insert: "@Mara".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(
+            bot.kind,
+            MentionKind::Bot(Some(MentionCharacter {
+                shape: TeamShape::Hexagon,
+                state: CharacterState::Idle,
+            }))
+        );
+        assert_eq!(bot.detail.as_deref(), Some("Lead bot · Reviewer"));
+
+        let worker = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: "w1".into(),
+                label: "parser-worker (Parser)".into(),
+                insert: "@parser-worker".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(
+            worker.kind,
+            MentionKind::Bot(Some(MentionCharacter {
+                shape: TeamShape::Square,
+                state: CharacterState::Working,
+            }))
+        );
+
+        let team_item = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Team,
+                id: "t2".into(),
+                label: "Design".into(),
+                insert: "@team:Design".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(team_item.kind, MentionKind::Team);
+
+        let project_item = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::Project,
+                id: "p1".into(),
+                label: "API".into(),
+                insert: "@project:API".into(),
+                project: None,
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(project_item.kind, MentionKind::Project);
+
+        let file_item = room_mention_to_item(
+            &RoomMention {
+                kind: RoomMentionKind::File,
+                id: "src/main.rs".into(),
+                label: "src/main.rs".into(),
+                insert: "@file:src/main.rs".into(),
+                project: Some("API".into()),
+            },
+            Some(&team),
+            &ids,
+        );
+        assert_eq!(file_item.kind, MentionKind::File);
+        assert_eq!(file_item.detail.as_deref(), Some("API"));
     }
 }

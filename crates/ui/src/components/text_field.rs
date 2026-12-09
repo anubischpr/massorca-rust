@@ -420,6 +420,11 @@ impl TextBuffer {
         })
     }
 
+    /// Replaces UTF-8 byte `range` with `text` and puts the cursor after it, recording one undo step.
+    pub fn replace_byte_range(&mut self, range: Range<usize>, text: &str) -> bool {
+        self.recorded(EditKind::Other, |buffer| buffer.replace(range, text))
+    }
+
     /// Writes composing text and marks it. `selected_utf16` is the selection inside
     /// the new text, relative to its start, as the platform reports it.
     pub fn replace_and_mark(
