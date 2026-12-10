@@ -68,8 +68,7 @@ pub(in crate::shell) fn project_page(
         "Project view",
         vec![Segment::text("Board"), Segment::text("Brief")],
     )
-    // INTEGRATION_SEAM_W8_1: switch to SegmentedStyle::Pill
-    .style(SegmentedStyle::Sunken)
+    .style(SegmentedStyle::Pill)
     .size(SegmentedSize::Compact)
     .selected(selected_tab)
     .on_change(move |index, _, cx| {

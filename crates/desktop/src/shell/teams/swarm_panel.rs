@@ -174,8 +174,7 @@ mod side_panel {
         let on_tab = frame.on_tab.clone();
         let tabs = SegmentedControl::new("swarm-panel-tabs", "Swarm panel tabs", segments)
             .selected(frame.tab.index())
-            // INTEGRATION_SEAM_W8_1: switch to SegmentedStyle::Pill
-            .style(SegmentedStyle::Sunken)
+            .style(SegmentedStyle::Pill)
             .size(SegmentedSize::Compact)
             .on_change(move |index, _, cx| {
                 on_tab(SwarmPanelTab::from_index(index), cx);

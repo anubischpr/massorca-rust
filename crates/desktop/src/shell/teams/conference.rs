@@ -8390,6 +8390,8 @@ mod tests {
                 session_id: None,
                 workspace_id: None,
                 branch: None,
+                team_id: None,
+                team_name: None,
                 at_ms: 1,
             }],
         }];

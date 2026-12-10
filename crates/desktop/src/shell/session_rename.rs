@@ -90,7 +90,9 @@ impl Shell {
         if !std::mem::take(&mut rename.autofocus) {
             return;
         }
-        // INTEGRATION_SEAM_W8_6: input.select_all_text(cx);
+        rename.field.update(cx, |input, cx| {
+            input.select_all_text(cx);
+        });
         let focus = rename.field.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         rename._blur = Some(cx.on_blur(&focus, window, |shell, _, cx| {

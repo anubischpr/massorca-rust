@@ -39,7 +39,33 @@ impl TeamsState {
         owner_team: &TeamRecord,
         all_teams: &[TeamRecord],
     ) -> (Option<String>, Option<String>) {
-        // INTEGRATION_SEAM_W8_10: prefer wire_card.team_id / wire_card.team_name
+        if wire_card.team_id.is_some() || wire_card.team_name.is_some() {
+            let resolved_name = wire_card.team_name.clone().or_else(|| {
+                wire_card.team_id.as_deref().and_then(|id| {
+                    if owner_team.team.id == id {
+                        Some(owner_team.team.name.clone())
+                    } else {
+                        all_teams
+                            .iter()
+                            .find(|record| record.team.id == id)
+                            .map(|record| record.team.name.clone())
+                    }
+                })
+            });
+            let resolved_id = wire_card.team_id.clone().or_else(|| {
+                resolved_name.as_deref().and_then(|name| {
+                    if owner_team.team.name.eq_ignore_ascii_case(name) {
+                        Some(owner_team.team.id.clone())
+                    } else {
+                        all_teams
+                            .iter()
+                            .find(|record| record.team.name.eq_ignore_ascii_case(name))
+                            .map(|record| record.team.id.clone())
+                    }
+                })
+            });
+            return (resolved_id, resolved_name);
+        }
         if let Some(bot_id) = wire_card.bot_id.as_deref()
             && let Some(source) = owner_team
                 .bots
