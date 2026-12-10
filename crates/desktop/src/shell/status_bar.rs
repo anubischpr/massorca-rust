@@ -7,7 +7,7 @@ use super::key_table::all_entries;
 use super::tooltip::tooltip;
 use super::zones::region_focus_ring;
 use crate::model::navigation::Mode;
-use crate::model::shell::{ServiceStatus, ServiceTone, StatusBarModel};
+use crate::model::shell::{AgentRunBreakdown, ServiceStatus, ServiceTone, StatusBarModel};
 use crate::model::shortcut_list::groups;
 use crate::model::status_items::{StatusItem, StatusItemVisibility};
 use gpui::{
@@ -34,20 +34,33 @@ pub(super) struct ShortcutListState<'a> {
     pub(super) query: &'a str,
 }
 
+/// Parameters for rendering the Status bar, grouping status model and active breakdown cleanly.
+pub(super) struct StatusBarData<'a> {
+    pub(super) status: &'a StatusBarModel,
+    pub(super) breakdown: AgentRunBreakdown,
+    pub(super) service: Option<&'a ServiceStatus>,
+    pub(super) visible: &'a StatusItemVisibility,
+    pub(super) mode: Mode,
+}
+
 /// The Status bar: 24 px on the Canvas surface with caption text. Agent status sits at the left;
 /// memory, terminals, ports and hosts at the right (StatusBar spec). Items share one hover and
 /// press treatment and show their full value in a tooltip (StatusItem spec). Right click, or the
 /// menu key, opens the visibility menu; the items it hides are left out (StatusBar spec). Bot
 /// Teams pages count terminals and ports and name only unreachable hosts (bt-board).
 pub(super) fn status_bar(
-    status: &StatusBarModel,
-    service: Option<&ServiceStatus>,
-    visible: &StatusItemVisibility,
-    mode: Mode,
+    data: StatusBarData<'_>,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
     shortcuts: &ShortcutListState<'_>,
 ) -> Stateful<Div> {
+    let StatusBarData {
+        status,
+        breakdown,
+        service,
+        visible,
+        mode,
+    } = data;
     let bot_teams = mode == Mode::BotTeams;
     let secondary = theme.palette.text.secondary;
     let open_by_mouse = shell.clone();
@@ -92,9 +105,9 @@ pub(super) fn status_bar(
     if visible.is_shown(StatusItem::Agents) {
         bar = bar.child(item(
             "status-agents",
-            Some(agents_glyph(status)),
-            status.agents_text(),
-            status.agents_tooltip(),
+            Some(agents_glyph(breakdown)),
+            status.agents_text_with(breakdown),
+            status.agents_tooltip_with(breakdown),
             secondary,
             theme,
         ));
@@ -287,10 +300,10 @@ fn glyph(name: IconName, theme: &Theme) -> AnyElement {
 }
 
 /// The agents glyph shows the most urgent state: waiting for the user, then running, then idle.
-fn agents_glyph(status: &StatusBarModel) -> AnyElement {
-    let state = if status.waiting > 0 {
+fn agents_glyph(breakdown: AgentRunBreakdown) -> AnyElement {
+    let state = if breakdown.workspaces_waiting > 0 || breakdown.bot_teams_waiting > 0 {
         GlyphState::Waiting
-    } else if status.running > 0 {
+    } else if breakdown.workspaces_running > 0 || breakdown.bot_teams_running > 0 {
         GlyphState::Running
     } else {
         GlyphState::Idle

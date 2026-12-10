@@ -10,13 +10,14 @@ use super::hosts::{HostTone, host_state};
 use super::preflight::preflight_notice;
 use super::project_icon::ProjectGlyph;
 use super::shell::{
-    Agent, AgentState, HostGroup, HostReach, PlaceholderRow, ProjectGroup, ServiceNotice,
-    ServiceStatus, ServiceTone, ShellSnapshot, StatusBarModel, WorkspaceRow,
+    Agent, AgentRunBreakdown, AgentState, HostGroup, HostReach, PlaceholderRow, ProjectGroup,
+    ServiceNotice, ServiceStatus, ServiceTone, ShellSnapshot, StatusBarModel, WorkspaceRow,
 };
 use super::teams::{TeamsState, live_teams_with_swarm};
 use super::workspace_flow::NO_PROJECT_LABEL;
 use crate::model::marketplace::DEFAULT_AGENT_KEY;
 use crate::service::{ConnectionState, StoreState};
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_protocol::methods::workspaces::Workspace;
 
@@ -96,6 +97,7 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
             }],
         });
     }
+    let breakdown = agent_run_breakdown(state);
     ShellSnapshot {
         projects,
         usage: super::usage::rings(
@@ -105,8 +107,8 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
             super::usage::now_ms(),
         ),
         status: StatusBarModel {
-            waiting: count_in(state, AgentState::Waiting),
-            running: count_in(state, AgentState::Running),
+            waiting: breakdown.workspaces_waiting,
+            running: breakdown.workspaces_running,
             // No service reports memory or open ports yet, so their items stay hidden.
             memory: None,
             terminals: super::terminals::running_count(state),
@@ -137,14 +139,17 @@ fn is_teams_folder(path: &str) -> bool {
         .is_some_and(|name| name == TEAMS_FOLDER)
 }
 
+fn in_teams_folder(workspace: &Workspace) -> bool {
+    Path::new(&workspace.path)
+        .parent()
+        .is_some_and(|parent| is_teams_folder(&parent.to_string_lossy()))
+}
+
 /// A team's own folder shows in Workspaces only while that team's Workspaces option is on (AUTO-12, pv96). The
 /// folder is the workspace the service makes for the team in the Bot teams folder, named with the team's id. While the
 /// teams are not read, the option reads as off, its default. A bot task's worktree in a linked project stays shown.
 fn hidden_team_folder(state: &StoreState, workspace: &Workspace) -> bool {
-    let in_teams_folder = Path::new(&workspace.path)
-        .parent()
-        .is_some_and(|parent| is_teams_folder(&parent.to_string_lossy()));
-    if !in_teams_folder {
+    if !in_teams_folder(workspace) {
         return false;
     }
     !state
@@ -152,6 +157,46 @@ fn hidden_team_folder(state: &StoreState, workspace: &Workspace) -> bool {
         .iter()
         .flatten()
         .any(|record| record.team.id == workspace.name && record.team.workspaces)
+}
+
+/// Whether `session` belongs to a Bot Teams team folder or Conference room turn rather than a Workspaces chat.
+pub fn is_bot_teams_session(state: &StoreState, session: &AgentSession) -> bool {
+    if let Some(workspace) = state.workspace(&session.workspace_id) {
+        if hidden_team_folder(state, workspace) || in_teams_folder(workspace) {
+            return true;
+        }
+        if state
+            .projects
+            .iter()
+            .any(|project| project.id == workspace.project_id && is_teams_folder(&project.path))
+        {
+            return true;
+        }
+    }
+    if let Some(title) = session.title.as_deref()
+        && (title.ends_with(" replies in the Conference room")
+            || title == "Coordinator classifying Conference room request")
+    {
+        return true;
+    }
+    if state.workspace(&session.workspace_id).is_none() {
+        return state
+            .team_swarms
+            .values()
+            .filter_map(|read| read.state.as_ref().ok())
+            .any(|swarm| {
+                swarm
+                    .active_workers
+                    .iter()
+                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                    .any(|w| w.session_id.as_deref() == Some(session.id.as_str()))
+                    || swarm
+                        .missions
+                        .iter()
+                        .any(|m| m.coordinator_session_id.as_deref() == Some(session.id.as_str()))
+            });
+    }
+    false
 }
 
 /// The rows of `workspaces` for the palette; usage colours cycle over them in order.
@@ -200,14 +245,29 @@ fn placeholder_rows(state: &StoreState, keep: impl Fn(&Workspace) -> bool) -> Ve
         .collect()
 }
 
-/// How many agent sessions show `wanted`, for the Status bar's agents item.
-fn count_in(state: &StoreState, wanted: AgentState) -> u32 {
-    let count = state
-        .agents
-        .iter()
-        .filter(|session| session_state(session) == wanted)
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
+/// Counts active Workspaces vs background Bot Teams / team-room sessions for the status bar.
+pub fn agent_run_breakdown(state: &StoreState) -> AgentRunBreakdown {
+    let mut breakdown = AgentRunBreakdown::default();
+    for session in &state.agents {
+        let state_of = session_state(session);
+        let is_team = is_bot_teams_session(state, session);
+        match (is_team, state_of) {
+            (false, AgentState::Waiting) => {
+                breakdown.workspaces_waiting = breakdown.workspaces_waiting.saturating_add(1);
+            }
+            (false, AgentState::Running) => {
+                breakdown.workspaces_running = breakdown.workspaces_running.saturating_add(1);
+            }
+            (true, AgentState::Waiting) => {
+                breakdown.bot_teams_waiting = breakdown.bot_teams_waiting.saturating_add(1);
+            }
+            (true, AgentState::Running) => {
+                breakdown.bot_teams_running = breakdown.bot_teams_running.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    breakdown
 }
 
 /// The hosts that cannot be reached: This PC while its link is down, and each paired host whose last
@@ -1046,5 +1106,44 @@ mod tests {
             snapshot.projects[0].hosts[0].reach,
             HostReach::Unreachable { minutes: 5 }
         ));
+    }
+
+    #[test]
+    fn hidden_bot_teams_and_room_turns_stay_out_of_workspaces_running_count() {
+        let now = Instant::now();
+        let mut state = with_team_folder(Some(false));
+        let working = Activity {
+            state: ActivityState::Working,
+            outcome: None,
+            ..crate::service::fixtures::base_activity()
+        };
+        let mut ws_session = agent("ws1", "w1", 10);
+        ws_session.activity = Some(working.clone());
+
+        let mut team_folder_session = agent("bt1", "wt", 20);
+        team_folder_session.activity = Some(working.clone());
+
+        let mut room_session = agent("bt2", "w1", 30);
+        room_session.title = Some("Bruno replies in the Conference room".to_owned());
+        room_session.activity = Some(working);
+
+        state.apply(
+            StoreUpdate::AgentsResync(vec![ws_session, team_folder_session, room_session]),
+            now,
+        );
+
+        let snapshot = service_snapshot(&state, now);
+        assert_eq!(snapshot.status.running, 1);
+        assert_eq!(snapshot.status.waiting, 0);
+        let breakdown = agent_run_breakdown(&state);
+        assert_eq!(
+            breakdown,
+            AgentRunBreakdown {
+                workspaces_waiting: 0,
+                workspaces_running: 1,
+                bot_teams_waiting: 0,
+                bot_teams_running: 2,
+            }
+        );
     }
 }

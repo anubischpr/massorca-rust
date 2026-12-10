@@ -628,3 +628,61 @@ fn a_new_terminal_starts_the_shell_the_settings_name_and_the_host_default_when_e
         })
     );
 }
+
+#[gpui::test]
+fn opening_a_session_enables_work_panel_actions_for_its_workspace(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let session = crate::service::fixtures::agent("s1", "w1", 10);
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s1", cx);
+        shell.model.show_region(Region::WorkPanel);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "New terminal");
+    for _ in 0..PANE_WAIT_FRAMES {
+        frame(cx);
+    }
+    let (params, _reply) = create_call(&mut rig.script).expect("terminal.create is sent");
+    assert_eq!(params.workspace, "w1");
+}
+
+#[gpui::test]
+fn work_panel_does_not_mount_terminal_already_shown_in_active_session(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut session = crate::service::fixtures::agent("s1", "w1", 10);
+    session.terminal_id = Some("t1".to_owned());
+    let term = live("t1");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::TerminalChanged(term))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s1", cx);
+        shell.model.show_region(Region::WorkPanel);
+        shell.model.select_terminal("w1", "t1");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("session-terminal").is_some(),
+        "session view mounts its terminal surface"
+    );
+    assert!(
+        cx.debug_bounds("work-shown-in-session").is_some(),
+        "Work panel avoids dual-mounting the terminal currently shown in Canvas::Session"
+    );
+}

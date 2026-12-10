@@ -279,6 +279,27 @@ impl UsageModel {
     }
 }
 
+/// Breakdown of active agent runs between Workspaces and background Bot Teams / team-room sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentRunBreakdown {
+    pub workspaces_waiting: u32,
+    pub workspaces_running: u32,
+    pub bot_teams_waiting: u32,
+    pub bot_teams_running: u32,
+}
+
+impl AgentRunBreakdown {
+    /// Derives a Workspaces-only breakdown from a `StatusBarModel` when no live store breakdown is available.
+    pub fn from_status(status: &StatusBarModel) -> Self {
+        Self {
+            workspaces_waiting: status.waiting,
+            workspaces_running: status.running,
+            bot_teams_waiting: 0,
+            bot_teams_running: 0,
+        }
+    }
+}
+
 /// The Status bar items (D-SH-05). Memory and ports are `None` when no source reports them: their
 /// items are then hidden rather than shown with a placeholder.
 #[derive(Clone, Debug, PartialEq)]
@@ -294,10 +315,31 @@ pub struct StatusBarModel {
 
 impl StatusBarModel {
     pub fn agents_text(&self) -> String {
-        match (self.waiting, self.running) {
-            (0, 0) => "Agents: idle".into(),
-            (0, r) => format!("{r} running"),
-            (w, _) => format!("{w} waiting for you"),
+        self.agents_text_with(AgentRunBreakdown::from_status(self))
+    }
+
+    /// Status bar label distinguishing Workspaces runs from background Bot Teams / team-room runs.
+    pub fn agents_text_with(&self, breakdown: AgentRunBreakdown) -> String {
+        let has_teams = breakdown.bot_teams_waiting > 0 || breakdown.bot_teams_running > 0;
+        if !has_teams {
+            return match (breakdown.workspaces_waiting, breakdown.workspaces_running) {
+                (0, 0) => "Agents: idle".into(),
+                (0, r) => format!("{r} running"),
+                (w, _) => format!("{w} waiting for you"),
+            };
+        }
+        let team_suffix = if breakdown.bot_teams_waiting > 0 {
+            format!("{} team waiting", breakdown.bot_teams_waiting)
+        } else {
+            format!("{} team", breakdown.bot_teams_running)
+        };
+        match (breakdown.workspaces_waiting, breakdown.workspaces_running) {
+            (0, 0) if breakdown.bot_teams_waiting > 0 => {
+                format!("{} team waiting for you", breakdown.bot_teams_waiting)
+            }
+            (0, 0) => format!("{} team running", breakdown.bot_teams_running),
+            (0, r) => format!("{r} running · {team_suffix}"),
+            (w, _) => format!("{w} waiting for you · {team_suffix}"),
         }
     }
 
@@ -341,12 +383,23 @@ impl StatusBarModel {
 
     /// The agents item's tooltip, with the running count spelled out (D-SH-05).
     pub fn agents_tooltip(&self) -> String {
-        match (self.waiting, self.running) {
-            (0, 0) => "Agents: idle".into(),
-            (0, r) => format!("Agents: {r} running"),
-            (w, 0) => format!("Agents: {w} waiting for you"),
-            (w, r) => format!("Agents: {w} waiting for you, {r} running"),
+        self.agents_tooltip_with(AgentRunBreakdown::from_status(self))
+    }
+
+    /// Status bar tooltip spelling out Workspaces vs Bot Teams session counts.
+    pub fn agents_tooltip_with(&self, breakdown: AgentRunBreakdown) -> String {
+        let has_teams = breakdown.bot_teams_waiting > 0 || breakdown.bot_teams_running > 0;
+        if !has_teams {
+            return match (breakdown.workspaces_waiting, breakdown.workspaces_running) {
+                (0, 0) => "Agents: idle".into(),
+                (0, r) => format!("Agents: {r} running"),
+                (w, 0) => format!("Agents: {w} waiting for you"),
+                (w, r) => format!("Agents: {w} waiting for you, {r} running"),
+            };
         }
+        let ws = format_scope_counts(breakdown.workspaces_waiting, breakdown.workspaces_running);
+        let teams = format_scope_counts(breakdown.bot_teams_waiting, breakdown.bot_teams_running);
+        format!("Workspaces: {ws} · Bot Teams: {teams}")
     }
 
     /// The hosts item's tooltip, which names the disconnected count.
@@ -379,6 +432,15 @@ fn plural(n: u32, word: &str, none: &str) -> String {
         0 => none.into(),
         1 => format!("1 {word}"),
         n => format!("{n} {word}s"),
+    }
+}
+
+fn format_scope_counts(waiting: u32, running: u32) -> String {
+    match (waiting, running) {
+        (0, 0) => "idle".into(),
+        (0, r) => format!("{r} running"),
+        (w, 0) => format!("{w} waiting for you"),
+        (w, r) => format!("{w} waiting for you, {r} running"),
     }
 }
 
@@ -531,6 +593,49 @@ mod tests {
         assert_eq!(s.hosts_text(), "1 of 2 hosts unreachable");
         s.waiting = 0;
         assert_eq!(s.agents_text(), "2 running");
+    }
+
+    #[test]
+    fn breakdown_distinguishes_workspaces_and_bot_teams_runs() {
+        let s = status();
+        let hidden_team_only = AgentRunBreakdown {
+            workspaces_waiting: 0,
+            workspaces_running: 0,
+            bot_teams_waiting: 0,
+            bot_teams_running: 1,
+        };
+        assert_eq!(s.agents_text_with(hidden_team_only), "1 team running");
+        assert_eq!(
+            s.agents_tooltip_with(hidden_team_only),
+            "Workspaces: idle · Bot Teams: 1 running"
+        );
+
+        let mixed = AgentRunBreakdown {
+            workspaces_waiting: 0,
+            workspaces_running: 2,
+            bot_teams_waiting: 0,
+            bot_teams_running: 1,
+        };
+        assert_eq!(s.agents_text_with(mixed), "2 running · 1 team");
+        assert_eq!(
+            s.agents_tooltip_with(mixed),
+            "Workspaces: 2 running · Bot Teams: 1 running"
+        );
+
+        let team_waiting = AgentRunBreakdown {
+            workspaces_waiting: 1,
+            workspaces_running: 0,
+            bot_teams_waiting: 2,
+            bot_teams_running: 0,
+        };
+        assert_eq!(
+            s.agents_text_with(team_waiting),
+            "1 waiting for you · 2 team waiting"
+        );
+        assert_eq!(
+            s.agents_tooltip_with(team_waiting),
+            "Workspaces: 1 waiting for you · Bot Teams: 2 waiting for you"
+        );
     }
 
     #[test]

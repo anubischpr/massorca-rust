@@ -20,7 +20,7 @@ use massorca_ui::components::terminal_surface::grid_paint;
 use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
 };
-use massorca_ui::tokens::{SIZE_CONTROL_DEFAULT, SPACE_2, TYPE_BODY_SM};
+use massorca_ui::tokens::{SIZE_CONTROL_DEFAULT, SPACE_2, SPACE_4, TYPE_BODY_SM};
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 use tokio::sync::watch;
 
@@ -79,6 +79,9 @@ enum WorkBody {
         text: &'static str,
         banner: Option<&'static str>,
     },
+    /// The selected terminal is currently mounted in the active `Canvas::Session` view, so the
+    /// Work panel avoids mounting the same `Entity<TerminalSurface>` concurrently.
+    ShownInSession { size: Rc<Cell<Option<(f32, f32)>>> },
     /// The selected terminal's pane, or the refusal of its attach.
     Pane {
         workspace: String,
@@ -110,7 +113,7 @@ impl Shell {
     /// selected terminal.
     pub(super) fn work_frame(&self, shell: WeakEntity<Shell>, cx: &App) -> WorkFrame {
         let state = self.store.read(cx).state();
-        let workspace = self.model.selected_workspace().map(str::to_owned);
+        let workspace = self.model.current_workspace().map(str::to_owned);
         let strip = match &workspace {
             Some(id) => terminal_strip(state, id, self.model.terminal_selection()),
             None => TerminalStrip::default(),
@@ -126,6 +129,7 @@ impl Shell {
             (WorkTabKind::Markdown, MARKDOWN_LATER),
             (WorkTabKind::MobileEmulator, MOBILE_LATER),
         ]);
+        let session_terminal = self.session_mounted_terminal(cx);
         let body = if self.pane_waits > 0 {
             WorkBody::Measuring {
                 size: self.work_panel_size.clone(),
@@ -135,6 +139,11 @@ impl Shell {
                 workspace,
                 strip.selected.and_then(|index| strip.tabs.get(index)),
             ) {
+                (Some(_), Some(tab)) if session_terminal.as_deref() == Some(tab.id.as_str()) => {
+                    WorkBody::ShownInSession {
+                        size: self.work_panel_size.clone(),
+                    }
+                }
                 (Some(workspace), Some(tab)) => match self.terminal_views.get(&tab.id) {
                     Some(view) => WorkBody::Pane {
                         workspace,
@@ -363,7 +372,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.model.selected_workspace().map(str::to_owned) else {
+        let Some(workspace) = self.model.current_workspace().map(str::to_owned) else {
             return;
         };
         let strip = terminal_strip(
@@ -758,6 +767,21 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
     match body {
         WorkBody::Empty => pane.into_any_element(),
         WorkBody::Measuring { size } => pane.child(measured_pane(size, div())).into_any_element(),
+        WorkBody::ShownInSession { size } => pane
+            .child(measured_pane(
+                size,
+                div()
+                    .debug_selector(|| "work-shown-in-session".to_owned())
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(SPACE_4))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.tertiary)
+                    .child("This terminal is shown in the active session view."),
+            ))
+            .into_any_element(),
         WorkBody::Detached {
             workspace,
             terminal,

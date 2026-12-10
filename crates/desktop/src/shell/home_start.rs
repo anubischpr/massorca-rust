@@ -501,16 +501,31 @@ impl Shell {
         cx.notify();
     }
 
-    /// "New chat" (title bar): the start page of the current workspace, or of none, with its composer focused. Chat
-    /// becomes the start mode only when the picked agent offers it; otherwise the page keeps its mode.
+    /// "New chat" (title bar): opens the `+ Create` (`HOME_START`) composer with the current workspace's project
+    /// preselected and `StartMode::Chat` active when offered by the picked agent.
     pub(super) fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.model.current_workspace().map(str::to_owned);
+        let project_id = self.model.current_workspace().and_then(|workspace_id| {
+            let state = self.store.read(cx).state();
+            let workspace = state.workspace(workspace_id)?;
+            state
+                .projects
+                .iter()
+                .any(|project| project.id == workspace.project_id)
+                .then(|| workspace.project_id.clone())
+        });
+        if let Some(project_id) = project_id {
+            let next = ProjectChoice::Project(project_id);
+            if self.home_project.as_ref() != Some(&next) {
+                self.home_project = Some(next);
+                self.home_details.reset_for_project();
+            }
+            self.home_details.branch_menu = false;
+        }
         self.model.close_session();
-        self.model.select_workspace(workspace.clone());
-        let id = workspace.unwrap_or_else(|| HOME_START.to_owned());
-        let composer = self.start_composer(&id, cx);
-        if self.chat_availability(&id, cx).is_available() {
-            self.set_start_mode(&id, StartMode::Chat, cx);
+        self.model.select_workspace(None);
+        let composer = self.start_composer(HOME_START, cx);
+        if self.chat_availability(HOME_START, cx).is_available() {
+            self.set_start_mode(HOME_START, StartMode::Chat, cx);
         }
         composer.update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();

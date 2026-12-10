@@ -1,15 +1,17 @@
 //! The Sidebar: Create, Search, the navigation rows, the project tree and its footer (D-SH-01).
 //! In Bot Teams it lists the teams instead (D-WS-29).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::Shell;
 use super::session_rename::SessionRename;
+use super::session_view::SessionCall;
 use super::sidebar_rows::{nav_row, tree_item};
 use super::teams;
 use super::tooltip::with_tooltip;
 use crate::model::morph::ease;
 use crate::model::regions::{RAIL_WIDTH, Region};
+use crate::model::shell::AgentState;
 use crate::model::shell_state::ShellModel;
 use crate::model::sidebar::{NavRow, SidebarContent, TreeRow, collapse_projects, session_indent};
 use gpui::{
@@ -35,6 +37,7 @@ use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 pub(super) struct SidebarView<'a> {
     pub(super) collapsed: &'a BTreeSet<String>,
     pub(super) renaming: Option<&'a SessionRename>,
+    pub(super) session_calls: &'a HashMap<String, SessionCall>,
     pub(super) archive: Option<bool>,
 }
 
@@ -99,6 +102,7 @@ pub(super) fn sidebar(
                     cx,
                     &theme,
                     view.renaming,
+                    view.session_calls,
                 ))
                 .child(footer())
         }
@@ -294,8 +298,13 @@ fn rename_row(rename: &SessionRename, depth: usize, shell: &gpui::WeakEntity<She
         .pl(px(session_indent(depth)))
         .pr(px(SPACE_2))
         .on_key_down(move |event, _, cx| {
-            if event.keystroke.key == "escape" {
+            let key = event.keystroke.key.as_str();
+            if key == "escape" {
+                cx.stop_propagation();
                 let _ = shell.update(cx, |shell, cx| shell.finish_session_rename(false, cx));
+            } else if key == "enter" || key == "numpad-enter" {
+                cx.stop_propagation();
+                let _ = shell.update(cx, |shell, cx| shell.finish_session_rename(true, cx));
             }
         })
         .child(rename.field.clone())
@@ -303,6 +312,10 @@ fn rename_row(rename: &SessionRename, depth: usize, shell: &gpui::WeakEntity<She
 }
 
 /// The project tree, scrollable on its own. Empty, it says so (A10). A session being renamed shows its field.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders the tree with shell context, rename state, and optimistic sending state"
+)]
 fn tree_list(
     tree: &[TreeRow],
     model: &ShellModel,
@@ -311,6 +324,7 @@ fn tree_list(
     cx: &mut App,
     theme: &Theme,
     renaming: Option<&SessionRename>,
+    session_calls: &HashMap<String, SessionCall>,
 ) -> Stateful<Div> {
     let mut list = div()
         .id("sidebar-tree")
@@ -342,9 +356,32 @@ fn tree_list(
             _ => None,
         };
         let focus = row_focus(window, cx, format!("tree-{index}"));
-        list = list.child(tree_item(row, index, &focus, shell, team_character));
+        if let Some(next_state) = effective_session_state(row, session_calls) {
+            let mut optimistic = row.clone();
+            if let TreeRow::Session { state, .. } = &mut optimistic {
+                *state = next_state;
+            }
+            list = list.child(tree_item(&optimistic, index, &focus, shell, team_character));
+        } else {
+            list = list.child(tree_item(row, index, &focus, shell, team_character));
+        }
     }
     list
+}
+
+/// Returns `Some(AgentState::Running)` when a session row has an in-flight `SessionCall::Sending`.
+pub(super) fn effective_session_state(
+    row: &TreeRow,
+    session_calls: &HashMap<String, SessionCall>,
+) -> Option<AgentState> {
+    match row {
+        TreeRow::Session { id, .. }
+            if matches!(session_calls.get(id), Some(SessionCall::Sending)) =>
+        {
+            Some(AgentState::Running)
+        }
+        _ => None,
+    }
 }
 
 /// The footer row: Help, Locate and the panel toggle. They are placeholders until their

@@ -1,16 +1,22 @@
 //! The Title bar in a test window: the title and the Back control each page draws (D-SH-03).
 
+use std::collections::BTreeMap;
+
 use super::Shell;
 use super::service_tests::{click, rig};
 use crate::data::SampleDataSource;
 use crate::model::canvas::Canvas;
-use crate::model::navigation::Page;
+use crate::model::navigation::{Mode, Page};
 use crate::model::regions::Region;
+use crate::model::start_page::StartMode;
 use crate::model::teams::{SampleTeamsSource, TeamId, TeamPage};
 use crate::model::title_bar::title_bar;
+use crate::model::workspace_flow::ProjectChoice;
 use crate::service::fixtures;
 use crate::service::{Command, Refusal, Script, StoreUpdate, TerminalCommand};
 use gpui::{Entity, TestAppContext, VisualTestContext};
+use massorca_protocol::methods::agents::PackageState;
+use massorca_protocol::methods::chat::KindChat;
 use massorca_protocol::methods::terminals::{Terminal, TerminalCreateParams};
 use massorca_ui::{Appearance, Theme as UiTheme};
 use tokio::sync::oneshot;
@@ -119,8 +125,30 @@ fn the_actions_without_a_service_or_a_terminal_are_not_drawn(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn new_chat_opens_the_start_page_of_the_session_workspace(cx: &mut TestAppContext) {
+fn new_chat_opens_create_composer_with_current_project_and_chat_mode(cx: &mut TestAppContext) {
     let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut chat_kind = fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled);
+    chat_kind.chat = Some(KindChat {
+        supported: true,
+        reason: None,
+        ..fixtures::base_kind_chat()
+    });
+    rig.updates
+        .send(StoreUpdate::AgentChatOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentKindChatResync(BTreeMap::from([(
+            "claude".to_owned(),
+            KindChat {
+                supported: true,
+                reason: None,
+                ..fixtures::base_kind_chat()
+            },
+        )])))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![chat_kind]))
+        .expect("the store listens");
     rig.updates
         .send(StoreUpdate::AgentsResync(vec![fixtures::agent(
             "s1", "w1", 10,
@@ -132,13 +160,23 @@ fn new_chat_opens_the_start_page_of_the_session_workspace(cx: &mut TestAppContex
         cx.notify();
     });
     click(cx, "title-new-chat");
-    rig.shell.read_with(cx, |shell, _| {
+    rig.shell.read_with(cx, |shell, cx| {
         assert_eq!(
             shell.model().canvas(),
-            Canvas::Workspace("w1".to_owned()),
-            "the start page of the session's workspace"
+            Canvas::Home(Mode::Workspaces),
+            "New chat opens the + Create composer, not the Workspace detail card"
         );
         assert_eq!(shell.model().snapshot().active_session, None);
+        assert_eq!(
+            shell.home_project,
+            Some(ProjectChoice::Project("p1".to_owned())),
+            "preselects the current workspace's project"
+        );
+        assert_eq!(
+            shell.start_mode(crate::model::home_start::HOME_START, cx),
+            StartMode::Chat,
+            "activates Chat mode on HOME_START"
+        );
     });
 }
 

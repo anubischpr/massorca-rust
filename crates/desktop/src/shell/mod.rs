@@ -312,6 +312,10 @@ pub struct Shell {
     session_summary_expanded: HashSet<massorca_ui::components::session_summary_card::CardKind>,
     /// The session row whose title is being edited in place (A97 Rename).
     session_rename: Option<session_rename::SessionRename>,
+    /// Why the last session rename was refused, shown as a dismissible banner until cleared.
+    rename_notice: Option<String>,
+    /// Last `(session_id, activity.at_ms)` for which `agent.mark_seen` was sent, avoiding duplicate calls.
+    mark_seen_sent: HashMap<String, Option<i64>>,
     /// Chat sessions' transcripts. Only a fixture fills this until the chat arm turns on with `AgentSession.run`.
     chat_transcripts: HashMap<String, crate::model::chat_transcript::ChatTranscript>,
     /// The chat session whose transcript stream the bridge follows for the open view (decision 0101).
@@ -562,6 +566,11 @@ impl Shell {
             }
             shell.prune_terminal_views(store.read(cx).state());
             shell.model.set_snapshot(snapshot);
+            if matches!(shell.model.canvas(), Canvas::Session(_))
+                && let Some(active_id) = shell.model.snapshot().active_session.clone()
+            {
+                shell.mark_session_seen_if_unread(&active_id, cx);
+            }
             let hosts =
                 crate::model::hosts::host_rows(&store.read(cx).state().hosts, Instant::now());
             shell.model.set_remote_hosts(hosts);
@@ -805,6 +814,8 @@ impl Shell {
             session_live_options: session_options::LiveOptions::default(),
             session_summary_expanded: HashSet::new(),
             session_rename: None,
+            rename_notice: None,
+            mark_seen_sent: HashMap::new(),
             chat_transcripts: HashMap::new(),
             chat_watched: None,
             chat_history_pending: BTreeSet::new(),
@@ -1005,6 +1016,12 @@ impl Shell {
     /// event; a refusal changes nothing, so the session just stays unread.
     pub(crate) fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.model.open_session(id);
+        self.mark_seen_sent.remove(id);
+        self.mark_session_seen_if_unread(id, cx);
+    }
+
+    /// Tells the service that `id`'s latest unread waiting/done activity was seen, deduplicated by `at_ms`.
+    fn mark_session_seen_if_unread(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(service) = self.service.clone() else {
             return;
         };
@@ -1013,10 +1030,19 @@ impl Shell {
             return;
         };
         if !crate::model::agent_sessions::is_unread(session, state.agent_seen) {
+            self.mark_seen_sent.remove(id);
             return;
         }
         // Name the activity shown, so a newer one that arrives meanwhile stays unread.
         let at_ms = session.activity.as_ref().map(|activity| activity.at_ms);
+        if self
+            .mark_seen_sent
+            .get(id)
+            .is_some_and(|sent| *sent == at_ms)
+        {
+            return;
+        }
+        self.mark_seen_sent.insert(id.to_owned(), at_ms);
         let params = massorca_protocol::methods::agents::AgentMarkSeenParams {
             session: id.to_owned(),
             at_ms,
@@ -1257,11 +1283,31 @@ impl Render for Shell {
             window,
             cx,
         );
+        let breakdown = if self.store.read(cx).is_sample() {
+            crate::model::shell::AgentRunBreakdown::from_status(&self.model.snapshot().status)
+        } else {
+            let state = self.store.read(cx).state();
+            let mut breakdown = crate::model::service_view::agent_run_breakdown(state);
+            for (session_id, call) in &self.session_calls {
+                if *call == session_view::SessionCall::Sending
+                    && let Some(session) = state.agents.iter().find(|s| &s.id == session_id)
+                    && crate::model::agent_sessions::session_state(session)
+                        != crate::model::shell::AgentState::Running
+                    && !crate::model::service_view::is_bot_teams_session(state, session)
+                {
+                    breakdown.workspaces_running = breakdown.workspaces_running.saturating_add(1);
+                }
+            }
+            breakdown
+        };
         let status = status_bar::status_bar(
-            &self.model.snapshot().status,
-            self.model.snapshot().service_status.as_ref(),
-            self.model.status_items(),
-            self.model.navigation().mode,
+            status_bar::StatusBarData {
+                status: &self.model.snapshot().status,
+                breakdown,
+                service: self.model.snapshot().service_status.as_ref(),
+                visible: self.model.status_items(),
+                mode: self.model.navigation().mode,
+            },
             &shell,
             &theme,
             &status_bar::ShortcutListState {
@@ -1289,6 +1335,10 @@ impl Render for Shell {
             .host_remove_notice
             .as_deref()
             .map(|notice| host_remove::removal_banner(notice, &shell));
+        let rename_banner = self
+            .rename_notice
+            .as_deref()
+            .map(|notice| session_rename::rename_notice_banner(notice, &shell));
         // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
         // an overlay closes it; the overlays stop their own clicks from reaching the body.
         let archive = {
@@ -1308,6 +1358,7 @@ impl Render for Shell {
                         sidebar::SidebarView {
                             collapsed: &self.collapsed_projects,
                             renaming: self.session_rename.as_ref(),
+                            session_calls: &self.session_calls,
                             archive,
                         },
                         &self.search,
@@ -1330,6 +1381,7 @@ impl Render for Shell {
                     .when_some(preflight, |el, banner| el.child(banner))
                     .when_some(theme_banner, |el, banner| el.child(banner))
                     .when_some(host_remove_banner, |el, banner| el.child(banner))
+                    .when_some(rename_banner, |el, banner| el.child(banner))
                     .child(canvas)
                     .child(status),
             )
@@ -1340,6 +1392,7 @@ impl Render for Shell {
                         sidebar::SidebarView {
                             collapsed: &self.collapsed_projects,
                             renaming: self.session_rename.as_ref(),
+                            session_calls: &self.session_calls,
                             archive,
                         },
                         &self.search,

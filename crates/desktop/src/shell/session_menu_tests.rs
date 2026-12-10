@@ -383,10 +383,39 @@ fn a_dirty_worktree_asks_to_discard_and_then_retries_with_force(cx: &mut TestApp
     assert_eq!(delete_title(&rig, cx), None);
 }
 
-fn rename_call(script: &mut Script) -> Option<(String, String)> {
+type RenameCall = (
+    String,
+    String,
+    oneshot::Sender<Result<AgentSession, Refusal>>,
+);
+
+fn rename_call_with_reply(script: &mut Script) -> Option<RenameCall> {
     while let Some(command) = script.next() {
-        if let Command::AgentRename { session, title, .. } = command {
-            return Some((session, title));
+        if let Command::AgentRename {
+            session,
+            title,
+            reply,
+        } = command
+        {
+            return Some((session, title, reply));
+        }
+    }
+    None
+}
+
+fn rename_call(script: &mut Script) -> Option<(String, String)> {
+    rename_call_with_reply(script).map(|(session, title, _)| (session, title))
+}
+
+fn mark_seen_call(
+    script: &mut Script,
+) -> Option<(
+    massorca_protocol::methods::agents::AgentMarkSeenParams,
+    oneshot::Sender<Result<AgentSession, Refusal>>,
+)> {
+    while let Some(command) = script.next() {
+        if let Command::MarkSeen { params, reply } = command {
+            return Some((params, reply));
         }
     }
     None
@@ -439,6 +468,15 @@ fn rename_opens_an_inline_editor_and_enter_sends_agent_rename(cx: &mut TestAppCo
         cx.debug_bounds("sidebar-rename-s1").is_some(),
         "the session's row becomes a title editor"
     );
+    rig.shell.read_with(cx, |shell, cx| {
+        let rename = shell.session_rename.as_ref().expect("rename is open");
+        assert_eq!(rename.field.read(cx).text(), "feat/fix-login");
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
     cx.simulate_input("Fix login v2");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -446,6 +484,220 @@ fn rename_opens_an_inline_editor_and_enter_sends_agent_rename(cx: &mut TestAppCo
         rename_call(&mut rig.script),
         Some(("s1".to_owned(), "Fix login v2".to_owned()))
     );
+}
+
+fn set_rename_text(rig: &Rig, cx: &mut VisualTestContext, text: &str) {
+    rig.shell.update_in(cx, |shell, window, cx| {
+        if let Some(rename) = &shell.session_rename {
+            rename
+                .field
+                .update(cx, |field, cx| field.set_text(text, window, cx));
+        }
+    });
+}
+
+#[gpui::test]
+fn rename_prefills_explicit_title_and_persists_on_blur_and_numpad_enter(cx: &mut TestAppContext) {
+    setup(cx);
+    let mut session = ended_s1();
+    session.title = Some("Existing title".to_owned());
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![session]);
+    cx.update(|window, _| window.activate_window());
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Rename, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, cx| {
+        let rename = shell.session_rename.as_ref().expect("rename is open");
+        assert_eq!(rename.field.read(cx).text(), "Existing title");
+    });
+
+    // Blurring without editing closes the editor without sending a redundant rename.
+    let other_focus = rig.shell.read_with(cx, |shell, _| {
+        shell.zones.get(super::Zone::Conversation).clone()
+    });
+    cx.update(|window, cx| {
+        window.focus(&other_focus, cx);
+    });
+    draw(cx);
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.session_rename.is_none(),
+            "blur closes the rename editor"
+        );
+    });
+    assert_eq!(rename_call(&mut rig.script), None);
+
+    // Re-open, edit, and blur to persist.
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Rename, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    set_rename_text(&rig, cx, "Blurred title");
+    cx.update(|window, cx| {
+        window.focus(&other_focus, cx);
+    });
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(
+        rename_call(&mut rig.script),
+        Some(("s1".to_owned(), "Blurred title".to_owned()))
+    );
+
+    // Re-open, edit, and submit via numpad-enter fallback.
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Rename, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    set_rename_text(&rig, cx, "Numpad title");
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke {
+            key: "numpad-enter".to_owned(),
+            ..Default::default()
+        },
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rename_call(&mut rig.script),
+        Some(("s1".to_owned(), "Numpad title".to_owned()))
+    );
+}
+
+#[gpui::test]
+fn rename_escape_cancels_without_persisting_even_after_blur(cx: &mut TestAppContext) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![ended_s1()]);
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Rename, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    set_rename_text(&rig, cx, "Discarded");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(rename_call(&mut rig.script), None);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.session_rename.is_none());
+    });
+}
+
+#[gpui::test]
+fn rename_refusal_surfaces_error_notice(cx: &mut TestAppContext) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![ended_s1()]);
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Rename, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    set_rename_text(&rig, cx, "Bad title");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (_session, _title, reply) =
+        rename_call_with_reply(&mut rig.script).expect("agent.rename was sent");
+    reply
+        .send(Err(Refusal::Failed {
+            code: "invalid_title".to_owned(),
+            message: "title is reserved".to_owned(),
+        }))
+        .expect("shell awaits rename reply");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("session-rename-notice").is_some(),
+        "rename refusal banner is shown"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.rename_notice.as_deref(),
+            Some("Could not rename the session: Title is reserved")
+        );
+        assert_eq!(
+            shell.session_notices.get("s1").map(String::as_str),
+            Some("Could not rename the session: Title is reserved")
+        );
+    });
+}
+
+#[gpui::test]
+fn active_open_session_marks_seen_automatically_when_turn_finishes_and_shows_sending_spinner(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
+    rig.updates
+        .send(StoreUpdate::AgentSeenOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    // While SessionCall::Sending is in flight, sidebar row and session header show optimistic Running.
+    let mut idle_s1 = ended_s1();
+    idle_s1.execution.state = TerminalState::Live;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![idle_s1]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s1", cx);
+        shell
+            .session_calls
+            .insert("s1".to_owned(), super::session_view::SessionCall::Sending);
+        cx.notify();
+    });
+    draw(cx);
+    rig.shell.update(cx, |shell, cx| {
+        let frame = shell.session_frame(cx).expect("session is open");
+        assert_eq!(
+            frame.status,
+            massorca_ui::components::agent_status::AgentState::Running
+        );
+        let crate::model::sidebar::SidebarContent::Workspaces { tree, .. } =
+            shell.model().sidebar()
+        else {
+            panic!("workspaces sidebar expected");
+        };
+        let row = tree
+            .iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    crate::model::sidebar::TreeRow::Session { id, .. } if id == "s1"
+                )
+            })
+            .expect("s1 row in tree");
+        assert_eq!(
+            super::sidebar::effective_session_state(row, &shell.session_calls),
+            Some(crate::model::shell::AgentState::Running)
+        );
+    });
+
+    // When the currently open session finishes a turn, agent.mark_seen is sent automatically.
+    let mut done = running_s1();
+    done.activity = Some(massorca_protocol::methods::agents::Activity {
+        state: massorca_protocol::methods::agents::ActivityState::Done,
+        at_ms: 42_000,
+        ..crate::service::fixtures::base_activity()
+    });
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(done)))
+        .expect("the store listens");
+    cx.run_until_parked();
+    let (params, _reply) =
+        mark_seen_call(&mut rig.script).expect("auto mark_seen sent for active session");
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.at_ms, Some(42_000));
 }
 
 #[gpui::test]
