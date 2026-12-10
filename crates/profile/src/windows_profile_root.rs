@@ -469,10 +469,10 @@ fn scan_entries(
                 .map(|sddl| Descriptor::parse(&sddl))
             {
                 Ok(descriptor) => {
-                    let owned = descriptor
-                        .owner
-                        .as_ref()
-                        .is_some_and(|owner| trusted.owns(owner));
+                    let owned = descriptor.owner.as_ref().is_some_and(|owner| {
+                        trusted.owns(owner)
+                            || (is_codex_sandbox_entry(root, &path) && trusted.may_write(owner))
+                    });
                     if !owned {
                         clean = false;
                         findings.add_foreign(path);
@@ -515,6 +515,35 @@ fn is_desktop_browser_dir(root: &Path, path: &Path) -> bool {
             Some(std::path::Component::Normal(second)),
             None
         ) if first.eq_ignore_ascii_case("desktop") && second.eq_ignore_ascii_case("browser")
+    )
+}
+
+/// Codex CLI's Windows sandbox helper runs elevated and creates `.sandbox` and `.sandbox-secrets`
+/// under `agents/accounts/codex/<account_id>/` owned by `BUILTIN\Administrators`.
+fn is_codex_sandbox_entry(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (
+            Some(std::path::Component::Normal(agents)),
+            Some(std::path::Component::Normal(accounts)),
+            Some(std::path::Component::Normal(codex)),
+            Some(std::path::Component::Normal(_account_id)),
+            Some(std::path::Component::Normal(sandbox_dir)),
+        ) if agents.eq_ignore_ascii_case("agents")
+            && accounts.eq_ignore_ascii_case("accounts")
+            && codex.eq_ignore_ascii_case("codex")
+            && (sandbox_dir.eq_ignore_ascii_case(".sandbox")
+                || sandbox_dir.eq_ignore_ascii_case(".sandbox-secrets"))
     )
 }
 

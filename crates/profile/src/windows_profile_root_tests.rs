@@ -722,3 +722,73 @@ fn desktop_browser_root_and_desktop_state_still_refuse_writable_by_others() {
         Err(RootAccessError::ReadableByOthers { .. })
     ));
 }
+
+#[test]
+fn codex_sandbox_entries_owned_by_administrators_pass_for_ordinary_token() {
+    let layout = Layout::new();
+    layout.secure().expect("created");
+    let account = layout
+        .root
+        .join("agents")
+        .join("accounts")
+        .join("codex")
+        .join("acct-1");
+    let sandbox_dir = account.join(".sandbox");
+    let secrets_dir = account.join(".sandbox-secrets");
+    fs::create_dir_all(&sandbox_dir).expect("sandbox dir");
+    fs::create_dir_all(&secrets_dir).expect("secrets dir");
+    let setup_marker = sandbox_dir.join("setup_marker.json");
+    let sandbox_users = secrets_dir.join("sandbox_users.json");
+    fs::write(&setup_marker, b"{}").expect("setup marker");
+    fs::write(&sandbox_users, b"{}").expect("sandbox users");
+
+    let disk = TestDisk {
+        administrators_own: vec![secrets_dir, sandbox_users, setup_marker],
+        ..TestDisk::default()
+    };
+    assert_eq!(
+        layout
+            .secure_for_token(user(), user(), &disk)
+            .expect("ordinary token accepts Administrators-owned codex sandbox entries"),
+        RootAccess::Private
+    );
+}
+
+#[test]
+fn codex_sandbox_entries_still_refuse_foreign_owner_writable_by_others_and_other_codex_files() {
+    let layout = Layout::new();
+    layout.secure().expect("created");
+    let account = layout
+        .root
+        .join("agents")
+        .join("accounts")
+        .join("codex")
+        .join("acct-1");
+    let secrets_dir = account.join(".sandbox-secrets");
+    fs::create_dir_all(&secrets_dir).expect("secrets dir");
+    let sandbox_users = secrets_dir.join("sandbox_users.json");
+    let auth_json = account.join("auth.json");
+    fs::write(&sandbox_users, b"{}").expect("sandbox users");
+    fs::write(&auth_json, b"{}").expect("auth json");
+
+    let foreign_disk = foreign(vec![sandbox_users.clone()]);
+    assert_eq!(
+        refused_paths(layout.secure_for_token(user(), user(), &foreign_disk)),
+        ("foreign", vec![sandbox_users])
+    );
+
+    let other_codex_disk = TestDisk {
+        administrators_own: vec![auth_json.clone()],
+        ..TestDisk::default()
+    };
+    assert_eq!(
+        refused_paths(layout.secure_for_token(user(), user(), &other_codex_disk)),
+        ("foreign", vec![auth_json])
+    );
+
+    set_dacl(&secrets_dir, "D:(A;;FA;;;WD)", false).expect("grant everyone on secrets dir");
+    assert_eq!(
+        refused_paths(layout.secure_for_token(user(), user(), &RealDisk)),
+        ("writable", vec![secrets_dir])
+    );
+}
