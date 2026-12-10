@@ -869,6 +869,12 @@ impl TextField {
         self.after_edit(changed, window, cx);
     }
 
+    /// Selects the entire text of the field (`0..self.text().len()`).
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.buffer.select_all();
+        cx.notify();
+    }
+
     pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         self.error = error;
         cx.notify();
@@ -2761,6 +2767,33 @@ mod tests {
             field.mouse_down(&press_at(position, 3), window, cx)
         });
         assert_eq!(selection_of(&field, cx), 0..13);
+    }
+
+    #[gpui::test]
+    fn select_all_text_selects_full_range_and_keeps_cursor_valid(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (field, cx) = cx.add_window_view(|_, cx| TextField::new(cx).with_text("alpha β"));
+        focus_and_draw(&field, cx);
+        cx.simulate_keystrokes("home");
+        assert_eq!(caret_of(&field, cx), 0);
+        assert_eq!(selection_of(&field, cx), 0..0);
+
+        field.update(cx, |field, cx| field.select_all_text(cx));
+        let full_len = "alpha β".len();
+        assert_eq!(selection_of(&field, cx), 0..full_len);
+        assert_eq!(caret_of(&field, cx), full_len);
+        assert!(field.read_with(cx, |field, _| !field.buffer.reversed()));
+
+        cx.simulate_keystrokes("x");
+        assert_eq!(text_of(&field, cx), "x");
+        assert_eq!(caret_of(&field, cx), 1);
+
+        field.update(cx, |field, cx| {
+            field.buffer.set_text("");
+            field.select_all_text(cx);
+        });
+        assert_eq!(selection_of(&field, cx), 0..0);
+        assert_eq!(caret_of(&field, cx), 0);
     }
 }
 

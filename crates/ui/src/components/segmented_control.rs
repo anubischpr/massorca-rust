@@ -13,7 +13,7 @@ use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Color, DURATION_TOOLTIP_DELAY, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    Color, DURATION_TOOLTIP_DELAY, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM,
     SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SPACE_1,
     SPACE_2, SPACE_HALF, TYPE_BODY, TYPE_LABEL, TextStyleToken,
 };
@@ -33,7 +33,7 @@ const SEGMENT_MIN_WIDTH: f32 = 64.0;
 /// Transparent: a segment at rest shows its track.
 const NONE: Color = Color::rgba8(0, 0, 0, 0.0);
 
-/// The two looks of the control.
+/// The visual styles of the control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SegmentedStyle {
     /// A 1 px outline on a raised track, for forms, dialogs and panels.
@@ -41,6 +41,8 @@ pub enum SegmentedStyle {
     Outlined,
     /// No outline on a sunken track; the selected fill identifies it (A30, A31).
     Sunken,
+    /// Full-pill track and segments; selected segment uses subtle accent fill and accent text.
+    Pill,
 }
 
 /// The track height and label size.
@@ -117,7 +119,14 @@ struct Paint {
 }
 
 /// A selected segment keeps its fill under the pointer; disabled wins over everything.
-fn paint(p: &Palette, selected: bool, strong: bool, disabled: bool, visual: Visual) -> Paint {
+fn paint(
+    p: &Palette,
+    style: SegmentedStyle,
+    selected: bool,
+    strong: bool,
+    disabled: bool,
+    visual: Visual,
+) -> Paint {
     if disabled {
         let fill = if selected {
             p.fill.selected_raised
@@ -129,24 +138,28 @@ fn paint(p: &Palette, selected: bool, strong: bool, disabled: bool, visual: Visu
             label: p.text.disabled,
         };
     }
-    match (selected, strong, visual) {
-        (true, true, _) => Paint {
+    match (selected, strong, style, visual) {
+        (true, true, _, _) => Paint {
             fill: p.accent.r#default,
             label: p.text.on_accent,
         },
-        (true, false, _) => Paint {
+        (true, false, SegmentedStyle::Pill, _) => Paint {
+            fill: p.accent.subtle_raised,
+            label: p.accent.fg,
+        },
+        (true, false, _, _) => Paint {
             fill: p.fill.selected_raised,
             label: p.text.primary,
         },
-        (false, _, Visual::Rest) => Paint {
+        (false, _, _, Visual::Rest) => Paint {
             fill: NONE,
             label: p.text.secondary,
         },
-        (false, _, Visual::Hover) => Paint {
+        (false, _, _, Visual::Hover) => Paint {
             fill: p.fill.hover_raised,
             label: p.text.primary,
         },
-        (false, _, Visual::Pressed) => Paint {
+        (false, _, _, Visual::Pressed) => Paint {
             fill: p.fill.pressed_raised,
             label: p.text.primary,
         },
@@ -159,7 +172,22 @@ fn track_fill(p: &Palette, style: SegmentedStyle, disabled: bool) -> Color {
     match (disabled, style) {
         (true, _) => p.fill.disabled,
         (false, SegmentedStyle::Outlined) => p.surface.raised,
-        (false, SegmentedStyle::Sunken) => p.surface.sunken,
+        (false, SegmentedStyle::Sunken | SegmentedStyle::Pill) => p.surface.sunken,
+    }
+}
+
+fn track_radius(style: SegmentedStyle) -> f32 {
+    match style {
+        SegmentedStyle::Outlined => RADIUS_MD,
+        SegmentedStyle::Sunken => RADIUS_LG,
+        SegmentedStyle::Pill => RADIUS_FULL,
+    }
+}
+
+fn item_radius(style: SegmentedStyle) -> f32 {
+    match style {
+        SegmentedStyle::Outlined | SegmentedStyle::Sunken => RADIUS_SM,
+        SegmentedStyle::Pill => RADIUS_FULL,
     }
 }
 
@@ -344,7 +372,8 @@ impl RenderOnce for SegmentedControl {
             })
             .collect();
         let outlined = self.style == SegmentedStyle::Outlined;
-        let radius = if outlined { RADIUS_MD } else { RADIUS_LG };
+        let radius = track_radius(self.style);
+        let segment_radius = item_radius(self.style);
 
         let arrow_handles = handles.clone();
         let arrow_enabled = enabled.clone();
@@ -384,11 +413,27 @@ impl RenderOnce for SegmentedControl {
                 Some((at, StatePreview::Pressed)) if at == index => Visual::Pressed,
                 _ => Visual::Rest,
             };
-            let ink = paint(&p, is_selected, self.strong, !is_enabled, shown);
-            let hover = paint(&p, is_selected, self.strong, !is_enabled, Visual::Hover).fill;
-            let pressed = paint(&p, is_selected, self.strong, !is_enabled, Visual::Pressed).fill;
+            let ink = paint(&p, self.style, is_selected, self.strong, !is_enabled, shown);
+            let hover = paint(
+                &p,
+                self.style,
+                is_selected,
+                self.strong,
+                !is_enabled,
+                Visual::Hover,
+            )
+            .fill;
+            let pressed = paint(
+                &p,
+                self.style,
+                is_selected,
+                self.strong,
+                !is_enabled,
+                Visual::Pressed,
+            )
+            .fill;
             let label_style = match self.style {
-                SegmentedStyle::Sunken if is_selected => TextStyleToken {
+                SegmentedStyle::Sunken | SegmentedStyle::Pill if is_selected => TextStyleToken {
                     weight: 600,
                     ..self.size.label()
                 },
@@ -436,7 +481,7 @@ impl RenderOnce for SegmentedControl {
                 .justify_center()
                 .gap(px(SPACE_1))
                 .px(px(SPACE_2))
-                .rounded(px(RADIUS_SM))
+                .rounded(px(segment_radius))
                 .border_2()
                 .border_color(if focus_shown { p.border.focus } else { NONE })
                 .bg(ink.fill)
@@ -537,13 +582,34 @@ mod tests {
     #[test]
     fn the_selected_segment_is_the_quiet_or_strong_fill_and_others_stay_clear() {
         let p = Palette::DARK;
-        let quiet = paint(&p, true, false, false, Visual::Rest);
+        let quiet = paint(
+            &p,
+            SegmentedStyle::Outlined,
+            true,
+            false,
+            false,
+            Visual::Rest,
+        );
         assert_eq!(quiet.fill, p.fill.selected_raised);
         assert_eq!(quiet.label, p.text.primary);
-        let strong = paint(&p, true, true, false, Visual::Rest);
+        let strong = paint(
+            &p,
+            SegmentedStyle::Outlined,
+            true,
+            true,
+            false,
+            Visual::Rest,
+        );
         assert_eq!(strong.fill, p.accent.r#default);
         assert_eq!(strong.label, p.text.on_accent);
-        let rest = paint(&p, false, true, false, Visual::Rest);
+        let rest = paint(
+            &p,
+            SegmentedStyle::Outlined,
+            false,
+            true,
+            false,
+            Visual::Rest,
+        );
         assert_eq!(rest.fill, NONE, "strong only styles the selected segment");
         assert_eq!(rest.label, p.text.secondary);
     }
@@ -552,11 +618,27 @@ mod tests {
     fn hover_lights_an_unselected_segment_but_not_the_selected_one() {
         let p = Palette::LIGHT;
         assert_eq!(
-            paint(&p, false, false, false, Visual::Hover).fill,
+            paint(
+                &p,
+                SegmentedStyle::Outlined,
+                false,
+                false,
+                false,
+                Visual::Hover
+            )
+            .fill,
             p.fill.hover_raised
         );
         assert_eq!(
-            paint(&p, true, false, false, Visual::Hover).fill,
+            paint(
+                &p,
+                SegmentedStyle::Outlined,
+                true,
+                false,
+                false,
+                Visual::Hover
+            )
+            .fill,
             p.fill.selected_raised
         );
     }
@@ -565,7 +647,15 @@ mod tests {
     fn disabled_segments_use_the_disabled_label_and_the_disabled_track() {
         let p = Palette::DARK;
         assert_eq!(
-            paint(&p, false, false, true, Visual::Hover).label,
+            paint(
+                &p,
+                SegmentedStyle::Outlined,
+                false,
+                false,
+                true,
+                Visual::Hover
+            )
+            .label,
             p.text.disabled
         );
         assert_eq!(
@@ -576,6 +666,42 @@ mod tests {
             track_fill(&p, SegmentedStyle::Sunken, false),
             p.surface.sunken
         );
+    }
+
+    #[test]
+    fn pill_style_uses_full_radius_and_subtle_accent_highlight_with_accessible_contrast() {
+        assert_eq!(track_radius(SegmentedStyle::Pill), RADIUS_FULL);
+        assert_eq!(item_radius(SegmentedStyle::Pill), RADIUS_FULL);
+        assert_eq!(track_radius(SegmentedStyle::Outlined), RADIUS_MD);
+        assert_eq!(track_radius(SegmentedStyle::Sunken), RADIUS_LG);
+        assert_eq!(item_radius(SegmentedStyle::Sunken), RADIUS_SM);
+
+        for (label, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+            assert_eq!(
+                track_fill(&p, SegmentedStyle::Pill, false),
+                p.surface.sunken,
+                "{label} pill track uses sunken surface"
+            );
+            assert_eq!(
+                track_fill(&p, SegmentedStyle::Pill, true),
+                p.fill.disabled,
+                "{label} disabled pill track uses disabled fill"
+            );
+            let selected = paint(&p, SegmentedStyle::Pill, true, false, false, Visual::Rest);
+            assert_eq!(selected.fill, p.accent.subtle_raised);
+            assert_eq!(selected.label, p.accent.fg);
+            let ratio = selected.label.contrast(selected.fill);
+            assert!(
+                ratio >= 4.5,
+                "{label} pill selected text contrast {ratio:.2} must meet WCAG AA (4.5)"
+            );
+            let hover = paint(&p, SegmentedStyle::Pill, true, false, false, Visual::Hover);
+            assert_eq!(hover.fill, p.accent.subtle_raised);
+            assert_eq!(hover.label, p.accent.fg);
+            let unselected = paint(&p, SegmentedStyle::Pill, false, false, false, Visual::Rest);
+            assert_eq!(unselected.fill, NONE);
+            assert_eq!(unselected.label, p.text.secondary);
+        }
     }
 
     #[test]

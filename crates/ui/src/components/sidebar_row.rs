@@ -22,6 +22,8 @@ use gpui::{
 /// The indent a child session adds beyond its parent: one 16 px icon and a gap, so
 /// the child's agent mark lines up with the first letter of the parent's title (A85).
 pub const CHILD_SESSION_INDENT: f32 = SIZE_ICON_SM + SPACE_2;
+/// Compact sidebar size for Bot Teams character marks so working bolt/particle effects stay visible.
+pub const TEAM_MARK_SIZE: f32 = 20.0;
 
 /// The indent of a child session nested under a row indented by `parent`.
 pub fn child_session_indent(parent: f32) -> f32 {
@@ -73,13 +75,13 @@ impl SidebarRow {
         Self::new(id, label).map_row(|r| r.leading(RowLeading::Icon(icon)))
     }
 
-    /// A Bot Teams team: its 16 px character and its name (A57, SidebarRow.md).
+    /// A Bot Teams team: its 20 px character and its name (A57, SidebarRow.md).
     pub fn team(
         id: impl Into<ElementId>,
         mark: TeamCharacterMark,
         name: impl Into<SharedString>,
     ) -> Self {
-        let mark = mark.size(SIZE_ICON_SM).into_any_element();
+        let mark = mark.size(TEAM_MARK_SIZE).into_any_element();
         Self::new(id, name).map_row(|r| r.leading(RowLeading::Element(mark)))
     }
 
@@ -389,5 +391,43 @@ mod tests {
         let plain = SidebarRow::session("s", "Feed endpoints", AgentState::Idle, AgentKind::Claude);
         assert_eq!(plain.title_style(), TYPE_BODY);
         assert_eq!(plain.title_strong(true).title_style(), TYPE_BODY_STRONG);
+    }
+
+    struct TeamRowHarness;
+
+    impl Render for TeamRowHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            use crate::components::team_character::{CharacterState, TeamShape};
+            let mark = TeamCharacterMark::new(TeamShape::Hexagon, "Marketing")
+                .state(CharacterState::Working);
+            div()
+                .w(px(240.))
+                .child(SidebarRow::team("team-marketing", mark, "Marketing"))
+        }
+    }
+
+    #[gpui::test]
+    fn a_team_row_renders_its_character_at_20_px_with_active_bolts_enabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::components::team_character::{
+            ActiveEffect, CharacterEffect, CharacterState, TeamShape, active_effect,
+        };
+        let (_view, cx) = cx.add_window_view(|_, _| TeamRowHarness);
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("team-character")
+            .expect("team character mark is drawn");
+        assert_eq!(f32::from(bounds.size.width), TEAM_MARK_SIZE);
+        assert_eq!(f32::from(bounds.size.height), TEAM_MARK_SIZE);
+        assert_eq!(
+            active_effect(
+                TeamShape::Hexagon,
+                CharacterState::Working,
+                true,
+                f32::from(bounds.size.width),
+            ),
+            Some(ActiveEffect::Effect(CharacterEffect::Bolts))
+        );
     }
 }

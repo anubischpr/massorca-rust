@@ -153,6 +153,10 @@ impl TerminalSurface {
         cx: &mut Context<Self>,
     ) -> Option<(ResizeHandler, u16, u16)> {
         self.place = Some(place);
+        if self.feed.exit().is_some() {
+            self.resize_target = None;
+            return None;
+        }
         match self.grid_size {
             None => self.apply_grid(size),
             Some(applied) if applied == size => {
@@ -167,7 +171,7 @@ impl TerminalSurface {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(RESIZE_DEBOUNCE).await;
                     let settled = this
-                        .update(cx, |view, _| view.commit_resize(generation))
+                        .update(cx, |view, cx| view.commit_resize(generation, cx))
                         .ok()
                         .flatten();
                     if let Some((handler, cols, rows)) = settled {
@@ -183,6 +187,10 @@ impl TerminalSurface {
 
     /// Makes `size` the grid: the emulator takes it and the owner is told.
     fn apply_grid(&mut self, size: (u16, u16)) -> Option<(ResizeHandler, u16, u16)> {
+        if self.feed.exit().is_some() {
+            self.resize_target = None;
+            return None;
+        }
         let (cols, rows) = size;
         self.grid_size = Some(size);
         self.resize_target = None;
@@ -192,12 +200,22 @@ impl TerminalSurface {
 
     /// The debounce timer of `generation` fired: applies the size the pane has settled on,
     /// unless a later change has started its own timer.
-    fn commit_resize(&mut self, generation: u64) -> Option<(ResizeHandler, u16, u16)> {
+    fn commit_resize(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<(ResizeHandler, u16, u16)> {
         if generation != self.resize_generation {
             return None;
         }
+        if self.feed.exit().is_some() {
+            self.resize_target = None;
+            return None;
+        }
         let target = self.resize_target?;
-        self.apply_grid(target)
+        let applied = self.apply_grid(target);
+        cx.notify();
+        applied
     }
 
     /// Sends `bytes` to the program. Typing returns the view to the live screen.
@@ -560,5 +578,129 @@ mod tests {
         let untitled = probe::view(cx, |cx| TerminalSurface::new(80, 24, cx))
             .expect("the pane reports a node");
         assert_eq!(untitled.label(), Some("Terminal"));
+    }
+
+    struct ResizeHarness {
+        surface: Entity<TerminalSurface>,
+        width: f32,
+        height: f32,
+    }
+
+    impl Render for ResizeHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(self.width))
+                .h(px(self.height))
+                .child(self.surface.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn exited_surface_preserves_columns_and_skips_on_resize_across_container_resize(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        let resizes = Rc::new(RefCell::new(Vec::new()));
+        let line = "x".repeat(75);
+        let (harness, vcx) = cx.add_window_view(|_, cx| {
+            let log = resizes.clone();
+            let surface = cx.new(|cx| {
+                let mut surface =
+                    TerminalSurface::new(80, 24, cx).on_resize(move |cols, rows, _, _| {
+                        log.borrow_mut().push((cols, rows));
+                    });
+                surface
+                    .apply(FeedEvent::Attached { offset: 0 }, cx)
+                    .expect("attach");
+                surface
+                    .apply(
+                        FeedEvent::Output {
+                            offset: 0,
+                            bytes: line.as_bytes(),
+                        },
+                        cx,
+                    )
+                    .expect("output");
+                surface
+                    .apply(FeedEvent::Exited { code: Some(0) }, cx)
+                    .expect("exit");
+                surface
+            });
+            ResizeHarness {
+                surface,
+                width: 240.0,
+                height: 200.0,
+            }
+        });
+
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.executor().advance_clock(RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+
+        harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            assert_eq!(s.feed().columns(), 80);
+            assert_eq!(s.feed().lines(), 24);
+            assert_eq!(s.feed().row_text(0), line);
+        });
+        assert!(resizes.borrow().is_empty());
+
+        harness.update(vcx, |h, cx| {
+            h.width = 500.0;
+            h.height = 320.0;
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.executor().advance_clock(RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+
+        harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            assert_eq!(s.feed().columns(), 80);
+            assert_eq!(s.feed().lines(), 24);
+        });
+        assert!(resizes.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn active_surface_commits_debounced_resize_and_notifies(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        let resizes = Rc::new(RefCell::new(Vec::new()));
+        let (harness, vcx) = cx.add_window_view(|_, cx| {
+            let log = resizes.clone();
+            let surface = cx.new(|cx| {
+                TerminalSurface::new(80, 24, cx).on_resize(move |cols, rows, _, _| {
+                    log.borrow_mut().push((cols, rows));
+                })
+            });
+            ResizeHarness {
+                surface,
+                width: 600.0,
+                height: 300.0,
+            }
+        });
+
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let initial = resizes.borrow().clone();
+        assert_eq!(initial.len(), 1);
+
+        harness.update(vcx, |h, cx| {
+            h.width = 240.0;
+            h.height = 180.0;
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.executor().advance_clock(RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+
+        let recorded = resizes.borrow().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].0 < recorded[0].0);
+        harness.read_with(vcx, |h, cx| {
+            assert_eq!(h.surface.read(cx).feed().columns(), recorded[1].0 as usize);
+        });
     }
 }

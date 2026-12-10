@@ -43,7 +43,9 @@ const RAINBOW: [Color; 6] = [
 /// Orbit tilt angles in degrees (`-22`, `38`, `98`).
 const ORBIT_ANGLES: [f32; 3] = [-22.0, 38.0, 98.0];
 /// Minimum rendered pixel size before working effects simplify to a soft aura.
-pub const MIN_EFFECT_SIZE: f32 = 24.0;
+pub const MIN_EFFECT_SIZE: f32 = 16.0;
+/// Maximum rendered pixel size that uses compact in-bounds effect geometry.
+const COMPACT_EFFECT_MAX_SIZE: f32 = 24.0;
 
 /// The six Bot Teams character shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -766,7 +768,8 @@ fn paint_character(
     #[cfg(test)]
     PAINTS.with(|count| count.set(count.get() + 1));
     let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-    let scale = f32::from(bounds.size.width) / GRID;
+    let size = f32::from(bounds.size.width);
+    let scale = size / GRID;
     let alpha = if dimmed { 0.45 } else { 1.0 };
     let mut body_color: Hsla = shape.color().into();
     body_color.a *= alpha;
@@ -784,8 +787,8 @@ fn paint_character(
             paint_aura(window, origin, scale, body_color);
         }
         Some(ActiveEffect::Effect(fx)) => {
-            paint_marks(window, origin, scale, fx, effect_color, secs, true);
-            paint_orbits(window, origin, scale, fx, effect_color, secs, true);
+            paint_marks(window, origin, size, fx, effect_color, secs, true);
+            paint_orbits(window, origin, size, fx, effect_color, secs, true);
         }
         None => {}
     }
@@ -796,8 +799,8 @@ fn paint_character(
 
     // Front-layer orbital/particle effect.
     if let Some(ActiveEffect::Effect(fx)) = effect {
-        paint_orbits(window, origin, scale, fx, effect_color, secs, false);
-        paint_marks(window, origin, scale, fx, effect_color, secs, false);
+        paint_orbits(window, origin, size, fx, effect_color, secs, false);
+        paint_marks(window, origin, size, fx, effect_color, secs, false);
     }
 
     // Non-motion state badge for Stuck / Waiting so state never depends on motion alone.
@@ -1077,12 +1080,16 @@ fn orbit_point(
 fn paint_orbits(
     window: &mut Window,
     origin: (f32, f32),
-    scale: f32,
+    size: f32,
     effect: CharacterEffect,
     color: Hsla,
     secs: f32,
     back_layer: bool,
 ) {
+    let scale = size / GRID;
+    let compact = size <= COMPACT_EFFECT_MAX_SIZE;
+    let orbit_radius = if compact { 22.0 } else { 32.0 };
+    let band_radius = if compact { 21.0 } else { 31.0 };
     let count = match effect {
         CharacterEffect::Rainbow => 3,
         CharacterEffect::Electrons | CharacterEffect::Bands | CharacterEffect::Dashes => 2,
@@ -1109,7 +1116,17 @@ fn paint_orbits(
                     let tm = 0.5 * (t0 + t1);
                     let u = ((tm / TAU) + spin).rem_euclid(1.0);
                     let seg_color = sample_rainbow(u, color.a);
-                    stroke_orbit_arc(window, origin, scale, angle, 32.0, t0, t1, width, seg_color);
+                    stroke_orbit_arc(
+                        window,
+                        origin,
+                        scale,
+                        angle,
+                        orbit_radius,
+                        t0,
+                        t1,
+                        width,
+                        seg_color,
+                    );
                 }
             }
             CharacterEffect::Electrons => {
@@ -1120,7 +1137,7 @@ fn paint_orbits(
                     origin,
                     scale,
                     angle,
-                    32.0,
+                    orbit_radius,
                     t_start,
                     t_end,
                     (1.8 * scale).max(1.0),
@@ -1131,7 +1148,7 @@ fn paint_orbits(
                 let phase = (secs / period) * TAU;
                 let in_back = phase.sin() < 0.0;
                 if in_back == back_layer {
-                    let pt = orbit_point(origin, scale, angle, phase, 32.0);
+                    let pt = orbit_point(origin, scale, angle, phase, orbit_radius);
                     paint_disc(
                         window,
                         f32::from(pt.x),
@@ -1151,7 +1168,7 @@ fn paint_orbits(
                     origin,
                     scale,
                     angle,
-                    31.0,
+                    band_radius,
                     t_start,
                     t_end,
                     (7.0 * scale).max(2.0),
@@ -1170,7 +1187,16 @@ fn paint_orbits(
                     let a0 = (k as f32) * span + spin_rad;
                     let a1 = a0 + span * dash_frac;
                     paint_wrapped_dash(
-                        window, origin, scale, angle, 32.0, a0, a1, back_layer, width, color,
+                        window,
+                        origin,
+                        scale,
+                        angle,
+                        orbit_radius,
+                        a0,
+                        a1,
+                        back_layer,
+                        width,
+                        color,
                     );
                 }
             }
@@ -1278,10 +1304,105 @@ fn lerp_hue(a: f32, b: f32, t: f32) -> f32 {
     (a + diff * t).rem_euclid(1.0)
 }
 
+type MarkPlace = (f32, f32, f32, f32, f32);
+
+fn mark_places(compact: bool, back_layer: bool) -> &'static [MarkPlace] {
+    const BACK_FULL: [MarkPlace; 3] = [
+        (-2.0, 10.0, -25.0, 1.1, 0.0),
+        (66.0, 16.0, 20.0, 1.2, -0.2),
+        (68.0, 52.0, 35.0, 0.9, -0.45),
+    ];
+    const FRONT_FULL: [MarkPlace; 1] = [(8.0, 56.0, 200.0, 0.9, -0.65)];
+    const BACK_COMPACT: [MarkPlace; 3] = [
+        (6.5, 11.5, -25.0, 0.9, 0.0),
+        (56.5, 13.0, 20.0, 0.9, -0.2),
+        (55.0, 52.0, 35.0, 0.85, -0.45),
+    ];
+    const FRONT_COMPACT: [MarkPlace; 1] = [(8.5, 53.5, 200.0, 0.85, -0.65)];
+
+    match (compact, back_layer) {
+        (true, true) => &BACK_COMPACT,
+        (true, false) => &FRONT_COMPACT,
+        (false, true) => &BACK_FULL,
+        (false, false) => &FRONT_FULL,
+    }
+}
+
+fn mark_polygon_grid(
+    effect: CharacterEffect,
+    place: MarkPlace,
+    secs: f32,
+) -> Option<(f32, Vec<(f32, f32)>)> {
+    let (gx, gy, rot, mark_scale, delay) = place;
+    let (local_scale, opacity) = match effect {
+        CharacterEffect::Bolts => {
+            // `.bc-zap`: 0.85s cycle
+            let phase = ((secs - delay) / 0.85).rem_euclid(1.0);
+            if phase < 0.18 {
+                (1.0, 1.0)
+            } else if phase < 0.30 {
+                (1.0, 0.25)
+            } else if phase < 0.45 {
+                (1.15, 1.0)
+            } else {
+                (1.0, 0.0)
+            }
+        }
+        CharacterEffect::Sparkles => {
+            // `.bc-twinkle`: 0.9s ease-in-out
+            let phase = ((secs - delay) / 0.90).rem_euclid(1.0);
+            let wave = triangle_wave(phase);
+            (0.55 + 0.55 * wave, 0.25 + 0.75 * wave)
+        }
+        _ => return None,
+    };
+    if opacity <= 0.01 {
+        return None;
+    }
+
+    let pts: &[(f32, f32)] = match effect {
+        // M3-9 L-4 1 h4 l-3 8 L6-2 H2 Z => (3,-9), (-4,1), (0,1), (-3,9), (6,-2), (2,-2)
+        CharacterEffect::Bolts => &[
+            (3.0, -9.0),
+            (-4.0, 1.0),
+            (0.0, 1.0),
+            (-3.0, 9.0),
+            (6.0, -2.0),
+            (2.0, -2.0),
+        ],
+        // M0-6 l1.6 4.4 L6 0 1.6 1.6 0 6 -1.6 1.6 -6 0 -1.6-1.6 Z
+        CharacterEffect::Sparkles => &[
+            (0.0, -6.0),
+            (1.6, -1.6),
+            (6.0, 0.0),
+            (1.6, 1.6),
+            (0.0, 6.0),
+            (-1.6, 1.6),
+            (-6.0, 0.0),
+            (-1.6, -1.6),
+        ],
+        _ => return None,
+    };
+
+    let (sin, cos) = rot.to_radians().sin_cos();
+    let total_scale = mark_scale * local_scale;
+    let vertices = pts
+        .iter()
+        .map(|&(mx, my)| {
+            let sx = mx * total_scale;
+            let sy = my * total_scale;
+            let rx = sx * cos - sy * sin;
+            let ry = sx * sin + sy * cos;
+            (gx + rx, gy + ry)
+        })
+        .collect();
+    Some((opacity, vertices))
+}
+
 fn paint_marks(
     window: &mut Window,
     origin: (f32, f32),
-    scale: f32,
+    size: f32,
     effect: CharacterEffect,
     color: Hsla,
     secs: f32,
@@ -1290,87 +1411,22 @@ fn paint_marks(
     if !matches!(effect, CharacterEffect::Bolts | CharacterEffect::Sparkles) {
         return;
     }
-    let back_places: [(f32, f32, f32, f32, f32); 3] = [
-        (-2.0, 10.0, -25.0, 1.1, 0.0),
-        (66.0, 16.0, 20.0, 1.2, -0.2),
-        (68.0, 52.0, 35.0, 0.9, -0.45),
-    ];
-    let front_places: [(f32, f32, f32, f32, f32); 1] = [(8.0, 56.0, 200.0, 0.9, -0.65)];
-    let places: &[(f32, f32, f32, f32, f32)] = if back_layer {
-        &back_places
-    } else {
-        &front_places
-    };
+    let scale = size / GRID;
+    let compact = size <= COMPACT_EFFECT_MAX_SIZE;
 
-    for &(gx, gy, rot, mark_scale, delay) in places {
-        let (local_scale, opacity) = match effect {
-            CharacterEffect::Bolts => {
-                // `.bc-zap`: 0.85s cycle
-                let phase = ((secs - delay) / 0.85).rem_euclid(1.0);
-                if phase < 0.18 {
-                    (1.0, 1.0)
-                } else if phase < 0.30 {
-                    (1.0, 0.25)
-                } else if phase < 0.45 {
-                    (1.15, 1.0)
-                } else {
-                    (1.0, 0.0)
-                }
-            }
-            CharacterEffect::Sparkles => {
-                // `.bc-twinkle`: 0.9s ease-in-out
-                let phase = ((secs - delay) / 0.90).rem_euclid(1.0);
-                let wave = triangle_wave(phase);
-                (0.55 + 0.55 * wave, 0.25 + 0.75 * wave)
-            }
-            _ => unreachable!(),
-        };
-        if opacity <= 0.01 {
+    for &place in mark_places(compact, back_layer) {
+        let Some((opacity, vertices)) = mark_polygon_grid(effect, place, secs) else {
             continue;
-        }
+        };
         let mut mark_color = match effect {
             CharacterEffect::Bolts => Hsla::from(BOLT_COLOR),
             _ => color,
         };
         mark_color.a *= opacity;
 
-        let pts: &[(f32, f32)] = match effect {
-            // M3-9 L-4 1 h4 l-3 8 L6-2 H2 Z => (3,-9), (-4,1), (0,1), (-3,9), (6,-2), (2,-2)
-            CharacterEffect::Bolts => &[
-                (3.0, -9.0),
-                (-4.0, 1.0),
-                (0.0, 1.0),
-                (-3.0, 9.0),
-                (6.0, -2.0),
-                (2.0, -2.0),
-            ],
-            // M0-6 l1.6 4.4 L6 0 1.6 1.6 0 6 -1.6 1.6 -6 0 -1.6-1.6 Z
-            CharacterEffect::Sparkles => &[
-                (0.0, -6.0),
-                (1.6, -1.6),
-                (6.0, 0.0),
-                (1.6, 1.6),
-                (0.0, 6.0),
-                (-1.6, 1.6),
-                (-6.0, 0.0),
-                (-1.6, -1.6),
-            ],
-            _ => unreachable!(),
-        };
-
         let mut path = PathBuilder::fill();
-        let rad = rot.to_radians();
-        let (sin, cos) = rad.sin_cos();
-        let total_scale = mark_scale * local_scale;
-        for (i, &(mx, my)) in pts.iter().enumerate() {
-            let sx = mx * total_scale;
-            let sy = my * total_scale;
-            let rx = sx * cos - sy * sin;
-            let ry = sx * sin + sy * cos;
-            let p = point(
-                px(origin.0 + (gx + rx) * scale),
-                px(origin.1 + (gy + ry) * scale),
-            );
+        for (i, (gx, gy)) in vertices.into_iter().enumerate() {
+            let p = point(px(origin.0 + gx * scale), px(origin.1 + gy * scale));
             if i == 0 {
                 path.move_to(p);
             } else {
@@ -1460,7 +1516,7 @@ mod tests {
             None
         );
         assert_eq!(
-            active_effect(TeamShape::Square, CharacterState::Working, true, 16.0),
+            active_effect(TeamShape::Square, CharacterState::Working, true, 12.0),
             Some(ActiveEffect::Aura)
         );
         assert_eq!(
@@ -1468,9 +1524,62 @@ mod tests {
             Some(ActiveEffect::Aura)
         );
         assert_eq!(
+            active_effect(TeamShape::Square, CharacterState::Working, true, 16.0),
+            Some(ActiveEffect::Effect(CharacterEffect::Electrons))
+        );
+        assert_eq!(
+            active_effect(TeamShape::Hexagon, CharacterState::Working, true, 20.0),
+            Some(ActiveEffect::Effect(CharacterEffect::Bolts))
+        );
+        assert_eq!(
             active_effect(TeamShape::Square, CharacterState::Working, true, 24.0),
             Some(ActiveEffect::Effect(CharacterEffect::Electrons))
         );
+    }
+
+    #[test]
+    fn compact_bolts_stay_inside_bounds_without_clipping() {
+        for size in [16.0_f32, 20.0, 24.0] {
+            let scale = size / GRID;
+            let mut visible_bolts = 0usize;
+            for step in 0..17 {
+                let secs = step as f32 * 0.05;
+                for back_layer in [true, false] {
+                    for &place in mark_places(true, back_layer) {
+                        let Some((_opacity, vertices)) =
+                            mark_polygon_grid(CharacterEffect::Bolts, place, secs)
+                        else {
+                            continue;
+                        };
+                        visible_bolts += 1;
+                        for (gx, gy) in vertices {
+                            let px_x = gx * scale;
+                            let px_y = gy * scale;
+                            assert!(
+                                (0.0..=size).contains(&px_x) && (0.0..=size).contains(&px_y),
+                                "bolt vertex ({px_x}, {px_y}) out of {size}x{size} bounds"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(visible_bolts > 0, "bolts must be visible at {size}px");
+        }
+    }
+
+    #[gpui::test]
+    fn working_hexagon_at_20px_renders_and_requests_frames(cx: &mut TestAppContext) {
+        let (_view, vcx) = cx.add_window_view(|_, _| MarkStage {
+            shape: TeamShape::Hexagon,
+            state: CharacterState::Working,
+            size: 20.0,
+        });
+        take_frame_requests();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = vcx.debug_bounds("team-character").expect("20px mark drawn");
+        assert_eq!(f32::from(bounds.size.width), 20.0);
+        assert_eq!(f32::from(bounds.size.height), 20.0);
+        assert!(take_frame_requests() > 0);
     }
 
     struct MarkStage {
