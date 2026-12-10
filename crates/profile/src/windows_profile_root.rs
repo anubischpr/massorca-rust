@@ -458,6 +458,9 @@ fn scan_entries(
             let entry = entry?;
             let path = entry.path();
             let is_dir = entry.file_type()?.is_dir();
+            if is_dir && is_codex_sandbox_dir(root, &path) {
+                continue;
+            }
             if unchanged {
                 if is_dir && !is_desktop_browser_dir(root, &path) {
                     pending.push(path);
@@ -469,10 +472,10 @@ fn scan_entries(
                 .map(|sddl| Descriptor::parse(&sddl))
             {
                 Ok(descriptor) => {
-                    let owned = descriptor.owner.as_ref().is_some_and(|owner| {
-                        trusted.owns(owner)
-                            || (is_codex_sandbox_entry(root, &path) && trusted.may_write(owner))
-                    });
+                    let owned = descriptor
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| trusted.owns(owner));
                     if !owned {
                         clean = false;
                         findings.add_foreign(path);
@@ -518,15 +521,16 @@ fn is_desktop_browser_dir(root: &Path, path: &Path) -> bool {
     )
 }
 
-/// Codex CLI's Windows sandbox helper runs elevated and creates `.sandbox` and `.sandbox-secrets`
-/// under `agents/accounts/codex/<account_id>/` owned by `BUILTIN\Administrators`.
-fn is_codex_sandbox_entry(root: &Path, path: &Path) -> bool {
+/// Codex CLI's Windows sandbox helper runs elevated and grants sandbox SIDs/Administrators ACLs
+/// on `.sandbox`, `.sandbox-secrets`, and `.sandbox-bin` under `agents/accounts/codex/<account_id>/`.
+fn is_codex_sandbox_dir(root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
     let mut parts = rel.components();
     matches!(
         (
+            parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
@@ -539,11 +543,13 @@ fn is_codex_sandbox_entry(root: &Path, path: &Path) -> bool {
             Some(std::path::Component::Normal(codex)),
             Some(std::path::Component::Normal(_account_id)),
             Some(std::path::Component::Normal(sandbox_dir)),
+            None,
         ) if agents.eq_ignore_ascii_case("agents")
             && accounts.eq_ignore_ascii_case("accounts")
             && codex.eq_ignore_ascii_case("codex")
             && (sandbox_dir.eq_ignore_ascii_case(".sandbox")
-                || sandbox_dir.eq_ignore_ascii_case(".sandbox-secrets"))
+                || sandbox_dir.eq_ignore_ascii_case(".sandbox-secrets")
+                || sandbox_dir.eq_ignore_ascii_case(".sandbox-bin"))
     )
 }
 
