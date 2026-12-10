@@ -65,6 +65,8 @@ pub struct GentleShellAdapter {
     tools: HashMap<String, ToolEntry>,
     requests: HashMap<String, Request>,
     warned: HashSet<String>,
+    active_mode: Option<String>,
+    pending_mode_requests: HashMap<String, Option<String>>,
 }
 
 impl Default for GentleShellAdapter {
@@ -88,7 +90,13 @@ impl GentleShellAdapter {
             tools: HashMap::new(),
             requests: HashMap::new(),
             warned: HashSet::new(),
+            active_mode: None,
+            pending_mode_requests: HashMap::new(),
         }
+    }
+
+    pub(super) fn is_bypass_mode(&self) -> bool {
+        matches!(self.active_mode.as_deref(), Some("super-yolo" | "yolo"))
     }
 
     fn next_command_id(&mut self, prefix: &str) -> String {
@@ -101,17 +109,31 @@ impl GentleShellAdapter {
         let command = record["command"].as_str().unwrap_or_default();
         let success = record["success"].as_bool().unwrap_or(false);
         if id == INIT_STATE_ID && command == "get_state" {
-            if success
-                && let Some(agent_ref) = text_of(&record["data"]["sessionId"])
+            if success {
+                if self.active_mode.is_none()
+                    && let Some(mode) = text_of(&record["data"]["permissionMode"])
+                        .or_else(|| text_of(&record["data"]["mode"]))
+                        .filter(|mode| matches!(*mode, "normal" | "auto" | "yolo" | "super-yolo"))
+                {
+                    self.active_mode = Some(mode.to_owned());
+                }
+                if let Some(agent_ref) = text_of(&record["data"]["sessionId"])
                     .or_else(|| text_of(&record["data"]["sessionFile"]))
-            {
-                return vec![JournalOp::LearnRef {
-                    agent_ref: agent_ref.to_owned(),
-                }];
+                {
+                    return vec![JournalOp::LearnRef {
+                        agent_ref: agent_ref.to_owned(),
+                    }];
+                }
             }
             return Vec::new();
         }
+        let prev_mode = self.pending_mode_requests.remove(id);
         if !success {
+            if let Some(previous) = prev_mode
+                && self.pending_mode_requests.is_empty()
+            {
+                self.active_mode = previous;
+            }
             let reason = bounded(text_of(&record["error"]).unwrap_or("command failed")).0;
             if command == "prompt" && !id.starts_with("massorca-mode-") {
                 let mut ops = vec![notice(
@@ -158,6 +180,33 @@ fn line_of(value: &Value) -> Vec<u8> {
 
 impl ChatAdapter for GentleShellAdapter {
     fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+        let mut tokens = planned.iter();
+        while let Some(token) = tokens.next() {
+            match token.as_str() {
+                "--super-yolo" | "--dangerously-skip-permissions" => {
+                    self.active_mode = Some("super-yolo".to_owned());
+                }
+                "--yolo" => {
+                    self.active_mode = Some("yolo".to_owned());
+                }
+                "--mode" | "--permission-mode" => {
+                    if let Some(val) = tokens.next()
+                        && matches!(val.as_str(), "normal" | "auto" | "yolo" | "super-yolo")
+                    {
+                        self.active_mode = Some(val.clone());
+                    }
+                }
+                _ => {
+                    if let Some(val) = token
+                        .strip_prefix("--mode=")
+                        .or_else(|| token.strip_prefix("--permission-mode="))
+                        && matches!(val, "normal" | "auto" | "yolo" | "super-yolo")
+                    {
+                        self.active_mode = Some(val.to_owned());
+                    }
+                }
+            }
+        }
         launch::launch_args(planned)
     }
 
@@ -229,6 +278,8 @@ impl ChatAdapter for GentleShellAdapter {
             return None;
         }
         let id = self.next_command_id("mode");
+        let previous = self.active_mode.replace(mode.id.clone());
+        self.pending_mode_requests.insert(id.clone(), previous);
         Some(launch::mode_command(&id, &mode.id))
     }
 }

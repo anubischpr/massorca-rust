@@ -284,9 +284,18 @@ fn permissions_live_mode_switch_and_interrupt_work() {
     assert_eq!(live_switch[0]["method"], "session/set_mode");
     assert_eq!(live_switch[0]["params"]["modeId"], "plan");
 
-    // Unsupported bypass mode not in availableModes falls back to None (NextResume).
+    // Bypass mode `always-proceed` is supported live; genuinely unknown modes still return None.
+    let bypass_switch = parse_lines(
+        adapter
+            .encode_set_mode(&mode_decl("always-proceed", true))
+            .expect("always-proceed supported live"),
+    );
+    assert_eq!(bypass_switch[0]["method"], "session/set_mode");
+    assert_eq!(bypass_switch[0]["params"]["modeId"], "always-proceed");
+    // Switch back to a non-bypass mode before testing pending approval below.
+    adapter.encode_set_mode(&mode_decl("auto", false));
     assert_eq!(
-        adapter.encode_set_mode(&mode_decl("always-proceed", true)),
+        adapter.encode_set_mode(&mode_decl("unknown-mode", true)),
         None
     );
 
@@ -431,4 +440,60 @@ fn instructions_are_injected_once_into_first_session_prompt() {
         second_text, "follow-up task",
         "instructions must only be injected once per live run"
     );
+}
+
+#[test]
+fn bypass_mode_auto_approves_permission_requests_while_non_bypass_stays_pending() {
+    let permission_req = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-bypass",
+                "toolCall": { "toolCallId": "tc-1", "title": "run_command", "rawInput": { "command": "ls" } },
+                "options": [
+                    { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "opt-always", "name": "Allow always", "kind": "allow_always" },
+                    { "optionId": "opt-deny", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        })
+        .to_string()
+    };
+
+    // Launch in bypass mode (`--dangerously-skip-permissions` -> `always-proceed`).
+    let mut bypass = AntigravityAdapter::new();
+    bypass.launch_args(vec!["--dangerously-skip-permissions".to_owned()]);
+    bypass.session = Session::Open("agy-bypass".to_owned());
+    let ops = bypass.translate(&permission_req(10));
+    let [JournalOp::Send { bytes }] = ops.as_slice() else {
+        panic!("expected immediate Send in bypass mode: {ops:?}");
+    };
+    let sent = parse_lines(bytes.clone());
+    assert_eq!(sent[0]["id"], 10);
+    assert_eq!(sent[0]["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(sent[0]["result"]["outcome"]["optionId"], "opt-always");
+
+    // Non-bypass mode yields ApprovalState::Pending.
+    let mut normal = AntigravityAdapter::new();
+    normal.launch_args(vec!["--mode=auto".to_owned()]);
+    normal.session = Session::Open("agy-bypass".to_owned());
+    let pending_ops = normal.translate(&permission_req(11));
+    assert!(matches!(
+        pending_ops.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Approval(approval),
+            ..
+        }] if approval.state == massorca_protocol::methods::chat::ApprovalState::Pending
+    ));
+
+    // Switching live to `always-proceed` immediately enables auto-approval.
+    assert!(
+        normal
+            .encode_set_mode(&mode_decl("always-proceed", true))
+            .is_some()
+    );
+    let live_ops = normal.translate(&permission_req(12));
+    assert!(matches!(live_ops.as_slice(), [JournalOp::Send { .. }]));
 }

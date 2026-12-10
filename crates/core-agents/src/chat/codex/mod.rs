@@ -93,6 +93,8 @@ pub struct CodexAdapter {
     warned: HashSet<String>,
     /// Whether a live permission mode switch overrides the opened thread's policy on subsequent turns.
     mode_override: bool,
+    /// Active permission mode id when set via live switch.
+    active_mode: Option<String>,
 }
 
 impl Default for CodexAdapter {
@@ -120,7 +122,16 @@ impl CodexAdapter {
             error_shown: false,
             warned: HashSet::new(),
             mode_override: false,
+            active_mode: None,
         }
+    }
+
+    pub(super) fn is_bypass_mode(&self) -> bool {
+        self.plan.sandbox.as_deref() == Some("danger-full-access")
+            || matches!(
+                self.active_mode.as_deref(),
+                Some("full-access" | "danger-full-access")
+            )
     }
 
     /// A request line of MassOrca's own, remembered so its answer is read for what it is.
@@ -319,6 +330,7 @@ impl ChatAdapter for CodexAdapter {
         if self.thread == Thread::Failed || !self.plan.apply_mode(&mode.args) {
             return None;
         }
+        self.active_mode = Some(mode.id.clone());
         if self.thread != Thread::Opening
             || self.sent.values().any(|sent| *sent == Sent::OpenThread)
         {

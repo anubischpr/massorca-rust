@@ -220,3 +220,92 @@ fn a_withdrawn_request_is_cancelled_whatever_thread_its_notice_names() {
         "{withdrawn:?}"
     );
 }
+
+#[test]
+fn bypass_mode_auto_approves_requests_while_non_bypass_stays_pending() {
+    use crate::kind::PermissionModeDecl;
+
+    let cmd_ask = |id: u64| {
+        json!({
+            "id": id,
+            "method": "item/commandExecution/requestApproval",
+            "params": { "threadId": "thr-1", "turnId": "t1", "itemId": "c1", "command": "ls" }
+        })
+    };
+    let file_ask = |id: u64| {
+        json!({
+            "id": id,
+            "method": "item/fileChange/requestApproval",
+            "params": { "threadId": "thr-1", "turnId": "t1", "itemId": "f1" }
+        })
+    };
+
+    // Launch in bypass mode (`--dangerously-bypass-approvals-and-sandbox` -> `danger-full-access`).
+    let (mut bypass, _) = opened(&["--dangerously-bypass-approvals-and-sandbox"]);
+    let cmd_ops = feed(&mut bypass, cmd_ask(60));
+    assert!(approval_added(&cmd_ops).is_none());
+    assert_eq!(
+        sent(&cmd_ops),
+        [json!({ "id": 60, "result": { "decision": "accept" } })]
+    );
+    let file_ops = feed(&mut bypass, file_ask(61));
+    assert!(approval_added(&file_ops).is_none());
+    assert_eq!(
+        sent(&file_ops),
+        [json!({ "id": 61, "result": { "decision": "accept" } })]
+    );
+
+    // Non-bypass (`auto`) yields ApprovalState::Pending.
+    let (mut normal, _) = opened(&[
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+    ]);
+    let (_, pending) = approval_added(&feed(&mut normal, cmd_ask(62))).expect("pending approval");
+    assert_eq!(pending.state, ApprovalState::Pending);
+
+    // Switching live to `full-access` enables auto-approval; switching back restores `Pending`.
+    let mode = |id: &str, args: &[&str]| PermissionModeDecl {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: None,
+        args: args.iter().map(|&s| s.to_owned()).collect(),
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: id == "full-access",
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+    assert_eq!(
+        normal.encode_set_mode(&mode(
+            "full-access",
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        )),
+        Some(Vec::new())
+    );
+    let live_ops = feed(&mut normal, cmd_ask(63));
+    assert!(approval_added(&live_ops).is_none());
+    assert_eq!(
+        sent(&live_ops),
+        [json!({ "id": 63, "result": { "decision": "accept" } })]
+    );
+
+    assert_eq!(
+        normal.encode_set_mode(&mode(
+            "auto",
+            &[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request"
+            ]
+        )),
+        Some(Vec::new())
+    );
+    let (_, back_to_pending) =
+        approval_added(&feed(&mut normal, cmd_ask(64))).expect("pending after switch back");
+    assert_eq!(back_to_pending.state, ApprovalState::Pending);
+}

@@ -103,6 +103,12 @@ impl GentleShellAdapter {
 
     fn confirm_request(&mut self, raw_id: &str, record: &Value) -> Vec<JournalOp> {
         let request_id = format!("{}:{raw_id}", self.run);
+        if self.is_bypass_mode() {
+            self.requests.remove(&request_id);
+            return vec![JournalOp::Send {
+                bytes: confirm_dialog(raw_id, true),
+            }];
+        }
         let title = text_of(&record["title"]).unwrap_or("Confirm action");
         let message = text_of(&record["message"]).unwrap_or(title);
         let (input_summary, truncated) = bounded(message);
@@ -144,6 +150,14 @@ impl GentleShellAdapter {
             }];
         }
         let request_id = format!("{}:{raw_id}", self.run);
+        if self.is_bypass_mode()
+            && let Some(choice) = allow_always.as_deref().or(allow_once.as_deref())
+        {
+            self.requests.remove(&request_id);
+            return vec![JournalOp::Send {
+                bytes: select_dialog(raw_id, choice),
+            }];
+        }
         let title = text_of(&record["title"]).unwrap_or("Choose permission");
         let (input_summary, truncated) = bounded(title);
         let suggestions = allow_always

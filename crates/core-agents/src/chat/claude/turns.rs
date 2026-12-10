@@ -65,8 +65,9 @@ impl ClaudeAdapter {
     pub(super) fn set_mode_line(&mut self, mode: &str) -> Vec<u8> {
         self.next_request += 1;
         let request_id = format!("massorca-mode-{}", self.next_request);
+        let previous = self.permission_mode.replace(mode.to_owned());
         self.pending_mode_requests
-            .insert(request_id.clone(), mode.to_owned());
+            .insert(request_id.clone(), (mode.to_owned(), previous));
         line_of(&json!({
             "type": "control_request",
             "request_id": request_id,
@@ -80,11 +81,15 @@ impl ClaudeAdapter {
         let Some(request_id) = response["request_id"].as_str() else {
             return Vec::new();
         };
-        let requested_mode = self.pending_mode_requests.remove(request_id);
-        let is_mode_request = requested_mode.is_some() || request_id.starts_with("massorca-mode-");
+        let entry = self.pending_mode_requests.remove(request_id);
+        let is_mode_request = entry.is_some() || request_id.starts_with("massorca-mode-");
         if !is_mode_request {
             return Vec::new();
         }
+        let (requested_mode, previous_mode) = match entry {
+            Some((mode, prev)) => (Some(mode), prev),
+            None => (None, None),
+        };
         let subtype = response["subtype"].as_str();
         if subtype == Some("success") {
             let mode = requested_mode
@@ -93,11 +98,15 @@ impl ClaudeAdapter {
             return if mode.is_empty() {
                 Vec::new()
             } else {
+                self.permission_mode = Some(mode.clone());
                 vec![JournalOp::ModeConfirmed { mode }]
             };
         }
         if subtype != Some("error") {
             return Vec::new();
+        }
+        if self.pending_mode_requests.is_empty() {
+            self.permission_mode = previous_mode;
         }
         let reason = text_of(&response["error"]).map_or_else(
             || "the agent refused the mode change.".to_owned(),

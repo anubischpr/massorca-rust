@@ -88,8 +88,10 @@ pub struct ClaudeAdapter {
     allow_bypass_flag: bool,
     /// Whether this run can switch live to a bypass mode via `set_permission_mode`.
     can_switch_bypass_live: bool,
-    /// Mode switch requests awaiting a `control_response`, keyed by `request_id`.
-    pending_mode_requests: HashMap<String, String>,
+    /// Mode switch requests awaiting a `control_response`, keyed by `request_id` -> `(new_mode, previous_mode)`.
+    pending_mode_requests: HashMap<String, (String, Option<String>)>,
+    /// Active session permission mode, tracked from launch args, `system/init`, and live `set_permission_mode`.
+    permission_mode: Option<String>,
 }
 
 impl Default for ClaudeAdapter {
@@ -111,6 +113,7 @@ impl ClaudeAdapter {
             allow_bypass_flag: false,
             can_switch_bypass_live: true,
             pending_mode_requests: HashMap::new(),
+            permission_mode: None,
         }
     }
 
@@ -121,6 +124,10 @@ impl ClaudeAdapter {
             can_switch_bypass_live: allow_bypass_flag,
             ..Self::new()
         }
+    }
+
+    pub(super) fn is_bypass_mode(&self) -> bool {
+        self.permission_mode.as_deref() == Some("bypassPermissions")
     }
 
     /// Forgets what the adapter follows within a turn: its partial messages and its unfinished calls.
@@ -200,6 +207,9 @@ impl ChatAdapter for ClaudeAdapter {
         self.can_switch_bypass_live = self.can_switch_bypass_live
             || self.allow_bypass_flag
             || launch::planned_starts_with_bypass(&planned);
+        if let Some(mode) = launch::planned_mode(&planned) {
+            self.permission_mode = Some(mode);
+        }
         launch::launch_args(planned, self.allow_bypass_flag)
     }
 

@@ -40,8 +40,28 @@ pub(super) fn planned_starts_with_bypass(planned: &[String]) -> bool {
         .windows(2)
         .any(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions")
         || planned.iter().any(|arg| {
-            arg == "--dangerously-skip-permissions" || arg == "--allow-dangerously-skip-permissions"
+            arg == "--dangerously-skip-permissions"
+                || arg == "--allow-dangerously-skip-permissions"
+                || arg == "--permission-mode=bypassPermissions"
         })
+}
+
+/// Extracts the active permission mode specified in `planned` launch arguments, if any.
+pub(super) fn planned_mode(planned: &[String]) -> Option<String> {
+    let mut mode = None;
+    let mut tokens = planned.iter();
+    while let Some(token) = tokens.next() {
+        if token == "--dangerously-skip-permissions" {
+            mode = Some("bypassPermissions".to_owned());
+        } else if token == "--permission-mode" {
+            if let Some(val) = tokens.next() {
+                mode = Some(val.clone());
+            }
+        } else if let Some(val) = token.strip_prefix("--permission-mode=") {
+            mode = Some(val.to_owned());
+        }
+    }
+    mode
 }
 
 /// The person's `text` as one stream-json user message line.

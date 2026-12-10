@@ -1,7 +1,9 @@
 //! `team.board`: a team's Board, its tasks in four columns, each card in its column (capability `teams/1`, decision 0072).
 
+use std::collections::HashMap;
+
 use massorca_core_agents::Agents;
-use massorca_core_store::Store;
+use massorca_core_store::{BotRow, Store};
 use massorca_protocol::methods::tasks::Column;
 use massorca_protocol::methods::teams::{self, Board, BoardCard, BoardColumn, BoardParams};
 use massorca_protocol::{ErrorBody, capabilities};
@@ -42,7 +44,50 @@ pub(super) fn board_of(
         .as_deref()
         .map(|selector| selectors::team_project(store, &team, selector))
         .transpose()?;
-    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let rows = match &project {
+        Some(project) => store
+            .list_tasks_of_project(&project.id)
+            .map_err(store_error)?,
+        None => store.list_tasks(Some(&team.id)).map_err(store_error)?,
+    };
+    let rows = super::run_lists::tasks_in_scope(store, agents, rows)?;
+    let team_names: HashMap<String, String> = match &project {
+        Some(_) => store
+            .list_teams()
+            .map_err(store_error)?
+            .into_iter()
+            .map(|row| (row.id, row.name))
+            .collect(),
+        None => HashMap::from([(team.id.clone(), team.name.clone())]),
+    };
+    let mut team_ids: Vec<String> = match &project {
+        Some(project) => {
+            let mut ids = vec![project.team_id.clone()];
+            ids.extend(
+                store
+                    .list_project_linked_team_ids(&project.id)
+                    .map_err(store_error)?,
+            );
+            if !ids.contains(&team.id) {
+                ids.push(team.id.clone());
+            }
+            for row in &rows {
+                if !ids.contains(&row.team_id) {
+                    ids.push(row.team_id.clone());
+                }
+            }
+            ids
+        }
+        None => vec![team.id.clone()],
+    };
+    team_ids.sort();
+    team_ids.dedup();
+    let mut bots_by_team: HashMap<String, Vec<BotRow>> = HashMap::with_capacity(team_ids.len());
+    for id in team_ids {
+        let bots = store.list_bots(&id).map_err(store_error)?;
+        bots_by_team.insert(id, bots);
+    }
+
     let mut columns: Vec<BoardColumn> = Column::ALL
         .into_iter()
         .map(|column| BoardColumn {
@@ -50,8 +95,7 @@ pub(super) fn board_of(
             cards: Vec::new(),
         })
         .collect();
-    let rows = store.list_tasks(Some(&team.id)).map_err(store_error)?;
-    for row in super::run_lists::tasks_in_scope(store, agents, rows)? {
+    for row in rows {
         if project
             .as_ref()
             .is_some_and(|project| row.project_id.as_deref() != Some(project.id.as_str()))
@@ -59,14 +103,17 @@ pub(super) fn board_of(
             continue;
         }
         let standing = task_state::standing(&row, &task_state::load(agents, &row)?);
+        let bot = row.bot_id.as_ref().and_then(|id| {
+            bots_by_team
+                .get(&row.team_id)
+                .and_then(|bots| bots.iter().find(|bot| &bot.id == id))
+        });
         let card = BoardCard {
             id: row.id.clone(),
             title: row.title.clone(),
-            bot: row
-                .bot_id
-                .as_ref()
-                .and_then(|id| bots.iter().find(|bot| &bot.id == id))
-                .map(|bot| bot.name.clone()),
+            team_id: Some(row.team_id.clone()),
+            team_name: team_names.get(&row.team_id).cloned(),
+            bot: bot.map(|bot| bot.name.clone()),
             bot_id: row.bot_id.clone(),
             state: standing.state,
             last_known: standing.last_known,

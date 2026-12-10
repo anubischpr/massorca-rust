@@ -103,6 +103,12 @@ impl CodexAdapter {
                 },
             ];
         };
+        if self.is_bypass_mode() {
+            self.requests.remove(&request_id);
+            return vec![JournalOp::Send {
+                bytes: result_line(id, json!({ "decision": "accept" })),
+            }];
+        }
         let reason = text_of(&params["reason"]);
         let (tool, what) = if method == COMMAND_APPROVAL {
             ("shell", command_text(&params["command"]))

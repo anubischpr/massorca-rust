@@ -11,12 +11,12 @@ use massorca_protocol::methods::projects::{
 };
 use massorca_protocol::methods::tasks::{self, Task, TaskCreateParams};
 use massorca_protocol::methods::teams::{
-    self, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams, CodeSource, MemorySource,
-    Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamList, TeamMemoryAddParams,
-    TeamMemoryLine, TeamMemoryList, TeamMemoryListParams, TeamMemoryRemoveParams, TeamProject,
-    TeamProjectAddParams, TeamProjectArchiveParams, TeamProjectLinkParams, TeamProjectList,
-    TeamProjectRemoveParams, TeamProjectShowParams, TeamProjectUpdateParams, TeamRef,
-    TeamRemoveParams, TeamUpdateParams,
+    self, Board, BoardParams, Bot, BotAddParams, BotList, BotRemoveParams, BotUpdateParams,
+    CodeSource, MemorySource, Team, TeamAccess, TeamCharacter, TeamCreateParams, TeamList,
+    TeamMemoryAddParams, TeamMemoryLine, TeamMemoryList, TeamMemoryListParams,
+    TeamMemoryRemoveParams, TeamProject, TeamProjectAddParams, TeamProjectArchiveParams,
+    TeamProjectLinkParams, TeamProjectList, TeamProjectRemoveParams, TeamProjectShowParams,
+    TeamProjectUpdateParams, TeamRef, TeamRemoveParams, TeamUpdateParams,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -1635,5 +1635,127 @@ async fn team_projects_link_sibling_teams_and_archive_cleanly() {
         .await
         .expect("beta list after unlink");
     assert!(beta_after.projects.is_empty());
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn shared_linked_project_board_includes_tasks_and_attribution_from_all_linked_teams() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let engineering: Team = client
+        .call(teams::CREATE, &create_params("engineering"))
+        .await
+        .expect("engineering");
+    let marketing: Team = client
+        .call(teams::CREATE, &create_params("marketing"))
+        .await
+        .expect("marketing");
+
+    let ada: Bot = client
+        .call(teams::BOT_ADD, &bot_params("engineering", "ada", true))
+        .await
+        .expect("ada");
+    let leo: Bot = client
+        .call(teams::BOT_ADD, &bot_params("marketing", "leo", true))
+        .await
+        .expect("leo");
+
+    let duwest: TeamProject = client
+        .call(
+            teams::PROJECT_ADD,
+            &TeamProjectAddParams {
+                team: "engineering".to_owned(),
+                name: "duwest".to_owned(),
+                goal: Some("Launch duwest".to_owned()),
+                brief: None,
+                source_project: None,
+                code_source: None,
+            },
+        )
+        .await
+        .expect("project add");
+
+    client
+        .team_project_link_team(&TeamProjectLinkParams {
+            team: "engineering".to_owned(),
+            project: "duwest".to_owned(),
+            target_team: "marketing".to_owned(),
+        })
+        .await
+        .expect("link marketing");
+
+    let eng_task: Task = client
+        .call(
+            tasks::CREATE,
+            &TaskCreateParams {
+                team: "engineering".to_owned(),
+                title: "Build API".to_owned(),
+                body: None,
+                bot: Some("ada".to_owned()),
+                project: Some("duwest".to_owned()),
+                origin: None,
+            },
+        )
+        .await
+        .expect("eng task");
+    let mkt_task: Task = client
+        .call(
+            tasks::CREATE,
+            &TaskCreateParams {
+                team: "marketing".to_owned(),
+                title: "Write launch post".to_owned(),
+                body: None,
+                bot: Some("leo".to_owned()),
+                project: Some("duwest".to_owned()),
+                origin: None,
+            },
+        )
+        .await
+        .expect("mkt task");
+
+    for viewing_team in ["engineering", "marketing"] {
+        let board: Board = client
+            .call(
+                teams::BOARD,
+                &BoardParams {
+                    team: viewing_team.to_owned(),
+                    project: Some("duwest".to_owned()),
+                },
+            )
+            .await
+            .expect("shared project board");
+        assert_eq!(board.project_id.as_deref(), Some(duwest.id.as_str()));
+        let cards: Vec<_> = board
+            .columns
+            .iter()
+            .flat_map(|col| col.cards.iter())
+            .collect();
+        assert_eq!(
+            cards.len(),
+            2,
+            "expected both tasks on {viewing_team} board"
+        );
+
+        let eng_card = cards
+            .iter()
+            .find(|card| card.id == eng_task.id)
+            .expect("engineering card");
+        assert_eq!(eng_card.team_id.as_deref(), Some(engineering.id.as_str()));
+        assert_eq!(eng_card.team_name.as_deref(), Some("engineering"));
+        assert_eq!(eng_card.bot_id.as_deref(), Some(ada.id.as_str()));
+        assert_eq!(eng_card.bot.as_deref(), Some("ada"));
+
+        let mkt_card = cards
+            .iter()
+            .find(|card| card.id == mkt_task.id)
+            .expect("marketing card");
+        assert_eq!(mkt_card.team_id.as_deref(), Some(marketing.id.as_str()));
+        assert_eq!(mkt_card.team_name.as_deref(), Some("marketing"));
+        assert_eq!(mkt_card.bot_id.as_deref(), Some(leo.id.as_str()));
+        assert_eq!(mkt_card.bot.as_deref(), Some("leo"));
+    }
+
     stop(running).await;
 }

@@ -308,3 +308,92 @@ fn live_mode_switch_dialogs_and_interrupt_work() {
         }]
     ));
 }
+
+#[test]
+fn bypass_modes_auto_approve_dialogs_while_non_bypass_stays_pending() {
+    use massorca_protocol::methods::chat::ApprovalState;
+
+    let confirm_req = |id: &str| {
+        json!({
+            "type": "extension_ui_request",
+            "id": id,
+            "method": "confirm",
+            "title": "Run tool",
+            "message": "Allow bash?"
+        })
+        .to_string()
+    };
+    let select_req = |id: &str| {
+        json!({
+            "type": "extension_ui_request",
+            "id": id,
+            "method": "select",
+            "title": "Allow guarded command?",
+            "options": ["Allow once", "Allow for this session", "Deny"]
+        })
+        .to_string()
+    };
+
+    // Non-bypass (`normal` / default) yields ApprovalState::Pending.
+    let mut adapter = GentleShellAdapter::new();
+    let pending_confirm = adapter.translate(&confirm_req("c-1"));
+    assert!(matches!(
+        pending_confirm.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Approval(approval),
+            ..
+        }] if approval.state == ApprovalState::Pending
+    ));
+    let pending_select = adapter.translate(&select_req("s-1"));
+    assert!(matches!(
+        pending_select.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Approval(approval),
+            ..
+        }] if approval.state == ApprovalState::Pending
+    ));
+
+    // Switching to `super-yolo` auto-approves both confirm and select dialogs immediately.
+    assert!(
+        adapter
+            .encode_set_mode(&mode_decl("super-yolo", true))
+            .is_some()
+    );
+    let c_ops = adapter.translate(&confirm_req("c-2"));
+    let [JournalOp::Send { bytes: c_bytes }] = c_ops.as_slice() else {
+        panic!("expected immediate confirm Send in super-yolo");
+    };
+    assert_eq!(
+        parse_line(c_bytes.clone()),
+        json!({ "type": "extension_ui_response", "id": "c-2", "confirmed": true })
+    );
+    let s_ops = adapter.translate(&select_req("s-2"));
+    let [JournalOp::Send { bytes: s_bytes }] = s_ops.as_slice() else {
+        panic!("expected immediate select Send in super-yolo");
+    };
+    assert_eq!(
+        parse_line(s_bytes.clone()),
+        json!({ "type": "extension_ui_response", "id": "s-2", "value": "Allow for this session" })
+    );
+
+    // `yolo` mode also auto-approves dialogs immediately.
+    assert!(adapter.encode_set_mode(&mode_decl("yolo", false)).is_some());
+    assert!(matches!(
+        adapter.translate(&confirm_req("c-3")).as_slice(),
+        [JournalOp::Send { .. }]
+    ));
+
+    // Switching back to `normal` restores Pending behavior.
+    assert!(
+        adapter
+            .encode_set_mode(&mode_decl("normal", false))
+            .is_some()
+    );
+    assert!(matches!(
+        adapter.translate(&confirm_req("c-4")).as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Approval(approval),
+            ..
+        }] if approval.state == ApprovalState::Pending
+    ));
+}

@@ -118,6 +118,8 @@ fn a_board_lists_four_columns_in_order_and_each_card_names_its_bot_and_time() {
     let card = BoardCard {
         id: "k1".to_owned(),
         title: "parse".to_owned(),
+        team_id: None,
+        team_name: None,
         bot_id: Some("b1".to_owned()),
         bot: Some("mara".to_owned()),
         state: CardState::Working,
@@ -541,6 +543,8 @@ fn board_card_and_mission_task_roundtrip_optional_session_id() {
     let card = BoardCard {
         id: "k1".to_owned(),
         title: "parse".to_owned(),
+        team_id: Some("t-eng".to_owned()),
+        team_name: Some("Engineering".to_owned()),
         bot_id: None,
         bot: None,
         state: CardState::Working,
@@ -553,8 +557,12 @@ fn board_card_and_mission_task_roundtrip_optional_session_id() {
         at_ms: 9,
     };
     let encoded_card = serde_json::to_value(&card).unwrap();
+    assert_eq!(encoded_card["team_id"], json!("t-eng"));
+    assert_eq!(encoded_card["team_name"], json!("Engineering"));
     assert_eq!(encoded_card["session_id"], json!("sess-card-1"));
     let decoded_card: BoardCard = serde_json::from_value(encoded_card).unwrap();
+    assert_eq!(decoded_card.team_id.as_deref(), Some("t-eng"));
+    assert_eq!(decoded_card.team_name.as_deref(), Some("Engineering"));
     assert_eq!(decoded_card.session_id.as_deref(), Some("sess-card-1"));
 
     let legacy_card: BoardCard = serde_json::from_value(json!({
@@ -564,6 +572,8 @@ fn board_card_and_mission_task_roundtrip_optional_session_id() {
         "at_ms": 9
     }))
     .unwrap();
+    assert_eq!(legacy_card.team_id, None);
+    assert_eq!(legacy_card.team_name, None);
     assert_eq!(legacy_card.session_id, None);
 
     let mt = MissionTask {

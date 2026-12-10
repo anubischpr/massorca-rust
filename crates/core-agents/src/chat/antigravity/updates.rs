@@ -14,7 +14,6 @@ use crate::chat::claude::{bounded, bounded_name};
 const SKIPPED_UPDATES: &[&str] = &[
     "available_commands_update",
     "config_option_update",
-    "current_mode_update",
     "session_info_update",
     "user_message_chunk",
 ];
@@ -90,6 +89,14 @@ impl AntigravityAdapter {
         let Some(kind) = text_of(&update["sessionUpdate"]) else {
             return Vec::new();
         };
+        if kind == "current_mode_update" {
+            if let Some(mode) =
+                text_of(&update["currentModeId"]).or_else(|| text_of(&update["modeId"]))
+            {
+                self.plan.mode = Some(mode.to_owned());
+            }
+            return Vec::new();
+        }
         if SKIPPED_UPDATES.contains(&kind) {
             return Vec::new();
         }

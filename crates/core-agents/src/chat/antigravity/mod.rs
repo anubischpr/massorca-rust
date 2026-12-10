@@ -82,6 +82,7 @@ pub struct AntigravityAdapter {
     tools: HashMap<String, Tool>,
     requests: HashMap<String, Request>,
     available_modes: HashSet<String>,
+    pending_modes: HashMap<u64, Option<String>>,
     warned: HashSet<String>,
     instructions: Option<String>,
     instructions_sent: bool,
@@ -113,6 +114,7 @@ impl AntigravityAdapter {
             tools: HashMap::new(),
             requests: HashMap::new(),
             available_modes: HashSet::new(),
+            pending_modes: HashMap::new(),
             warned: HashSet::new(),
             instructions: None,
             instructions_sent: false,
@@ -202,14 +204,31 @@ impl AntigravityAdapter {
             }
             (Sent::Prompt, false) => self.prompt_finished(result),
             (Sent::Prompt, true) => self.prompt_failed(error_message(message)),
-            (Sent::SetMode | Sent::SetModel | Sent::SetConfig, true) => vec![notice(
-                NoticeLevel::Warning,
-                format!(
-                    "Antigravity refused an option change: {}",
-                    error_message(message)
-                ),
-            )],
-            (Sent::SetMode | Sent::SetModel | Sent::SetConfig, false) => Vec::new(),
+            (Sent::SetMode | Sent::SetModel | Sent::SetConfig, true) => {
+                if sent == Sent::SetMode
+                    && let Some(previous) = message["id"]
+                        .as_u64()
+                        .and_then(|id| self.pending_modes.remove(&id))
+                    && self.pending_modes.is_empty()
+                {
+                    self.plan.mode = previous;
+                }
+                vec![notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Antigravity refused an option change: {}",
+                        error_message(message)
+                    ),
+                )]
+            }
+            (Sent::SetMode | Sent::SetModel | Sent::SetConfig, false) => {
+                if sent == Sent::SetMode
+                    && let Some(id) = message["id"].as_u64()
+                {
+                    self.pending_modes.remove(&id);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -233,6 +252,11 @@ impl AntigravityAdapter {
             if let Some(id) = text_of(&mode["id"]) {
                 self.available_modes.insert(id.to_owned());
             }
+        }
+        if self.plan.mode.is_none()
+            && let Some(current) = text_of(&result["modes"]["currentModeId"])
+        {
+            self.plan.mode = Some(current.to_owned());
         }
         self.session = Session::Open(session_id.clone());
         let mut ops = vec![JournalOp::LearnRef {
@@ -341,8 +365,14 @@ impl AntigravityAdapter {
     }
 
     fn supports_live_mode(&self, mode_id: &str) -> bool {
-        matches!(mode_id, "auto" | "accept-edits" | "plan" | "default")
-            || self.available_modes.contains(mode_id)
+        matches!(
+            mode_id,
+            "auto" | "accept-edits" | "plan" | "default" | "always-proceed"
+        ) || self.available_modes.contains(mode_id)
+    }
+
+    pub(super) fn is_bypass_mode(&self) -> bool {
+        self.plan.mode.as_deref() == Some("always-proceed")
     }
 
     fn queue_or_send_prompt(&mut self, text: &str, images: &[PromptImage]) -> Vec<u8> {
@@ -528,11 +558,14 @@ impl ChatAdapter for AntigravityAdapter {
             }
             Session::Open(session_id) => {
                 let session_id = session_id.clone();
-                Some(self.send(
+                let previous = self.plan.mode.replace(mode.id.clone());
+                let bytes = self.send(
                     Sent::SetMode,
                     "session/set_mode",
                     json!({ "sessionId": session_id, "modeId": mode.id }),
-                ))
+                );
+                self.pending_modes.insert(self.next_id, previous);
+                Some(bytes)
             }
             Session::Failed => None,
         }

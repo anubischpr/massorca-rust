@@ -31,7 +31,6 @@ const EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write"];
 
 /// `system` subtypes of the vocabulary that carry nothing for the journal.
 const SKIPPED_SYSTEM: &[&str] = &[
-    "init",
     "status",
     "control_request_progress",
     "local_command_output",
@@ -381,6 +380,12 @@ impl ClaudeAdapter {
     pub(super) fn system(&mut self, frame: &Value) -> Vec<JournalOp> {
         let subtype = frame["subtype"].as_str().unwrap_or_default();
         match subtype {
+            "init" => {
+                if let Some(mode) = text_of(&frame["permissionMode"]) {
+                    self.permission_mode = Some(mode.to_owned());
+                }
+                Vec::new()
+            }
             "api_retry" => {
                 let attempt = frame["attempt"].as_u64();
                 let most = frame["max_retries"].as_u64();

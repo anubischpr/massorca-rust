@@ -125,6 +125,15 @@ impl AntigravityAdapter {
             }
         }
 
+        if self.is_bypass_mode()
+            && let Some(option_id) = allow_always.as_deref().or(allow_once.as_deref())
+        {
+            self.requests.remove(&request_id);
+            return vec![JournalOp::Send {
+                bytes: selected_line(id, option_id),
+            }];
+        }
+
         let suggestions = allow_always
             .as_ref()
             .map(|_| {

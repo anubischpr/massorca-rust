@@ -54,6 +54,25 @@ fn accepted(suggestion: &Value) -> Option<ApprovalSuggestion> {
     })
 }
 
+fn allow_line(
+    request_id: &str,
+    input: &Value,
+    permissions: &[Value],
+    tool_use_id: Option<&str>,
+) -> Vec<u8> {
+    let mut response = json!({ "behavior": "allow", "updatedInput": input });
+    if !permissions.is_empty() {
+        response["updatedPermissions"] = Value::Array(permissions.to_vec());
+    }
+    if let Some(id) = tool_use_id {
+        response["toolUseID"] = json!(id);
+    }
+    line_of(&json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response }
+    }))
+}
+
 fn deny_line(request_id: &str, message: &str, tool_use_id: Option<&str>) -> Vec<u8> {
     let mut response = json!({ "behavior": "deny", "message": message });
     if let Some(id) = tool_use_id {
@@ -118,6 +137,12 @@ impl ClaudeAdapter {
             ];
         };
         let input = request["input"].clone();
+        if self.is_bypass_mode() {
+            self.requests.remove(request_id);
+            return vec![JournalOp::Send {
+                bytes: allow_line(request_id, &input, &[], tool_use_id.as_deref()),
+            }];
+        }
         let (raw, suggestions): (Vec<Value>, Vec<ApprovalSuggestion>) =
             request["permission_suggestions"]
                 .as_array()
@@ -183,16 +208,16 @@ impl ClaudeAdapter {
             let message = answer.message.as_deref().unwrap_or(DENIED_MESSAGE);
             return Some(deny_line(request_id, message, tool_use_id));
         }
-        let mut response = json!({ "behavior": "allow", "updatedInput": request.input });
-        if answer.scope == ApprovalScope::Always && !request.accepted.is_empty() {
-            response["updatedPermissions"] = Value::Array(request.accepted.clone());
-        }
-        if let Some(id) = tool_use_id {
-            response["toolUseID"] = json!(id);
-        }
-        Some(line_of(&json!({
-            "type": "control_response",
-            "response": { "subtype": "success", "request_id": request_id, "response": response }
-        })))
+        let permissions = if answer.scope == ApprovalScope::Always {
+            &request.accepted[..]
+        } else {
+            &[]
+        };
+        Some(allow_line(
+            request_id,
+            &request.input,
+            permissions,
+            tool_use_id,
+        ))
     }
 }

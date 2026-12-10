@@ -253,3 +253,70 @@ fn an_unreadable_permission_request_is_denied_and_another_request_refused() {
     assert_eq!(line(bytes)["response"]["subtype"], "error");
     assert_eq!(line(bytes)["response"]["request_id"], "r-4");
 }
+
+#[test]
+fn bypass_mode_auto_approves_permission_requests_while_non_bypass_stays_pending() {
+    use crate::kind::PermissionModeDecl;
+
+    // Launch with `--permission-mode bypassPermissions` auto-approves immediately.
+    let mut bypass = adapter();
+    bypass.launch_args(vec![
+        "--permission-mode".to_owned(),
+        "bypassPermissions".to_owned(),
+    ]);
+    let ops = bypass.translate(&mixed_request("r-bypass", json!({ "command": "ls" })));
+    let [JournalOp::Send { bytes }] = ops.as_slice() else {
+        panic!("expected immediate Send in bypass mode: {ops:?}");
+    };
+    assert_eq!(
+        line(bytes),
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "r-bypass",
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": { "command": "ls" },
+                    "toolUseID": "toolu_12"
+                }
+            }
+        })
+    );
+
+    // `--allow-dangerously-skip-permissions` alone with `auto` is NOT bypass mode -> stays Pending.
+    let mut non_bypass = ClaudeAdapter::for_cli(true);
+    non_bypass.launch_args(vec!["--permission-mode".to_owned(), "auto".to_owned()]);
+    let pending_ops = non_bypass.translate(&mixed_request("r-auto", json!({ "command": "ls" })));
+    assert!(matches!(
+        pending_ops.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Approval(approval),
+            ..
+        }] if approval.state == ApprovalState::Pending
+    ));
+
+    // Live switch to `bypassPermissions` enables immediate auto-approval.
+    let bypass_decl = PermissionModeDecl {
+        id: "bypassPermissions".to_owned(),
+        label: "Bypass".to_owned(),
+        description: None,
+        args: vec![
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+        ],
+        launch_values: Vec::new(),
+        live_switch: None,
+        bypass: true,
+        may_fall_back: false,
+        icon: None,
+        tone: None,
+        selectable: true,
+    };
+    assert!(non_bypass.encode_set_mode(&bypass_decl).is_some());
+    let live_ops = non_bypass.translate(&mixed_request("r-live", json!({ "command": "pwd" })));
+    let [JournalOp::Send { bytes }] = live_ops.as_slice() else {
+        panic!("expected immediate Send after live bypass switch: {live_ops:?}");
+    };
+    assert_eq!(line(bytes)["response"]["response"]["behavior"], "allow");
+}
