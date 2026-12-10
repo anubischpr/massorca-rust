@@ -9,6 +9,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -2173,7 +2174,7 @@ pub(in crate::shell) fn conference_page(
                     .py(px(SPACE_3))
                     .pr(px(SPACE_4))
                     .debug_selector(|| "room-swarm-drawer".to_owned())
-                    .child(swarm_side_panel(swarm_frame, &theme))
+                    .child(swarm_side_panel(swarm_frame, &theme, window, cx))
                     .into_any_element(),
             )
         }
@@ -3210,7 +3211,9 @@ fn parse_md_inlines_slice(
         }
 
         if style.link.is_none()
-            && (rest.starts_with("https://") || rest.starts_with("http://"))
+            && (rest.starts_with("https://")
+                || rest.starts_with("http://")
+                || rest.starts_with("file:///"))
             && (pos == 0
                 || full[..pos]
                     .chars()
@@ -3218,7 +3221,12 @@ fn parse_md_inlines_slice(
                     .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<')))
         {
             let url_len = bare_url_len(rest);
-            if url_len > "https://".len() {
+            let min_len = if rest.starts_with("file:///") {
+                "file:///".len()
+            } else {
+                "https://".len()
+            };
+            if url_len > min_len {
                 flush_plain(&mut plain, ctx, out);
                 let url = &rest[..url_len];
                 out.push(ctx.push_text(
@@ -3585,6 +3593,92 @@ impl DocShaped {
         None
     }
 
+    #[cfg(test)]
+    fn first_link_point(&self, origin: Point<Pixels>) -> Option<(Point<Pixels>, String)> {
+        for row in &self.rows {
+            for seg in &row.segments {
+                if let DocSegment::Text {
+                    range,
+                    line,
+                    x,
+                    links,
+                    ..
+                } = seg
+                    && let Some((link_range, url)) = links.first()
+                {
+                    let start = link_range.start.saturating_sub(range.start);
+                    let end = link_range.end.saturating_sub(range.start).min(range.len());
+                    let left = line.x_for_index(start);
+                    let right = line.x_for_index(end);
+                    let mid_x = origin.x + *x + px((f32::from(left) + f32::from(right)) * 0.5);
+                    let mid_y = origin.y + row.y + px(f32::from(row.height) * 0.5);
+                    return Some((point(mid_x, mid_y), url.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn hover_link_quads(
+        &self,
+        hovered_url: Option<&str>,
+        origin: Point<Pixels>,
+        colors: BubbleColors,
+    ) -> (Vec<PaintQuad>, Vec<PaintQuad>) {
+        let Some(target) = hovered_url else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut bg_quads = Vec::new();
+        let mut underline_quads = Vec::new();
+        let mut hover_bg = Hsla::from(colors.link);
+        hover_bg.a *= 0.16;
+        let underline_color = Hsla::from(colors.link);
+
+        for row in &self.rows {
+            let text_dy =
+                px(((f32::from(row.height) - f32::from(row.text_line_height)) * 0.5).max(0.));
+            for seg in &row.segments {
+                if let DocSegment::Text {
+                    range,
+                    line,
+                    x,
+                    links,
+                    ..
+                } = seg
+                {
+                    for (link_range, url) in links {
+                        if url != target {
+                            continue;
+                        }
+                        let start = link_range.start.saturating_sub(range.start);
+                        let end = link_range.end.saturating_sub(range.start).min(range.len());
+                        let left = line.x_for_index(start);
+                        let right = line.x_for_index(end);
+                        if right > left {
+                            let top = origin.y + row.y + text_dy;
+                            let bottom = top + row.text_line_height;
+                            bg_quads.push(fill(
+                                Bounds::from_corners(
+                                    point(origin.x + *x + left, top),
+                                    point(origin.x + *x + right, bottom),
+                                ),
+                                hover_bg,
+                            ));
+                            underline_quads.push(fill(
+                                Bounds::from_corners(
+                                    point(origin.x + *x + left, bottom - px(2.0)),
+                                    point(origin.x + *x + right, bottom),
+                                ),
+                                underline_color,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (bg_quads, underline_quads)
+    }
+
     fn selection_quads(
         &self,
         range: Range<usize>,
@@ -3662,7 +3756,7 @@ impl DocShaped {
     fn paint(
         &self,
         bounds: Bounds<Pixels>,
-        selection: Vec<PaintQuad>,
+        quads: DocPaintQuads,
         pills: &mut [AnyElement],
         window: &mut Window,
         cx: &mut App,
@@ -3755,7 +3849,10 @@ impl DocShaped {
                     }
                 }
             }
-            for quad in selection {
+            for quad in quads.selection {
+                window.paint_quad(quad);
+            }
+            for quad in quads.link_highlights {
                 window.paint_quad(quad);
             }
             for row in &self.rows {
@@ -3791,6 +3888,9 @@ impl DocShaped {
                         }
                     }
                 }
+            }
+            for quad in quads.link_underlines {
+                window.paint_quad(quad);
             }
         });
     }
@@ -4694,6 +4794,8 @@ struct SelectableMessage {
     selection_bounds: Option<Bounds<Pixels>>,
     selecting: bool,
     mouse_down_pos: Option<Point<Pixels>>,
+    hovered_link: Option<String>,
+    link_feedback: Option<(String, bool)>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     shell: WeakEntity<Shell>,
 }
@@ -4745,6 +4847,8 @@ impl SelectableMessage {
             selection_bounds: None,
             selecting: false,
             mouse_down_pos: None,
+            hovered_link: None,
+            link_feedback: None,
             active_selection,
             shell,
         }
@@ -4791,6 +4895,8 @@ impl SelectableMessage {
             self.shaped = None;
             self.shaped_cache.borrow_mut().clear();
             self.selection_bounds = None;
+            self.hovered_link = None;
+            self.link_feedback = None;
             cx.notify();
         }
     }
@@ -4934,15 +5040,61 @@ impl SelectableMessage {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting {
-            return;
+        let next_hover = if self.selecting {
+            None
+        } else {
+            self.link_at(event.position).map(str::to_owned)
+        };
+        let mut changed = false;
+        if self.hovered_link != next_hover {
+            self.hovered_link = next_hover;
+            changed = true;
         }
-        let prev = self.buffer.selected();
-        let index = self.index_at(event.position);
-        self.buffer.select_to(index);
-        if self.buffer.selected() != prev {
-            self.notify_shell(cx);
+        if self.selecting {
+            let prev = self.buffer.selected();
+            let index = self.index_at(event.position);
+            self.buffer.select_to(index);
+            if self.buffer.selected() != prev {
+                self.notify_shell(cx);
+                changed = true;
+            }
+        }
+        if changed {
             cx.notify();
+        }
+    }
+
+    fn hover_changed(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered && self.hovered_link.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn open_clicked_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.len() >= 7 && url.is_char_boundary(7) && url[..7].eq_ignore_ascii_case("file://") {
+            match decode_file_url(url) {
+                Some(path) if path.exists() => {
+                    cx.open_with_system(&path);
+                    let label = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map_or_else(|| path.display().to_string(), str::to_owned);
+                    self.link_feedback = Some((format!("Opened {label}"), false));
+                }
+                Some(path) => {
+                    self.link_feedback =
+                        Some((format!("File not found: {}", path.display()), true));
+                }
+                None => {
+                    self.link_feedback =
+                        Some((format!("Could not open link: invalid file URL {url}"), true));
+                }
+            }
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            cx.open_url(url);
+            self.link_feedback = Some((format!("Opened {url}"), false));
+        } else {
+            self.link_feedback = Some((format!("Unsupported link: {url}"), true));
         }
     }
 
@@ -4955,7 +5107,7 @@ impl SelectableMessage {
                 && (event.position.y - down_pos.y).abs() <= px(4.0)
                 && let Some(url) = self.link_at(event.position).map(str::to_owned)
             {
-                cx.open_url(&url);
+                self.open_clicked_link(&url, cx);
             }
             if !self.buffer.selected().is_empty() {
                 self.notify_shell(cx);
@@ -4997,15 +5149,36 @@ impl SelectableMessage {
 impl Render for SelectableMessage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selector = self.selector.clone();
-        let colors = bubble_colors(self.tone, &cx.theme().palette);
+        let theme = *cx.theme();
+        let colors = bubble_colors(self.tone, &theme.palette);
+        let cursor = if self.hovered_link.is_some() {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        let feedback = self.link_feedback.as_ref().map(|(text, is_error)| {
+            let line_id = self.line_id.clone();
+            let color = if *is_error {
+                theme.palette.status.danger_fg
+            } else {
+                colors.muted
+            };
+            div()
+                .debug_selector(move || format!("room-link-feedback-{line_id}"))
+                .pt(px(SPACE_1))
+                .text_style(TYPE_CAPTION)
+                .text_color(color)
+                .child(text.clone())
+        });
         div()
             .id(self.id.clone())
             .min_w_0()
             .debug_selector(move || selector.clone())
             .track_focus(&self.focus_handle)
-            .cursor(CursorStyle::IBeam)
+            .cursor(cursor)
             .text_style(TYPE_BODY)
             .text_color(colors.text)
+            .on_hover(cx.listener(Self::hover_changed))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -5014,6 +5187,7 @@ impl Render for SelectableMessage {
             .child(SelectableMessageElement {
                 message: cx.entity(),
             })
+            .children(feedback)
     }
 }
 
@@ -5026,9 +5200,15 @@ struct SelectableRequestState {
     pill_sizes: Vec<(Range<usize>, Size<Pixels>)>,
 }
 
+struct DocPaintQuads {
+    selection: Vec<PaintQuad>,
+    link_highlights: Vec<PaintQuad>,
+    link_underlines: Vec<PaintQuad>,
+}
+
 struct SelectablePrepaint {
     shaped: Rc<DocShaped>,
-    selection: Vec<PaintQuad>,
+    quads: DocPaintQuads,
     pills: Vec<AnyElement>,
 }
 
@@ -5105,6 +5285,8 @@ impl Element for SelectableMessageElement {
         } else {
             Vec::new()
         };
+        let (link_highlights, link_underlines) =
+            shaped.hover_link_quads(msg_ref.hovered_link.as_deref(), bounds.origin, colors);
         let selection_bounds = selection_bounds_from_quads(&selection);
         let mut pills = std::mem::take(&mut state.pills);
         shaped.prepaint_pills(&mut pills, bounds.origin, window, cx);
@@ -5116,7 +5298,11 @@ impl Element for SelectableMessageElement {
         });
         SelectablePrepaint {
             shaped,
-            selection,
+            quads: DocPaintQuads {
+                selection,
+                link_highlights,
+                link_underlines,
+            },
             pills,
         }
     }
@@ -5146,10 +5332,73 @@ impl Element for SelectableMessageElement {
                 }
             });
         }
-        let selection = std::mem::take(&mut prepaint.selection);
+        let quads = DocPaintQuads {
+            selection: std::mem::take(&mut prepaint.quads.selection),
+            link_highlights: std::mem::take(&mut prepaint.quads.link_highlights),
+            link_underlines: std::mem::take(&mut prepaint.quads.link_underlines),
+        };
         prepaint
             .shaped
-            .paint(bounds, selection, &mut prepaint.pills, window, cx);
+            .paint(bounds, quads, &mut prepaint.pills, window, cx);
+    }
+}
+
+/// Decodes a `file:///` (or `file://localhost/...`) URL into a local [`PathBuf`], handling
+/// Windows drive letters (`file:///D:/...`), percent-encoding, and fragment/query stripping.
+fn decode_file_url(url: &str) -> Option<PathBuf> {
+    if url.len() < 7 || !url.is_char_boundary(7) || !url[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let mut rest = &url[7..];
+    if rest.len() >= 10
+        && rest.is_char_boundary(9)
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && rest.as_bytes()[9] == b'/'
+    {
+        rest = &rest[9..];
+    }
+    let path_part = rest.split('#').next().unwrap_or(rest);
+    let path_part = path_part.split('?').next().unwrap_or(path_part);
+    let decoded = percent_decode_url_path(path_part)?;
+    let normalized = strip_windows_drive_leading_slash(&decoded);
+    if normalized.trim().is_empty() || normalized == "/" {
+        return None;
+    }
+    Some(PathBuf::from(normalized))
+}
+
+fn percent_decode_url_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = *bytes.get(idx + 1)?;
+            let lo = *bytes.get(idx + 2)?;
+            let hex = [hi, lo];
+            let hex_str = std::str::from_utf8(&hex).ok()?;
+            let val = u8::from_str_radix(hex_str, 16).ok()?;
+            out.push(val);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_windows_drive_leading_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || matches!(bytes[3], b'/' | b'\\'))
+    {
+        &path[1..]
+    } else {
+        path
     }
 }
 
@@ -5939,8 +6188,24 @@ fn line_view(
     }
 }
 
-/// Compact `[Done] Open on Board`, `View session`, and `Show full response` / `Show less`
-/// action row for bot/task messages.
+/// Maps a task column/status string to its traffic-light [`BadgeTone`].
+fn task_status_badge_tone(column: &str) -> BadgeTone {
+    match column {
+        "Done" => BadgeTone::Success,
+        "Waiting for you" => BadgeTone::Warning,
+        "Running" => BadgeTone::Accent,
+        col if col.eq_ignore_ascii_case("failed")
+            || col.eq_ignore_ascii_case("error")
+            || col.eq_ignore_ascii_case("stuck") =>
+        {
+            BadgeTone::Danger
+        }
+        _ => BadgeTone::Neutral,
+    }
+}
+
+/// Compact `Open on Board`, `View session`, and `Show full response` / `Show less`
+/// action row on the left with a right-aligned traffic-light task status badge.
 #[expect(
     clippy::too_many_arguments,
     reason = "renders compact inline action buttons and task badge for a room line"
@@ -5970,32 +6235,17 @@ fn response_actions_row(
     if let Some(task) = &line.task {
         let board_shell = shell.clone();
         let task_id = task.id.clone();
-        let status_tone = match task.column {
-            "Done" => BadgeTone::Success,
-            "Running" => BadgeTone::Accent,
-            "Waiting for you" => BadgeTone::Warning,
-            _ => BadgeTone::Neutral,
-        };
-        row = row
-            .child(
-                div()
-                    .debug_selector({
-                        let id = line.id.clone();
-                        move || format!("room-task-badge-{id}")
-                    })
-                    .child(Badge::tag(task.column).tone(status_tone)),
-            )
-            .child(
-                Button::new(format!("room-open-board-{}", line.id), "Open on Board")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .on_click(move |_, cx| {
-                        let task_id = task_id.clone();
-                        let _ = board_shell.update(cx, |shell, cx| {
-                            shell.open_board_task(team, task_id, cx);
-                        });
-                    }),
-            );
+        row = row.child(
+            Button::new(format!("room-open-board-{}", line.id), "Open on Board")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let task_id = task_id.clone();
+                    let _ = board_shell.update(cx, |shell, cx| {
+                        shell.open_board_task(team, task_id, cx);
+                    });
+                }),
+        );
     }
     if let Some(sid) = line.session_id.clone() {
         let open_shell = shell.clone();
@@ -6052,6 +6302,18 @@ fn response_actions_row(
                     p.text.tertiary
                 })
                 .child(note_text),
+        );
+    }
+    if let Some(task) = &line.task {
+        let status_tone = task_status_badge_tone(task.column);
+        row = row.child(div().flex_1()).child(
+            div()
+                .flex_none()
+                .debug_selector({
+                    let id = line.id.clone();
+                    move || format!("room-task-badge-{id}")
+                })
+                .child(Badge::text(task.column).tone(status_tone)),
         );
     }
     Some(row.into_any_element())
@@ -9623,7 +9885,7 @@ After table";
     }
 
     #[gpui::test]
-    fn done_badge_sits_flush_left_of_open_on_board_in_action_row(cx: &mut TestAppContext) {
+    fn task_status_badge_sits_on_far_right_of_action_row(cx: &mut TestAppContext) {
         use massorca_protocol::methods::tasks::{
             CardState, Column as WireColumn, Task, TaskOrigin,
         };
@@ -9675,10 +9937,133 @@ After table";
             .debug_bounds("button:room-full-response-badge-order-msg")
             .expect("Show full response button");
 
-        assert!(badge.right() <= open_board.left());
         assert!(open_board.right() <= view_session.left());
         assert!(view_session.right() <= full_resp.left());
+        assert!(full_resp.right() <= badge.left());
         assert!((f32::from(badge.center().y) - f32::from(open_board.center().y)).abs() <= 4.0);
+    }
+
+    #[test]
+    fn task_status_badge_tone_maps_traffic_light_statuses() {
+        assert_eq!(task_status_badge_tone("Done"), BadgeTone::Success);
+        assert_eq!(
+            task_status_badge_tone("Waiting for you"),
+            BadgeTone::Warning
+        );
+        assert_eq!(task_status_badge_tone("Running"), BadgeTone::Accent);
+        assert_eq!(task_status_badge_tone("Failed"), BadgeTone::Danger);
+        assert_eq!(task_status_badge_tone("Error"), BadgeTone::Danger);
+        assert_eq!(task_status_badge_tone("To do"), BadgeTone::Neutral);
+    }
+
+    #[test]
+    fn decode_file_url_handles_windows_drive_letters_percent_encoding_and_fragments() {
+        assert_eq!(
+            decode_file_url("file:///D:/work/repo/notes.md"),
+            Some(PathBuf::from("D:/work/repo/notes.md"))
+        );
+        assert_eq!(
+            decode_file_url("file:///C:/Program%20Files/App/read%25me.txt"),
+            Some(PathBuf::from("C:/Program Files/App/read%me.txt"))
+        );
+        assert_eq!(
+            decode_file_url("file:///D:/repo/src/lib.rs#L12-L20"),
+            Some(PathBuf::from("D:/repo/src/lib.rs"))
+        );
+        assert_eq!(
+            decode_file_url("file://localhost/D%3A/docs/spec.md?raw=1"),
+            Some(PathBuf::from("D:/docs/spec.md"))
+        );
+        assert_eq!(
+            decode_file_url("file:///Users/alice/notes.md"),
+            Some(PathBuf::from("/Users/alice/notes.md"))
+        );
+        assert_eq!(decode_file_url("file:///"), None);
+        assert_eq!(decode_file_url("file://"), None);
+        assert_eq!(decode_file_url("file:///D:/bad%ZZpath"), None);
+        assert_eq!(decode_file_url("https://example.com"), None);
+    }
+
+    #[gpui::test]
+    fn selectable_message_link_hover_and_click_feedback(cx: &mut TestAppContext) {
+        use crate::model::teams::{SampleTeamsSource, TeamsSource};
+        use crate::shell::service_tests::rig;
+
+        let (rig, cx) = rig(cx, &[]);
+        let team_data = SampleTeamsSource.teams().teams()[0].clone();
+        let shell_weak = rig.shell.downgrade();
+        let active_selection = Rc::new(RefCell::new(None));
+
+        struct LinkProbe {
+            message: Entity<SelectableMessage>,
+        }
+        impl gpui::Render for LinkProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p(px(16.0)).child(self.message.clone())
+            }
+        }
+
+        let (probe, probe_cx) = cx.add_window_view(|_, cx| {
+            let message = cx.new(|cx| {
+                SelectableMessage::new(
+                    ElementId::Name("link-probe-msg".into()),
+                    "link-probe-msg".to_owned(),
+                    "See [notes](file:///D:/nonexistent-w8-dir/notes.md) for details.",
+                    "link-msg",
+                    "Mara".to_owned(),
+                    None,
+                    true,
+                    &team_data,
+                    MessageBubbleTone::Bot,
+                    active_selection,
+                    shell_weak,
+                    cx,
+                )
+            });
+            LinkProbe { message }
+        });
+        draw(probe_cx);
+
+        let entity = probe.read_with(probe_cx, |view, _| view.message.clone());
+        let link_point = entity.read_with(probe_cx, |msg, _| {
+            let bounds = msg.bounds.expect("message bounds");
+            let shaped = msg.shaped.as_ref().expect("shaped doc");
+            shaped
+                .first_link_point(bounds.origin)
+                .expect("link coordinates")
+        });
+        assert_eq!(link_point.1, "file:///D:/nonexistent-w8-dir/notes.md");
+
+        // Hover over link -> hovered_link is populated.
+        probe_cx.simulate_mouse_move(link_point.0, None, gpui::Modifiers::none());
+        entity.read_with(probe_cx, |msg, _| {
+            assert_eq!(
+                msg.hovered_link.as_deref(),
+                Some("file:///D:/nonexistent-w8-dir/notes.md")
+            );
+        });
+
+        // Click missing file:/// link -> reports clear error feedback.
+        probe_cx.simulate_mouse_down(link_point.0, MouseButton::Left, gpui::Modifiers::none());
+        probe_cx.simulate_mouse_up(link_point.0, MouseButton::Left, gpui::Modifiers::none());
+        draw(probe_cx);
+
+        entity.read_with(probe_cx, |msg, _| {
+            let feedback = msg.link_feedback.as_ref().expect("link feedback");
+            assert!(feedback.1, "missing file should produce error feedback");
+            assert!(feedback.0.contains("File not found:"));
+        });
+        assert!(
+            probe_cx
+                .debug_bounds("room-link-feedback-link-msg")
+                .is_some()
+        );
+
+        // Hover outside -> hovered_link clears.
+        probe_cx.simulate_mouse_move(point(px(1.0), px(1.0)), None, gpui::Modifiers::none());
+        entity.read_with(probe_cx, |msg, _| {
+            assert_eq!(msg.hovered_link, None);
+        });
     }
 
     #[gpui::test]

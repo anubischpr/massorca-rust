@@ -47,10 +47,7 @@ pub fn live_teams_with_swarm(
     let teams: Vec<Team> = records
         .iter()
         .filter_map(|record| {
-            let swarm = swarms
-                .and_then(|map| map.get(&record.team.id))
-                .and_then(|read| read.state.as_ref().ok());
-            let team = live_team(ids, host, record, kinds, swarm)?;
+            let team = live_team(ids, host, record, kinds, swarms)?;
             team_keys.insert(team.id, record.team.id.clone());
             Some(team)
         })
@@ -66,8 +63,11 @@ fn live_team(
     host: &str,
     record: &TeamRecord,
     kinds: &[AgentKind],
-    swarm: Option<&TeamSwarmState>,
+    swarms: Option<&TeamSwarms>,
 ) -> Option<Team> {
+    let swarm = swarms
+        .and_then(|map| map.get(&record.team.id))
+        .and_then(|read| read.state.as_ref().ok());
     let bots: Vec<Bot> = record
         .bots
         .iter()
@@ -79,6 +79,7 @@ fn live_team(
         .find(|bot| bot.lead)
         .and_then(|bot| ids.get(&bot.id))
         .map(BotId);
+    let team_scope = [record.team.id.as_str()];
     Some(Team {
         id: TeamId(ids.get(&record.team.id)?),
         name: record.team.name.clone(),
@@ -90,7 +91,7 @@ fn live_team(
         lead,
         access: record.team.access,
         workspaces: record.team.workspaces,
-        tasks: live_tasks(ids, &record.board, swarm),
+        tasks: live_tasks(ids, &record.board, &team_scope, swarms),
         projects: record
             .projects
             .iter()
@@ -102,7 +103,7 @@ fn live_team(
                 };
                 owner == record.team.id
             })
-            .filter_map(|project| live_project(ids, project, swarm))
+            .filter_map(|project| live_project(ids, project, swarms))
             .collect(),
         routines: record
             .routines
@@ -181,13 +182,21 @@ fn weekday_of(day: WireWeekday) -> Option<Weekday> {
 fn live_project(
     ids: &TeamIds,
     record: &ProjectRecord,
-    swarm: Option<&TeamSwarmState>,
+    swarms: Option<&TeamSwarms>,
 ) -> Option<Project> {
     let owner_team_id = if record.project.owner_team_id.is_empty() {
         record.project.team_id.clone()
     } else {
         record.project.owner_team_id.clone()
     };
+    let mut scope_ids: Vec<&str> = Vec::with_capacity(1 + record.project.linked_team_ids.len());
+    scope_ids.push(owner_team_id.as_str());
+    for linked in &record.project.linked_team_ids {
+        if linked != &owner_team_id {
+            scope_ids.push(linked.as_str());
+        }
+    }
+    let tasks = live_tasks(ids, &record.board, &scope_ids, swarms);
     Some(Project {
         id: ProjectId(ids.get(&record.project.id)?),
         name: record.project.name.clone(),
@@ -204,20 +213,43 @@ fn live_project(
             .or_else(|| record.project.source_project.clone()),
         link_saved: true,
         code_source: record.project.code_source,
-        tasks: live_tasks(ids, &record.board, swarm),
+        tasks,
     })
 }
 
-/// Matches a Board card id against Swarm mission tasks and active workers.
-fn task_swarm_info(card_id: &str, swarm: Option<&TeamSwarmState>) -> Option<TaskSwarmInfo> {
-    let swarm = swarm?;
-    let mt: &MissionTask = swarm
-        .missions
+/// Matches a Board card id against Swarm mission tasks and active workers across `preferred_teams`
+/// (owner + linked teams), falling back to any team snapshot in `swarms`.
+fn task_swarm_info(
+    card_id: &str,
+    preferred_teams: &[&str],
+    swarms: Option<&TeamSwarms>,
+) -> Option<(TaskSwarmInfo, Option<String>)> {
+    let swarms = swarms?;
+    fn find_in_swarm<'a>(swarm: &'a TeamSwarmState, card_id: &str) -> Option<&'a MissionTask> {
+        swarm
+            .missions
+            .iter()
+            .flat_map(|m| m.tasks.iter())
+            .chain(swarm.queue.running.iter())
+            .chain(swarm.queue.queued.iter())
+            .find(|mt| mt.task_id.as_deref() == Some(card_id))
+    }
+
+    let (mt, swarm) = preferred_teams
         .iter()
-        .flat_map(|m| m.tasks.iter())
-        .chain(swarm.queue.running.iter())
-        .chain(swarm.queue.queued.iter())
-        .find(|mt| mt.task_id.as_deref() == Some(card_id))?;
+        .filter_map(|team_id| {
+            swarms
+                .get(*team_id)
+                .and_then(|read| read.state.as_ref().ok())
+        })
+        .find_map(|swarm| find_in_swarm(swarm, card_id).map(|mt| (mt, swarm)))
+        .or_else(|| {
+            swarms
+                .values()
+                .filter_map(|read| read.state.as_ref().ok())
+                .find_map(|swarm| find_in_swarm(swarm, card_id).map(|mt| (mt, swarm)))
+        })?;
+
     let worker = mt.worker_id.as_deref().and_then(|wid| {
         swarm
             .active_workers
@@ -225,7 +257,7 @@ fn task_swarm_info(card_id: &str, swarm: Option<&TeamSwarmState>) -> Option<Task
             .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
             .find(|w| w.id == wid)
     });
-    Some(TaskSwarmInfo {
+    let info = TaskSwarmInfo {
         mission_task_id: mt.id.clone(),
         mission_id: mt.mission_id.clone(),
         role: mt.role.clone(),
@@ -254,11 +286,17 @@ fn task_swarm_info(card_id: &str, swarm: Option<&TeamSwarmState>) -> Option<Task
             .bring_back
             .clone()
             .or_else(|| worker.and_then(|w| w.bring_back.clone())),
-    })
+    };
+    Some((info, mt.bot_id.clone()))
 }
 
 /// The cards of a Board as the page's tasks, in column order.
-fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> Vec<Task> {
+fn live_tasks(
+    ids: &TeamIds,
+    board: &Board,
+    preferred_teams: &[&str],
+    swarms: Option<&TeamSwarms>,
+) -> Vec<Task> {
     let mut tasks = Vec::new();
     for board_column in &board.columns {
         // A column this build does not know has no page, so its cards are not drawn.
@@ -267,7 +305,11 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
         };
         for card in &board_column.cards {
             if let Some(id) = ids.get(&card.id) {
-                let swarm_info = task_swarm_info(&card.id, swarm);
+                let matched_swarm = task_swarm_info(&card.id, preferred_teams, swarms);
+                let (swarm_info, swarm_bot_id) = match matched_swarm {
+                    Some((info, bot_id)) => (Some(info), bot_id),
+                    None => (None, None),
+                };
                 let effective_column = match column {
                     Column::Open
                         if swarm_info.as_ref().is_some_and(|info| {
@@ -279,6 +321,10 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
                     }
                     other => other,
                 };
+                let session_id = card
+                    .session_id
+                    .clone()
+                    .or_else(|| swarm_info.as_ref().and_then(|info| info.session_id.clone()));
                 tasks.push(Task {
                     id: TaskId(id),
                     title: card.title.clone(),
@@ -286,12 +332,13 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
                     bot: card
                         .bot_id
                         .as_deref()
+                        .or(swarm_bot_id.as_deref())
                         .and_then(|bot| ids.get(bot))
                         .map(BotId),
                     time: None,
                     reach: HostReach::Connected,
                     note: card.error.clone(),
-                    session_id: card.session_id.clone(),
+                    session_id,
                     swarm: swarm_info,
                 });
             }
@@ -1083,5 +1130,153 @@ mod tests {
         assert_eq!(mkt_team.name, "Marketing");
         assert!(mkt_team.has_active_swarm());
         assert_eq!(mkt_team.tasks[0].column, Column::Running);
+    }
+
+    #[test]
+    fn shared_project_keeps_linked_team_live_swarm_state_worker_and_session_id() {
+        use massorca_protocol::methods::teams::{
+            MissionStatus, MonitorState, SwarmCharacter, SwarmWorker, TeamLaneQueue, TeamMission,
+            TeamSwarmConfig,
+        };
+
+        let mut duwest = record("t1", Vec::new());
+        duwest.team.name = "duwest".into();
+        duwest.projects.push(ProjectRecord {
+            project: WireProject {
+                id: "p1".into(),
+                team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: vec!["t2".into()],
+                archived: false,
+                name: "Launch".into(),
+                goal: String::new(),
+                brief: String::new(),
+                created_at_ms: 1,
+                source_project: None,
+                source_project_name: None,
+                source_kind: None,
+                code_source: None,
+            },
+            board: Board {
+                team_id: "t1".into(),
+                project_id: Some("p1".into()),
+                columns: vec![BoardColumn {
+                    column: WireColumn::Open,
+                    cards: vec![card(
+                        "k-mkt",
+                        "Write campaign copy",
+                        Some(("b-mkt", "CopyBot")),
+                        None,
+                    )],
+                }],
+            },
+        });
+        let mut marketing = record("t2", Vec::new());
+        marketing.team.name = "Marketing".into();
+        marketing.bots = vec![WireBot {
+            team_id: "t2".into(),
+            ..wire_bot("b-mkt", "CopyBot", "claude")
+        }];
+        let records = [duwest, marketing];
+
+        let worker = SwarmWorker {
+            id: "w-mkt".into(),
+            team_id: "t2".into(),
+            mission_id: "m-mkt".into(),
+            name: "copy-worker".into(),
+            role: "Copywriter".into(),
+            brief: "Write campaign copy".into(),
+            character: SwarmCharacter::Circle,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: SwarmWorkerStatus::Running,
+            task_id: Some("k-mkt".into()),
+            session_id: Some("s-mkt".into()),
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            closed_at_ms: None,
+        };
+        let mt = MissionTask {
+            id: "mt-mkt".into(),
+            mission_id: "m-mkt".into(),
+            team_id: "t2".into(),
+            task_id: Some("k-mkt".into()),
+            bot_id: Some("b-mkt".into()),
+            bot_name: Some("CopyBot".into()),
+            worker_id: Some("w-mkt".into()),
+            worker_name: Some("copy-worker".into()),
+            worker_character: Some(SwarmCharacter::Circle),
+            session_id: Some("s-mkt".into()),
+            role: "Copywriter".into(),
+            brief: "Write campaign copy".into(),
+            read_only: false,
+            queue_state: MissionTaskQueueState::Running,
+            queue_position: 1,
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+
+        let mut swarms = TeamSwarms::new();
+        swarms.insert(
+            "t2".into(),
+            crate::service::TeamSwarmRead {
+                team: "t2".into(),
+                number: 1,
+                state: Ok(TeamSwarmState {
+                    team_id: "t2".into(),
+                    config: TeamSwarmConfig {
+                        team_id: "t2".into(),
+                        max_concurrent_workers: 5,
+                        updated_at_ms: 1,
+                    },
+                    system_roles: Vec::new(),
+                    monitor_state: MonitorState::Awake,
+                    missions: vec![TeamMission {
+                        id: "m-mkt".into(),
+                        team_id: "t2".into(),
+                        room_message_id: None,
+                        title: "Campaign".into(),
+                        goal: "Write campaign copy".into(),
+                        status: MissionStatus::Active,
+                        coordinator_session_id: None,
+                        monitor_state: MonitorState::Awake,
+                        monitor_last_check_at_ms: None,
+                        tasks: vec![mt.clone()],
+                        workers: vec![worker.clone()],
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                        closed_at_ms: None,
+                    }],
+                    active_workers: vec![worker],
+                    queue: TeamLaneQueue {
+                        capacity: 5,
+                        running_count: 1,
+                        queued_count: 0,
+                        running: vec![mt],
+                        queued: Vec::new(),
+                    },
+                    room_senders: Vec::new(),
+                }),
+            },
+        );
+
+        let ids = numbered(&records);
+        let view = live_teams_with_swarm(&ids, "This PC", &records, &[], Some(&swarms), true);
+        let project = &view.teams()[0].projects[0];
+        let task = &project.tasks[0];
+        assert_eq!(task.column, Column::Running);
+        assert_eq!(task.bot, ids.get("b-mkt").map(BotId));
+        assert_eq!(task.session_id.as_deref(), Some("s-mkt"));
+        let swarm_info = task.swarm.as_ref().expect("swarm info from linked team");
+        assert_eq!(swarm_info.worker_name.as_deref(), Some("copy-worker"));
+        assert_eq!(swarm_info.session_id.as_deref(), Some("s-mkt"));
     }
 }

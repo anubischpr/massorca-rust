@@ -4,12 +4,12 @@
 
 use super::super::Shell;
 use super::home::team_character;
-use super::{board_columns, team_character_state, team_pill};
+use super::{board_columns, team_character_state, team_pill, team_shape};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{BoardOwner, ProjectId, TeamId, TeamPage};
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement, SharedString, Styled, WeakEntity, Window, div,
-    prelude::*, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use massorca_protocol::methods::teams::CodeSource;
 use massorca_ui::components::badge::{Badge, BadgeTone};
@@ -17,8 +17,10 @@ use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::segmented_control::{
     Segment, SegmentedControl, SegmentedSize, SegmentedStyle,
 };
+use massorca_ui::components::team_character::TeamCharacterMark;
 use massorca_ui::tokens::{
-    SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, TYPE_BODY_SM, TYPE_CAPTION, TYPE_TITLE_SM,
+    RADIUS_FULL, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6,
+    SPACE_HALF, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 
@@ -44,7 +46,7 @@ pub(in crate::shell) fn project_page(
     cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
-    let Some(team_data) = model.teams().team(team) else {
+    let Some(_team_data) = model.teams().team(team) else {
         return note("This project is gone.", &theme).into_any_element();
     };
     let Some((owner_team, project_data)) = model.teams().project_owner(team, project) else {
@@ -66,6 +68,7 @@ pub(in crate::shell) fn project_page(
         "Project view",
         vec![Segment::text("Board"), Segment::text("Brief")],
     )
+    // INTEGRATION_SEAM_W8_1: switch to SegmentedStyle::Pill
     .style(SegmentedStyle::Sunken)
     .size(SegmentedSize::Compact)
     .selected(selected_tab)
@@ -79,6 +82,58 @@ pub(in crate::shell) fn project_page(
             cx.notify();
         });
     });
+
+    let mut linked_pills = Vec::new();
+    for linked_key in &project_data.linked_team_ids {
+        let Some(linked_team) = model.teams().team_by_wire_key(linked_key) else {
+            continue;
+        };
+        if linked_team.id == owner_team_id {
+            continue;
+        }
+        let linked_id = linked_team.id;
+        let linked_name = linked_team.name.clone();
+        let linked_char = team_character(linked_team);
+        let linked_state = team_character_state(linked_team);
+        let nav_shell = shell.clone();
+        let palette = theme.palette;
+        linked_pills.push(
+            div()
+                .id(format!("project-linked-team-{}", linked_id.0))
+                .debug_selector(move || format!("project-linked-team-pill-{}", linked_id.0))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1 + SPACE_HALF))
+                .h(px(SIZE_CONTROL_DEFAULT))
+                .px(px(SPACE_2))
+                .rounded(px(RADIUS_FULL))
+                .border_1()
+                .border_color(palette.border.subtle)
+                .bg(palette.surface.sunken)
+                .cursor_pointer()
+                .hover(move |style| style.bg(palette.fill.hover_canvas))
+                .on_click(move |_, _, cx| {
+                    let _ = nav_shell.update(cx, |shell, cx| {
+                        shell
+                            .model
+                            .open_team_page(TeamPage::Project(linked_id, project));
+                        cx.notify();
+                    });
+                })
+                .child(
+                    TeamCharacterMark::new(team_shape(linked_char), linked_name.clone())
+                        .id(format!("project-linked-team-char-{}", linked_id.0))
+                        .size(16.0)
+                        .state(linked_state),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(palette.text.secondary)
+                        .child(linked_name),
+                ),
+        );
+    }
 
     let header = div()
         .flex()
@@ -97,14 +152,15 @@ pub(in crate::shell) fn project_page(
                 .child(project_data.name.clone()),
         )
         .child(team_pill(
-            TeamPage::Project(team, project),
-            &team_data.name,
-            team_character(team_data),
-            team_character_state(team_data),
+            TeamPage::Project(owner_team_id, project),
+            &owner_team.name,
+            team_character(owner_team),
+            team_character_state(owner_team),
             shell,
             window,
             cx,
         ))
+        .children(linked_pills)
         .when(project_data.archived, |row| {
             row.child(
                 div()
@@ -468,5 +524,70 @@ mod tests {
         assert_eq!(code_index(Some(CodeSource::ExistingRepository)), 1);
         assert_eq!(code_index(Some(CodeSource::NewFolderWithGit)), 2);
         assert_eq!(code_index(Some(CodeSource::Unknown)), 0);
+    }
+
+    #[gpui::test]
+    fn shared_project_header_displays_owner_and_all_linked_team_pills(cx: &mut TestAppContext) {
+        use crate::service::fixtures::team as wire_team;
+        use crate::service::{ProjectRecord, StoreUpdate, TeamsRead};
+        use crate::shell::service_tests::{draw, rig};
+        use massorca_protocol::methods::teams::{Board, TeamProject};
+
+        let (rig, cx) = rig(cx, &[]);
+        let mut owner = wire_team("t1", "duwest");
+        owner.projects.push(ProjectRecord {
+            project: TeamProject {
+                id: "tp1".into(),
+                team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: vec!["t2".into()],
+                archived: false,
+                name: "Shared launch".into(),
+                goal: String::new(),
+                brief: String::new(),
+                created_at_ms: 1,
+                source_project: None,
+                source_project_name: None,
+                source_kind: None,
+                code_source: None,
+            },
+            board: Board {
+                project_id: Some("tp1".into()),
+                ..crate::service::fixtures::base_board()
+            },
+        });
+        let marketing = wire_team("t2", "Marketing");
+
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![owner, marketing]),
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        let (owner_id, mkt_id, proj_id) = rig.shell.read_with(cx, |shell, _| {
+            let teams = shell.model().teams();
+            let owner = teams.team_by_wire_key("t1").expect("owner team");
+            let mkt = teams.team_by_wire_key("t2").expect("marketing team");
+            let proj = owner.projects.first().expect("shared project");
+            (owner.id, mkt.id, proj.id)
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell
+                .model
+                .open_team_page(TeamPage::Project(owner_id, proj_id));
+            cx.notify();
+        });
+        draw(cx);
+
+        assert!(cx.debug_bounds("team-pill").is_some());
+        assert_eq!(mkt_id, TeamId(3));
+        assert!(
+            cx.debug_bounds("project-linked-team-pill-3").is_some(),
+            "shared project header must display linked Marketing team pill"
+        );
     }
 }

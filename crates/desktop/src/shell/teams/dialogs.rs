@@ -25,8 +25,7 @@ use crate::model::service_view::LOCAL_HOST;
 use crate::model::shell::HostReach;
 use crate::model::teams::{
     Bot, BotChange, BotForm, BotId, LINK_NOT_SAVED, MemoryId, NewBot, NewTeam, ProjectId,
-    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, check_name,
-    new_team_access_hint,
+    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, access_line, check_name,
 };
 use crate::model::workspace_flow::{DialogCopy, DialogKind};
 use crate::service::ServiceHandle;
@@ -37,8 +36,8 @@ use gpui::{
 };
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::teams::{
-    BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, TeamCharacter, TeamCreateParams,
-    TeamSwarmConfigUpdateParams, TeamUpdateParams,
+    BotAddParams, BotRemoveParams, BotUpdateParams, CodeSource, TeamAccess, TeamCharacter,
+    TeamCreateParams, TeamSwarmConfigUpdateParams, TeamUpdateParams,
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant, DialogWidth};
@@ -70,6 +69,8 @@ pub(in crate::shell) struct TeamFormDialog {
     purpose: Entity<TextField>,
     mode: TeamFormMode,
     workspaces: bool,
+    access: TeamAccess,
+    advanced_open: bool,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
@@ -86,10 +87,19 @@ pub(in crate::shell) enum TeamFormMode {
         team: TeamId,
         /// The values the form opened with; the edit sends only what differs from them.
         opened: TeamForm,
+        opened_access: TeamAccess,
         brands: BTreeMap<String, AgentBrand>,
         max_concurrent_workers: u32,
         opened_max_workers: u32,
     },
+}
+
+struct TeamEditValues {
+    team: TeamId,
+    opened: TeamForm,
+    form: TeamForm,
+    changed_access: Option<TeamAccess>,
+    changed_cap: Option<u32>,
 }
 
 impl TeamFormDialog {
@@ -98,28 +108,33 @@ impl TeamFormDialog {
         matches!(self.mode, TeamFormMode::Edit { .. })
     }
 
-    /// The team an Edit team form changes, the values it opened with, its values now, and any changed concurrency cap;
+    /// The team an Edit team form changes, the values it opened with, its values now, and any changed access/concurrency cap;
     /// `None` for a New team form.
-    fn edit_values(&self, cx: &App) -> Option<(TeamId, TeamForm, TeamForm, Option<u32>)> {
+    fn edit_values(&self, cx: &App) -> Option<TeamEditValues> {
         match &self.mode {
             TeamFormMode::New { .. } => None,
             TeamFormMode::Edit {
                 team,
                 opened,
+                opened_access,
                 max_concurrent_workers,
                 opened_max_workers,
                 ..
-            } => Some((
-                *team,
-                opened.clone(),
-                TeamForm {
+            } => Some(TeamEditValues {
+                team: *team,
+                opened: opened.clone(),
+                form: TeamForm {
                     name: self.name.read(cx).text().to_owned(),
                     purpose: self.purpose.read(cx).text().to_owned(),
                     character: opened.character,
                     workspaces: self.workspaces,
                 },
-                (*max_concurrent_workers != *opened_max_workers).then_some(*max_concurrent_workers),
-            )),
+                changed_access: (self.access != *opened_access
+                    && self.access != TeamAccess::Unknown)
+                    .then_some(self.access),
+                changed_cap: (*max_concurrent_workers != *opened_max_workers)
+                    .then_some(*max_concurrent_workers),
+            }),
         }
     }
 }
@@ -372,6 +387,8 @@ impl Shell {
                 host: 0,
             },
             workspaces: false,
+            access: TeamAccess::Full,
+            advanced_open: false,
             error: None,
             _subscriptions: vec![name_events, purpose_events, host_events],
         }));
@@ -609,6 +626,24 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn toggle_team_form_advanced(&mut self, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::Team(dialog)) = &mut self.team_dialog {
+            dialog.advanced_open = !dialog.advanced_open;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_team_access_choice(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::Team(dialog)) = &mut self.team_dialog {
+            dialog.access = if index == 1 {
+                TeamAccess::Default
+            } else {
+                TeamAccess::Full
+            };
+        }
+        cx.notify();
+    }
+
     /// Adjusts the Swarm concurrency cap (`1..=64`, default `5`) on the Edit team form.
     pub(super) fn set_edit_team_max_workers(&mut self, delta: i32, cx: &mut Context<Self>) {
         if let Some(TeamDialog::Team(TeamFormDialog {
@@ -643,9 +678,7 @@ impl Shell {
         let dialog = match (dialog, self.service.clone()) {
             (TeamDialog::Team(dialog), Some(service)) => {
                 return match dialog.edit_values(cx) {
-                    Some((team, opened, form, cap)) => {
-                        self.send_edit_team(service, dialog, team, &opened, &form, cap, cx)
-                    }
+                    Some(values) => self.send_edit_team(service, dialog, values, cx),
                     None => self.send_new_team(service, dialog, cx),
                 };
             }
@@ -735,22 +768,30 @@ impl Shell {
     /// Creates the team of a New team form, or changes the team of an Edit team form, on sample data.
     fn save_team_locally(&mut self, dialog: &TeamFormDialog, cx: &App) -> Result<(), TeamError> {
         match &dialog.mode {
-            TeamFormMode::New { host, .. } => self
-                .model
-                .teams_mut()
-                .create_team(NewTeam {
+            TeamFormMode::New { host, .. } => {
+                let id = self.model.teams_mut().create_team(NewTeam {
                     name: dialog.name.read(cx).text().to_owned(),
                     purpose: dialog.purpose.read(cx).text().to_owned(),
                     host: *host,
                     workspaces: dialog.workspaces,
-                })
-                .map(|_| ()),
+                })?;
+                if dialog.access != TeamAccess::Full {
+                    let _ = self.model.teams_mut().set_access(id, dialog.access);
+                }
+                Ok(())
+            }
             TeamFormMode::Edit { .. } => {
-                let Some((team, opened, form, _)) = dialog.edit_values(cx) else {
+                let Some(values) = dialog.edit_values(cx) else {
                     return Ok(());
                 };
-                let change = self.team_change(team, &opened, &form)?;
-                self.model.teams_mut().change_team(team, &change)
+                let change = self.team_change(values.team, &values.opened, &values.form)?;
+                if !change.is_empty() {
+                    self.model.teams_mut().change_team(values.team, &change)?;
+                }
+                if let Some(access) = values.changed_access {
+                    self.model.teams_mut().set_access(values.team, access)?;
+                }
+                Ok(())
             }
         }
     }
@@ -768,44 +809,38 @@ impl Shell {
 
     /// Sends the Edit team form: `team.update` carries only the fields it changed, `team.swarm_config_update`
     /// runs if the concurrency cap changed, and an unchanged form sends nothing.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "collects team form state, diff, and optional Swarm concurrency cap update"
-    )]
     fn send_edit_team(
         &mut self,
         service: ServiceHandle,
         dialog: TeamFormDialog,
-        team: TeamId,
-        opened: &TeamForm,
-        form: &TeamForm,
-        max_concurrent_workers: Option<u32>,
+        values: TeamEditValues,
         cx: &mut Context<Self>,
     ) {
         cx.notify();
-        let change = match self.team_change(team, opened, form) {
+        let change = match self.team_change(values.team, &values.opened, &values.form) {
             Ok(change) => change,
             Err(error) => {
                 let message = error.message().into();
                 return self.finish_team_dialog(TeamDialog::Team(dialog), Some(message), cx);
             }
         };
-        if change.is_empty() && max_concurrent_workers.is_none() {
+        if change.is_empty() && values.changed_access.is_none() && values.changed_cap.is_none() {
             return cx.notify();
         }
-        let Some(key) = self.team_key(team, cx) else {
+        let Some(key) = self.team_key(values.team, cx) else {
             let message = TeamError::Missing.message().into();
             return self.finish_team_dialog(TeamDialog::Team(dialog), Some(message), cx);
         };
-        let params = (!change.is_empty()).then(|| TeamUpdateParams {
-            team: key.clone(),
-            name: change.name,
-            purpose: change.purpose,
-            character: change.character,
-            access: None,
-            workspaces: change.workspaces,
-        });
-        let config_params = max_concurrent_workers.map(|cap| TeamSwarmConfigUpdateParams {
+        let params =
+            (!change.is_empty() || values.changed_access.is_some()).then(|| TeamUpdateParams {
+                team: key.clone(),
+                name: change.name,
+                purpose: change.purpose,
+                character: change.character,
+                access: values.changed_access,
+                workspaces: change.workspaces,
+            });
+        let config_params = values.changed_cap.map(|cap| TeamSwarmConfigUpdateParams {
             team: key,
             max_concurrent_workers: cap,
         });
@@ -843,6 +878,8 @@ impl Shell {
         let name = dialog.name.read(cx).text().to_owned();
         let purpose = dialog.purpose.read(cx).text().to_owned();
         let workspaces = dialog.workspaces;
+        // Default Full leaves access as None so the server applies its admin/non-admin safety fallback.
+        let access = (dialog.access != TeamAccess::Full).then_some(dialog.access);
         let form = TeamDialog::Team(dialog);
         let name = match check_name(&name) {
             Ok(name) => name,
@@ -852,8 +889,7 @@ impl Shell {
             name,
             purpose: Self::non_empty(&purpose),
             character: None,
-            // The service picks: full for a host-admin caller, default for a standard device, which may not ask for full.
-            access: None,
+            access,
             workspaces: Some(workspaces),
         };
         cx.spawn(async move |this, cx| {
@@ -1924,11 +1960,14 @@ impl Shell {
             mode: TeamFormMode::Edit {
                 team,
                 opened: TeamForm::of(&current),
+                opened_access: current.access,
                 brands,
                 max_concurrent_workers,
                 opened_max_workers: max_concurrent_workers,
             },
             workspaces: current.workspaces,
+            access: current.access,
+            advanced_open: false,
             error: None,
             _subscriptions: vec![name_events, purpose_events],
         }));
@@ -2122,14 +2161,91 @@ fn team_form_view(
             .child(workspaces)
             .child(helper),
     );
-    if matches!(form.mode, TeamFormMode::New { .. }) {
-        body = body.child(
+    let p = theme.palette;
+    let adv_shell = shell.clone();
+    let adv_chevron = if form.advanced_open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let advanced_toggle = div()
+        .id("team-form-advanced-toggle")
+        .debug_selector(|| "team-form-advanced-toggle".to_owned())
+        .role(Role::Button)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .hover(move |style| style.bg(p.fill.hover_canvas))
+        .on_click(move |_, _, cx| {
+            let _ = adv_shell.update(cx, |shell, cx| shell.toggle_team_form_advanced(cx));
+        })
+        .child(
+            Icon::new(adv_chevron)
+                .size(IconSize::Small)
+                .color(p.text.secondary),
+        )
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.primary)
+                .child("Advanced options"),
+        );
+    let mut advanced_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .child(advanced_toggle);
+    if form.advanced_open {
+        let access_field: gpui::AnyElement = if form.access == TeamAccess::Unknown {
             div()
                 .text_style(TYPE_BODY_SM)
-                .text_color(theme.palette.text.secondary)
-                .child(new_team_access_hint()),
+                .text_color(p.text.tertiary)
+                .child(access_line(TeamAccess::Unknown))
+                .into_any_element()
+        } else {
+            let access_shell = shell.clone();
+            let selected = usize::from(form.access == TeamAccess::Default);
+            let control = SegmentedControl::new(
+                "team-form-access",
+                "Permission level",
+                vec![
+                    Segment::text("Full access / Bypass"),
+                    Segment::text("Ask before running"),
+                ],
+            )
+            .selected(selected)
+            .on_change(move |index, _, cx| {
+                let _ = access_shell.update(cx, |shell, cx| {
+                    shell.set_team_access_choice(index, cx);
+                });
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .child(labeled_field("Permission level", control, &theme))
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(access_line(form.access)),
+                )
+                .into_any_element()
+        };
+        advanced_section = advanced_section.child(
+            div()
+                .debug_selector(|| "team-form-advanced-body".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .pl(px(SPACE_3))
+                .child(access_field),
         );
     }
+    body = body.child(advanced_section);
     let can_submit = !form.name.read(cx).text().trim().is_empty();
     let (on_action, on_dismiss) = (shell.clone(), shell.clone());
     let (id, title, action) = match &form.mode {
@@ -4710,5 +4826,134 @@ mod tests {
             connected_to_code_summary(true, None, CodeSource::None),
             "Not connected to code"
         );
+    }
+
+    #[gpui::test]
+    fn new_team_advanced_options_defaults_to_bypass_and_sends_access_none_or_default(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[]);
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![team("t1", "Desarrollo")]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        // Default leaves access as None (Full access / Bypass).
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.open_new_team(window, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("team-form-advanced-body").is_none());
+        click(cx, "team-form-advanced-toggle");
+        draw(cx);
+        assert!(cx.debug_bounds("team-form-advanced-body").is_some());
+        let name = rig
+            .shell
+            .read_with(cx, |shell, _| match &shell.team_dialog {
+                Some(TeamDialog::Team(form)) => {
+                    assert_eq!(form.access, TeamAccess::Full);
+                    form.name.clone()
+                }
+                other => panic!("expected New team dialog, found {other:?}"),
+            });
+        name.update_in(cx, |field, window, cx| field.set_text("Ops", window, cx));
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::CreateTeam { params, reply })) = next_call(&mut rig)
+        else {
+            panic!("expected CreateTeam command");
+        };
+        assert_eq!(params.access, None);
+        let _ = reply.send(Ok(team("t2", "Ops").team));
+        cx.run_until_parked();
+
+        // Switching to Ask before running sends Some(TeamAccess::Default).
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.open_new_team(window, cx));
+        draw(cx);
+        click(cx, "team-form-advanced-toggle");
+        draw(cx);
+        click(cx, "segment-label-1");
+        draw(cx);
+        let name = rig
+            .shell
+            .read_with(cx, |shell, _| match &shell.team_dialog {
+                Some(TeamDialog::Team(form)) => {
+                    assert_eq!(form.access, TeamAccess::Default);
+                    form.name.clone()
+                }
+                other => panic!("expected New team dialog, found {other:?}"),
+            });
+        name.update_in(cx, |field, window, cx| {
+            field.set_text("Security", window, cx)
+        });
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::CreateTeam { params, .. })) = next_call(&mut rig)
+        else {
+            panic!("expected CreateTeam command");
+        };
+        assert_eq!(params.access, Some(TeamAccess::Default));
+    }
+
+    #[gpui::test]
+    fn edit_team_sends_access_only_when_changed(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, &[]);
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![team("t1", "Desarrollo")]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        // Changing name only leaves params.access == None.
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx)
+        });
+        draw(cx);
+        let name = rig
+            .shell
+            .read_with(cx, |shell, _| match &shell.team_dialog {
+                Some(TeamDialog::Team(form)) => form.name.clone(),
+                other => panic!("expected Edit team dialog, found {other:?}"),
+            });
+        name.update_in(cx, |field, window, cx| {
+            field.set_text("Platform", window, cx)
+        });
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateTeam { params, reply })) = next_call(&mut rig)
+        else {
+            panic!("expected UpdateTeam command");
+        };
+        assert_eq!(params.name.as_deref(), Some("Platform"));
+        assert_eq!(params.access, None);
+        let _ = reply.send(Ok(team("t1", "Platform").team));
+        cx.run_until_parked();
+
+        // Changing permission level sends params.access == Some(TeamAccess::Default).
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_team_edit(TeamId(1), window, cx)
+        });
+        draw(cx);
+        click(cx, "team-form-advanced-toggle");
+        draw(cx);
+        click(cx, "segment-label-1");
+        draw(cx);
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateTeam { params, .. })) = next_call(&mut rig)
+        else {
+            panic!("expected UpdateTeam command");
+        };
+        assert_eq!(params.name, None);
+        assert_eq!(params.access, Some(TeamAccess::Default));
     }
 }

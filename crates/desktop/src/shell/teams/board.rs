@@ -535,6 +535,11 @@ fn board_card(
             None => built.unassigned(),
         },
     };
+    if let Some(source_team_name) = &card.source_team_name
+        && matches!(owner, BoardOwner::Project(..))
+    {
+        built = built.badge(source_team_name.clone(), BadgeTone::Info);
+    }
     if let (Some(initial), Some(current)) = (
         card.initial_bot.as_deref(),
         card.bot
@@ -690,7 +695,11 @@ fn build_task_detail(
     task_id: TaskId,
 ) -> Option<TaskDetailView> {
     let team_id = match owner {
-        BoardOwner::Team(team) | BoardOwner::Project(team, _) => team,
+        BoardOwner::Team(team) => team,
+        BoardOwner::Project(team, project) => teams
+            .project_owner(team, project)
+            .map(|(owner, _)| owner.id)
+            .unwrap_or(team),
     };
     let team_row = teams.team(team_id)?;
     let task = teams
@@ -701,7 +710,15 @@ fn build_task_detail(
 
     let assignee = task
         .bot
-        .and_then(|bot_id| team_row.bot(bot_id).map(|b| b.name.clone()))
+        .and_then(|bot_id| {
+            team_row.bot(bot_id).or_else(|| {
+                teams
+                    .teams()
+                    .iter()
+                    .find_map(|candidate| candidate.bot(bot_id))
+            })
+        })
+        .map(|b| b.name.clone())
         .or_else(|| task.swarm.as_ref().and_then(|s| s.worker_name.clone()));
     let initial_bot = teams.initial_bot_for_task(team_id, &task, assignee.as_deref());
     let mention_handle = assignee.clone();
@@ -711,17 +728,34 @@ fn build_task_detail(
 
     let board_card_wire = store.and_then(|s| {
         let tk = task_key.as_deref()?;
-        let team_key = team_key.as_deref()?;
-        let record = s.teams.as_ref()?.iter().find(|r| r.team.id == team_key)?;
-        record
-            .board
-            .columns
-            .iter()
-            .chain(record.projects.iter().flat_map(|p| p.board.columns.iter()))
-            .flat_map(|col| col.cards.iter())
-            .find(|c| c.id == tk)
-            .cloned()
+        let records = s.teams.as_ref()?;
+        let find_card = |record: &crate::service::TeamRecord| {
+            record
+                .board
+                .columns
+                .iter()
+                .chain(record.projects.iter().flat_map(|p| p.board.columns.iter()))
+                .flat_map(|col| col.cards.iter())
+                .find(|c| c.id == tk)
+                .cloned()
+        };
+        team_key
+            .as_deref()
+            .and_then(|key| records.iter().find(|r| r.team.id == key))
+            .and_then(find_card)
+            .or_else(|| records.iter().find_map(find_card))
     });
+    let effective_team_key = store
+        .and_then(|s| {
+            let wire_card = board_card_wire.as_ref()?;
+            let records = s.teams.as_ref()?;
+            let owner_record = team_key
+                .as_deref()
+                .and_then(|key| records.iter().find(|r| r.team.id == key))
+                .unwrap_or(&records[0]);
+            TeamsState::wire_card_team_meta(wire_card, owner_record, records).0
+        })
+        .or(team_key.clone());
 
     let (state_label, state_tone) = match board_card_wire.as_ref().map(|c| c.state) {
         Some(CardState::NotStarted) => ("Open", BadgeTone::Neutral),
@@ -741,7 +775,7 @@ fn build_task_detail(
     let session = store.and_then(|s| {
         resolve_task_session(
             s,
-            team_key.as_deref(),
+            effective_team_key.as_deref(),
             task_key.as_deref(),
             board_card_wire.as_ref(),
             &task,
@@ -831,16 +865,35 @@ fn resolve_task_session<'a>(
     card: Option<&massorca_protocol::methods::teams::BoardCard>,
     task: &crate::model::teams::Task,
 ) -> Option<&'a AgentSession> {
-    if let (Some(tkey), Some(kkey)) = (team_key, task_key)
-        && let Some(swarm_read) = store.team_swarms.get(tkey)
-        && let Ok(swarm) = &swarm_read.state
+    if let Some(sid) = task
+        .session_id
+        .as_deref()
+        .or_else(|| task.swarm.as_ref().and_then(|s| s.session_id.as_deref()))
+        .or_else(|| card.and_then(|c| c.session_id.as_deref()))
+        && let Some(found) = store.agents.iter().find(|s| s.id == sid)
     {
-        let worker_session = swarm
-            .active_workers
-            .iter()
-            .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
-            .find(|w| w.task_id.as_deref() == Some(kkey))
-            .and_then(|w| w.session_id.as_deref());
+        return Some(found);
+    }
+    if let Some(kkey) = task_key {
+        let find_worker_session = |swarm: &'a massorca_protocol::methods::teams::TeamSwarmState| {
+            swarm
+                .active_workers
+                .iter()
+                .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                .find(|w| w.task_id.as_deref() == Some(kkey))
+                .and_then(|w| w.session_id.as_deref())
+        };
+        let worker_session = team_key
+            .and_then(|tkey| store.team_swarms.get(tkey))
+            .and_then(|read| read.state.as_ref().ok())
+            .and_then(find_worker_session)
+            .or_else(|| {
+                store
+                    .team_swarms
+                    .values()
+                    .filter_map(|read| read.state.as_ref().ok())
+                    .find_map(find_worker_session)
+            });
         if let Some(sid) = worker_session
             && let Some(found) = store.agents.iter().find(|s| s.id == sid)
         {
@@ -2648,6 +2701,115 @@ mod tests {
             assert_eq!(detail.transcript_entries[3].label, "Notice (info)");
             assert_eq!(detail.transcript_entries[4].label, "Auditor");
             assert_eq!(detail.last_bot_message, None);
+        });
+    }
+
+    #[gpui::test]
+    fn shared_project_board_renders_linked_team_card_with_bot_and_team_pill(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::service::fixtures::{base_board_card, base_team_project, team};
+        use crate::service::{ProjectRecord, StoreUpdate, TeamsRead};
+        use crate::shell::service_tests::{click, draw, rig};
+        use massorca_protocol::methods::tasks::{CardState, Column as WireColumn};
+        use massorca_protocol::methods::teams::{
+            Board, BoardCard as WireBoardCard, BoardColumn as WireBoardColumn, Bot as WireBot,
+            TeamCharacter, TeamProject,
+        };
+
+        let (rig, cx) = rig(cx, &[]);
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+
+        let mut duwest = team("t1", "duwest");
+        duwest.projects.push(ProjectRecord {
+            project: TeamProject {
+                id: "tp1".into(),
+                team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: vec!["t2".into()],
+                name: "Shared Launch".into(),
+                ..base_team_project()
+            },
+            board: Board {
+                team_id: "t1".into(),
+                project_id: Some("tp1".into()),
+                columns: vec![WireBoardColumn {
+                    column: WireColumn::Running,
+                    cards: vec![WireBoardCard {
+                        id: "k-mkt".into(),
+                        title: "Draft launch post".into(),
+                        bot_id: Some("b-mkt".into()),
+                        bot: Some("CopyBot".into()),
+                        state: CardState::Working,
+                        ..base_board_card()
+                    }],
+                }],
+            },
+        });
+        let mut marketing = team("t2", "Marketing");
+        marketing.bots = vec![WireBot {
+            id: "b-mkt".into(),
+            team_id: "t2".into(),
+            name: "CopyBot".into(),
+            job: "Copywriter".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at_ms: 1,
+            skills: Vec::new(),
+            character: TeamCharacter::Circle,
+        }];
+
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![duwest, marketing]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        let (owner_id, proj_id) = rig.shell.read_with(cx, |shell, _| {
+            let owner = shell
+                .model()
+                .teams()
+                .team_by_wire_key("t1")
+                .expect("duwest");
+            (owner.id, owner.projects[0].id)
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.press_mode_switch();
+            shell
+                .model
+                .open_team_page(TeamPage::Project(owner_id, proj_id));
+            cx.notify();
+        });
+        draw(cx);
+
+        assert!(cx.debug_bounds("board-card-bot").is_some());
+        assert!(
+            cx.debug_bounds("board-card-badge").is_some(),
+            "linked team card on shared project must render team pill"
+        );
+        click(cx, "board-card-select");
+        draw(cx);
+        assert!(cx.debug_bounds("board-detail-assignee").is_some());
+        rig.shell.read_with(cx, |shell, cx| {
+            let store = shell.store.read(cx).state();
+            let task_id = shell
+                .model()
+                .teams()
+                .selected_board_task(BoardOwner::Project(owner_id, proj_id))
+                .expect("selected task");
+            let detail = build_task_detail(
+                shell.model().teams(),
+                Some(store),
+                BoardOwner::Project(owner_id, proj_id),
+                task_id,
+            )
+            .expect("detail");
+            assert_eq!(detail.assignee.as_deref(), Some("CopyBot"));
         });
     }
 }

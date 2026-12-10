@@ -5,7 +5,8 @@ use super::filters::keeps;
 use super::state::{TeamError, TeamsState};
 use super::types::{BoardOwner, Column, Pick, Task, TaskId, TaskSwarmInfo};
 use crate::model::shell::HostReach;
-use massorca_protocol::methods::teams::TeamCharacter;
+use crate::service::TeamRecord;
+use massorca_protocol::methods::teams::{BoardCard as WireBoardCard, TeamCharacter};
 
 /// One card of a Board column, as the page draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +17,10 @@ pub struct CardView {
     /// The initial bot/worker that started this task when a different actor later took over or completed it.
     pub initial_bot: Option<String>,
     pub bot_character: Option<TeamCharacter>,
+    /// Wire id of the team owning this card when it belongs to a linked team on a shared project.
+    pub source_team_id: Option<String>,
+    /// Display name of the linked team owning this card when it differs from the project owner.
+    pub source_team_name: Option<String>,
     pub time: Option<String>,
     pub note: Option<String>,
     pub reach: HostReach,
@@ -25,6 +30,49 @@ pub struct CardView {
     pub lifted: bool,
     /// Linked Swarm mission task metadata (lane queue, ephemeral worker, bring-back status).
     pub swarm: Option<TaskSwarmInfo>,
+}
+
+impl TeamsState {
+    /// Resolves `(team_id, team_name)` for a wire `BoardCard` across `owner_team` and `all_teams`.
+    pub fn wire_card_team_meta(
+        wire_card: &WireBoardCard,
+        owner_team: &TeamRecord,
+        all_teams: &[TeamRecord],
+    ) -> (Option<String>, Option<String>) {
+        // INTEGRATION_SEAM_W8_10: prefer wire_card.team_id / wire_card.team_name
+        if let Some(bot_id) = wire_card.bot_id.as_deref()
+            && let Some(source) = owner_team
+                .bots
+                .iter()
+                .any(|bot| bot.id == bot_id)
+                .then_some(owner_team)
+                .or_else(|| {
+                    all_teams
+                        .iter()
+                        .find(|record| record.bots.iter().any(|bot| bot.id == bot_id))
+                })
+        {
+            return (Some(source.team.id.clone()), Some(source.team.name.clone()));
+        }
+        if let Some(bot_name) = wire_card.bot.as_deref()
+            && let Some(source) = owner_team
+                .bots
+                .iter()
+                .any(|bot| bot.name.eq_ignore_ascii_case(bot_name))
+                .then_some(owner_team)
+                .or_else(|| {
+                    all_teams.iter().find(|record| {
+                        record
+                            .bots
+                            .iter()
+                            .any(|bot| bot.name.eq_ignore_ascii_case(bot_name))
+                    })
+                })
+        {
+            return (Some(source.team.id.clone()), Some(source.team.name.clone()));
+        }
+        (None, None)
+    }
 }
 
 /// One column of a Board and its cards, in the order they show.
@@ -169,35 +217,58 @@ impl TeamsState {
     /// The Board as the page draws it. A picked card sits where the keys would drop it.
     pub fn board_view(&self, board: BoardOwner) -> Option<BoardView> {
         let team = match board {
-            BoardOwner::Team(team) | BoardOwner::Project(team, _) => self.team(team)?,
+            BoardOwner::Team(team) => self.team(team)?,
+            BoardOwner::Project(team, project) => self
+                .project_owner(team, project)
+                .map(|(owner, _)| owner)
+                .or_else(|| self.team(team))?,
         };
         let tasks = self.tasks(board)?;
         let pick = self.pick().filter(|pick| pick.board == board);
         let card = |task: &Task| {
-            let bot = task
-                .bot
-                .and_then(|id| team.bot(id))
-                .map(|bot| bot.name.clone());
+            let resolved_bot = task.bot.and_then(|id| {
+                team.bot(id).map(|bot| (team, bot)).or_else(|| {
+                    self.teams()
+                        .iter()
+                        .find_map(|candidate| candidate.bot(id).map(|bot| (candidate, bot)))
+                })
+            });
+            let bot = resolved_bot.map(|(_, bot)| bot.name.clone());
             let current_actor = bot
                 .as_deref()
                 .or_else(|| task.swarm.as_ref().and_then(|s| s.worker_name.as_deref()));
-            let initial_bot = resolve_initial_bot(team, task, current_actor);
+            let swarm_team = task.swarm.as_ref().and_then(|info| {
+                std::iter::once(team)
+                    .chain(self.teams().iter())
+                    .find(|candidate| {
+                        candidate.swarm.as_ref().is_some_and(|swarm| {
+                            swarm.missions.iter().any(|m| m.id == info.mission_id)
+                        })
+                    })
+            });
+            let initial_bot = resolve_initial_bot(swarm_team.unwrap_or(team), task, current_actor);
+            let source_team = resolved_bot
+                .map(|(src, _)| src)
+                .or(swarm_team)
+                .filter(|src| src.id != team.id);
+            let source_team_id = source_team.map(|src| {
+                self.team_wire_key(src.id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("t{}", src.id.0))
+            });
+            let source_team_name = source_team.map(|src| src.name.clone());
             CardView {
                 id: task.id,
                 title: task.title.clone(),
                 bot,
                 initial_bot,
-                bot_character: task
-                    .bot
-                    .and_then(|id| team.bot(id))
-                    .map(|bot| bot.character),
+                bot_character: resolved_bot.map(|(_, bot)| bot.character),
+                source_team_id,
+                source_team_name,
                 time: task.time.clone(),
                 note: task.note.clone(),
                 reach: task.reach,
-                kind_unavailable: task
-                    .bot
-                    .and_then(|id| team.bot(id))
-                    .and_then(|bot| bot.kind_unavailable),
+                kind_unavailable: resolved_bot.and_then(|(_, bot)| bot.kind_unavailable),
                 lifted: pick.is_some_and(|pick| pick.task == task.id),
                 swarm: task.swarm.clone(),
             }
@@ -261,8 +332,21 @@ impl TeamsState {
         task: &Task,
         current_actor: Option<&str>,
     ) -> Option<String> {
-        let team = self.team(team)?;
-        resolve_initial_bot(team, task, current_actor)
+        let owner = self.team(team)?;
+        let swarm_team = task
+            .swarm
+            .as_ref()
+            .and_then(|info| {
+                std::iter::once(owner)
+                    .chain(self.teams().iter())
+                    .find(|candidate| {
+                        candidate.swarm.as_ref().is_some_and(|swarm| {
+                            swarm.missions.iter().any(|m| m.id == info.mission_id)
+                        })
+                    })
+            })
+            .unwrap_or(owner);
+        resolve_initial_bot(swarm_team, task, current_actor)
     }
 }
 
@@ -331,7 +415,7 @@ mod tests {
     use super::super::filters::{ProjectFilter, desarrollo_with_project_card};
     use super::super::sample::SampleTeamsSource;
     use super::super::sample::TeamsSource;
-    use super::super::types::{ProjectId, TeamId};
+    use super::super::types::{BotId, ProjectId, TeamId};
     use super::*;
 
     fn team() -> TeamId {
@@ -704,5 +788,164 @@ mod tests {
             .pick_task(BoardOwner::Team(team()), TaskId(1))
             .unwrap();
         assert_eq!(state.highlighted_task(), None);
+    }
+
+    #[test]
+    fn shared_project_board_view_resolves_linked_team_bots_and_source_team_meta() {
+        use super::super::types::{Bot, Project, Team};
+        use crate::service::fixtures::{base_board, base_board_card, team as wire_team};
+        use massorca_protocol::methods::teams::{Board, BoardColumn, Bot as WireBot, TeamAccess};
+
+        let owner_bot = Bot {
+            id: BotId(10),
+            name: "DevBot".into(),
+            role: "Engineering".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            agent: None,
+            kind_unavailable: None,
+            skills: Vec::new(),
+            character: TeamCharacter::Triangle,
+        };
+        let mkt_bot = Bot {
+            id: BotId(20),
+            name: "CopyBot".into(),
+            role: "Copywriter".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            agent: None,
+            kind_unavailable: None,
+            skills: Vec::new(),
+            character: TeamCharacter::Circle,
+        };
+        let duwest = Team {
+            id: TeamId(1),
+            name: "duwest".into(),
+            character: TeamCharacter::Triangle,
+            purpose: String::new(),
+            host: "This PC".into(),
+            reach: HostReach::Connected,
+            bots: vec![owner_bot],
+            lead: None,
+            access: TeamAccess::Full,
+            workspaces: false,
+            tasks: Vec::new(),
+            projects: vec![Project {
+                id: ProjectId(100),
+                name: "Launch".into(),
+                goal: String::new(),
+                brief: String::new(),
+                owner_team_id: "t-duwest".into(),
+                linked_team_ids: vec!["t-mkt".into()],
+                archived: false,
+                source_project: None,
+                link: None,
+                link_saved: true,
+                code_source: None,
+                tasks: vec![
+                    Task {
+                        id: TaskId(1),
+                        title: "Owner task".into(),
+                        column: Column::Open,
+                        bot: Some(BotId(10)),
+                        time: None,
+                        reach: HostReach::Connected,
+                        note: None,
+                        session_id: None,
+                        swarm: None,
+                    },
+                    Task {
+                        id: TaskId(2),
+                        title: "Marketing task".into(),
+                        column: Column::Running,
+                        bot: Some(BotId(20)),
+                        time: None,
+                        reach: HostReach::Connected,
+                        note: None,
+                        session_id: None,
+                        swarm: None,
+                    },
+                ],
+            }],
+            routines: Vec::new(),
+            addresses: Vec::new(),
+            memory: Vec::new(),
+            files: Vec::new(),
+            swarm: None,
+        };
+        let marketing = Team {
+            id: TeamId(2),
+            name: "Marketing".into(),
+            character: TeamCharacter::Circle,
+            purpose: String::new(),
+            host: "This PC".into(),
+            reach: HostReach::Connected,
+            bots: vec![mkt_bot],
+            lead: None,
+            access: TeamAccess::Full,
+            workspaces: false,
+            tasks: Vec::new(),
+            projects: Vec::new(),
+            routines: Vec::new(),
+            addresses: Vec::new(),
+            memory: Vec::new(),
+            files: Vec::new(),
+            swarm: None,
+        };
+
+        let mut state = TeamsState::connected(Vec::new(), vec![duwest, marketing]);
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(TeamId(1), "t-duwest".into());
+        keys.insert(TeamId(2), "t-mkt".into());
+        state.set_team_keys(keys);
+
+        let view = state
+            .board_view(BoardOwner::Project(TeamId(1), ProjectId(100)))
+            .expect("project board view");
+        let owner_card = &view.columns[0].cards[0];
+        assert_eq!(owner_card.bot.as_deref(), Some("DevBot"));
+        assert_eq!(owner_card.source_team_id, None);
+        assert_eq!(owner_card.source_team_name, None);
+
+        let mkt_card = &view.columns[1].cards[0];
+        assert_eq!(mkt_card.bot.as_deref(), Some("CopyBot"));
+        assert_eq!(mkt_card.bot_character, Some(TeamCharacter::Circle));
+        assert_eq!(mkt_card.source_team_id.as_deref(), Some("t-mkt"));
+        assert_eq!(mkt_card.source_team_name.as_deref(), Some("Marketing"));
+
+        // Verify wire_card_team_meta resolves Marketing from bot_id across all_teams.
+        let mut owner_rec = wire_team("t-duwest", "duwest");
+        owner_rec.board = Board {
+            team_id: "t-duwest".into(),
+            columns: Vec::<BoardColumn>::new(),
+            ..base_board()
+        };
+        let mut mkt_rec = wire_team("t-mkt", "Marketing");
+        mkt_rec.bots = vec![WireBot {
+            id: "b-mkt".into(),
+            team_id: "t-mkt".into(),
+            name: "CopyBot".into(),
+            job: "Copywriter".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at_ms: 1,
+            skills: Vec::new(),
+            character: TeamCharacter::Circle,
+        }];
+        let wire_card = WireBoardCard {
+            id: "k-mkt".into(),
+            title: "Marketing task".into(),
+            bot_id: Some("b-mkt".into()),
+            bot: Some("CopyBot".into()),
+            ..base_board_card()
+        };
+        assert_eq!(
+            TeamsState::wire_card_team_meta(&wire_card, &owner_rec, &[owner_rec.clone(), mkt_rec]),
+            (Some("t-mkt".to_owned()), Some("Marketing".to_owned()))
+        );
     }
 }

@@ -7,8 +7,8 @@ use super::{
 };
 use crate::model::teams::{BotId, Column, RoomLine, Speaker, Team};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    WeakEntity, div, prelude::*, px,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Styled, WeakEntity, Window, div, prelude::*, px,
 };
 use massorca_protocol::methods::teams::{
     BringBackStatus, MissionStatus, MissionTask, MissionTaskQueueState, MonitorState,
@@ -24,10 +24,11 @@ use massorca_ui::components::segmented_control::{
 };
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::tokens::{
-    RADIUS_LG, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
-    TYPE_CAPTION,
+    RADIUS_FULL, RADIUS_LG, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION,
 };
-use massorca_ui::{IconName, TextStyled, Theme};
+use massorca_ui::{Icon, IconName, IconSize, TextStyled, Theme};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 pub(super) use side_panel::{SwarmPanelFrame, SwarmPanelTab, swarm_side_panel};
@@ -162,6 +163,8 @@ mod side_panel {
     pub(in super::super) fn swarm_side_panel(
         frame: SwarmPanelFrame<'_>,
         theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let p = theme.palette;
         let segments: Vec<Segment> = SwarmPanelTab::ALL
@@ -171,6 +174,7 @@ mod side_panel {
         let on_tab = frame.on_tab.clone();
         let tabs = SegmentedControl::new("swarm-panel-tabs", "Swarm panel tabs", segments)
             .selected(frame.tab.index())
+            // INTEGRATION_SEAM_W8_1: switch to SegmentedStyle::Pill
             .style(SegmentedStyle::Sunken)
             .size(SegmentedSize::Compact)
             .on_change(move |index, _, cx| {
@@ -197,7 +201,7 @@ mod side_panel {
 
         let body = match frame.tab {
             SwarmPanelTab::Board => render_board_tab(&frame, theme),
-            SwarmPanelTab::Overview => render_overview_tab(&frame, theme),
+            SwarmPanelTab::Overview => render_overview_tab(&frame, theme, window, cx),
             SwarmPanelTab::Members => render_members_tab(&frame, theme),
         };
 
@@ -419,83 +423,29 @@ mod side_panel {
         }
     }
 
-    fn render_overview_tab(frame: &SwarmPanelFrame<'_>, theme: &Theme) -> AnyElement {
-        let p = theme.palette;
+    const OVERVIEW_COMPACT_LIMIT: usize = 6;
+
+    #[derive(Default)]
+    struct OverviewUiState {
+        summary_collapsed: bool,
+        show_all_tasks: bool,
+        collapsed_missions: BTreeSet<String>,
+    }
+
+    fn render_overview_tab(
+        frame: &SwarmPanelFrame<'_>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let team = frame.team;
-        let swarm = team.swarm.as_ref();
-        let (running, queued, capacity) = swarm.map_or((0, 0, 5), |s| {
-            (
-                s.queue.running_count,
-                s.queue.queued_count,
-                s.queue.capacity,
-            )
-        });
-        let counts_text = if queued > 0 {
-            format!("{running}/{capacity} running · {queued} queued")
-        } else {
-            format!("{running}/{capacity} running")
-        };
-        let monitor_awake = swarm.is_some_and(|s| s.monitor_state == MonitorState::Awake);
-        let monitor_shape = swarm_shape(
-            team.system_role(SystemRoleKind::Monitor)
-                .map_or(SwarmCharacter::Diamond, |r| r.character),
-        );
-
-        let status_strip = div()
-            .debug_selector(|| "swarm-overview-status".to_owned())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_2))
-            .rounded(px(RADIUS_MD))
-            .border_1()
-            .border_color(p.border.subtle)
-            .bg(p.surface.sunken)
-            .child(
-                div()
-                    .debug_selector(|| "swarm-overview-concurrency".to_owned())
-                    .child(Badge::tag(counts_text).tone(if running > 0 {
-                        BadgeTone::Accent
-                    } else {
-                        BadgeTone::Neutral
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .debug_selector(|| "swarm-overview-monitor".to_owned())
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_1))
-                    .child(
-                        TeamCharacterMark::new(monitor_shape, "Monitor")
-                            .id("swarm-overview-monitor-char")
-                            .size(16.0)
-                            .state(monitor_character_state(team)),
-                    )
-                    .child(
-                        Badge::text(if monitor_awake {
-                            "Monitor: Awake"
-                        } else {
-                            "Monitor: Sleeping"
-                        })
-                        .tone(if monitor_awake {
-                            BadgeTone::Info
-                        } else {
-                            BadgeTone::Neutral
-                        }),
-                    ),
-            );
-
         let mut col = div()
             .debug_selector(|| "swarm-panel-overview".to_owned())
             .flex()
             .flex_col()
-            .gap(px(SPACE_3))
-            .child(status_strip);
+            .gap(px(SPACE_3));
 
-        let Some(swarm) = swarm else {
+        let Some(swarm) = team.swarm.as_ref() else {
             return col.child(empty_overview_box(theme)).into_any_element();
         };
 
@@ -509,16 +459,353 @@ mod side_panel {
             .iter()
             .filter(|m| !matches!(m.status, MissionStatus::Planning | MissionStatus::Active))
             .collect();
+        let ordered_missions: Vec<&TeamMission> =
+            active_missions.into_iter().chain(past_missions).collect();
 
-        if active_missions.is_empty() && past_missions.is_empty() {
-            col = col.child(empty_overview_box(theme));
-        } else {
-            for mission in active_missions.into_iter().chain(past_missions) {
-                col = col.child(overview_mission_card(frame, swarm, mission, theme));
-            }
+        if ordered_missions.is_empty() {
+            return col.child(empty_overview_box(theme)).into_any_element();
+        }
+
+        let ui_state = window.use_keyed_state(
+            SharedString::from(format!("swarm-overview-ui-{}", team.id.0)),
+            cx,
+            |_, _| OverviewUiState::default(),
+        );
+        let (summary_collapsed, show_all_tasks, collapsed_missions) = {
+            let state = ui_state.read(cx);
+            (
+                state.summary_collapsed,
+                state.show_all_tasks,
+                state.collapsed_missions.clone(),
+            )
+        };
+
+        let all_tasks: Vec<(&TeamMission, &MissionTask)> = ordered_missions
+            .iter()
+            .flat_map(|mission| mission.tasks.iter().map(move |task| (*mission, task)))
+            .collect();
+
+        col = col.child(overview_summary_card(
+            frame,
+            swarm,
+            &all_tasks,
+            summary_collapsed,
+            show_all_tasks,
+            &ui_state,
+            theme,
+        ));
+
+        let p = theme.palette;
+        col = col.child(
+            div()
+                .debug_selector(|| "swarm-overview-threads-heading".to_owned())
+                .pt(px(SPACE_1))
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(p.text.primary)
+                .child("Threads"),
+        );
+
+        for mission in ordered_missions {
+            let collapsed = collapsed_missions.contains(&mission.id);
+            col = col.child(overview_thread_card(
+                frame, swarm, mission, collapsed, &ui_state, theme,
+            ));
         }
 
         col.into_any_element()
+    }
+
+    fn task_status_icon(state: MissionTaskQueueState, theme: &Theme) -> AnyElement {
+        let p = theme.palette;
+        let (icon, color) = match state {
+            MissionTaskQueueState::Done => (IconName::CircleCheck, p.status.success_fg),
+            MissionTaskQueueState::Running => (IconName::CircleDot, p.accent.fg),
+            MissionTaskQueueState::Queued => (IconName::Clock, p.status.warning_fg),
+            MissionTaskQueueState::Failed => (IconName::CircleAlert, p.status.danger_fg),
+            MissionTaskQueueState::Cancelled | MissionTaskQueueState::Unknown => {
+                (IconName::Circle, p.text.tertiary)
+            }
+        };
+        Icon::new(icon)
+            .size(IconSize::Small)
+            .color(color)
+            .into_any_element()
+    }
+
+    fn resolve_task_session(swarm: &TeamSwarmState, task: &MissionTask) -> Option<String> {
+        task.session_id.clone().or_else(|| {
+            task.worker_id.as_deref().and_then(|wid| {
+                swarm
+                    .active_workers
+                    .iter()
+                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                    .find(|w| w.id == wid)
+                    .and_then(|w| w.session_id.clone())
+            })
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders compact clickable character pill for an overview task row"
+    )]
+    fn overview_worker_pill(
+        pill_id: String,
+        selector: String,
+        assignee: String,
+        shape: TeamShape,
+        state: CharacterState,
+        session_id: Option<String>,
+        title: Option<String>,
+        on_view_session: &ViewSessionCallback,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let mut pill = div()
+            .id(pill_id.clone())
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(SPACE_1))
+            .h(px(22.0))
+            .px(px(SPACE_2))
+            .rounded(px(RADIUS_FULL))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.raised)
+            .child(
+                TeamCharacterMark::new(shape, assignee.clone())
+                    .id(format!("{pill_id}-char"))
+                    .size(14.0)
+                    .state(state),
+            )
+            .child(
+                div()
+                    .max_w(px(92.0))
+                    .truncate()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.primary)
+                    .child(assignee.clone()),
+            );
+        if let Some(sid) = session_id {
+            let on_view = on_view_session.clone();
+            pill = pill
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    on_view(sid.clone(), assignee.clone(), title.clone(), cx);
+                });
+        }
+        pill.into_any_element()
+    }
+
+    fn overview_summary_card(
+        frame: &SwarmPanelFrame<'_>,
+        swarm: &TeamSwarmState,
+        all_tasks: &[(&TeamMission, &MissionTask)],
+        summary_collapsed: bool,
+        show_all_tasks: bool,
+        ui_state: &gpui::Entity<OverviewUiState>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let total_count = all_tasks.len();
+        let done_count = all_tasks
+            .iter()
+            .filter(|(_, t)| t.queue_state == MissionTaskQueueState::Done)
+            .count();
+        let has_failed = all_tasks
+            .iter()
+            .any(|(_, t)| t.queue_state == MissionTaskQueueState::Failed);
+        let has_running = all_tasks
+            .iter()
+            .any(|(_, t)| t.queue_state == MissionTaskQueueState::Running);
+
+        let (summary_icon, summary_icon_color) = if total_count > 0 && done_count == total_count {
+            (IconName::CircleCheck, p.status.success_fg)
+        } else if has_failed {
+            (IconName::CircleAlert, p.status.danger_fg)
+        } else if has_running {
+            (IconName::LoaderCircle, p.accent.fg)
+        } else {
+            (IconName::CircleDashed, p.text.tertiary)
+        };
+
+        let toggle_state = ui_state.clone();
+        let chevron = if summary_collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let header = div()
+            .id("swarm-overview-summary-toggle")
+            .debug_selector(|| "swarm-overview-summary-toggle".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                toggle_state.update(cx, |state, cx| {
+                    state.summary_collapsed = !state.summary_collapsed;
+                    cx.notify();
+                });
+            })
+            .child(
+                Icon::new(summary_icon)
+                    .size(IconSize::Small)
+                    .color(summary_icon_color),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(format!("{done_count} of {total_count}")),
+                    )
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child("tasks done"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
+
+        let mut card = div()
+            .debug_selector(|| "swarm-overview-summary".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
+
+        if summary_collapsed || all_tasks.is_empty() {
+            return card.into_any_element();
+        }
+
+        let visible_count = if show_all_tasks {
+            all_tasks.len()
+        } else {
+            all_tasks.len().min(OVERVIEW_COMPACT_LIMIT)
+        };
+
+        for (mission, task) in &all_tasks[..visible_count] {
+            let (assignee, shape, state) = assignee_visual(frame.team, swarm, task);
+            let session_id = resolve_task_session(swarm, task);
+            let row_title = if task.role.trim().is_empty() {
+                task.brief.clone()
+            } else {
+                format!("{} — {}", task.role, task.brief)
+            };
+            let subtitle = if mission.goal.trim().is_empty() {
+                mission.title.clone()
+            } else {
+                mission.goal.clone()
+            };
+            let pill = overview_worker_pill(
+                format!("swarm-overview-summary-pill-{}", task.id),
+                format!("swarm-overview-summary-pill-{}", task.id),
+                assignee,
+                shape,
+                state,
+                session_id,
+                Some(row_title.clone()),
+                &frame.on_view_session,
+                theme,
+            );
+
+            card = card.child(
+                div()
+                    .debug_selector({
+                        let id = task.id.clone();
+                        move || format!("swarm-overview-summary-row-{id}")
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .child(task_status_icon(task.queue_state, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_style(TYPE_BODY_SM)
+                                    .text_color(p.text.primary)
+                                    .child(row_title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_style(TYPE_CAPTION)
+                                    .text_color(p.text.tertiary)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(pill),
+            );
+        }
+
+        if all_tasks.len() > OVERVIEW_COMPACT_LIMIT {
+            let more_state = ui_state.clone();
+            let toggle_label = if show_all_tasks {
+                "Show less".to_owned()
+            } else {
+                format!("+{} more", all_tasks.len() - OVERVIEW_COMPACT_LIMIT)
+            };
+            card = card.child(
+                div()
+                    .id("swarm-overview-show-more")
+                    .debug_selector(|| "swarm-overview-show-more".to_owned())
+                    .flex()
+                    .items_center()
+                    .px(px(SPACE_3))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, _, cx| {
+                        more_state.update(cx, |state, cx| {
+                            state.show_all_tasks = !state.show_all_tasks;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(toggle_label),
+                    ),
+            );
+        }
+
+        card.into_any_element()
     }
 
     fn empty_overview_box(theme: &Theme) -> AnyElement {
@@ -548,21 +835,23 @@ mod side_panel {
             .into_any_element()
     }
 
-    fn overview_mission_card(
+    fn overview_thread_card(
         frame: &SwarmPanelFrame<'_>,
         swarm: &TeamSwarmState,
         mission: &TeamMission,
+        collapsed: bool,
+        ui_state: &gpui::Entity<OverviewUiState>,
         theme: &Theme,
     ) -> AnyElement {
         let p = theme.palette;
         let team_id = frame.team.id;
-        let (status_label, status_tone) = match mission.status {
-            MissionStatus::Planning => ("Planning", BadgeTone::Info),
-            MissionStatus::Active => ("Active", BadgeTone::Accent),
-            MissionStatus::Completed => ("Completed", BadgeTone::Success),
-            MissionStatus::Failed => ("Failed", BadgeTone::Danger),
-            MissionStatus::Cancelled => ("Cancelled", BadgeTone::Neutral),
-            MissionStatus::Unknown => ("Unknown", BadgeTone::Neutral),
+        let (status_word, dot_color) = match mission.status {
+            MissionStatus::Planning => ("Planning", p.status.info_fg),
+            MissionStatus::Active => ("Active", p.accent.r#default),
+            MissionStatus::Completed => ("Done", p.status.success_fg),
+            MissionStatus::Failed => ("Failed", p.status.danger_fg),
+            MissionStatus::Cancelled => ("Cancelled", p.text.tertiary),
+            MissionStatus::Unknown => ("Pending", p.text.tertiary),
         };
         let done_count = mission
             .tasks
@@ -578,88 +867,147 @@ mod side_panel {
         let shell_cancel = frame.shell.clone();
         let mission_id = mission.id.clone();
 
-        let mut action_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_1))
-            .child(Badge::text(status_label).tone(status_tone))
-            .when(total_count > 0, |row| {
-                row.child(
-                    Badge::tag(format!("{done_count}/{total_count} done")).tone(BadgeTone::Neutral),
-                )
-            });
-
-        if let Some(coord_sid) = mission.coordinator_session_id.clone() {
-            let on_view = frame.on_view_session.clone();
-            let title = Some(mission.title.clone());
-            action_row = action_row.child(
-                Button::new(
-                    format!("swarm-overview-coord-session-{}", mission.id),
-                    "View session",
-                )
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    on_view(
-                        coord_sid.clone(),
-                        "Coordinator".to_owned(),
-                        title.clone(),
-                        cx,
-                    );
-                }),
+        let track_width = 36.0_f32;
+        let ratio = if total_count == 0 {
+            0.0
+        } else {
+            (done_count as f32 / total_count as f32).clamp(0.0, 1.0)
+        };
+        let bar_color = match mission.status {
+            MissionStatus::Completed => p.status.success_fg,
+            MissionStatus::Failed => p.status.danger_fg,
+            _ if total_count > 0 && done_count == total_count => p.status.success_fg,
+            _ => p.accent.r#default,
+        };
+        let progress_bar = div()
+            .w(px(track_width))
+            .h(px(4.0))
+            .rounded(px(RADIUS_FULL))
+            .bg(p.border.subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(px((track_width * ratio).round()))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(bar_color),
             );
-        }
+
+        let toggle_state = ui_state.clone();
+        let toggle_mission_id = mission.id.clone();
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let mut header = div()
+            .id(format!("swarm-overview-thread-toggle-{}", mission.id))
+            .debug_selector({
+                let id = mission.id.clone();
+                move || format!("swarm-overview-thread-toggle-{id}")
+            })
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                toggle_state.update(cx, |state, cx| {
+                    if !state.collapsed_missions.remove(&toggle_mission_id) {
+                        state.collapsed_missions.insert(toggle_mission_id.clone());
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(8.0))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(dot_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(mission.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(status_word),
+                    ),
+            );
 
         if can_cancel {
-            action_row = action_row.child(
-                Button::new(format!("swarm-overview-cancel-{}", mission.id), "Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .loading(cancelling)
-                    .disabled(cancelling)
-                    .on_click(move |_, cx| {
-                        let _ = shell_cancel.update(cx, |shell, cx| {
-                            shell.cancel_swarm_mission(team_id, mission_id.clone(), cx);
-                        });
-                    }),
+            header = header.child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(format!("swarm-overview-cancel-{}", mission.id), "Cancel")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .loading(cancelling)
+                            .disabled(cancelling)
+                            .on_click(move |_, cx| {
+                                let _ = shell_cancel.update(cx, |shell, cx| {
+                                    shell.cancel_swarm_mission(team_id, mission_id.clone(), cx);
+                                });
+                            }),
+                    ),
             );
         }
+
+        header = header
+            .when(total_count > 0, |row| {
+                row.child(progress_bar).child(
+                    div()
+                        .flex_none()
+                        .tabular_figures()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(format!("{done_count}/{total_count}")),
+                )
+            })
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
 
         let mut card = div()
             .debug_selector(|| "swarm-overview-mission".to_owned())
             .flex()
             .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
             .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
-            .child(
-                div()
-                    .text_style(TYPE_BODY_STRONG)
-                    .text_color(p.text.primary)
-                    .child(mission.title.clone()),
-            )
-            .when(!mission.goal.trim().is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.secondary)
-                        .child(mission.goal.clone()),
-                )
-            })
-            .child(action_row);
+            .overflow_hidden()
+            .child(header);
 
-        for task in &mission.tasks {
-            card = card.child(overview_task_row(frame, swarm, task, theme));
+        if !collapsed {
+            for task in &mission.tasks {
+                card = card.child(overview_thread_task_row(frame, swarm, task, theme));
+            }
         }
 
         card.into_any_element()
     }
 
-    fn overview_task_row(
+    fn overview_thread_task_row(
         frame: &SwarmPanelFrame<'_>,
         swarm: &TeamSwarmState,
         task: &MissionTask,
@@ -668,17 +1016,6 @@ mod side_panel {
         let p = theme.palette;
         let team = frame.team;
         let (assignee, shape, state) = assignee_visual(team, swarm, task);
-        let (lane_label, lane_tone) = match task.queue_state {
-            MissionTaskQueueState::Queued => (
-                format!("Queued #{}", task.queue_position),
-                BadgeTone::Warning,
-            ),
-            MissionTaskQueueState::Running => ("Running".to_owned(), BadgeTone::Accent),
-            MissionTaskQueueState::Done => ("Done".to_owned(), BadgeTone::Success),
-            MissionTaskQueueState::Failed => ("Failed".to_owned(), BadgeTone::Danger),
-            MissionTaskQueueState::Cancelled => ("Cancelled".to_owned(), BadgeTone::Neutral),
-            MissionTaskQueueState::Unknown => ("Pending".to_owned(), BadgeTone::Neutral),
-        };
         let retry_bring_back = task.bring_back.as_ref().is_some_and(|report| {
             matches!(
                 report.status,
@@ -692,95 +1029,88 @@ mod side_panel {
         {
             "Bring back"
         } else {
-            "Retry bring back"
+            "Retry"
         };
-        let task_session = task.session_id.clone().or_else(|| {
-            task.worker_id.as_deref().and_then(|wid| {
-                swarm
-                    .active_workers
-                    .iter()
-                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
-                    .find(|w| w.id == wid)
-                    .and_then(|w| w.session_id.clone())
-            })
-        });
-
+        let task_session = resolve_task_session(swarm, task);
         let bringing_back = frame.bringing_back == Some(task.id.as_str());
         let shell_bb = frame.shell.clone();
         let task_id = task.id.clone();
         let team_id = team.id;
+        let row_label = if task.role.trim().is_empty() {
+            task.brief.clone()
+        } else {
+            format!("{} — {}", task.role, task.brief)
+        };
 
-        let has_actions = retry_bring_back || task_session.is_some();
-        let mut actions = div().flex().flex_wrap().items_center().gap(px(SPACE_1));
-        if retry_bring_back {
-            actions = actions.child(
-                Button::new(
-                    format!("swarm-overview-bring-back-{}", task.id),
-                    bring_back_label,
-                )
-                .variant(ButtonVariant::Secondary)
-                .size(ButtonSize::Compact)
-                .loading(bringing_back)
-                .disabled(bringing_back)
-                .on_click(move |_, cx| {
-                    let _ = shell_bb.update(cx, |shell, cx| {
-                        shell.bring_back_swarm_task(team_id, task_id.clone(), cx);
-                    });
-                }),
-            );
-        }
-        if let Some(sid) = task_session {
-            let on_view = frame.on_view_session.clone();
-            let speaker = assignee.clone();
-            let title = Some(format!("{} — {}", task.role, task.brief));
-            actions = actions.child(
-                Button::new(
-                    format!("swarm-overview-view-session-{}", task.id),
-                    "View session",
-                )
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(move |_, cx| {
-                    on_view(sid.clone(), speaker.clone(), title.clone(), cx);
-                }),
-            );
-        }
+        let pill = overview_worker_pill(
+            format!("swarm-overview-thread-pill-{}", task.id),
+            format!("swarm-overview-thread-pill-{}", task.id),
+            assignee.clone(),
+            shape,
+            state,
+            task_session.clone(),
+            Some(row_label.clone()),
+            &frame.on_view_session,
+            theme,
+        );
 
-        div()
+        let mut row = div()
+            .id(format!("swarm-overview-thread-task-{}", task.id))
+            .debug_selector({
+                let id = task.id.clone();
+                move || format!("swarm-overview-thread-task-{id}")
+            })
             .flex()
-            .flex_col()
-            .gap(px(SPACE_1))
-            .pt(px(SPACE_2))
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(7.0))
             .border_t_1()
             .border_color(p.border.subtle)
+            .child(task_status_icon(task.queue_state, theme))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_1))
-                    .child(
-                        TeamCharacterMark::new(shape, assignee.clone())
-                            .id(format!("swarm-overview-task-char-{}", task.id))
-                            .size(16.0)
-                            .state(state),
-                    )
-                    .child(
-                        div()
-                            .text_style(TYPE_CAPTION)
-                            .text_color(p.text.primary)
-                            .child(assignee),
-                    )
-                    .child(div().flex_1())
-                    .child(Badge::text(lane_label).tone(lane_tone)),
-            )
-            .child(
-                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_style(TYPE_BODY_SM)
                     .text_color(p.text.secondary)
-                    .child(format!("{} — {}", task.role, task.brief)),
-            )
-            .when(has_actions, |el| el.child(actions))
-            .into_any_element()
+                    .child(row_label.clone()),
+            );
+
+        if let Some(sid) = task_session {
+            let on_view = frame.on_view_session.clone();
+            row = row
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, _, cx| {
+                    on_view(sid.clone(), assignee.clone(), Some(row_label.clone()), cx);
+                });
+        }
+
+        if retry_bring_back {
+            row = row.child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(
+                            format!("swarm-overview-bring-back-{}", task.id),
+                            bring_back_label,
+                        )
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .loading(bringing_back)
+                        .disabled(bringing_back)
+                        .on_click(move |_, cx| {
+                            let _ = shell_bb.update(cx, |shell, cx| {
+                                shell.bring_back_swarm_task(team_id, task_id.clone(), cx);
+                            });
+                        }),
+                    ),
+            );
+        }
+
+        row.child(pill).into_any_element()
     }
 
     fn render_members_tab(frame: &SwarmPanelFrame<'_>, theme: &Theme) -> AnyElement {
@@ -1442,7 +1772,7 @@ mod tests {
             closed: bool,
         }
         impl gpui::Render for PanelProbe {
-            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let theme = *cx.theme();
                 let team = self
                     .shell
@@ -1482,7 +1812,9 @@ mod tests {
                     }),
                     shell: self.shell.clone(),
                 };
-                div().size_full().child(swarm_side_panel(frame, &theme))
+                div()
+                    .size_full()
+                    .child(swarm_side_panel(frame, &theme, window, cx))
             }
         }
 
@@ -1526,20 +1858,80 @@ mod tests {
             );
         });
 
-        // Switch to Overview tab -> verify mission, concurrency, monitor, and quick actions.
+        // Switch to Overview tab -> verify summary card, Threads section, pill view session, and quick actions.
         probe.update(probe_cx, |state, cx| {
             state.tab = SwarmPanelTab::Overview;
             cx.notify();
         });
         draw(probe_cx);
         assert!(probe_cx.debug_bounds("swarm-panel-overview").is_some());
+        assert!(probe_cx.debug_bounds("swarm-overview-summary").is_some());
         assert!(
             probe_cx
-                .debug_bounds("swarm-overview-concurrency")
+                .debug_bounds("swarm-overview-summary-row-mt1")
                 .is_some()
         );
-        assert!(probe_cx.debug_bounds("swarm-overview-monitor").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-threads-heading")
+                .is_some()
+        );
         assert!(probe_cx.debug_bounds("swarm-overview-mission").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-thread-task-mt1")
+                .is_some()
+        );
+
+        // Clicking the compact worker pill opens View session.
+        click(probe_cx, "swarm-overview-summary-pill-mt1");
+        probe.read_with(probe_cx, |state, _| {
+            assert_eq!(
+                state.viewed,
+                Some(("s-w1".to_owned(), "parser-worker".to_owned()))
+            );
+        });
+
+        // Collapse and re-expand the top summary card.
+        click(probe_cx, "swarm-overview-summary-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt1")
+                .is_none()
+        );
+        click(probe_cx, "swarm-overview-summary-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt1")
+                .is_some()
+        );
+
+        // Collapse and re-expand the thread group (click title region clear of Cancel button).
+        let thread_toggle_bounds = probe_cx
+            .debug_bounds("swarm-overview-thread-toggle-m1")
+            .expect("thread toggle bounds");
+        let thread_toggle_pt = gpui::point(
+            thread_toggle_bounds.left() + px(24.0),
+            thread_toggle_bounds.center().y,
+        );
+        probe_cx.simulate_mouse_down(thread_toggle_pt, MouseButton::Left, gpui::Modifiers::none());
+        probe_cx.simulate_mouse_up(thread_toggle_pt, MouseButton::Left, gpui::Modifiers::none());
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-thread-task-mt1")
+                .is_none()
+        );
+        probe_cx.simulate_mouse_down(thread_toggle_pt, MouseButton::Left, gpui::Modifiers::none());
+        probe_cx.simulate_mouse_up(thread_toggle_pt, MouseButton::Left, gpui::Modifiers::none());
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-thread-task-mt1")
+                .is_some()
+        );
 
         click(probe_cx, "button:swarm-overview-bring-back-mt1");
         let bb = std::iter::from_fn(|| rig.script.next()).find_map(|cmd| match cmd {
@@ -1579,5 +1971,159 @@ mod tests {
         // Close button triggers on_close.
         click(probe_cx, "icon-button:swarm-panel-close");
         probe.read_with(probe_cx, |state, _| assert!(state.closed));
+    }
+
+    #[gpui::test]
+    fn overview_summary_paginates_more_than_six_tasks_with_show_more_toggle(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[]);
+        let record = wire_team("t1", "Platform");
+        let tasks: Vec<MissionTask> = (1..=8)
+            .map(|idx| MissionTask {
+                id: format!("mt-{idx}"),
+                mission_id: "m1".into(),
+                team_id: "t1".into(),
+                task_id: None,
+                bot_id: None,
+                bot_name: Some("Mara".into()),
+                worker_id: None,
+                worker_name: Some(format!("worker-{idx}")),
+                worker_character: Some(SwarmCharacter::Circle),
+                session_id: Some(format!("s-{idx}")),
+                role: format!("Role {idx}"),
+                brief: format!("Task {idx}"),
+                read_only: false,
+                queue_state: if idx <= 6 {
+                    MissionTaskQueueState::Done
+                } else {
+                    MissionTaskQueueState::Running
+                },
+                queue_position: idx,
+                workspace_id: None,
+                branch: None,
+                bring_back: None,
+                created_at_ms: idx,
+                updated_at_ms: idx,
+            })
+            .collect();
+        let swarm_state = TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: Vec::new(),
+            monitor_state: MonitorState::Awake,
+            missions: vec![TeamMission {
+                id: "m1".into(),
+                team_id: "t1".into(),
+                room_message_id: None,
+                title: "Tasks".into(),
+                goal: "Complete wave".into(),
+                status: MissionStatus::Active,
+                coordinator_session_id: None,
+                monitor_state: MonitorState::Awake,
+                monitor_last_check_at_ms: None,
+                tasks,
+                workers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                closed_at_ms: None,
+            }],
+            active_workers: Vec::new(),
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 2,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: Vec::new(),
+        };
+
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("teams");
+        rig.updates
+            .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+                team: "t1".into(),
+                number: 1,
+                state: Ok(swarm_state),
+            }))
+            .expect("swarm");
+        cx.run_until_parked();
+
+        struct OverviewProbe {
+            shell: WeakEntity<Shell>,
+        }
+        impl gpui::Render for OverviewProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = *cx.theme();
+                let team = self
+                    .shell
+                    .read_with(cx, |shell, _| {
+                        shell.model().teams().team(TeamId(1)).cloned()
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap();
+                let frame = SwarmPanelFrame {
+                    team: &team,
+                    tab: SwarmPanelTab::Overview,
+                    board_lines: &[],
+                    cancelling_mission: None,
+                    bringing_back: None,
+                    on_tab: Rc::new(|_, _| {}),
+                    on_close: Rc::new(|_| {}),
+                    on_view_session: Rc::new(|_, _, _, _| {}),
+                    shell: self.shell.clone(),
+                };
+                div()
+                    .size_full()
+                    .child(swarm_side_panel(frame, &theme, window, cx))
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| OverviewProbe { shell: shell_weak });
+        draw(probe_cx);
+
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt-6")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt-7")
+                .is_none()
+        );
+        assert!(probe_cx.debug_bounds("swarm-overview-show-more").is_some());
+
+        click(probe_cx, "swarm-overview-show-more");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt-7")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt-8")
+                .is_some()
+        );
+
+        click(probe_cx, "swarm-overview-show-more");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-overview-summary-row-mt-7")
+                .is_none()
+        );
     }
 }
