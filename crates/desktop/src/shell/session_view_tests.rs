@@ -1430,3 +1430,174 @@ fn chat_session_composer_at_mention_menu_suggests_and_sends_chip(cx: &mut TestAp
     assert_eq!(params.session, "s1");
     assert_eq!(params.text, "delegate to @agent:claude");
 }
+
+#[gpui::test]
+fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_question(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{MouseButton, point, px};
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let item = |id: &str, position: u64, body: ChatItemBody| ChatItem {
+        id: id.to_owned(),
+        position,
+        seq: position,
+        body,
+        ..crate::service::fixtures::base_chat_item()
+    };
+    let mut transcript = crate::model::chat_transcript::ChatTranscript::default();
+    transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+        cursor: ChatCursor {
+            ..crate::service::fixtures::base_chat_cursor()
+        },
+        items: vec![
+            item(
+                "ask",
+                1,
+                ChatItemBody::UserMessage {
+                    text: "Check @agent:claude on @file:src/lib.rs with /boost".to_owned(),
+                },
+            ),
+            item(
+                "answer",
+                2,
+                ChatItemBody::AssistantMessage {
+                    text: "First inspected line\nSecond verified line".to_owned(),
+                    state: MessageState::Completed,
+                },
+            ),
+        ],
+        ..crate::service::fixtures::base_chat_snapshot()
+    })));
+    rig.shell.update(cx, |shell, _| {
+        shell.chat_transcripts.insert("s1".to_owned(), transcript);
+    });
+    draw(cx);
+    cx.run_until_parked();
+
+    // User message renders inline pills and both messages expose Copy & Reply icon buttons.
+    assert!(cx.debug_bounds("transcript-inline-pill-ask-0").is_some());
+    assert!(cx.debug_bounds("transcript-inline-pill-ask-1").is_some());
+    assert!(cx.debug_bounds("transcript-inline-pill-ask-2").is_some());
+    assert!(cx.debug_bounds("icon-button:transcript-copy-ask").is_some());
+    assert!(
+        cx.debug_bounds("icon-button:transcript-reply-ask")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("icon-button:transcript-copy-answer")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("icon-button:transcript-reply-answer")
+            .is_some()
+    );
+
+    // Clicking Copy on the assistant message copies its full text.
+    let copy_bounds = cx
+        .debug_bounds("icon-button:transcript-copy-answer")
+        .expect("assistant copy button");
+    cx.simulate_click(copy_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("First inspected line\nSecond verified line".to_owned())
+    );
+
+    // Clicking Reply loads the reply banner above the session composer and Cancel dismisses it.
+    let reply_bounds = cx
+        .debug_bounds("icon-button:transcript-reply-answer")
+        .expect("assistant reply button");
+    cx.simulate_click(reply_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-replying").is_some());
+    assert!(cx.debug_bounds("session-reply-author").is_some());
+    assert!(cx.debug_bounds("session-reply-preview-text").is_some());
+
+    let cancel_reply = cx
+        .debug_bounds("icon-button:session-reply-cancel")
+        .expect("cancel reply button");
+    cx.simulate_click(cancel_reply.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-replying").is_none());
+
+    // Drag-select multiline assistant text, verify Ctrl+C + floating pill -> Side question.
+    let select_answer = |cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds("transcript-message-text-answer")
+            .expect("assistant message bounds");
+        let start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+        let end = point(bounds.right() + px(20.0), bounds.bottom() + px(8.0));
+        cx.simulate_mouse_move(start, None, Modifiers::none());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+    };
+
+    select_answer(cx);
+    assert!(cx.debug_bounds("transcript-selection-pill").is_some());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("Ctrl+C copies active transcript selection");
+    assert!(copied.contains("First inspected line"));
+
+    let sq_btn = cx
+        .debug_bounds("button:transcript-selection-side-question")
+        .expect("floating Side question button");
+    cx.simulate_click(sq_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-selection-pill").is_none());
+    assert!(cx.debug_bounds("session-side-question-banner").is_some());
+
+    // Composer is focused right after picking Side question; typing + Enter sends contextual ask
+    // and accepted reply clears the banner.
+    cx.simulate_input("Why did it verify twice?");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (params, reply) = prompt_call(&mut rig.script).expect("side question prompt sent");
+    assert_eq!(params.session, "s1");
+    assert!(
+        params
+            .text
+            .starts_with("Side question (about Claude Code):")
+    );
+    assert!(params.text.contains("> First inspected line"));
+    assert!(params.text.contains("Why did it verify twice?"));
+    let _ = reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-side-question-banner").is_none());
+
+    // Floating Quote loads reply banner and prepends quote block to next sent prompt.
+    select_answer(cx);
+    let quote_btn = cx
+        .debug_bounds("button:transcript-selection-quote")
+        .expect("floating Quote button");
+    cx.simulate_click(quote_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-replying").is_some());
+
+    cx.simulate_input("Follow up on this.");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (params, _reply) = prompt_call(&mut rig.script).expect("quoted prompt sent");
+    assert!(params.text.starts_with("> First inspected line"));
+    assert!(params.text.ends_with("Follow up on this."));
+}

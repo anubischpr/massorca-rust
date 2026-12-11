@@ -178,6 +178,8 @@ pub struct Composer {
     mention_aria_label: SharedString,
     mention_loading_label: SharedString,
     mention_empty_label: SharedString,
+    /// Counts query changes of the open mention menu so stale async searches are dropped.
+    mention_query_id: u64,
     _subscriptions: Vec<Subscription>,
     /// The picker's events, kept apart because the owner can rebuild the picker.
     _picker_events: Vec<Subscription>,
@@ -258,6 +260,7 @@ impl Composer {
             mention_aria_label: MENTION_ARIA_LABEL.into(),
             mention_loading_label: MENTION_LOADING_LABEL.into(),
             mention_empty_label: MENTION_EMPTY_LABEL.into(),
+            mention_query_id: 0,
             _subscriptions: vec![text_events],
             _picker_events: picker_events,
         }
@@ -326,12 +329,28 @@ impl Composer {
         self.sync_mention_chips_from_text(cx);
     }
 
-    /// Replaces the `@` mention suggestions offered while the mention menu is open.
+    /// The id of the open menu's current query. It changes with each new query and not when the
+    /// menu closes, so a search started for an earlier id is stale.
+    pub fn mention_query_id(&self) -> u64 {
+        self.mention_query_id
+    }
+
+    /// Replaces the `@` mention suggestions offered while the mention menu is open. Keeps the
+    /// highlighted row on the same item when it remains in the new list; otherwise highlights the
+    /// first row.
     pub fn set_mention_suggestions(&mut self, items: Vec<MentionItem>, cx: &mut Context<Self>) {
+        let highlighted = self
+            .mention_suggestions
+            .get(self.mention_active)
+            .map(mention_item_key);
         self.mention_suggestions = items;
-        if self.mention_active >= self.mention_suggestions.len() {
-            self.mention_active = 0;
-        }
+        self.mention_active = highlighted
+            .and_then(|key| {
+                self.mention_suggestions
+                    .iter()
+                    .position(|item| mention_item_key(item) == key)
+            })
+            .unwrap_or(0);
         self.sync_menu_key_intercept(cx);
         cx.notify();
     }
@@ -644,7 +663,11 @@ impl Composer {
         }
         self.sync_menu_key_intercept(cx);
         if query_changed {
+            self.mention_suggestions.clear();
             self.mention_active = 0;
+            if next.is_some() {
+                self.mention_query_id += 1;
+            }
             cx.emit(ComposerEvent::MentionQuery(next.map(|(_, q)| q)));
         }
     }
@@ -769,6 +792,10 @@ impl Composer {
         self.hint_shown = false;
         self._hint_timer = None;
     }
+}
+
+fn mention_item_key(item: &MentionItem) -> (MentionKind, SharedString, SharedString) {
+    (item.kind, item.id.clone(), item.insert.clone())
 }
 
 #[cfg(test)]
@@ -2050,5 +2077,97 @@ mod tests {
                 .borrow()
                 .contains(&ComposerEvent::Send("@Mara check the logs".to_owned()))
         );
+    }
+
+    #[gpui::test]
+    fn each_new_query_gets_a_new_id_so_an_older_search_can_be_dropped(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        focus_and_draw(&composer, cx);
+        cx.simulate_input("@");
+        let opened = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        cx.simulate_input("c");
+        let typed = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        assert!(typed > opened, "a new query gets a new id");
+        cx.simulate_input(" ");
+        let closed = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        assert_eq!(closed, typed, "closing the menu starts no new query");
+    }
+
+    #[gpui::test]
+    fn highlighted_mention_item_stays_highlighted_when_suggestions_are_replaced(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        focus_and_draw(&composer, cx);
+        cx.simulate_input("@");
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(sample_mentions(), cx);
+        });
+        cx.simulate_keystrokes("down");
+        assert_eq!(composer.read_with(cx, |c, _| c.mention_active), 1);
+
+        let mut reordered = sample_mentions();
+        let file = reordered.remove(1);
+        reordered.push(file);
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(reordered, cx);
+        });
+        assert_eq!(
+            composer.read_with(cx, |c, _| c.mention_active),
+            2,
+            "the highlighted item stays highlighted wherever it moves in the replaced list"
+        );
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(vec![sample_mentions()[0].clone()], cx);
+        });
+        assert_eq!(
+            composer.read_with(cx, |c, _| c.mention_active),
+            0,
+            "the first row is highlighted when the highlighted item disappears"
+        );
+    }
+
+    #[gpui::test]
+    fn narrow_bottom_row_with_long_access_and_model_stays_inside_composer(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let long_access = vec![AccessMode {
+            name: "The CLI's default (Auto)".into(),
+            icon: IconName::Shield,
+            bypass: false,
+        }];
+        for (width, attach) in [(320.0_f32, false), (360.0, true), (480.0, true)] {
+            let modes = long_access.clone();
+            let (view, cx) = cx.add_window_view(move |_, cx| AtWidth {
+                composer: cx.new(|cx| {
+                    Composer::new(picker_state(), modes, cx)
+                        .attach(attach)
+                        .voice(true)
+                }),
+                width: gpui::px(width),
+            });
+            let composer = view.read_with(cx, |view, _| view.composer.clone());
+            composer.update(cx, |composer, cx| {
+                composer.set_access_details(vec![Some("Uses the agent default".into())], cx);
+            });
+            cx.run_until_parked();
+            let column = cx
+                .debug_bounds("composer-column")
+                .expect("the composer is drawn");
+            let primary = cx
+                .debug_bounds("composer-primary")
+                .expect("the primary button is drawn");
+            let model = cx
+                .debug_bounds("model-picker-trigger")
+                .expect("the model chip is drawn");
+            assert!(
+                primary.right() <= column.right() + gpui::px(0.5),
+                "primary button stays inside composer at {width} px: {primary:?} vs {column:?}"
+            );
+            assert!(
+                model.right() <= column.right() + gpui::px(0.5),
+                "model chip stays inside composer at {width} px: {model:?} vs {column:?}"
+            );
+        }
     }
 }

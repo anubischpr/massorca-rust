@@ -24,6 +24,12 @@ pub(in crate::components::transcript) fn parses_on_this_thread() -> usize {
     PARSES.with(Cell::get)
 }
 
+/// Records one markdown parse on this thread for cache-hit tests.
+#[cfg(test)]
+pub(in crate::components::transcript) fn note_parse() {
+    PARSES.with(|parses| parses.set(parses.get() + 1));
+}
+
 /// The text a row's blocks were parsed from, by its length and hash, with the blocks.
 struct Parsed {
     len: usize,

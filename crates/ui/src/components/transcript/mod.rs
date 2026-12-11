@@ -1,32 +1,44 @@
 //! A chat session's transcript: the rows of its items drawn in timeline order, with the cards of X-CH-02 (approval),
 //! X-CH-05 (plan) and D-AG-03 (conversation). The owner maps the session's items to [`TranscriptRow`]s.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, Entity, FollowMode, ListAlignment, ListState, SharedString, Window,
-    div, list, px,
+    AnyElement, App, Bounds, Context, ElementId, Entity, FollowMode, KeyDownEvent, ListAlignment,
+    ListState, MouseButton, Pixels, Render, SharedString, WeakEntity, Window, div, list, px,
 };
 
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
 use crate::theme::ActiveTheme;
-use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPACE_4, SPACE_12};
+use crate::tokens::{
+    LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPACE_4, SPACE_12, TYPE_CHAT,
+};
 
-use cards::ThinkingToggle;
+use cards::{ThinkingToggle, UserTokenParser};
 use fold::{Entry, Fold};
-use markdown::ProseCache;
 
 pub mod approval;
 pub mod cards;
 mod fold;
 mod markdown;
 pub mod secret;
+pub mod selectable;
 #[cfg(test)]
 mod tests;
+
+pub use selectable::{
+    BubbleColors, DocShaped, MdBlock, MdInline, MdListItem, MdStyle, MdTable, MessageBubbleTone,
+    NoPills, ParseMode, ParseMode as DocParseMode, ParsedMarkdown, PillParser, QuoteBannerProps,
+    SelectableMessage, SelectableMessageConfig, SelectionExcerpt, TableAlign,
+    attach_actions_bounds_probe, bubble_colors, clamp_preview, decode_file_url,
+    message_copy_reply_actions, parse_markdown, parse_plain_with_pills, quote_banner_view,
+    quoted_markdown_block, selection_pill_overlay,
+};
 
 /// One row of a transcript, as the view draws it.
 #[derive(Clone, Debug)]
@@ -200,6 +212,19 @@ pub enum TranscriptAction {
         request_id: SharedString,
         action: SecretAction,
     },
+    /// Reply/Quote on a transcript message or selected fragment.
+    Reply {
+        message_id: SharedString,
+        speaker: SharedString,
+        text: SharedString,
+        is_excerpt: bool,
+    },
+    /// Contextual side question on a selected fragment of a transcript message.
+    SideQuestion {
+        message_id: SharedString,
+        speaker: SharedString,
+        text: SharedString,
+    },
 }
 
 pub type TranscriptActionHandler = Rc<dyn Fn(TranscriptAction, &mut Window, &mut App)>;
@@ -210,14 +235,137 @@ pub type ReachTopHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Rows drawn beyond the viewport, so a short scroll does not wait for them.
 const OVERDRAW: f32 = SPACE_12;
 
-/// The view's own state, kept by its element id: the list that places the rows and the thinking rows opened so far.
+/// The view's own state, kept by its element id: the list that places the rows, the thinking rows
+/// opened so far, and the active message selection state.
 struct TranscriptUi {
+    view_key: SharedString,
     list: ListState,
     expanded: HashSet<SharedString>,
     /// The id of the first row the list last placed, to tell rows added above it from rows added below.
     first: Option<SharedString>,
-    /// The parsed blocks of each prose row, so a frame parses only the rows whose text changed.
-    prose: ProseCache,
+    entries: Rc<Vec<Entry>>,
+    host_unreachable: Option<SharedString>,
+    assistant_name: SharedString,
+    on_action: Option<TranscriptActionHandler>,
+    active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+    active_selection_actions_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+}
+
+impl Render for TranscriptUi {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p: Palette = cx.theme().palette;
+        let ui = cx.entity();
+        let entries = self.entries.clone();
+        let host = self.host_unreachable.clone();
+        let assistant_name = self.assistant_name.clone();
+        let on_action = self.on_action.clone();
+        let list_state = self.list.clone();
+
+        let quote_action = self.on_action.clone();
+        let sq_action = self.on_action.clone();
+        let pill = selection_pill_overlay(
+            &self.active_selection,
+            &self.active_selection_actions_bounds,
+            "transcript-selection",
+            move |excerpt: SelectionExcerpt, window, cx| {
+                if let Some(handler) = &quote_action {
+                    handler(
+                        TranscriptAction::Reply {
+                            message_id: excerpt.message_id.into(),
+                            speaker: excerpt.speaker.into(),
+                            text: excerpt.text.into(),
+                            is_excerpt: true,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+            move |excerpt: SelectionExcerpt, window, cx| {
+                if let Some(handler) = &sq_action {
+                    handler(
+                        TranscriptAction::SideQuestion {
+                            message_id: excerpt.message_id.into(),
+                            speaker: excerpt.speaker.into(),
+                            text: excerpt.text.into(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            },
+            window,
+            cx,
+        );
+        let active_for_outside = self.active_selection.clone();
+        let active_for_escape = self.active_selection.clone();
+
+        div()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if let Some(msg) = active_for_outside
+                    .borrow()
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade())
+                {
+                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                }
+            })
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let mods = event.keystroke.modifiers;
+                if event.keystroke.key == "escape"
+                    && !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && let Some(msg) = active_for_escape
+                        .borrow()
+                        .as_ref()
+                        .and_then(|weak| weak.upgrade())
+                    && msg.read(cx).selected_text().is_some()
+                {
+                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                list(list_state, move |ix, window, cx| {
+                    let entry = &entries[ix];
+                    let key = entry.id().clone();
+                    let body = match entry {
+                        Entry::Row(row) => render_row(
+                            row,
+                            ix,
+                            window,
+                            cx,
+                            &ui,
+                            host.as_ref(),
+                            &assistant_name,
+                            on_action.clone(),
+                            p,
+                        ),
+                        Entry::Fold(fold) => {
+                            render_fold(fold, ix, window, &ui, &assistant_name, p, cx)
+                        }
+                    };
+                    div()
+                        .debug_selector(move || format!("transcript-row-{key}"))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px(px(SPACE_4))
+                        .pb(px(SPACE_3))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(LAYOUT_CONVERSATION_READING))
+                                .child(body),
+                        )
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .when_some(pill, |root, pill| root.child(pill))
+    }
 }
 
 /// Draws a chat session's transcript. Rows are bottom-aligned and the list follows the newest one while the agent
@@ -227,6 +375,7 @@ pub struct TranscriptView {
     id: ElementId,
     rows: Rc<Vec<TranscriptRow>>,
     host_unreachable: Option<SharedString>,
+    assistant_name: SharedString,
     on_action: Option<TranscriptActionHandler>,
     on_reach_top: Option<ReachTopHandler>,
 }
@@ -246,6 +395,7 @@ impl TranscriptView {
             id: id.into(),
             rows: rows.into(),
             host_unreachable: None,
+            assistant_name: "Assistant".into(),
             on_action: None,
             on_reach_top: None,
         }
@@ -254,6 +404,12 @@ impl TranscriptView {
     /// The host the session runs on cannot be reached: the answers are disabled, since they would not reach the agent.
     pub fn host_unreachable(mut self, host: Option<SharedString>) -> Self {
         self.host_unreachable = host;
+        self
+    }
+
+    /// Display name shown in reply/quote and side-question banners for assistant messages.
+    pub fn assistant_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.assistant_name = name.into();
         self
     }
 
@@ -275,15 +431,21 @@ impl TranscriptView {
 
 impl RenderOnce for TranscriptView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p: Palette = cx.theme().palette;
+        let view_key: SharedString = format!("{:?}", self.id).into();
         let ui = window.use_keyed_state(self.id.clone(), cx, |_, _| {
             let list = ListState::new(0, ListAlignment::Bottom, px(OVERDRAW));
             list.set_follow_mode(FollowMode::Tail);
             TranscriptUi {
+                view_key: view_key.clone(),
                 list,
                 expanded: HashSet::new(),
                 first: None,
-                prose: ProseCache::default(),
+                entries: Rc::new(Vec::new()),
+                host_unreachable: None,
+                assistant_name: "Assistant".into(),
+                on_action: None,
+                active_selection: Rc::new(RefCell::new(None)),
+                active_selection_actions_bounds: Rc::new(RefCell::new(None)),
             }
         });
         let list_state = ui.read(cx).list.clone();
@@ -306,7 +468,17 @@ impl RenderOnce for TranscriptView {
         } else {
             list_state.reset(entries.len());
         }
-        ui.update(cx, |ui, _| ui.first = first);
+        let host = self.host_unreachable;
+        let assistant_name = self.assistant_name;
+        let on_action = self.on_action;
+        ui.update(cx, |ui, _| {
+            ui.view_key = view_key;
+            ui.first = first;
+            ui.entries = entries;
+            ui.host_unreachable = host;
+            ui.assistant_name = assistant_name;
+            ui.on_action = on_action;
+        });
         if let Some(reach_top) = self.on_reach_top.clone() {
             list_state.set_scroll_handler(move |event, window, cx| {
                 if event.visible_range.start == 0 {
@@ -314,38 +486,10 @@ impl RenderOnce for TranscriptView {
                 }
             });
         }
-        let host = self.host_unreachable;
-        let on_action = self.on_action;
         div()
             .debug_selector(|| "transcript-list".to_owned())
             .size_full()
-            .child(
-                list(list_state, move |ix, _window, cx| {
-                    let entry = &entries[ix];
-                    let key = entry.id().clone();
-                    let body = match entry {
-                        Entry::Row(row) => {
-                            render_row(row, ix, cx, &ui, host.as_ref(), on_action.clone(), p)
-                        }
-                        Entry::Fold(fold) => render_fold(fold, ix, &ui, p, cx),
-                    };
-                    div()
-                        .debug_selector(move || format!("transcript-row-{key}"))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .px(px(SPACE_4))
-                        .pb(px(SPACE_3))
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(LAYOUT_CONVERSATION_READING))
-                                .child(body),
-                        )
-                        .into_any_element()
-                })
-                .size_full(),
-            )
+            .child(ui)
     }
 }
 
@@ -353,9 +497,11 @@ impl RenderOnce for TranscriptView {
 fn render_fold(
     fold: &Fold,
     ix: usize,
+    window: &mut Window,
     ui: &Entity<TranscriptUi>,
+    assistant_name: &SharedString,
     p: Palette,
-    cx: &App,
+    cx: &mut App,
 ) -> AnyElement {
     let open = ui.read(cx).expanded.contains(&fold.id);
     let header = cards::fold_header(&fold.id, fold, open, toggle_at(ui, fold.id.clone(), ix), p);
@@ -368,7 +514,7 @@ fn render_fold(
             column.children(
                 fold.steps
                     .iter()
-                    .map(|row| render_fold_step(row, ix, ui, p, cx)),
+                    .map(|row| render_fold_step(row, ix, window, ui, assistant_name, p, cx)),
             )
         })
         .into_any_element()
@@ -378,9 +524,11 @@ fn render_fold(
 fn render_fold_step(
     row: &TranscriptRow,
     ix: usize,
+    window: &mut Window,
     ui: &Entity<TranscriptUi>,
+    assistant_name: &SharedString,
     p: Palette,
-    cx: &App,
+    cx: &mut App,
 ) -> AnyElement {
     let open = ui.read(cx).expanded.contains(row.id());
     let toggle = toggle_at(ui, row.id().clone(), ix);
@@ -411,7 +559,7 @@ fn render_fold_step(
                 open.then(|| cards::diff(id, diff, *truncated, p)),
             )
         }
-        other => render_row(other, ix, cx, ui, None, None, p),
+        other => render_row(other, ix, window, cx, ui, None, assistant_name, None, p),
     }
 }
 
@@ -441,19 +589,191 @@ fn toggle_at(ui: &Entity<TranscriptUi>, id: SharedString, ix: usize) -> Thinking
     toggle
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps one TranscriptRow to its rendered element using TranscriptUi state"
+)]
 fn render_row(
     row: &TranscriptRow,
     ix: usize,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
     ui: &Entity<TranscriptUi>,
     host: Option<&SharedString>,
+    assistant_name: &SharedString,
     on_action: Option<TranscriptActionHandler>,
     p: Palette,
 ) -> AnyElement {
     let expanded = ui.read(cx).expanded.contains(row.id());
     match row {
-        TranscriptRow::UserMessage { text, .. } => cards::user_message(text, p),
-        TranscriptRow::Prose { id, text } => cards::prose(id, text, &ui.read(cx).prose, p),
+        TranscriptRow::UserMessage { id, text } => {
+            let (view_key, active_selection, actions_bounds) = {
+                let ui_ref = ui.read(cx);
+                (
+                    ui_ref.view_key.clone(),
+                    ui_ref.active_selection.clone(),
+                    ui_ref.active_selection_actions_bounds.clone(),
+                )
+            };
+            let selectable = (!text.is_empty()).then(|| {
+                let parser = UserTokenParser {
+                    msg_id: id.as_ref(),
+                };
+                let state_id =
+                    ElementId::Name(SharedString::from(format!("{view_key}-user-msg:{ix}:{id}")));
+                let selector = format!("transcript-message-text-{id}");
+                let ui_weak = ui.downgrade();
+                let on_selection_change: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+                    let _ = ui_weak.update(cx, |_, cx| cx.notify());
+                });
+                let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
+                    SelectableMessage::new(
+                        SelectableMessageConfig {
+                            id: state_id,
+                            selector,
+                            message_id: id.to_string(),
+                            speaker_name: "You".to_owned(),
+                            content_fingerprint: 0,
+                            tone: MessageBubbleTone::Bot,
+                            body_token: TYPE_CHAT,
+                            fill_width: false,
+                            link_feedback_prefix: "transcript-link-feedback-".to_owned(),
+                            active_selection: active_selection.clone(),
+                            on_selection_change,
+                            on_shape: None,
+                        },
+                        text.as_ref(),
+                        ParseMode::PlainWithPills,
+                        &parser,
+                        None,
+                        cx,
+                    )
+                });
+                entity.update(cx, |msg, cx| {
+                    msg.set_content_if_changed(
+                        text.as_ref(),
+                        id.as_ref(),
+                        "You",
+                        0,
+                        MessageBubbleTone::Bot,
+                        ParseMode::PlainWithPills,
+                        &parser,
+                        None,
+                        cx,
+                    );
+                });
+                entity
+            });
+            let reply_handler = on_action.clone();
+            cards::user_message_bubble(
+                id,
+                text,
+                selectable,
+                &active_selection,
+                &actions_bounds,
+                move |excerpt, is_excerpt, window, cx| {
+                    if let Some(handler) = &reply_handler {
+                        handler(
+                            TranscriptAction::Reply {
+                                message_id: excerpt.message_id.into(),
+                                speaker: excerpt.speaker.into(),
+                                text: excerpt.text.into(),
+                                is_excerpt,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+                p,
+                cx,
+            )
+        }
+        TranscriptRow::Prose { id, text } => {
+            let (view_key, active_selection, actions_bounds) = {
+                let ui_ref = ui.read(cx);
+                (
+                    ui_ref.view_key.clone(),
+                    ui_ref.active_selection.clone(),
+                    ui_ref.active_selection_actions_bounds.clone(),
+                )
+            };
+            let selectable = (!text.is_empty()).then(|| {
+                let state_id = ElementId::Name(SharedString::from(format!(
+                    "{view_key}-prose-msg:{ix}:{id}"
+                )));
+                let selector = format!("transcript-message-text-{id}");
+                let ui_weak = ui.downgrade();
+                let on_selection_change: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+                    let _ = ui_weak.update(cx, |_, cx| cx.notify());
+                });
+                #[cfg(test)]
+                let on_parse: Option<fn()> = Some(markdown::note_parse);
+                #[cfg(not(test))]
+                let on_parse: Option<fn()> = None;
+                let entity = window.use_keyed_state(state_id.clone(), cx, |_, cx| {
+                    SelectableMessage::new(
+                        SelectableMessageConfig {
+                            id: state_id,
+                            selector,
+                            message_id: id.to_string(),
+                            speaker_name: assistant_name.to_string(),
+                            content_fingerprint: 0,
+                            tone: MessageBubbleTone::Bot,
+                            body_token: TYPE_CHAT,
+                            fill_width: true,
+                            link_feedback_prefix: "transcript-link-feedback-".to_owned(),
+                            active_selection: active_selection.clone(),
+                            on_selection_change,
+                            on_shape: None,
+                        },
+                        text.as_ref(),
+                        ParseMode::Markdown,
+                        &NoPills,
+                        on_parse,
+                        cx,
+                    )
+                });
+                entity.update(cx, |msg, cx| {
+                    msg.set_content_if_changed(
+                        text.as_ref(),
+                        id.as_ref(),
+                        assistant_name.as_ref(),
+                        0,
+                        MessageBubbleTone::Bot,
+                        ParseMode::Markdown,
+                        &NoPills,
+                        on_parse,
+                        cx,
+                    );
+                });
+                entity
+            });
+            let reply_handler = on_action.clone();
+            cards::prose_bubble(
+                id,
+                text,
+                assistant_name,
+                selectable,
+                &active_selection,
+                &actions_bounds,
+                move |excerpt, is_excerpt, window, cx| {
+                    if let Some(handler) = &reply_handler {
+                        handler(
+                            TranscriptAction::Reply {
+                                message_id: excerpt.message_id.into(),
+                                speaker: excerpt.speaker.into(),
+                                text: excerpt.text.into(),
+                                is_excerpt,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            )
+        }
         TranscriptRow::Thinking {
             id,
             text,

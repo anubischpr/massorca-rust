@@ -5,10 +5,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    Context, Entity, Modifiers, SharedString, TestAppContext, VisualTestContext, Window, px,
+    Context, Entity, Modifiers, MouseButton, SharedString, TestAppContext, VisualTestContext,
+    Window, point, px,
 };
 
 use super::*;
+use crate::components::agent_icon::AgentKind;
 use crate::components::diff_view::{DiffModel, FileDiff, FileStatus};
 use crate::components::plan_view::{Plan, PlanStep, StepStatus};
 use crate::components::secret_request_card::{SecretAction, SecretState};
@@ -513,4 +515,225 @@ fn a_file_change_in_a_fold_opens_to_its_diff(cx: &mut TestAppContext) {
     click(cx, "edit-fold-toggle");
     click(cx, "edit-toggle");
     assert!(cx.debug_bounds("edit-toggle").is_some());
+}
+
+#[gpui::test]
+fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
+    cx: &mut TestAppContext,
+) {
+    let sample = "Ask @agent:claude about @file:src/main.rs, @session:s-42, @bot:Mara, @project:alpha with /boost /swarm /gentle:mode; ignore https://example.com/a/b, /usr/bin/env, and foo@bar.com.";
+    let tokens = cards::parse_user_inline_tokens(sample);
+    let summary: Vec<(cards::UserInlineTokenKind, &str, &str)> = tokens
+        .iter()
+        .map(|t| (t.kind.clone(), t.display.as_str(), &sample[t.range.clone()]))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Claude),
+                "Claude",
+                "@agent:claude"
+            ),
+            (
+                cards::UserInlineTokenKind::File,
+                "src/main.rs",
+                "@file:src/main.rs"
+            ),
+            (cards::UserInlineTokenKind::Session, "s-42", "@session:s-42"),
+            (cards::UserInlineTokenKind::Bot, "Mara", "@bot:Mara"),
+            (
+                cards::UserInlineTokenKind::Project,
+                "alpha",
+                "@project:alpha"
+            ),
+            (cards::UserInlineTokenKind::Command, "/boost", "/boost"),
+            (cards::UserInlineTokenKind::Command, "/swarm", "/swarm"),
+            (
+                cards::UserInlineTokenKind::Command,
+                "/gentle:mode",
+                "/gentle:mode"
+            ),
+        ]
+    );
+
+    let rows = vec![TranscriptRow::UserMessage {
+        id: "ask".into(),
+        text: sample.into(),
+    }];
+    let (_view, _asked, cx) = open(cx, rows, None);
+
+    for selector in [
+        "transcript-inline-pill-ask-0",
+        "transcript-inline-pill-ask-1",
+        "transcript-inline-pill-ask-2",
+        "transcript-inline-pill-ask-3",
+        "transcript-inline-pill-ask-4",
+        "transcript-inline-pill-ask-5",
+        "transcript-inline-pill-ask-6",
+        "transcript-inline-pill-ask-7",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+    }
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-agent-ask-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-file-icon-ask-1")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-icon-ask-2")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-icon-ask-5")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("transcript-inline-pill-ask-8").is_none());
+
+    // Selecting across inline pills and pressing Ctrl+C copies clean original text.
+    let bounds = cx
+        .debug_bounds("transcript-message-text-ask")
+        .expect("user message bounds");
+    let start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+    let end = point(bounds.right() + px(24.0), bounds.bottom() + px(16.0));
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("Ctrl+C copies user message plain text");
+    assert!(copied.contains("@agent:claude"));
+    assert!(copied.contains("@file:src/main.rs"));
+    assert!(copied.contains("/gentle:mode"));
+}
+
+#[gpui::test]
+fn user_and_assistant_messages_support_copy_reply_and_floating_selection_pill_actions(
+    cx: &mut TestAppContext,
+) {
+    let rows = vec![
+        TranscriptRow::UserMessage {
+            id: "u1".into(),
+            text: "First line of user ask\nSecond line of user ask".into(),
+        },
+        prose("a1", "Alpha paragraph line one\nBeta paragraph line two"),
+    ];
+    let (_view, asked, cx) = open(cx, rows, None);
+
+    assert!(cx.debug_bounds("icon-button:transcript-copy-u1").is_some());
+    assert!(cx.debug_bounds("icon-button:transcript-reply-u1").is_some());
+    assert!(cx.debug_bounds("icon-button:transcript-copy-a1").is_some());
+    assert!(cx.debug_bounds("icon-button:transcript-reply-a1").is_some());
+
+    // Always-visible Copy copies full message when nothing is selected.
+    click(cx, "icon-button:transcript-copy-a1");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("Alpha paragraph line one\nBeta paragraph line two".to_owned())
+    );
+
+    // Always-visible Reply emits TranscriptAction::Reply for user and assistant messages.
+    click(cx, "icon-button:transcript-reply-u1");
+    click(cx, "icon-button:transcript-reply-a1");
+    {
+        let actions = asked.borrow();
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            &actions[0],
+            TranscriptAction::Reply {
+                message_id,
+                speaker,
+                is_excerpt: false,
+                ..
+            } if message_id == "u1" && speaker == "You"
+        ));
+        assert!(matches!(
+            &actions[1],
+            TranscriptAction::Reply {
+                message_id,
+                is_excerpt: false,
+                ..
+            } if message_id == "a1"
+        ));
+    }
+    asked.borrow_mut().clear();
+
+    let select_assistant = |cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds("transcript-message-text-a1")
+            .expect("assistant message bounds");
+        let start = point(bounds.left() + px(1.0), bounds.top() + px(4.0));
+        let end = point(bounds.right() + px(16.0), bounds.bottom() + px(8.0));
+        cx.simulate_mouse_move(start, None, Modifiers::none());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        draw(cx);
+    };
+
+    // Multiline drag selection copies via Ctrl+C, shows floating pill, and Escape dismisses it.
+    select_assistant(cx);
+    assert!(cx.debug_bounds("transcript-selection-pill").is_some());
+    assert!(
+        cx.debug_bounds("button:transcript-selection-quote")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:transcript-selection-side-question")
+            .is_some()
+    );
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("Ctrl+C copies multiline selection");
+    assert!(copied.contains("Alpha paragraph"));
+    assert!(copied.contains("Beta paragraph"));
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-selection-pill").is_none());
+
+    // Quote button emits Reply with is_excerpt = true and clears pill.
+    select_assistant(cx);
+    click(cx, "button:transcript-selection-quote");
+    assert!(cx.debug_bounds("transcript-selection-pill").is_none());
+
+    // Side question button emits SideQuestion and clears pill.
+    select_assistant(cx);
+    click(cx, "button:transcript-selection-side-question");
+    assert!(cx.debug_bounds("transcript-selection-pill").is_none());
+
+    let actions = asked.borrow();
+    assert_eq!(actions.len(), 2);
+    assert!(matches!(
+        &actions[0],
+        TranscriptAction::Reply {
+            message_id,
+            is_excerpt: true,
+            ..
+        } if message_id == "a1"
+    ));
+    assert!(matches!(
+        &actions[1],
+        TranscriptAction::SideQuestion { message_id, .. } if message_id == "a1"
+    ));
 }

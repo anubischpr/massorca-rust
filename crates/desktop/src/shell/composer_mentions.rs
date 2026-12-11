@@ -20,6 +20,13 @@ use crate::model::workspace_flow::ProjectChoice;
 const MAX_AGENT_MENTIONS: usize = 4;
 const MAX_FILE_MENTIONS: usize = 6;
 const MAX_SESSION_MENTIONS: usize = 4;
+/// File search waits this long after the last keystroke so rapid typing cancels intermediate RPCs.
+const MENTION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether a file search started for `asked` is still the newest open query id.
+pub(super) fn is_latest(asked: u64, latest: u64) -> bool {
+    asked == latest
+}
 
 /// Which composer asked for `@` mention suggestions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +39,7 @@ pub(super) enum ComposerMentionTarget {
 struct MentionFetchContext {
     entity_id: EntityId,
     seq: u64,
+    query_id: u64,
     workspace_id: String,
     exclude_session: Option<String>,
     query: String,
@@ -135,8 +143,18 @@ impl Shell {
             return;
         };
 
+        let asked = composer.read(cx).mention_query_id();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            if matches!(fetch, FileFetch::Search(_)) {
+                cx.background_executor().timer(MENTION_DEBOUNCE).await;
+                let still_current = composer.read_with(cx, |composer, _| {
+                    composer.mention_menu_open() && is_latest(asked, composer.mention_query_id())
+                });
+                if !still_current {
+                    return;
+                }
+            }
             let paths: Vec<String> = match fetch {
                 FileFetch::List => service
                     .file_list(FileListParams {
@@ -160,6 +178,7 @@ impl Shell {
             let fetch_ctx = MentionFetchContext {
                 entity_id,
                 seq,
+                query_id: asked,
                 workspace_id: ws,
                 exclude_session,
                 query,
@@ -180,6 +199,13 @@ impl Shell {
     ) {
         if self.mention_requests.get(&ctx.entity_id) != Some(&(ctx.seq, ctx.query.clone())) {
             return;
+        }
+        {
+            let current = composer.read(cx);
+            if !current.mention_menu_open() || !is_latest(ctx.query_id, current.mention_query_id())
+            {
+                return;
+            }
         }
         let items = {
             let state = self.store.read(cx).state();

@@ -1,15 +1,22 @@
 //! The transcript rows other than the approval card: messages, reasoning, tool and subagent steps, plan, diff, notices and
 //! turn footers. Each draws in the tokens of ConversationMessageList.md, AgentStatus.md and DiffView.md.
 
+use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, SharedString, Window, div, px};
+use gpui::{
+    AnyElement, App, Bounds, Entity, MouseButton, Pixels, SharedString, WeakEntity, Window, div, px,
+};
 
+use crate::components::agent_icon::AgentKind;
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::diff_view::{DiffModel, DiffView};
 use crate::components::plan_view::{Plan, PlanStatus, PlanView};
+use crate::components::text_editing::layout::{InlinePillIcon, InlinePillSpec, InlinePillTone};
 use crate::icon::{Icon, IconName, IconSize};
+use crate::style::Surface;
 use crate::theme::TextStyled;
 use crate::tokens::{
     LAYOUT_CONVERSATION_READING, Palette, RADIUS_LG, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
@@ -17,11 +24,246 @@ use crate::tokens::{
 };
 
 use super::fold::Fold;
-use super::markdown::ProseCache;
+use super::selectable::{
+    PillParser, SelectableMessage, SelectionExcerpt, attach_actions_bounds_probe,
+    message_copy_reply_actions,
+};
 use super::{NoticeLevel, StepRow, StepState, TurnState};
 
 /// A diff in a transcript is a snippet; the Work panel opens the whole file.
 const SNIPPET_HEIGHT: f32 = 240.0;
+
+/// Kind of inline `@` mention or `/` command token recognized inside a session user message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserInlineTokenKind {
+    Agent(AgentKind),
+    File,
+    Session,
+    Bot,
+    Project,
+    Command,
+}
+
+/// One parsed inline `@` mention or `/` command token inside a session user message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUserToken {
+    pub range: Range<usize>,
+    pub display: String,
+    pub kind: UserInlineTokenKind,
+}
+
+/// Parses inline `@agent:<id>`, `@file:<path>`, `@session:<id>`, `@bot:<name>`, `@project:<name>`,
+/// and `/command` tokens from `text`.
+pub fn parse_user_inline_tokens(text: &str) -> Vec<ParsedUserToken> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch == '@' && valid_mention_lead(text, pos) {
+            let after = &text[pos + 1..];
+            let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
+            let trimmed = strip_trailing_token_punct(&after[..raw_len]);
+            if let Some((display, kind)) = classify_at_token(trimmed) {
+                let end = pos + 1 + trimmed.len();
+                out.push(ParsedUserToken {
+                    range: pos..end,
+                    display,
+                    kind,
+                });
+                pos = end;
+                continue;
+            }
+        } else if ch == '/' && valid_command_lead(text, pos) {
+            let after = &text[pos + 1..];
+            let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
+            let trimmed = strip_trailing_token_punct(&after[..raw_len]);
+            if is_valid_slash_command(trimmed) {
+                let end = pos + 1 + trimmed.len();
+                out.push(ParsedUserToken {
+                    range: pos..end,
+                    display: format!("/{trimmed}"),
+                    kind: UserInlineTokenKind::Command,
+                });
+                pos = end;
+                continue;
+            }
+        }
+
+        pos += ch.len_utf8();
+    }
+
+    out
+}
+
+fn valid_mention_lead(text: &str, at: usize) -> bool {
+    at == 0
+        || text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '-' | '/'))
+}
+
+fn valid_command_lead(text: &str, slash: usize) -> bool {
+    slash == 0
+        || text[..slash]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '['))
+}
+
+fn strip_trailing_token_punct(token: &str) -> &str {
+    token.trim_end_matches([',', ';', ':', ')', ']', '"', '\'', '!', '?', '.', '*'])
+}
+
+fn is_valid_slash_command(body: &str) -> bool {
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':'))
+}
+
+fn strip_prefix_ascii_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() < prefix.len() {
+        return None;
+    }
+    text.get(..prefix.len())?
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn agent_kind_from_id(id: &str) -> AgentKind {
+    match id.to_ascii_lowercase().as_str() {
+        "claude" => AgentKind::Claude,
+        "codex" => AgentKind::Codex,
+        "antigravity" => AgentKind::Antigravity,
+        "gentle-shell" | "gentleshell" | "gentle_shell" => AgentKind::GentleShell,
+        "gemini" => AgentKind::Gemini,
+        "opencode" => AgentKind::OpenCode,
+        "cursor" => AgentKind::Cursor,
+        _ => AgentKind::Unknown,
+    }
+}
+
+fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind)> {
+    if let Some(id) = strip_prefix_ascii_ci(body, "agent:").filter(|v| !v.is_empty()) {
+        let kind = agent_kind_from_id(id);
+        let display = if kind == AgentKind::Unknown {
+            id.to_owned()
+        } else {
+            kind.label().to_owned()
+        };
+        return Some((display, UserInlineTokenKind::Agent(kind)));
+    }
+    if let Some(path) = strip_prefix_ascii_ci(body, "file:").filter(|v| !v.is_empty()) {
+        return Some((path.to_owned(), UserInlineTokenKind::File));
+    }
+    if let Some(id) = strip_prefix_ascii_ci(body, "session:").filter(|v| !v.is_empty()) {
+        return Some((id.to_owned(), UserInlineTokenKind::Session));
+    }
+    if let Some(name) = strip_prefix_ascii_ci(body, "bot:").filter(|v| !v.is_empty()) {
+        return Some((name.to_owned(), UserInlineTokenKind::Bot));
+    }
+    if let Some(name) = strip_prefix_ascii_ci(body, "project:").filter(|v| !v.is_empty()) {
+        return Some((name.to_owned(), UserInlineTokenKind::Project));
+    }
+    None
+}
+
+/// [`PillParser`] for Workspaces user messages (`@agent:`, `@file:`, `@session:`, `@bot:`, `@project:`, `/command`).
+pub(super) struct UserTokenParser<'a> {
+    pub(super) msg_id: &'a str,
+}
+
+impl PillParser for UserTokenParser<'_> {
+    type Item = ParsedUserToken;
+
+    fn find_pills(&self, text: &str) -> Vec<(Range<usize>, Self::Item)> {
+        parse_user_inline_tokens(text)
+            .into_iter()
+            .map(|token| (token.range.clone(), token))
+            .collect()
+    }
+
+    fn build_pill(
+        &self,
+        item: Self::Item,
+        range: Range<usize>,
+        pill_index: usize,
+    ) -> InlinePillSpec {
+        let msg_id = self.msg_id;
+        let pill_selector = Some(SharedString::from(format!(
+            "transcript-inline-pill-{msg_id}-{pill_index}"
+        )));
+        let kind_selector = Some(SharedString::from(format!(
+            "transcript-inline-pill-kind-{msg_id}-{pill_index}"
+        )));
+        let icon_selector = || {
+            Some(SharedString::from(format!(
+                "transcript-inline-pill-icon-{msg_id}-{pill_index}"
+            )))
+        };
+        let (icon, icon_sel, kind, tone) = match item.kind {
+            UserInlineTokenKind::Agent(agent) => (
+                InlinePillIcon::Agent(agent),
+                Some(SharedString::from(format!(
+                    "transcript-inline-pill-agent-{msg_id}-{pill_index}"
+                ))),
+                "Agent",
+                InlinePillTone::Accent,
+            ),
+            UserInlineTokenKind::File => (
+                InlinePillIcon::File(item.display.clone().into()),
+                Some(SharedString::from(format!(
+                    "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
+                ))),
+                "File",
+                InlinePillTone::Neutral,
+            ),
+            UserInlineTokenKind::Session => (
+                InlinePillIcon::Icon(IconName::MessageSquare),
+                icon_selector(),
+                "Session",
+                InlinePillTone::Info,
+            ),
+            UserInlineTokenKind::Bot => (
+                InlinePillIcon::Icon(IconName::Bot),
+                icon_selector(),
+                "Bot",
+                InlinePillTone::Accent,
+            ),
+            UserInlineTokenKind::Project => (
+                InlinePillIcon::Icon(IconName::Folder),
+                icon_selector(),
+                "Project",
+                InlinePillTone::Neutral,
+            ),
+            UserInlineTokenKind::Command => (
+                InlinePillIcon::Icon(IconName::Command),
+                icon_selector(),
+                "Command",
+                InlinePillTone::Info,
+            ),
+        };
+        InlinePillSpec {
+            range,
+            id: SharedString::from(format!("transcript-{msg_id}-{pill_index}")),
+            icon,
+            name: item.display.into(),
+            kind: kind.into(),
+            tone,
+            pill_selector,
+            icon_selector: icon_sel,
+            kind_selector,
+        }
+    }
+}
 
 /// The person's message, right-aligned in a raised bubble.
 pub fn user_message(text: &SharedString, p: Palette) -> AnyElement {
@@ -42,14 +284,131 @@ pub fn user_message(text: &SharedString, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// The agent's text: markdown drawn in the chat style on the canvas, from the row's cached blocks.
-pub(super) fn prose(
+/// The person's selectable message with inline `@` / `/` pills and always-visible Copy & Reply icon buttons.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders user message bubble with selectable body and shared Copy/Reply actions"
+)]
+pub(super) fn user_message_bubble(
     id: &SharedString,
     text: &SharedString,
-    cache: &ProseCache,
+    selectable: Option<Entity<SelectableMessage>>,
+    active_selection: &Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+    actions_bounds: &Rc<RefCell<Option<Bounds<Pixels>>>>,
+    on_reply: impl Fn(SelectionExcerpt, bool, &mut Window, &mut App) + 'static,
     p: Palette,
+    cx: &App,
 ) -> AnyElement {
-    super::markdown::render_prose(cache, id, text, p)
+    let selected_text = selectable
+        .as_ref()
+        .and_then(|msg| msg.read(cx).selected_text());
+    let is_active_selection = selectable.as_ref().is_some_and(|s| {
+        selected_text.is_some()
+            && active_selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w.entity_id() == s.entity_id())
+    });
+    let action_icons = message_copy_reply_actions(
+        "transcript",
+        id.as_ref(),
+        text.as_ref(),
+        "You".to_owned(),
+        selected_text.as_deref(),
+        selectable.clone(),
+        Surface::Canvas,
+        on_reply,
+    );
+    let actions = attach_actions_bounds_probe(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(action_icons),
+        is_active_selection,
+        actions_bounds.clone(),
+    );
+    let bubble = div()
+        .max_w(px(LAYOUT_CONVERSATION_READING))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .rounded(px(RADIUS_LG))
+        .bg(p.surface.raised)
+        .text_style(TYPE_CHAT)
+        .text_color(p.text.primary)
+        .when_some(selectable, |bubble, msg| bubble.child(msg));
+
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(SPACE_1))
+        .child(bubble)
+        .when(!action_icons_empty(text), |col| col.child(actions))
+        .into_any_element()
+}
+
+/// The assistant's selectable Markdown prose with always-visible Copy & Reply icon buttons.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders assistant prose with selectable markdown body and shared Copy/Reply actions"
+)]
+pub(super) fn prose_bubble(
+    id: &SharedString,
+    text: &SharedString,
+    assistant_name: &SharedString,
+    selectable: Option<Entity<SelectableMessage>>,
+    active_selection: &Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
+    actions_bounds: &Rc<RefCell<Option<Bounds<Pixels>>>>,
+    on_reply: impl Fn(SelectionExcerpt, bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let selected_text = selectable
+        .as_ref()
+        .and_then(|msg| msg.read(cx).selected_text());
+    let is_active_selection = selectable.as_ref().is_some_and(|s| {
+        selected_text.is_some()
+            && active_selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w.entity_id() == s.entity_id())
+    });
+    let action_icons = message_copy_reply_actions(
+        "transcript",
+        id.as_ref(),
+        text.as_ref(),
+        assistant_name.to_string(),
+        selected_text.as_deref(),
+        selectable.clone(),
+        Surface::Canvas,
+        on_reply,
+    );
+    let actions = attach_actions_bounds_probe(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(action_icons),
+        is_active_selection,
+        actions_bounds.clone(),
+    );
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(SPACE_1))
+        .when_some(selectable, |col, msg| col.child(msg))
+        .when(!action_icons_empty(text), |col| col.child(actions))
+        .into_any_element()
+}
+
+fn action_icons_empty(text: &SharedString) -> bool {
+    text.is_empty()
 }
 
 /// Opens or closes a thinking row.

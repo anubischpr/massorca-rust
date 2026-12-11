@@ -4,10 +4,14 @@
 //! keeps a prompt queue (decision 0084), Send while the agent is busy queues the text, and the dock above the
 //! composer draws the session's queue from the store.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
+use gpui::{
+    AnyElement, App, Context, ElementId, Entity, SharedString, Subscription, WeakEntity, Window,
+    div, px,
+};
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
     AgentSession, AgentSetModeParams, QueuedPrompt,
@@ -20,6 +24,7 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
+use massorca_ui::components::badge::BadgeTone;
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
 use massorca_ui::components::model_picker::frame_interval::{
@@ -30,7 +35,8 @@ use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEven
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::transcript::{
-    ApprovalAnswer, TranscriptAction, TranscriptRow, TranscriptView,
+    ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
+    clamp_preview, quote_banner_view, quoted_markdown_block,
 };
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
@@ -75,6 +81,24 @@ pub(super) enum SessionCall {
     Starting,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PendingSessionQuote {
+    author: String,
+    preview: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PendingSessionSideQuestion {
+    author: String,
+    preview: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct SessionChatContext {
+    reply: Option<PendingSessionQuote>,
+    side_question: Option<PendingSessionSideQuestion>,
+}
+
 /// A session's composer and queue dock as the Shell keeps them, with the subscriptions that turn their events into
 /// calls.
 #[derive(Debug)]
@@ -83,6 +107,7 @@ pub(super) struct SessionComposer {
     pub dock: Entity<QueuedMessages>,
     /// Whether the composer was built to queue; it is built again when the service's answer changes.
     queueing: bool,
+    chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
     _events: Subscription,
     _dock_events: Subscription,
 }
@@ -99,6 +124,8 @@ const SENDING: &str = "Sending…";
 const QUEUEING: &str = "Queueing…";
 const RESUMING: &str = "Resuming…";
 const STARTING: &str = "Starting…";
+const SESSION_REPLY_PREVIEW_MAX_LINES: usize = 3;
+const SESSION_REPLY_PREVIEW_MAX_CHARS: usize = 180;
 
 /// Whether a session runs in its terminal alone, with no composer (owner request 2026-11-24). A session whose `run` is
 /// `chat` opens the transcript view instead; an absent or unknown run is a terminal session (decision 0101, D2).
@@ -199,6 +226,8 @@ pub(super) struct SessionFrame {
     pub host_label: String,
     /// A chat session's transcript rows; a session with rows shows them in place of the terminal.
     pub transcript: Option<Vec<TranscriptRow>>,
+    /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
+    pub chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
 }
 
 /// The height of the session view's header, the band above the terminal's pane (`start_grid` fits the pane below it).
@@ -210,6 +239,7 @@ fn transcript_body(
     rows: Vec<TranscriptRow>,
     shell: &WeakEntity<Shell>,
     session: &str,
+    assistant_name: &str,
     host_unreachable: bool,
     host_label: &str,
 ) -> AnyElement {
@@ -217,10 +247,11 @@ fn transcript_body(
     let host = host_unreachable.then(|| SharedString::from(host_label));
     let for_answers = session.clone();
     let view = TranscriptView::new(format!("session-transcript-{session}"), rows)
+        .assistant_name(assistant_name.to_owned())
         .host_unreachable(host)
-        .on_action(move |action, _, cx| {
+        .on_action(move |action, window, cx| {
             let _ = answers.update(cx, |shell, cx| {
-                shell.answer_transcript(&for_answers, action, cx)
+                shell.answer_transcript(&for_answers, action, window, cx)
             });
         })
         .on_reach_top(move |_, cx| {
@@ -238,206 +269,311 @@ fn install_frame_interval_log(cx: &mut App) {
     cx.set_global(FrameIntervalSink(Rc::new(log)));
 }
 
+#[derive(IntoElement)]
+struct SessionPageView {
+    frame: SessionFrame,
+}
+
 /// The session view: its header, then the terminal's pane, or the refusal of its attach with Retry, then the notice of
 /// a refused stop or resume, and the composer.
 pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
     install_frame_interval_log(cx);
-    let theme = *cx.theme();
-    let p = theme.palette;
-    let wait_shell = frame.shell.clone();
-    let ended_bar = frame.ended.map(|ended| {
-        let (resume_shell, resume_session) = (frame.shell.clone(), frame.session.clone());
-        let (start_shell, start_session) = (frame.shell.clone(), frame.session.clone());
-        div()
-            .debug_selector(|| "session-ended".to_owned())
-            .flex_none()
+    SessionPageView { frame }.into_any_element()
+}
+
+impl RenderOnce for SessionPageView {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let frame = self.frame;
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let wait_shell = frame.shell.clone();
+        let chat_context_id = ElementId::Name(SharedString::from(format!(
+            "session-chat-context:{}",
+            frame.session
+        )));
+        let chat_context_entity =
+            window.use_keyed_state(chat_context_id, cx, |_, _| SessionChatContext::default());
+        *frame.chat_context.borrow_mut() = Some(chat_context_entity.downgrade());
+        let chat_context = chat_context_entity.read(cx).clone();
+        let ended_bar = frame.ended.map(|ended| {
+            let (resume_shell, resume_session) = (frame.shell.clone(), frame.session.clone());
+            let (start_shell, start_session) = (frame.shell.clone(), frame.session.clone());
+            div()
+                .debug_selector(|| "session-ended".to_owned())
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_4))
+                .pb(px(SPACE_2))
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary)
+                .child(ended.reason)
+                .child(div().flex_1())
+                .when(ended.resume, |bar| {
+                    bar.child(
+                        Button::new("session-resume", "Resume")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .disabled(ended.busy)
+                            .on_click(move |_, cx| {
+                                let _ = resume_shell.update(cx, |shell, cx| {
+                                    shell.resume_session(&resume_session, cx)
+                                });
+                            }),
+                    )
+                })
+                .when(ended.start_new, |bar| {
+                    bar.child(
+                        Button::new("session-start-new", START_NEW)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .disabled(ended.busy)
+                            .on_click(move |_, cx| {
+                                let _ = start_shell.update(cx, |shell, cx| {
+                                    shell.start_new_session(&start_session, cx)
+                                });
+                            }),
+                    )
+                })
+        });
+        let delegate = frame.can_delegate.then(|| {
+            let (shell, session) = (frame.shell.clone(), frame.session.clone());
+            Button::new("session-delegate", "Delegate")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Compact)
+                .on_click(move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.open_delegate(&session, window, cx));
+                })
+        });
+        let assistant_name = frame.kind.clone();
+        let context_shell = frame.shell.clone();
+        let header = div()
+            .debug_selector(|| "session-header".to_owned())
             .flex()
+            .flex_none()
             .flex_row()
             .items_center()
             .gap(px(SPACE_2))
+            .h(px(SESSION_HEADER_HEIGHT))
             .px(px(SPACE_4))
-            .pb(px(SPACE_2))
-            .text_style(TYPE_BODY_SM)
-            .text_color(p.text.secondary)
-            .child(ended.reason)
+            .child(AgentStatus::new(frame.status).size(AgentStatusSize::XSmall))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_style(TYPE_TITLE_SM)
+                    .text_color(p.text.primary)
+                    .child(frame.title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child(frame.kind),
+            )
+            .when(frame.terminal_arm, |header| {
+                header.child(
+                    div()
+                        .debug_selector(|| "session-arm".to_owned())
+                        .flex_none()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("Terminal"),
+                )
+            })
             .child(div().flex_1())
-            .when(ended.resume, |bar| {
-                bar.child(
-                    Button::new("session-resume", "Resume")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .disabled(ended.busy)
-                        .on_click(move |_, cx| {
-                            let _ = resume_shell
-                                .update(cx, |shell, cx| shell.resume_session(&resume_session, cx));
-                        }),
+            .when_some(frame.mode_chip, |header, chip| {
+                header.child(div().flex_none().child(chip))
+            })
+            .when_some(frame.mode_note, |header, note| {
+                header.child(
+                    div()
+                        .debug_selector(|| "session-mode-note".to_owned())
+                        .flex_none()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child(note),
                 )
             })
-            .when(ended.start_new, |bar| {
-                bar.child(
-                    Button::new("session-start-new", START_NEW)
-                        .variant(ButtonVariant::Secondary)
+            .when_some(delegate, |header, button| header.child(button))
+            .when_some(frame.stop_aside, |header, held| {
+                let shell = frame.shell.clone();
+                let session = frame.session.clone();
+                header.child(
+                    Button::new("session-stop", "Stop")
                         .size(ButtonSize::Compact)
-                        .disabled(ended.busy)
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(held)
                         .on_click(move |_, cx| {
-                            let _ = start_shell.update(cx, |shell, cx| {
-                                shell.start_new_session(&start_session, cx)
-                            });
+                            let _ = shell.update(cx, |shell, cx| shell.stop_session(&session, cx));
                         }),
                 )
-            })
-    });
-    let delegate = frame.can_delegate.then(|| {
-        let (shell, session) = (frame.shell.clone(), frame.session.clone());
-        Button::new("session-delegate", "Delegate")
-            .variant(ButtonVariant::Secondary)
-            .size(ButtonSize::Compact)
-            .on_click(move |window, cx| {
-                let _ = shell.update(cx, |shell, cx| shell.open_delegate(&session, window, cx));
-            })
-    });
-    let header = div()
-        .debug_selector(|| "session-header".to_owned())
-        .flex()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(SPACE_2))
-        .h(px(SESSION_HEADER_HEIGHT))
-        .px(px(SPACE_4))
-        .child(AgentStatus::new(frame.status).size(AgentStatusSize::XSmall))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_style(TYPE_TITLE_SM)
-                .text_color(p.text.primary)
-                .child(frame.title),
-        )
-        .child(
-            div()
-                .flex_none()
+            });
+        let body = match (
+            frame.transcript,
+            frame.failure,
+            frame.terminal,
+            frame.surface,
+        ) {
+            (Some(rows), _, _, _) => transcript_body(
+                rows,
+                &frame.shell,
+                &frame.session,
+                &assistant_name,
+                frame.host_unreachable,
+                &frame.host_label,
+            ),
+            (_, Some(detail), Some(terminal), _) => {
+                let (shell, workspace) = (frame.shell, frame.workspace);
+                attach_failed_banner(SESSION_ATTACH_FAILED, detail, move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.retry_attach(&workspace, &terminal, cx);
+                    });
+                })
+            }
+            (_, _, _, Some(surface)) => div()
+                .debug_selector(|| "session-terminal".to_owned())
+                .flex_1()
+                .min_h_0()
+                .child(surface)
+                .into_any_element(),
+            (_, _, None, _) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_style(TYPE_BODY_SM)
                 .text_color(p.text.tertiary)
-                .child(frame.kind),
-        )
-        .when(frame.terminal_arm, |header| {
-            header.child(
-                div()
-                    .debug_selector(|| "session-arm".to_owned())
-                    .flex_none()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.tertiary)
-                    .child("Terminal"),
-            )
-        })
-        .child(div().flex_1())
-        .when_some(frame.mode_chip, |header, chip| {
-            header.child(div().flex_none().child(chip))
-        })
-        .when_some(frame.mode_note, |header, note| {
-            header.child(
-                div()
-                    .debug_selector(|| "session-mode-note".to_owned())
-                    .flex_none()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.tertiary)
-                    .child(note),
-            )
-        })
-        .when_some(delegate, |header, button| header.child(button))
-        .when_some(frame.stop_aside, |header, held| {
-            let shell = frame.shell.clone();
-            let session = frame.session.clone();
-            header.child(
-                Button::new("session-stop", "Stop")
-                    .size(ButtonSize::Compact)
-                    .variant(ButtonVariant::Secondary)
-                    .disabled(held)
-                    .on_click(move |_, cx| {
-                        let _ = shell.update(cx, |shell, cx| shell.stop_session(&session, cx));
-                    }),
-            )
-        });
-    let body = match (
-        frame.transcript,
-        frame.failure,
-        frame.terminal,
-        frame.surface,
-    ) {
-        (Some(rows), _, _, _) => transcript_body(
-            rows,
-            &frame.shell,
-            &frame.session,
-            frame.host_unreachable,
-            &frame.host_label,
-        ),
-        (_, Some(detail), Some(terminal), _) => {
-            let (shell, workspace) = (frame.shell, frame.workspace);
-            attach_failed_banner(SESSION_ATTACH_FAILED, detail, move |_, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.retry_attach(&workspace, &terminal, cx);
-                });
-            })
-        }
-        (_, _, _, Some(surface)) => div()
-            .debug_selector(|| "session-terminal".to_owned())
-            .flex_1()
-            .min_h_0()
-            .child(surface)
-            .into_any_element(),
-        (_, _, None, _) => div()
-            .flex_1()
+                .child("This session has no terminal to show.")
+                .into_any_element(),
+            _ => div().flex_1().into_any_element(),
+        };
+        div()
+            .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .text_style(TYPE_BODY_SM)
-            .text_color(p.text.tertiary)
-            .child("This session has no terminal to show.")
-            .into_any_element(),
-        _ => div().flex_1().into_any_element(),
-    };
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(header)
-        .child(body)
-        .when_some(frame.notice, |page, notice| {
-            page.child(
-                div()
-                    .debug_selector(|| "session-notice".to_owned())
-                    .flex_none()
-                    .px(px(SPACE_4))
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.status.danger_fg)
-                    .child(notice),
-            )
-        })
-        .when_some(ended_bar, |page, bar| page.child(bar))
-        .when_some(frame.queue, |page, dock| {
-            page.child(
-                div()
-                    .debug_selector(|| "session-queue".to_owned())
-                    .flex_none()
-                    .px(px(SPACE_4))
-                    .pb(px(SPACE_2))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(LAYOUT_CONVERSATION_READING))
-                            .mx_auto()
-                            .child(dock),
-                    ),
-            )
-        })
-        .when_some(frame.child_wait, |page, wait| {
-            page.child(child_wait_strip(&wait, wait_shell, &theme))
-        })
-        .when(!frame.terminal_arm, |page| {
-            page.child(div().flex_none().pb(px(SPACE_3)).child(frame.composer))
-        })
-        .into_any_element()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .when_some(frame.notice, |page, notice| {
+                page.child(
+                    div()
+                        .debug_selector(|| "session-notice".to_owned())
+                        .flex_none()
+                        .px(px(SPACE_4))
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.status.danger_fg)
+                        .child(notice),
+                )
+            })
+            .when_some(ended_bar, |page, bar| page.child(bar))
+            .when_some(frame.queue, |page, dock| {
+                page.child(
+                    div()
+                        .debug_selector(|| "session-queue".to_owned())
+                        .flex_none()
+                        .px(px(SPACE_4))
+                        .pb(px(SPACE_2))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(LAYOUT_CONVERSATION_READING))
+                                .mx_auto()
+                                .child(dock),
+                        ),
+                )
+            })
+            .when_some(frame.child_wait, |page, wait| {
+                page.child(child_wait_strip(&wait, wait_shell, &theme))
+            })
+            .when(!frame.terminal_arm, |page| {
+                let reply_banner = chat_context.reply.map(|reply| {
+                    let entity = chat_context_entity.clone();
+                    let cancel_shell = context_shell.clone();
+                    quote_banner_view(
+                        QuoteBannerProps {
+                            banner_selector: "session-replying",
+                            bar_selector: Some("session-reply-bar"),
+                            jump_id: "session-reply-preview-jump",
+                            jump_selector: Some("session-reply-preview-jump"),
+                            author_selector: Some("session-reply-author"),
+                            preview_selector: Some("session-reply-preview-text"),
+                            cancel_id: "session-reply-cancel",
+                            cancel_tooltip: "Cancel reply",
+                            author: reply.author.into(),
+                            preview: reply.preview.into(),
+                            badge: None,
+                            bar_color: p.accent.default,
+                            author_color: p.accent.fg,
+                            on_jump: None,
+                            on_cancel: Rc::new(move |_, cx| {
+                                entity.update(cx, |ctx_state, cx| {
+                                    ctx_state.reply = None;
+                                    cx.notify();
+                                });
+                                let _ = cancel_shell.update(cx, |_, cx| cx.notify());
+                            }),
+                        },
+                        p,
+                    )
+                });
+                let side_question_banner = chat_context.side_question.map(|sq| {
+                    let entity = chat_context_entity.clone();
+                    let cancel_shell = context_shell.clone();
+                    quote_banner_view(
+                        QuoteBannerProps {
+                            banner_selector: "session-side-question-banner",
+                            bar_selector: None,
+                            jump_id: "session-side-question-jump",
+                            jump_selector: None,
+                            author_selector: None,
+                            preview_selector: None,
+                            cancel_id: "session-side-question-cancel",
+                            cancel_tooltip: "Cancel side question",
+                            author: sq.author.into(),
+                            preview: sq.preview.into(),
+                            badge: Some(("Side question", BadgeTone::Info)),
+                            bar_color: p.accent.default,
+                            author_color: p.accent.fg,
+                            on_jump: None,
+                            on_cancel: Rc::new(move |_, cx| {
+                                entity.update(cx, |ctx_state, cx| {
+                                    ctx_state.side_question = None;
+                                    cx.notify();
+                                });
+                                let _ = cancel_shell.update(cx, |_, cx| cx.notify());
+                            }),
+                        },
+                        p,
+                    )
+                });
+                page.when_some(reply_banner, |page, banner| {
+                    page.child(
+                        div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
+                            div()
+                                .w_full()
+                                .max_w(px(LAYOUT_CONVERSATION_READING))
+                                .mx_auto()
+                                .child(banner),
+                        ),
+                    )
+                })
+                .when_some(side_question_banner, |page, banner| {
+                    page.child(
+                        div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
+                            div()
+                                .w_full()
+                                .max_w(px(LAYOUT_CONVERSATION_READING))
+                                .mx_auto()
+                                .child(banner),
+                        ),
+                    )
+                })
+                .child(div().flex_none().pb(px(SPACE_3)).child(frame.composer))
+            })
+    }
 }
 
 impl Shell {
@@ -587,6 +723,11 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .and_then(|kind| session_modes(kind, &session));
         let composer = self.session_composer(&id, cx);
+        let chat_context = self
+            .session_composers
+            .get(&id)
+            .map(|entry| entry.chat_context.clone())
+            .unwrap_or_default();
         composer.update(cx, |composer, cx| {
             composer.set_busy(terms.busy, cx);
             composer.set_disabled_reason(terms.reason.map(SharedString::from), cx);
@@ -681,6 +822,7 @@ impl Shell {
             host_unreachable: self.service.is_none(),
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
+            chat_context,
         })
     }
 
@@ -789,12 +931,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
         let queueing = self.store.read(cx).state().agent_queues.is_some();
-        let draft = match self.session_composers.get(session) {
+        let (draft, prev_chat_context) = match self.session_composers.get(session) {
             Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
-            Some(kept) => Some(kept.entity.read(cx).composed_draft(cx)),
-            None => None,
+            Some(kept) => (
+                Some(kept.entity.read(cx).composed_draft(cx)),
+                kept.chat_context.borrow().clone(),
+            ),
+            None => (None, None),
         };
         let built = self.build_session_composer(session, queueing, cx);
+        if let Some(prev) = prev_chat_context {
+            *built.chat_context.borrow_mut() = Some(prev);
+        }
         if let Some(draft) = draft {
             built
                 .entity
@@ -868,8 +1016,125 @@ impl Shell {
             entity,
             dock,
             queueing,
+            chat_context: Rc::new(RefCell::new(None)),
             _events: events,
             _dock_events: dock_events,
+        }
+    }
+
+    fn set_session_quote(
+        &mut self,
+        session: &str,
+        speaker: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let preview = clamp_preview(
+            trimmed,
+            SESSION_REPLY_PREVIEW_MAX_LINES,
+            SESSION_REPLY_PREVIEW_MAX_CHARS,
+        );
+        let composer = self.session_composer(session, cx);
+        if let Some(slot) = self
+            .session_composers
+            .get(session)
+            .and_then(|entry| entry.chat_context.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+        {
+            slot.update(cx, |ctx_state, cx| {
+                ctx_state.side_question = None;
+                ctx_state.reply = Some(PendingSessionQuote {
+                    author: speaker,
+                    preview,
+                });
+                cx.notify();
+            });
+        }
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    fn set_session_side_question(
+        &mut self,
+        session: &str,
+        speaker: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let preview = clamp_preview(
+            trimmed,
+            SESSION_REPLY_PREVIEW_MAX_LINES,
+            SESSION_REPLY_PREVIEW_MAX_CHARS,
+        );
+        let composer = self.session_composer(session, cx);
+        if let Some(slot) = self
+            .session_composers
+            .get(session)
+            .and_then(|entry| entry.chat_context.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+        {
+            slot.update(cx, |ctx_state, cx| {
+                ctx_state.reply = None;
+                ctx_state.side_question = Some(PendingSessionSideQuestion {
+                    author: speaker,
+                    preview,
+                });
+                cx.notify();
+            });
+        }
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    fn decorate_prompt_with_chat_context(&self, session: &str, text: String, cx: &App) -> String {
+        let Some(slot) = self
+            .session_composers
+            .get(session)
+            .and_then(|entry| entry.chat_context.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+        else {
+            return text;
+        };
+        let state = slot.read(cx);
+        if let Some(sq) = &state.side_question {
+            let quoted = quoted_markdown_block(&sq.preview);
+            if text.trim().is_empty() {
+                return format!("Side question (about {}):\n{quoted}", sq.author);
+            }
+            return format!("Side question (about {}):\n{quoted}\n\n{text}", sq.author);
+        }
+        if let Some(reply) = &state.reply {
+            let quoted = quoted_markdown_block(&reply.preview);
+            if text.trim().is_empty() {
+                return quoted;
+            }
+            return format!("{quoted}\n\n{text}");
+        }
+        text
+    }
+
+    fn clear_session_chat_context(&mut self, session: &str, cx: &mut Context<Self>) {
+        if let Some(slot) = self
+            .session_composers
+            .get(session)
+            .and_then(|entry| entry.chat_context.borrow().clone())
+            .and_then(|weak| weak.upgrade())
+        {
+            slot.update(cx, |ctx_state, cx| {
+                ctx_state.reply = None;
+                ctx_state.side_question = None;
+                cx.notify();
+            });
         }
     }
 
@@ -881,6 +1146,7 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let text = self.decorate_prompt_with_chat_context(session, text, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
@@ -911,6 +1177,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.session_calls.remove(session);
+        if answer.is_ok() {
+            self.clear_session_chat_context(session, cx);
+        }
         composer.update(cx, |composer, cx| match answer {
             Ok(_) => {
                 composer.set_disabled_reason(None, cx);
@@ -930,6 +1199,7 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let text = self.decorate_prompt_with_chat_context(session, text, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Queueing, cx) else {
             return;
         };
@@ -1027,12 +1297,31 @@ impl Shell {
         &mut self,
         session: &str,
         action: TranscriptAction,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (request_id, answer) = match action {
             TranscriptAction::Answer { request_id, answer } => (request_id, answer),
             TranscriptAction::Secret { request_id, action } => {
                 return self.secret_card_action(&request_id, action, cx);
+            }
+            TranscriptAction::Reply { speaker, text, .. } => {
+                return self.set_session_quote(
+                    session,
+                    speaker.to_string(),
+                    text.to_string(),
+                    window,
+                    cx,
+                );
+            }
+            TranscriptAction::SideQuestion { speaker, text, .. } => {
+                return self.set_session_side_question(
+                    session,
+                    speaker.to_string(),
+                    text.to_string(),
+                    window,
+                    cx,
+                );
             }
         };
         let request_id = request_id.to_string();

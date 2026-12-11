@@ -634,10 +634,14 @@ impl Composer {
         };
         div()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(SPACE_2))
-            .child(self.access_trigger.track(div().min_w_0().child(chip)))
+            .child(
+                self.access_trigger
+                    .track(div().min_w_0().overflow_hidden().child(chip)),
+            )
             .when_some(self.access_note.clone(), |row, note| {
                 row.child(
                     div()
@@ -788,6 +792,7 @@ impl Render for Composer {
         let mut column = div()
             .debug_selector(|| "composer-column".to_owned())
             .w_full()
+            .min_w_0()
             .max_w(px(LAYOUT_CONVERSATION_READING))
             .flex()
             .flex_col()

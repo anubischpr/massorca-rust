@@ -5,6 +5,7 @@ use crate::model::marketplace::UnavailableMarketplace;
 use crate::model::teams::UnavailableTeams;
 use crate::service::fixtures::{agent, agent_kind, project, workspace};
 use crate::service::{Command as BridgeCommand, ConnectionState, FileCommand, Script, StoreUpdate};
+use crate::shell::composer_mentions::is_latest;
 use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 use massorca_protocol::methods::agents::PackageState;
 use massorca_protocol::methods::chat::RunType;
@@ -174,8 +175,16 @@ fn start_page_composer_at_menu_lists_agents_files_and_sessions_and_inserts_chips
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    // Type `@car` to search files via file.search and insert a File chip.
+    // Type `@car` to search files via file.search (debounced 150ms) and insert a File chip.
     cx.simulate_input("@car");
+    cx.run_until_parked();
+    let (_, premature_searches) = drain_file_commands(&mut rig.script, &["Cargo.toml"]);
+    assert!(
+        premature_searches.is_empty(),
+        "file.search must wait for the 150ms debounce: {premature_searches:?}"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
     cx.run_until_parked();
     let (_, searches) = drain_file_commands(&mut rig.script, &["Cargo.toml"]);
     assert!(searches.iter().any(|q| q == "car"), "{searches:?}");
@@ -222,6 +231,9 @@ fn session_composer_at_menu_excludes_current_session_and_inserts_session_chip(
 
     cx.simulate_input("continue from @rollout");
     cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
     let (_, searches) = drain_file_commands(&mut rig.script, &[]);
     assert!(searches.iter().any(|q| q == "rollout"), "{searches:?}");
     cx.run_until_parked();
@@ -242,4 +254,96 @@ fn session_composer_at_menu_excludes_current_session_and_inserts_session_chip(
         assert_eq!(c.composed_draft(cx), "continue from @session:s-past");
     });
     assert!(cx.debug_bounds("composer-inline-mention-1").is_some());
+}
+
+#[test]
+fn search_is_current_only_while_its_query_id_is_the_newest() {
+    assert!(is_latest(4, 4));
+    assert!(!is_latest(4, 5));
+}
+
+#[gpui::test]
+fn rapid_typing_debounces_file_search_and_preserves_highlighted_item(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx);
+    rig.shell.update(cx, |shell, _| {
+        shell.model.open_workspace("w1");
+    });
+    draw(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer("w1", cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Type `@` + `a` + `u` within 150ms: only the final query runs `file.search`.
+    cx.simulate_input("@a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(60));
+    cx.run_until_parked();
+    cx.simulate_input("u");
+    cx.run_until_parked();
+    let (_, premature) = drain_file_commands(&mut rig.script, &["src/auth.rs"]);
+    assert!(
+        premature.is_empty(),
+        "intermediate queries within 150ms must not call file.search: {premature:?}"
+    );
+
+    // Highlight the "Auth rollout" session row (`s-past`, below `Claude` and `s-active`) before
+    // the async file search finishes.
+    draw(cx);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    let (_, searches) = drain_file_commands(&mut rig.script, &["src/auth.rs"]);
+    assert_eq!(
+        searches,
+        vec!["au".to_owned()],
+        "only the latest debounced query runs file.search"
+    );
+    cx.run_until_parked();
+    draw(cx);
+
+    // Pressing Enter picks the session row ("Auth rollout") that stayed highlighted even after
+    // `src/auth.rs` was inserted above it in the replaced list.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        let composer = shell.start_composer("w1", cx);
+        let c = composer.read(cx);
+        let chips = c.mention_chips();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].kind, MentionKind::Session);
+        assert_eq!(chips[0].key, "s-past");
+    });
+}
+
+#[gpui::test]
+fn closing_mention_menu_before_debounce_cancels_file_search(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx);
+    rig.shell.update(cx, |shell, _| {
+        shell.model.open_workspace("w1");
+    });
+    draw(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer("w1", cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    cx.simulate_input("@car");
+    cx.run_until_parked();
+    cx.simulate_input(" ");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    let (_, searches) = drain_file_commands(&mut rig.script, &["Cargo.toml"]);
+    assert!(
+        searches.is_empty(),
+        "closing the menu before 150ms must cancel the pending file.search: {searches:?}"
+    );
 }
