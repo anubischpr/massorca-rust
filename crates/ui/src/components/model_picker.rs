@@ -17,9 +17,7 @@ pub use state::{
     RowRef, VariantOption,
 };
 
-use std::cell::Cell;
 use std::fmt;
-use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
@@ -151,12 +149,9 @@ pub struct ModelPicker {
     effort_move: Option<EffortMove>,
     /// When the top level was first shown with the popover open; the top effects fade in from it.
     top_since: Option<Instant>,
-    /// Vsync-paced `f64` clock for the top-level shimmer and particles.
-    effect_clock: reasoning_slider::effects::AnimationClock,
-    /// Set by `on_next_frame` right before the animation notification fires, so extra non-animation
-    /// renders do not advance `effect_clock`.
-    animation_frame_ready: Rc<Cell<bool>>,
     trigger_bounds: TriggerBounds,
+    /// The popover origin latched while open so picking another model never jumps the panel.
+    opened_placement: Option<(Point<Pixels>, Anchor, gpui::Size<Pixels>, f32)>,
     /// The content the popover opens within, tracked by its owner; the window when none.
     area: Option<TriggerBounds>,
     search: Entity<TextField>,
@@ -216,10 +211,9 @@ impl ModelPicker {
             slider_track: TriggerBounds::default(),
             effort_move: None,
             top_since: None,
-            effect_clock: reasoning_slider::effects::AnimationClock::default(),
-            animation_frame_ready: Rc::new(Cell::new(false)),
             frame_intervals: frame_interval::FrameIntervals::from_env(),
             trigger_bounds: TriggerBounds::default(),
+            opened_placement: None,
             area: None,
             search,
             _search_events: search_events,
@@ -297,6 +291,8 @@ impl ModelPicker {
             return;
         }
         self.open = true;
+        self.opened_placement = None;
+        self.state.sync_highlight_to_choice();
         if self.state.no_agents_installed() {
             window.focus(&self.marketplace_focus, cx);
         } else {
@@ -319,6 +315,7 @@ impl ModelPicker {
             return;
         }
         self.open = false;
+        self.opened_placement = None;
         self.variant_menu = None;
         window.focus(&self.trigger_focus, cx);
         cx.notify();
@@ -450,7 +447,6 @@ impl Render for ModelPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
         let animated = self.frame_intervals.in_animation_frame();
-        let animation_frame = self.animation_frame_ready.replace(false);
         let theme = *cx.theme();
         let p = theme.palette;
         let none = self.state.no_agents_installed();
@@ -482,23 +478,16 @@ impl Render for ModelPicker {
         if self.effort_move.is_some() && !moving {
             self.effort_move = None;
         }
-        let effect =
-            reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
-                || (open && moving);
-        let elapsed = if top_shown {
-            self.effect_clock
-                .advance(window.refresh_interval(cx), reduced, animation_frame)
-        } else {
-            self.effect_clock.reset();
-            0.0
-        };
+        // The top effects' shimmer and particles are sprites the window moves, so only the fade-in and
+        // the move need the picker to draw.
+        let fading = self.top_since.is_some_and(|since| {
+            reasoning_slider::effects::fade_running(since.elapsed().as_secs_f32(), reduced)
+        });
+        let effect = fading || (open && moving);
         if effect {
-            let ready = self.animation_frame_ready.clone();
-            window.on_next_frame(move |_, _| ready.set(true));
             reasoning_slider::effects::request_frame(window);
             self.frame_intervals.request_frame_start(window);
         } else {
-            self.animation_frame_ready.set(false);
             self.frame_intervals.reset();
         }
         let aria = match &effort {
@@ -550,7 +539,11 @@ impl Render for ModelPicker {
                     this.open(window, cx);
                 }
             }))
-            .child(AgentIcon::new(kind).size(AgentIconSize::Small));
+            .child(
+                div()
+                    .flex_none()
+                    .child(AgentIcon::new(kind).size(AgentIconSize::Small)),
+            );
         let chip = if field {
             field_trigger(chip, &theme, open, false)
                 .w_full()
@@ -567,7 +560,8 @@ impl Render for ModelPicker {
                 )
                 .child(field_trigger_chevron(&theme, open))
         } else {
-            chip.flex_none()
+            chip.min_w_0()
+                .max_w_full()
                 .rounded(px(RADIUS_FULL))
                 .text_style(TYPE_LABEL)
                 .hover(move |s| s.bg(p.fill.hover_raised))
@@ -575,13 +569,15 @@ impl Render for ModelPicker {
                 .child(name)
                 .children(note)
                 .child(
-                    Icon::new(if open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .size(IconSize::XSmall)
-                    .color(p.text.tertiary),
+                    div().flex_none().child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(p.text.tertiary),
+                    ),
                 )
         };
 
@@ -590,11 +586,11 @@ impl Render for ModelPicker {
         let slot = if field {
             div().w_full()
         } else {
-            div().flex_none()
+            div().min_w_0().max_w_full()
         };
         let anchor = self.trigger_bounds.track(slot).child(chip);
-        let host = div().relative().flex().child(anchor);
-        let overlay = open.then(|| self.overlay(elapsed, window, cx));
+        let host = div().relative().flex().min_w_0().child(anchor);
+        let overlay = open.then(|| self.overlay(0.0, window, cx));
         let host = host.when_some(overlay, |host, overlay| host.child(overlay));
         if effect {
             self.finish_frame(render_started, animated, cx);
@@ -626,29 +622,35 @@ impl ModelPicker {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let panel = self.panel(elapsed, cx);
-        let layer = match self.trigger_bounds.get() {
-            Some(trigger) => {
-                let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
-                let area = self
-                    .area
-                    .as_ref()
-                    .and_then(TriggerBounds::get)
-                    .unwrap_or(window_bounds);
-                let (origin, anchor) = popover_place(
-                    trigger,
-                    area,
-                    window.viewport_size().height,
-                    px(self.panel_width()),
-                );
-                anchored()
-                    .position(origin)
-                    .anchor(anchor)
-                    .snap_to_window_with_margin(px(SPACE_2))
-            }
-            None => {
-                window.request_animation_frame();
-                anchored().anchor(Anchor::BottomRight)
-            }
+        let viewport = window.viewport_size();
+        let width = self.panel_width();
+        let layer = match self
+            .opened_placement
+            .filter(|(_, _, vp, w)| *vp == viewport && (*w - width).abs() < f32::EPSILON)
+        {
+            Some((origin, anchor, _, _)) => anchored()
+                .position(origin)
+                .anchor(anchor)
+                .snap_to_window_with_margin(px(SPACE_2)),
+            None => match self.trigger_bounds.get() {
+                Some(trigger) => {
+                    let window_bounds = Bounds::new(point(px(0.), px(0.)), viewport);
+                    let area_bounds = self.area.as_ref().and_then(TriggerBounds::get);
+                    let area = area_bounds.unwrap_or(window_bounds);
+                    let (origin, anchor) = popover_place(trigger, area, viewport.height, px(width));
+                    if self.area.is_none() || area_bounds.is_some() {
+                        self.opened_placement = Some((origin, anchor, viewport, width));
+                    }
+                    anchored()
+                        .position(origin)
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(SPACE_2))
+                }
+                None => {
+                    window.request_animation_frame();
+                    anchored().anchor(Anchor::BottomRight)
+                }
+            },
         };
         // The dialog role sits on a stateful wrapper; the animated panel is its child.
         let mut dialog = div()
@@ -717,6 +719,7 @@ impl ModelPicker {
                     .is_some_and(|bounds| bounds.contains(&event.position));
                 if !on_trigger && this.open && this.variant_menu.is_none() {
                     this.open = false;
+                    this.opened_placement = None;
                     this.variant_menu = None;
                     cx.notify();
                 }
@@ -1429,6 +1432,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_the_top_level_draws_the_shimmer_and_particles(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_none(),
+            "Medium is not the top level, so nothing shimmers"
+        );
+        click(cx, "reasoning-level-3");
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_some(),
+            "Max draws its band and particles"
+        );
+        click(cx, "reasoning-level-0");
+        assert!(cx.debug_bounds("reasoning-effects").is_none());
+    }
+
+    #[gpui::test]
     fn the_top_effects_start_their_fade_when_the_top_level_is_shown(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
         open_and_draw(&picker, cx);
@@ -1469,6 +1489,36 @@ mod tests {
         picker.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(frames(), 0, "reduced motion holds the frame still");
+    }
+
+    #[gpui::test]
+    fn the_top_level_at_rest_requests_no_animation_frames(cx: &mut TestAppContext) {
+        use super::reasoning_slider::effects::FRAME_REQUESTS;
+        let frames = || FRAME_REQUESTS.with(|count| count.get());
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        click(cx, "reasoning-level-3");
+        // The move and the fade-in are over: the top level is at rest.
+        picker.update(cx, |picker, _| {
+            picker.effort_move = None;
+            picker.top_since = Some(Instant::now() - std::time::Duration::from_secs(1));
+        });
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            frames(),
+            0,
+            "a settled top level asks for no frames: its shimmer and particles advance in the scene"
+        );
+        picker.update(cx, |picker, _| picker.top_since = Some(Instant::now()));
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            frames() > 0,
+            "the fade-in still asks for frames until it ends"
+        );
     }
 
     #[gpui::test]
@@ -1691,6 +1741,37 @@ mod tests {
         assert_eq!(
             name_colour(colours, crate::tokens::Color::rgba8(37, 37, 40, 1.0)),
             light
+        );
+    }
+
+    #[gpui::test]
+    fn picking_another_model_moves_highlight_without_moving_the_open_popover(
+        cx: &mut TestAppContext,
+    ) {
+        let (picker, _area, cx) = picker_in_area(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        let before = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover is drawn");
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().highlight()),
+            0
+        );
+
+        click(cx, "model-row-2");
+        draw(cx);
+        let after = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover stays open");
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().highlight()),
+            2,
+            "the highlight moves to the newly clicked model"
+        );
+        assert_eq!(
+            after.origin, before.origin,
+            "changing the trigger chip width must not move the open popover"
         );
     }
 }

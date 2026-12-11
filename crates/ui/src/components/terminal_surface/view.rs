@@ -18,14 +18,16 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
-use super::feed::{Exit, FeedError, FeedEvent, FeedOutcome, TerminalFeed};
+use super::feed::{
+    Exit, FeedError, FeedEvent, FeedOutcome, RenderCursor, RenderSnapshot, TerminalFeed,
+};
 use super::geometry::{self, CellHit, CellSize};
-use super::grid_paint::{self, Frame};
+use super::grid_paint::{self, CachedGrid, Frame};
 use super::keys::{self, KeyPress};
 use crate::components::button::Button;
 use crate::text_preferences;
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{Palette, RADIUS_MD, SPACE_2};
+use crate::tokens::{Palette, RADIUS_MD, SPACE_2, TerminalColors};
 
 /// Receives the bytes a key press or a paste sends to the program.
 pub type InputHandler = Rc<dyn Fn(&[u8], &mut Window, &mut App)>;
@@ -64,6 +66,13 @@ pub struct TerminalSurface {
     selecting: bool,
     /// Scroll distance that is not yet a whole line.
     scroll_remainder: f32,
+    /// Monotonic revision bumped whenever visible grid content, focus, or theme changes.
+    paint_revision: u64,
+    last_focused: Option<bool>,
+    last_palette: Option<TerminalColors>,
+    paint_cache: Option<Rc<CachedGrid>>,
+    #[cfg(test)]
+    cache_builds: usize,
     on_input: Option<InputHandler>,
     on_resize: Option<ResizeHandler>,
     on_restart: Option<RestartHandler>,
@@ -88,6 +97,12 @@ impl TerminalSurface {
             resize_generation: 0,
             selecting: false,
             scroll_remainder: 0.0,
+            paint_revision: 1,
+            last_focused: None,
+            last_palette: None,
+            paint_cache: None,
+            #[cfg(test)]
+            cache_builds: 0,
             on_input: None,
             on_resize: None,
             on_restart: None,
@@ -138,8 +153,55 @@ impl TerminalSurface {
         cx: &mut Context<Self>,
     ) -> Result<FeedOutcome, FeedError> {
         let outcome = self.feed.apply(event);
+        if matches!(outcome, Ok(FeedOutcome::Applied)) {
+            self.bump_paint_revision();
+        }
         cx.notify();
         outcome
+    }
+
+    fn bump_paint_revision(&mut self) {
+        self.paint_revision = self.paint_revision.wrapping_add(1);
+    }
+
+    /// Returns the cached grid when `paint_revision` and `cell` still match; otherwise snapshots
+    /// the current grid for shaping.
+    fn cached_frame(
+        &mut self,
+        focused: bool,
+        palette: TerminalColors,
+        cell: CellSize,
+    ) -> Result<Rc<CachedGrid>, (u64, RenderSnapshot, Option<RenderCursor>)> {
+        if self.last_focused != Some(focused) {
+            self.last_focused = Some(focused);
+            self.bump_paint_revision();
+        }
+        if self.last_palette != Some(palette) {
+            self.last_palette = Some(palette);
+            self.bump_paint_revision();
+        }
+        if let Some(cached) = self.paint_cache.as_ref()
+            && cached.revision == self.paint_revision
+            && cached.cell == cell
+        {
+            return Ok(Rc::clone(cached));
+        }
+        let snapshot = self.feed.snapshot(&palette);
+        let cursor = match self.feed.exit() {
+            Some(_) => None,
+            None => snapshot.cursor,
+        };
+        Err((self.paint_revision, snapshot, cursor))
+    }
+
+    fn store_cached_grid(&mut self, grid: Rc<CachedGrid>) {
+        if grid.revision == self.paint_revision {
+            self.paint_cache = Some(grid);
+            #[cfg(test)]
+            {
+                self.cache_builds += 1;
+            }
+        }
     }
 
     /// Records where the grid is painted and the size the pane asks for. The first grid applies
@@ -195,6 +257,7 @@ impl TerminalSurface {
         self.grid_size = Some(size);
         self.resize_target = None;
         let _ = self.feed.apply(FeedEvent::Resized { cols, rows });
+        self.bump_paint_revision();
         self.on_resize.clone().map(|handler| (handler, cols, rows))
     }
 
@@ -221,6 +284,7 @@ impl TerminalSurface {
     /// Sends `bytes` to the program. Typing returns the view to the live screen.
     fn send(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         self.feed.scroll(Scroll::Bottom);
+        self.bump_paint_revision();
         if let Some(handler) = self.on_input.clone() {
             handler(bytes, window, cx);
         }
@@ -247,6 +311,7 @@ impl TerminalSurface {
         }
         if let Some(scroll) = scroll_key(key, mods) {
             self.feed.scroll(scroll);
+            self.bump_paint_revision();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -293,6 +358,7 @@ impl TerminalSurface {
             };
             self.feed.begin_selection(kind, hit.point, side_of(hit));
             self.selecting = true;
+            self.bump_paint_revision();
         }
         cx.notify();
     }
@@ -307,6 +373,7 @@ impl TerminalSurface {
         }
         if let Some(hit) = self.cell_at(event.position) {
             self.feed.extend_selection(hit.point, side_of(hit));
+            self.bump_paint_revision();
             cx.notify();
         }
     }
@@ -326,6 +393,7 @@ impl TerminalSurface {
         self.scroll_remainder = lines - whole;
         if whole != 0.0 {
             self.feed.scroll(Scroll::Delta(whole as i32));
+            self.bump_paint_revision();
             cx.notify();
         }
     }
@@ -409,25 +477,30 @@ fn prepare(
         cell,
     };
     let window_handle = window.window_handle();
-    let resized = surface.update(cx, |view, cx| {
-        view.fit(place, (cols, rows), window_handle, cx)
+    let palette = cx.theme().palette.terminal;
+    let (resized, cached) = surface.update(cx, |view, cx| {
+        let resized = view.fit(place, (cols, rows), window_handle, cx);
+        let cached = view.cached_frame(focused, palette, cell);
+        (resized, cached)
     });
     if let Some((handler, cols, rows)) = resized {
         handler(cols, rows, window, cx);
     }
-    let palette = cx.theme().palette;
-    let view = surface.read(cx);
-    let snapshot = view.feed.snapshot(&palette.terminal);
-    let cursor = match view.feed.exit() {
-        Some(_) => None,
-        None => snapshot.cursor,
+    let grid = match cached {
+        Ok(grid) => grid,
+        Err((revision, snapshot, cursor)) => {
+            let built = Rc::new(grid_paint::build_cached_grid(
+                revision, &snapshot, cursor, cell, focused, &palette, window,
+            ));
+            surface.update(cx, |view, _| view.store_cached_grid(Rc::clone(&built)));
+            built
+        }
     };
     Some(Frame {
-        snapshot,
+        grid,
         cell,
-        cursor,
         focused,
-        palette: palette.terminal,
+        palette,
     })
 }
 
@@ -702,5 +775,163 @@ mod tests {
         harness.read_with(vcx, |h, cx| {
             assert_eq!(h.surface.read(cx).feed().columns(), recorded[1].0 as usize);
         });
+    }
+
+    #[gpui::test]
+    fn paint_cache_reuses_rows_across_idle_redraws_and_invalidates_on_changes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::theme::Theme;
+        use crate::tokens::Appearance;
+
+        let (harness, vcx) = cx.add_window_view(|_, cx| {
+            let surface = cx.new(|cx| {
+                let mut surface = TerminalSurface::new(80, 24, cx);
+                surface
+                    .apply(FeedEvent::Attached { offset: 0 }, cx)
+                    .expect("attach");
+                surface
+                    .apply(
+                        FeedEvent::Output {
+                            offset: 0,
+                            bytes: b"line1\r\nline2\r\nline3\r\n",
+                        },
+                        cx,
+                    )
+                    .expect("output");
+                surface
+            });
+            ResizeHarness {
+                surface,
+                width: 600.0,
+                height: 300.0,
+            }
+        });
+
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let (rev_initial, builds_initial) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert_eq!(builds_initial, 1);
+
+        // Idle redraw and skipped attach output reuse the cached rows without rebuilding.
+        harness.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            assert_eq!(s.paint_revision, rev_initial);
+            assert_eq!(s.cache_builds, 1);
+        });
+
+        let surface = harness.read_with(vcx, |h, _| h.surface.clone());
+        surface.update(vcx, |s, cx| {
+            let outcome = s
+                .apply(
+                    FeedEvent::Output {
+                        offset: 0,
+                        bytes: b"old",
+                    },
+                    cx,
+                )
+                .expect("skipped");
+            assert_eq!(outcome, FeedOutcome::Skipped);
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            assert_eq!(s.paint_revision, rev_initial);
+            assert_eq!(s.cache_builds, 1);
+        });
+
+        // 1. Output apply invalidates.
+        surface.update(vcx, |s, cx| {
+            s.apply(
+                FeedEvent::Output {
+                    offset: 21,
+                    bytes: b"more",
+                },
+                cx,
+            )
+            .expect("apply");
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let (rev_after_apply, builds_after_apply) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_apply > rev_initial);
+        assert_eq!(builds_after_apply, 2);
+
+        // 2. Focus change invalidates.
+        let focus = surface.read_with(vcx, |s, _| s.focus_handle().clone());
+        vcx.update(|window, cx| {
+            window.focus(&focus, cx);
+            window.draw(cx).clear(cx);
+        });
+        let (rev_after_focus, builds_after_focus) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_focus > rev_after_apply);
+        assert_eq!(builds_after_focus, 3);
+
+        // 3. Selection invalidates.
+        let bounds = vcx.debug_bounds("terminal-surface").unwrap_or_else(|| {
+            Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(600.), px(300.)))
+        });
+        let pos = bounds.origin + gpui::point(px(12.), px(12.));
+        vcx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let (rev_after_sel, builds_after_sel) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_sel > rev_after_focus);
+        assert_eq!(builds_after_sel, 4);
+
+        // 4. Scroll invalidates.
+        surface.update(vcx, |s, cx| {
+            s.feed.scroll(Scroll::Delta(1));
+            s.bump_paint_revision();
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let (rev_after_scroll, builds_after_scroll) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_scroll > rev_after_sel);
+        assert_eq!(builds_after_scroll, 5);
+
+        // 5. Resize invalidates.
+        harness.update(vcx, |h, cx| {
+            h.width = 240.0;
+            h.height = 180.0;
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.executor().advance_clock(RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let (rev_after_resize, builds_after_resize) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_resize > rev_after_scroll);
+        assert_eq!(builds_after_resize, 6);
+
+        // 6. Theme change invalidates.
+        vcx.update(|window, cx| {
+            Theme::set(Appearance::Light, cx);
+            window.draw(cx).clear(cx);
+        });
+        let (rev_after_theme, builds_after_theme) = harness.read_with(vcx, |h, cx| {
+            let s = h.surface.read(cx);
+            (s.paint_revision, s.cache_builds)
+        });
+        assert!(rev_after_theme > rev_after_resize);
+        assert_eq!(builds_after_theme, 7);
     }
 }

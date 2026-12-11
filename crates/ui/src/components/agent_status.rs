@@ -313,26 +313,29 @@ impl AgentStatus {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FRAME_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl RenderOnce for AgentStatus {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = cx.theme().palette;
-        let turns = self.state.turns();
-        if turns {
-            window.request_animation_frame();
-        }
-        let angle = if turns { spin_angle_now() } else { 0.0 };
-        let parts = glyph_parts(self.state, angle);
+        let state = self.state;
+        let turns = state.turns();
+        let static_parts = (!turns).then(|| glyph_parts(state, 0.0));
         let colours = Colours {
-            state: self.state.color(&palette).into(),
+            state: state.color(&palette).into(),
             knockout: palette.surface.canvas.into(),
         };
         let stroke_px = self.size.stroke_px();
-        let label = SharedString::from(self.state.label());
+        let label = SharedString::from(state.label());
         let tooltip = label.clone();
         div()
             .id(SharedString::from(format!(
                 "agent-status-{}",
-                self.state.label()
+                state.label()
             )))
             .flex_none()
             .size(px(self.size.px()))
@@ -344,7 +347,33 @@ impl RenderOnce for AgentStatus {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
-                        paint_glyph(window, bounds, &parts, colours, stroke_px);
+                        // Never paint or schedule frames when clipped or offscreen.
+                        let content_mask = window.content_mask().bounds;
+                        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                        let visible = bounds.size.width > px(0.)
+                            && bounds.size.height > px(0.)
+                            && bounds.intersects(&content_mask)
+                            && bounds.intersects(&viewport);
+                        if !visible {
+                            return;
+                        }
+
+                        #[cfg(test)]
+                        PAINTS.with(|count| count.set(count.get() + 1));
+
+                        if let Some(parts) = &static_parts {
+                            paint_glyph(window, bounds, parts, colours, stroke_px);
+                        } else {
+                            let parts = glyph_parts(state, spin_angle_now());
+                            paint_glyph(window, bounds, &parts, colours, stroke_px);
+                        }
+
+                        // Request frames ONLY inside leaf paint while actively spinning and visible.
+                        if turns {
+                            #[cfg(test)]
+                            FRAME_REQUESTS.with(|count| count.set(count.get() + 1));
+                            window.request_animation_frame();
+                        }
                     },
                 )
                 .size_full(),
@@ -556,5 +585,183 @@ mod a11y_tests {
         .expect("reported");
         assert_eq!(node.role(), Role::Image);
         assert_eq!(node.label(), Some(AgentState::Running.label()));
+    }
+}
+
+#[cfg(test)]
+mod leaf_paint_tests {
+    use super::*;
+    use gpui::{
+        AnyView, AppContext, Context, Entity, Render, StyleRefinement, TestAppContext,
+        VisualTestContext,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const FRAMES: usize = 8;
+
+    fn take_frame_requests() -> usize {
+        FRAME_REQUESTS.with(|count| count.replace(0))
+    }
+
+    fn take_paint_count() -> usize {
+        PAINTS.with(|count| count.replace(0))
+    }
+
+    #[derive(Default)]
+    struct Renders {
+        root: Cell<usize>,
+        parent: Cell<usize>,
+        sibling: Cell<usize>,
+    }
+
+    impl Renders {
+        fn reset(&self) {
+            self.root.set(0);
+            self.parent.set(0);
+            self.sibling.set(0);
+        }
+    }
+
+    struct Sibling {
+        renders: Rc<Renders>,
+    }
+
+    impl Render for Sibling {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.sibling.set(self.renders.sibling.get() + 1);
+            div().w(px(40.)).h_full().child("sibling")
+        }
+    }
+
+    struct StatusHost {
+        renders: Rc<Renders>,
+        state: AgentState,
+        offset_x: f32,
+        clipped: bool,
+    }
+
+    impl Render for StatusHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.parent.set(self.renders.parent.get() + 1);
+            let status = div()
+                .pl(px(self.offset_x))
+                .child(AgentStatus::new(self.state));
+            if self.clipped {
+                div()
+                    .size(px(24.))
+                    .overflow_hidden()
+                    .child(div().pt(px(120.)).child(status))
+            } else {
+                status
+            }
+        }
+    }
+
+    struct Root {
+        renders: Rc<Renders>,
+        sibling: Entity<Sibling>,
+        host: Entity<StatusHost>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.root.set(self.renders.root.get() + 1);
+            let sibling = AnyView::from(self.sibling.clone())
+                .cached(StyleRefinement::default().w(px(40.)).h_full())
+                .into_any_element();
+            div()
+                .flex()
+                .size_full()
+                .child(sibling)
+                .child(self.host.clone())
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        state: AgentState,
+        offset_x: f32,
+        clipped: bool,
+    ) -> (Rc<Renders>, &mut VisualTestContext) {
+        let renders = Rc::new(Renders::default());
+        let shared = renders.clone();
+        let (_root, cx) = cx.add_window_view(move |_, cx| {
+            let sibling = cx.new(|_| Sibling {
+                renders: shared.clone(),
+            });
+            let host = cx.new(|_| StatusHost {
+                renders: shared.clone(),
+                state,
+                offset_x,
+                clipped,
+            });
+            Root {
+                renders: shared,
+                sibling,
+                host,
+            }
+        });
+        (renders, cx)
+    }
+
+    fn run_frames(cx: &mut VisualTestContext, frames: usize) {
+        for _ in 0..frames {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn non_running_status_requests_zero_frames_and_zero_repaints(cx: &mut TestAppContext) {
+        let (renders, cx) = open(cx, AgentState::Idle, 0.0, false);
+        renders.reset();
+        take_frame_requests();
+        take_paint_count();
+
+        run_frames(cx, FRAMES);
+
+        assert_eq!(take_frame_requests(), 0);
+        assert_eq!(take_paint_count(), 0);
+        assert_eq!(renders.root.get(), 0);
+        assert_eq!(renders.parent.get(), 0);
+        assert_eq!(renders.sibling.get(), 0);
+    }
+
+    #[gpui::test]
+    fn clipped_and_offscreen_running_spinners_request_zero_frames(cx: &mut TestAppContext) {
+        for (offset_x, clipped) in [(5_000.0, false), (0.0, true)] {
+            let (renders, cx) = open(cx, AgentState::Running, offset_x, clipped);
+            renders.reset();
+            take_frame_requests();
+            take_paint_count();
+
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(take_frame_requests(), 0);
+            assert_eq!(take_paint_count(), 0);
+
+            run_frames(cx, FRAMES);
+            assert_eq!(take_frame_requests(), 0);
+            assert_eq!(take_paint_count(), 0);
+            assert_eq!(renders.sibling.get(), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn running_spinner_schedules_ticks_only_in_leaf_paint_with_zero_cached_sibling_renders(
+        cx: &mut TestAppContext,
+    ) {
+        let (renders, cx) = open(cx, AgentState::Running, 0.0, false);
+        renders.reset();
+        take_frame_requests();
+        take_paint_count();
+
+        run_frames(cx, FRAMES);
+
+        assert_eq!(take_paint_count(), FRAMES);
+        assert_eq!(take_frame_requests(), FRAMES);
+        assert_eq!(renders.sibling.get(), 0);
+        assert!(renders.parent.get() <= FRAMES);
+        assert!(renders.root.get() <= FRAMES);
     }
 }

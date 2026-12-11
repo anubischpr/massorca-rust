@@ -141,8 +141,10 @@ pub(super) fn sidebar(
         .bg(theme.palette.surface.frame)
         .child(sidebar_column)
         .child(
-            Splitter::new("sidebar-splitter", "Sidebar", splitter_model).on_change(
-                move |extent, _, cx| {
+            Splitter::new("sidebar-splitter", "Sidebar", splitter_model)
+                .hidden_at_rest(true)
+                .hover_color(theme.palette.border.default.into())
+                .on_change(move |extent, _, cx| {
                     let _ = splitter_shell.update(cx, |shell, cx| {
                         match extent {
                             Extent::Open(next_width) => shell.model.set_sidebar_width(next_width),
@@ -154,8 +156,7 @@ pub(super) fn sidebar(
                         }
                         cx.notify();
                     });
-                },
-            ),
+                }),
         )
 }
 

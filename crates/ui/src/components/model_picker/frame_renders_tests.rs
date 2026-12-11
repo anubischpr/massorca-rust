@@ -13,7 +13,7 @@ use gpui::{
 
 use super::frame_interval::{FrameIntervalSink, FrameIntervalSummary, FrameIntervals};
 use super::reasoning_slider::effects::FRAME_REQUESTS;
-use super::reasoning_slider::{paint_count, painted_at};
+use super::reasoning_slider::paint_count;
 use super::state::fixtures::sample;
 use super::{ModelPicker, bind_keys};
 
@@ -173,11 +173,15 @@ fn framed_picker(
     (root, picker, renders, cx)
 }
 
-/// Renders of the root, the picker's parent, the sibling and the picker across `FRAMES` frames.
+/// Renders of the root, the picker's parent, the sibling and the picker across `FRAMES` frames while fading.
 fn renders_over_frames(
     cx: &mut VisualTestContext,
+    picker: &Entity<ModelPicker>,
     renders: &Renders,
 ) -> (usize, usize, usize, usize) {
+    picker.update(cx, |picker, _| {
+        picker.top_since = Some(std::time::Instant::now());
+    });
     renders.reset();
     FRAME_REQUESTS.with(|count| count.set(0));
     run_frames(cx, FRAMES);
@@ -199,24 +203,24 @@ fn report(case: &str, counts: (usize, usize, usize, usize)) {
 
 #[gpui::test]
 fn uncached_path_rerenders_root_parent_sibling_and_picker_each_frame(cx: &mut TestAppContext) {
-    let (_root, _picker, renders, cx) = framed_picker(cx, false, false);
-    let counts = renders_over_frames(cx, &renders);
+    let (_root, picker, renders, cx) = framed_picker(cx, false, false);
+    let counts = renders_over_frames(cx, &picker, &renders);
     report("uncached", counts);
     assert_eq!(counts, (FRAMES, FRAMES, FRAMES, FRAMES));
 }
 
 #[gpui::test]
 fn cached_boundary_on_the_picker_still_rerenders_the_picker(cx: &mut TestAppContext) {
-    let (_root, _picker, renders, cx) = framed_picker(cx, true, false);
-    let counts = renders_over_frames(cx, &renders);
+    let (_root, picker, renders, cx) = framed_picker(cx, true, false);
+    let counts = renders_over_frames(cx, &picker, &renders);
     report("cached picker boundary", counts);
     assert_eq!(counts, (FRAMES, FRAMES, FRAMES, FRAMES));
 }
 
 #[gpui::test]
 fn a_cached_sibling_off_the_picker_path_renders_none_of_the_frames(cx: &mut TestAppContext) {
-    let (_root, _picker, renders, cx) = framed_picker(cx, false, true);
-    let counts = renders_over_frames(cx, &renders);
+    let (_root, picker, renders, cx) = framed_picker(cx, false, true);
+    let counts = renders_over_frames(cx, &picker, &renders);
     report("cached off-path sibling", counts);
     assert_eq!(counts, (FRAMES, FRAMES, 0, FRAMES));
 }
@@ -239,23 +243,42 @@ fn changing_a_cached_views_data_rerenders_it_with_the_new_text(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn the_bar_paints_on_every_frame_and_its_clock_advances(cx: &mut TestAppContext) {
-    let (_root, _picker, _renders, cx) = framed_picker(cx, false, false);
+fn the_bar_paints_during_fade_and_requests_zero_frames_when_settled(cx: &mut TestAppContext) {
+    let (_root, picker, renders, cx) = framed_picker(cx, false, false);
+    picker.update(cx, |picker, _| {
+        picker.top_since = Some(std::time::Instant::now());
+    });
     let before = paint_count();
-    let mut clocks = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
-        std::thread::sleep(Duration::from_millis(5));
-        run_frames(cx, 1);
-        clocks.push(painted_at());
-    }
+    run_frames(cx, FRAMES);
     assert_eq!(
         paint_count() - before,
         FRAMES,
-        "the bar paints on every frame"
+        "the bar paints on each fade frame"
     );
-    assert!(
-        clocks.windows(2).all(|pair| pair[0] < pair[1]),
-        "the effects clock advances: {clocks:?}"
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    picker.update(cx, |picker, cx| {
+        picker.top_since = Some(std::time::Instant::now() - Duration::from_secs(1));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Drain the one callback queued by the last fade frame above.
+    run_frames(cx, 1);
+    renders.reset();
+    FRAME_REQUESTS.with(|count| count.set(0));
+    let settled_before = paint_count();
+    run_frames(cx, FRAMES);
+    assert_eq!(
+        FRAME_REQUESTS.with(|count| count.get()),
+        0,
+        "a settled top level requests zero animation frames"
+    );
+    assert_eq!(renders.root.get(), 0, "root does not render at rest");
+    assert_eq!(renders.parent.get(), 0, "parent does not render at rest");
+    assert_eq!(
+        paint_count(),
+        settled_before,
+        "nothing repaints at rest because sprites animate in the scene"
     );
 }
 
@@ -276,7 +299,6 @@ fn reduced_motion_holds_one_frame(cx: &mut TestAppContext) {
         before,
         "nothing repaints while the frame is held"
     );
-    assert_eq!(painted_at(), 0.0, "the clock stays at the held frame");
 }
 
 impl ModelPicker {
@@ -297,7 +319,12 @@ fn the_diagnostic_reports_each_sixty_animation_frames_through_the_sink(cx: &mut 
     });
     let (_root, picker, _renders, cx) = framed_picker(cx, false, false);
     picker.update(cx, |picker, _| picker.set_frame_diagnostics(true));
-    run_frames(cx, 70);
+    for _ in 0..70 {
+        picker.update(cx, |picker, _| {
+            picker.top_since = Some(std::time::Instant::now());
+        });
+        run_frames(cx, 1);
+    }
     let reports = reports.borrow();
     let report = reports
         .first()
@@ -313,9 +340,5 @@ fn the_diagnostic_reports_each_sixty_animation_frames_through_the_sink(cx: &mut 
     assert!(
         report.other_renders < report.animation_frames,
         "most renders are animation renders: {report}"
-    );
-    assert!(
-        (1..=report.animation_frames + 1).contains(&report.distinct_frames),
-        "the bar's paints reach the diagnostic: {report}"
     );
 }

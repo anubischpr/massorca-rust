@@ -1,13 +1,14 @@
 //! Paints the visible grid: each row's background runs, its text runs, then the
 //! cursor. Planning the runs is pure and tested; the painting is GPUI.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     App, BorderStyle, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
-    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline, point, px,
-    size,
+    ShapedLine, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font,
+    outline, point, px, size,
 };
 
 use super::feed::{RenderCell, RenderCursor, RenderSnapshot};
@@ -17,13 +18,34 @@ use crate::tokens::{
     BORDER_WIDTH_DEFAULT, BORDER_WIDTH_THICK, Color, TYPE_TERMINAL, TerminalColors,
 };
 
+/// A shaped text run at a starting column, ready to paint directly without re-shaping.
+#[derive(Clone, Debug)]
+pub struct CachedSpan {
+    pub column: usize,
+    pub line: ShapedLine,
+}
+
+/// Cached background fills and shaped text runs for one terminal row.
+#[derive(Clone, Debug)]
+pub struct CachedRow {
+    pub fills: Vec<Fill>,
+    pub spans: Vec<CachedSpan>,
+}
+
+/// Cached grid geometry and shaped rows for one `paint_revision` and `CellSize`.
+#[derive(Debug)]
+pub struct CachedGrid {
+    pub revision: u64,
+    pub cell: CellSize,
+    pub cursor: Option<RenderCursor>,
+    pub rows: Vec<CachedRow>,
+}
+
 /// Everything the paint pass needs, computed during prepaint.
 #[derive(Debug)]
 pub struct Frame {
-    pub snapshot: RenderSnapshot,
+    pub grid: Rc<CachedGrid>,
     pub cell: CellSize,
-    /// The cursor, or `None` while the process has exited.
-    pub cursor: Option<RenderCursor>,
     pub focused: bool,
     pub palette: TerminalColors,
 }
@@ -97,8 +119,9 @@ pub fn spans(row: &[RenderCell], cursor: Option<usize>) -> Vec<Span> {
             continue;
         }
         let style = text_style(cell, cursor == Some(column));
-        let text = glyph(cell);
         if cell.wide {
+            let mut text = String::with_capacity(1 + cell.combining.len());
+            push_glyph(&mut text, cell);
             spans.push(Span {
                 column,
                 columns: 2,
@@ -112,16 +135,20 @@ pub fn spans(row: &[RenderCell], cursor: Option<usize>) -> Vec<Span> {
             Some(last)
                 if !last.wide && last.style == style && last.column + last.columns == column =>
             {
-                last.text.push_str(&text);
+                push_glyph(&mut last.text, cell);
                 last.columns += 1;
             }
-            _ => spans.push(Span {
-                column,
-                columns: 1,
-                wide: false,
-                text,
-                style,
-            }),
+            _ => {
+                let mut text = String::with_capacity(1 + cell.combining.len());
+                push_glyph(&mut text, cell);
+                spans.push(Span {
+                    column,
+                    columns: 1,
+                    wide: false,
+                    text,
+                    style,
+                });
+            }
         }
     }
     spans.retain(|span| {
@@ -144,12 +171,10 @@ fn text_style(cell: &RenderCell, block_cursor: bool) -> TextStyle {
     }
 }
 
-/// A cell's character followed by the combining marks it carries.
-fn glyph(cell: &RenderCell) -> String {
-    let mut text = String::with_capacity(1 + cell.combining.len());
+/// Appends a cell's character and combining marks directly into `text`.
+fn push_glyph(text: &mut String, cell: &RenderCell) {
     text.push(cell.ch);
-    text.extend(cell.combining.iter());
-    text
+    text.extend(cell.combining.iter().copied());
 }
 
 /// The size of one cell in the terminal font: the advance of `M` and the terminal line height.
@@ -163,27 +188,67 @@ pub fn cell_metrics(cx: &App) -> Option<CellSize> {
     })
 }
 
+/// Builds the cached fills, spans, and shaped `ShapedLine`s for `snapshot` at `revision`.
+pub fn build_cached_grid(
+    revision: u64,
+    snapshot: &RenderSnapshot,
+    cursor: Option<RenderCursor>,
+    cell: CellSize,
+    focused: bool,
+    palette: &TerminalColors,
+    window: &mut Window,
+) -> CachedGrid {
+    let columns = snapshot.columns;
+    let block = cursor.filter(|cursor| focused && cursor.shape == CursorShape::Block);
+    // The terminal shows each character in its own cell: no ligatures.
+    let features = FontFeatures(Arc::new(vec![
+        ("liga".to_owned(), 0),
+        ("calt".to_owned(), 0),
+    ]));
+    let family = text_preferences::terminal_family();
+    let rows = if columns == 0 {
+        Vec::new()
+    } else {
+        snapshot
+            .cells
+            .chunks(columns)
+            .enumerate()
+            .map(|(line, row)| {
+                let cursor_column = block
+                    .filter(|cursor| cursor.line == line)
+                    .map(|cursor| cursor.column);
+                let row_fills = fills(row, cursor_column, palette.cursor, palette.bg);
+                let row_spans = spans(row, cursor_column)
+                    .into_iter()
+                    .map(|span| CachedSpan {
+                        column: span.column,
+                        line: shape_span(&span, cell, &family, &features, window),
+                    })
+                    .collect();
+                CachedRow {
+                    fills: row_fills,
+                    spans: row_spans,
+                }
+            })
+            .collect()
+    };
+    CachedGrid {
+        revision,
+        cell,
+        cursor,
+        rows,
+    }
+}
+
 /// Paints the frame in `bounds`. Without a frame (no font metrics yet) nothing is drawn.
 pub fn paint_grid(bounds: Bounds<Pixels>, frame: Option<Frame>, window: &mut Window, cx: &mut App) {
     let Some(frame) = frame else {
         return;
     };
     let cell = frame.cell;
-    let columns = frame.snapshot.columns;
-    let block = frame
-        .cursor
-        .filter(|cursor| frame.focused && cursor.shape == CursorShape::Block);
-    // The terminal shows each character in its own cell: no ligatures.
-    let features = FontFeatures(Arc::new(vec![
-        ("liga".to_owned(), 0),
-        ("calt".to_owned(), 0),
-    ]));
-    for (line, row) in frame.snapshot.cells.chunks(columns).enumerate() {
+    for (line, row) in frame.grid.rows.iter().enumerate() {
         let y = bounds.origin.y + px(line as f32 * cell.height);
-        let cursor_column = block
-            .filter(|cursor| cursor.line == line)
-            .map(|cursor| cursor.column);
-        for rect in fills(row, cursor_column, frame.palette.cursor, frame.palette.bg) {
+        for rect in &row.fills {
             let x = bounds.origin.x + px(rect.column as f32 * cell.width);
             let extent = size(px(rect.columns as f32 * cell.width), px(cell.height));
             window.paint_quad(fill(
@@ -191,12 +256,19 @@ pub fn paint_grid(bounds: Bounds<Pixels>, frame: Option<Frame>, window: &mut Win
                 Hsla::from(rect.color),
             ));
         }
-        for span in spans(row, cursor_column) {
+        for span in &row.spans {
             let x = bounds.origin.x + px(span.column as f32 * cell.width);
-            paint_span(&span, point(x, y), cell, &features, window, cx);
+            let _ = span.line.paint(
+                point(x, y),
+                px(cell.height),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
-    if let Some(cursor) = frame.cursor {
+    if let Some(cursor) = frame.grid.cursor {
         paint_cursor(
             cursor,
             frame.focused,
@@ -208,14 +280,13 @@ pub fn paint_grid(bounds: Bounds<Pixels>, frame: Option<Frame>, window: &mut Win
     }
 }
 
-fn paint_span(
+fn shape_span(
     span: &Span,
-    origin: Point<Pixels>,
     cell: CellSize,
+    family: &str,
     features: &FontFeatures,
     window: &mut Window,
-    cx: &mut App,
-) {
+) -> ShapedLine {
     let color = Hsla::from(span.style.fg);
     let text_font = Font {
         weight: if span.style.bold {
@@ -229,7 +300,7 @@ fn paint_span(
             FontStyle::Normal
         },
         features: features.clone(),
-        ..font(text_preferences::terminal_family())
+        ..font(family.to_owned())
     };
     let run = TextRun {
         len: span.text.len(),
@@ -248,13 +319,12 @@ fn paint_span(
     };
     // Narrow runs are forced onto the cell grid; a wide glyph keeps its own advance.
     let force_width = (!span.wide).then(|| px(cell.width));
-    let line = window.text_system().shape_line(
+    window.text_system().shape_line(
         span.text.clone().into(),
         px(TYPE_TERMINAL.size),
         &[run],
         force_width,
-    );
-    let _ = line.paint(origin, px(cell.height), TextAlign::Left, None, window, cx);
+    )
 }
 
 /// The cursor outside the block: a bar or underline when focused, else a hollow block.

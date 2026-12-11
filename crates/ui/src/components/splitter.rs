@@ -10,7 +10,7 @@ use crate::tokens::{
 };
 use gpui::{
     App, AppContext, ClickEvent, CursorStyle, DragMoveEvent, ElementId, EmptyView, Entity,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseUpEvent, Orientation, ParentElement, RenderOnce, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
@@ -168,6 +168,8 @@ pub struct Splitter {
     focus: Option<FocusHandle>,
     preview: Option<SplitterPreview>,
     on_change: Option<ChangeHandler>,
+    hidden_at_rest: bool,
+    hover_color: Option<Hsla>,
 }
 
 impl fmt::Debug for Splitter {
@@ -195,6 +197,8 @@ impl Splitter {
             focus: None,
             preview: None,
             on_change: None,
+            hidden_at_rest: false,
+            hover_color: None,
         }
     }
 
@@ -214,6 +218,41 @@ impl Splitter {
         self.on_change = Some(Rc::new(listener));
         self
     }
+
+    /// Hides the resting 1 px divider line until hovered, dragged, or focused.
+    pub fn hidden_at_rest(mut self, hidden: bool) -> Self {
+        self.hidden_at_rest = hidden;
+        self
+    }
+
+    /// Overrides the divider line colour shown when hovering the splitter hit area.
+    pub fn hover_color(mut self, color: Hsla) -> Self {
+        self.hover_color = Some(color);
+        self
+    }
+}
+
+/// Resolves the splitter line width, base colour, and hover colour for the current state.
+fn line_appearance(
+    pressed: bool,
+    preview: Option<SplitterPreview>,
+    hidden_at_rest: bool,
+    hover_color: Option<Hsla>,
+    p: &crate::tokens::Palette,
+) -> (f32, Hsla, Hsla) {
+    let hover_colour = hover_color.unwrap_or_else(|| p.border.strong.into());
+    let (line_width, line_colour): (f32, Hsla) = if pressed {
+        (BORDER_WIDTH_THICK, p.accent.default.into())
+    } else if preview == Some(SplitterPreview::Focus) {
+        (BORDER_FOCUS_WIDTH, p.border.focus.into())
+    } else if preview == Some(SplitterPreview::Hover) {
+        (BORDER_WIDTH_DEFAULT, hover_colour)
+    } else if hidden_at_rest {
+        (BORDER_WIDTH_DEFAULT, gpui::transparent_black())
+    } else {
+        (BORDER_WIDTH_DEFAULT, p.border.subtle.into())
+    };
+    (line_width, line_colour, hover_colour)
 }
 
 /// Where a press began: the pointer's x and the extent the region had then.
@@ -254,18 +293,13 @@ impl RenderOnce for Splitter {
         let model = self.model;
         let on_change = self.on_change.clone();
         let pressed = press.is_some() || self.preview == Some(SplitterPreview::Pressed);
-        let previewed_hover = self.preview == Some(SplitterPreview::Hover);
-        let previewed_focus = self.preview == Some(SplitterPreview::Focus);
-
-        let (line_width, line_colour) = if pressed {
-            (BORDER_WIDTH_THICK, p.accent.default)
-        } else if previewed_focus {
-            (BORDER_FOCUS_WIDTH, p.border.focus)
-        } else if previewed_hover {
-            (BORDER_WIDTH_DEFAULT, p.border.strong)
-        } else {
-            (BORDER_WIDTH_DEFAULT, p.border.subtle)
-        };
+        let (line_width, line_colour, hover_colour) = line_appearance(
+            pressed,
+            self.preview,
+            self.hidden_at_rest,
+            self.hover_color,
+            &p,
+        );
         let mut line = div()
             .id((self.id.clone(), "line"))
             .track_focus(&focus)
@@ -303,7 +337,7 @@ impl RenderOnce for Splitter {
                 }
             });
         if !pressed && self.preview.is_none() {
-            line = line.group_hover(HIT_GROUP, |s| s.bg(p.border.strong));
+            line = line.group_hover(HIT_GROUP, move |s| s.bg(hover_colour));
         }
 
         div()
@@ -474,6 +508,46 @@ mod tests {
             SplitterModel::new(RegionSide::Left, limits(f32::INFINITY), Extent::Collapsed);
         assert_eq!(collapsed.width(), 0.0);
     }
+
+    #[test]
+    fn hidden_at_rest_uses_transparent_line_while_preserving_hover_drag_and_focus() {
+        let p = crate::tokens::Palette::DARK;
+        let custom_hover: Hsla = p.border.default.into();
+
+        let (width, rest, hover) = line_appearance(false, None, false, None, &p);
+        assert_eq!(width, BORDER_WIDTH_DEFAULT);
+        assert_eq!(rest, Hsla::from(p.border.subtle));
+        assert_eq!(hover, Hsla::from(p.border.strong));
+
+        let (width, rest, hover) = line_appearance(false, None, true, Some(custom_hover), &p);
+        assert_eq!(width, BORDER_WIDTH_DEFAULT);
+        assert_eq!(rest, gpui::transparent_black());
+        assert_eq!(hover, custom_hover);
+
+        let (width, hover_preview, _) = line_appearance(
+            false,
+            Some(SplitterPreview::Hover),
+            true,
+            Some(custom_hover),
+            &p,
+        );
+        assert_eq!(width, BORDER_WIDTH_DEFAULT);
+        assert_eq!(hover_preview, custom_hover);
+
+        let (width, dragged, _) = line_appearance(true, None, true, Some(custom_hover), &p);
+        assert_eq!(width, BORDER_WIDTH_THICK);
+        assert_eq!(dragged, Hsla::from(p.accent.default));
+
+        let (width, focused, _) = line_appearance(
+            false,
+            Some(SplitterPreview::Focus),
+            true,
+            Some(custom_hover),
+            &p,
+        );
+        assert_eq!(width, BORDER_FOCUS_WIDTH);
+        assert_eq!(focused, Hsla::from(p.border.focus));
+    }
 }
 
 #[cfg(test)]
@@ -493,23 +567,28 @@ mod element_tests {
         model: SplitterModel,
         focus: FocusHandle,
         reported: Reported,
+        hidden_at_rest: bool,
+        hover_color: Option<Hsla>,
     }
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let owner = cx.entity();
             let reported = self.reported.clone();
-            div().w(px(900.)).h(px(120.)).flex().child(
-                Splitter::new("splitter-under-test", "Sidebar", self.model)
-                    .focus_handle(self.focus.clone())
-                    .on_change(move |extent, _, cx| {
-                        reported.borrow_mut().push(extent);
-                        owner.update(cx, |harness, cx| {
-                            harness.model.extent = extent;
-                            cx.notify();
-                        });
-                    }),
-            )
+            let mut splitter = Splitter::new("splitter-under-test", "Sidebar", self.model)
+                .focus_handle(self.focus.clone())
+                .hidden_at_rest(self.hidden_at_rest)
+                .on_change(move |extent, _, cx| {
+                    reported.borrow_mut().push(extent);
+                    owner.update(cx, |harness, cx| {
+                        harness.model.extent = extent;
+                        cx.notify();
+                    });
+                });
+            if let Some(color) = self.hover_color {
+                splitter = splitter.hover_color(color);
+            }
+            div().w(px(900.)).h(px(120.)).flex().child(splitter)
         }
     }
 
@@ -537,6 +616,8 @@ mod element_tests {
             model,
             focus: cx.focus_handle(),
             reported: Rc::clone(&reported),
+            hidden_at_rest: false,
+            hover_color: None,
         });
         cx.run_until_parked();
         let focus = view.read_with(cx, |h, _| h.focus.clone());
@@ -629,5 +710,38 @@ mod element_tests {
         cx.simulate_mouse_move(at(-150.0), gpui::MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(at(-150.0), gpui::MouseButton::Left, Modifiers::none());
         assert_eq!(reported.borrow().last(), Some(&Extent::Collapsed));
+    }
+
+    #[gpui::test]
+    fn hidden_at_rest_splitter_still_resizes_on_drag(cx: &mut TestAppContext) {
+        let reported: Reported = Rc::default();
+        let (view, cx) = cx.add_window_view(|_, cx| Harness {
+            model: sidebar(),
+            focus: cx.focus_handle(),
+            reported: Rc::clone(&reported),
+            hidden_at_rest: true,
+            hover_color: Some(cx.theme().palette.border.default.into()),
+        });
+        cx.run_until_parked();
+        let focus = view.read_with(cx, |h, _| h.focus.clone());
+        focus_and_draw(cx, &focus);
+        let start = hit_centre(cx);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            start + point(px(10.0), px(0.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            start + point(px(25.0), px(0.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            start + point(px(25.0), px(0.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(reported.borrow().last(), Some(&Extent::Open(325.0)));
     }
 }
