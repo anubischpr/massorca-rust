@@ -743,7 +743,10 @@ fn add_action_opens_tab_kind_menu_and_choosing_terminal_creates_one(cx: &mut Tes
     );
     rig.shell.read_with(cx, |shell, _| {
         assert!(
-            shell.work_add_menu.is_some(),
+            shell.dialogs.menu.as_ref().is_some_and(|open| matches!(
+                open.target,
+                super::workspace_dialogs::MenuTarget::WorkAdd(_)
+            )),
             "WorkTabsAction::Add opens the Work panel + menu"
         );
     });
@@ -757,7 +760,7 @@ fn add_action_opens_tab_kind_menu_and_choosing_terminal_creates_one(cx: &mut Tes
     click(cx, "menu-item-0");
     rig.shell.read_with(cx, |shell, _| {
         assert!(
-            shell.work_add_menu.is_none(),
+            shell.dialogs.menu.is_none(),
             "choosing a row closes the + menu"
         );
     });

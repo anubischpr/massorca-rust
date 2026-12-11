@@ -9,16 +9,13 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, Pixels, Point, Subscription, Task, WeakEntity,
-    Window, div, px,
-};
+use gpui::{AnyElement, App, AsyncApp, Context, Entity, Task, WeakEntity, Window, div, px};
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::Terminal;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
-use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
+use massorca_ui::components::menu::{MenuEntry, MenuItem};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
@@ -58,15 +55,6 @@ pub(super) struct TerminalView {
     pub(super) failure: Option<String>,
     /// The protocol error code for `failure`, if the refusal carried one.
     pub(super) failure_code: Option<String>,
-}
-
-/// The "+" menu on the Work panel's strip: the core tab kinds and where it opened.
-#[derive(Debug)]
-pub(in crate::shell) struct OpenWorkAddMenu {
-    pub(in crate::shell) menu: Entity<MenuView>,
-    pub(in crate::shell) at: Point<Pixels>,
-    kinds: Vec<WorkTabKind>,
-    _subscription: Subscription,
 }
 
 /// What the Work panel draws this frame, gathered by the shell.
@@ -458,23 +446,14 @@ impl Shell {
     fn open_work_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connected = self.store.read(cx).state().connection.is_connected();
         let entries = work_add_menu_entries(&work_tab_unavailable(true, connected));
-        let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(OverlayLayer::Page));
-        let subscription =
-            cx.subscribe_in(&menu, window, |shell, _, event: &MenuEvent, window, cx| {
-                let open = shell.work_add_menu.take();
-                if let (MenuEvent::Chosen(choice), Some(open)) = (event, open)
-                    && let Some(kind) = open.kinds.get(choice.row).copied()
-                {
-                    shell.work_action(WorkTabsAction::New(kind), window, cx);
-                }
-                cx.notify();
-            });
-        self.work_add_menu = Some(OpenWorkAddMenu {
-            menu,
-            at: window.mouse_position(),
-            kinds: WorkTabKind::ALL.to_vec(),
-            _subscription: subscription,
-        });
+        self.open_menu(
+            entries,
+            super::workspace_dialogs::MenuTarget::WorkAdd(WorkTabKind::ALL.to_vec()),
+            OverlayLayer::Page,
+            window.mouse_position(),
+            window,
+            cx,
+        );
     }
 
     /// Removes local Work panel view, pin, selection, and notice state for a closed terminal.

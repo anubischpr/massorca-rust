@@ -122,6 +122,8 @@ pub(super) enum MenuTarget {
         project: ProjectId,
         rows: Vec<Option<crate::shell::teams::ProjectMenuRow>>,
     },
+    /// The "+" menu on the Work panel's tab strip.
+    WorkAdd(Vec<massorca_ui::components::work_panel_tabs::WorkTabKind>),
 }
 
 #[derive(Debug)]
@@ -914,6 +916,15 @@ impl Shell {
             } => {
                 if let Some(action) = rows.get(row).copied().flatten() {
                     self.run_project_menu_action(team, project, action, window, cx);
+                }
+            }
+            MenuTarget::WorkAdd(kinds) => {
+                if let Some(kind) = kinds.get(row).copied() {
+                    self.work_action(
+                        massorca_ui::components::work_panel_tabs::WorkTabsAction::New(kind),
+                        window,
+                        cx,
+                    );
                 }
             }
         }
