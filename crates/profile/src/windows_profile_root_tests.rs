@@ -724,7 +724,7 @@ fn desktop_browser_root_and_desktop_state_still_refuse_writable_by_others() {
 }
 
 #[test]
-fn codex_sandbox_subdirs_with_administrators_owner_and_sandbox_acl_pass_for_ordinary_token() {
+fn codex_account_managed_subtree_with_sandbox_acls_passes_for_ordinary_token() {
     let layout = Layout::new();
     layout.secure().expect("created");
     let account = layout
@@ -736,23 +736,28 @@ fn codex_sandbox_subdirs_with_administrators_owner_and_sandbox_acl_pass_for_ordi
     let sandbox_dir = account.join(".sandbox");
     let secrets_dir = account.join(".sandbox-secrets");
     let bin_dir = account.join(".sandbox-bin");
+    let memories_dir = account.join("memories_v2");
     fs::create_dir_all(&sandbox_dir).expect("sandbox dir");
     fs::create_dir_all(&secrets_dir).expect("secrets dir");
     fs::create_dir_all(&bin_dir).expect("bin dir");
+    fs::create_dir_all(&memories_dir).expect("memories_v2 dir");
     let setup_marker = sandbox_dir.join("setup_marker.json");
     let sandbox_users = secrets_dir.join("sandbox_users.json");
     let runner_bin = bin_dir.join("codex-command-runner.exe");
+    let memory_db = memories_dir.join("state.sqlite");
     fs::write(&setup_marker, b"{}").expect("setup marker");
     fs::write(&sandbox_users, b"{}").expect("sandbox users");
     fs::write(&runner_bin, b"").expect("runner bin");
+    fs::write(&memory_db, b"").expect("memory file");
 
-    // Simulate CodexSandboxUsers Modify/ReadAndExecute ACEs on .sandbox and .sandbox-bin.
+    // Simulate CodexSandboxUsers Modify/ReadAndExecute ACEs on .sandbox, .sandbox-bin, and memories_v2.
     let sandbox_dacl = format!(
         "D:P(A;OICI;FA;;;{})(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1005)",
         user_string()
     );
     set_dacl(&sandbox_dir, &sandbox_dacl, false).expect("set sandbox ACE");
     set_dacl(&bin_dir, &sandbox_dacl, false).expect("set bin ACE");
+    set_dacl(&memories_dir, &sandbox_dacl, false).expect("set memories_v2 ACE");
 
     let disk = TestDisk {
         administrators_own: vec![secrets_dir, sandbox_users, setup_marker],
@@ -761,58 +766,68 @@ fn codex_sandbox_subdirs_with_administrators_owner_and_sandbox_acl_pass_for_ordi
     assert_eq!(
         layout
             .secure_for_token(user(), user(), &disk)
-            .expect("ordinary token skips Codex Windows sandbox subdirectories"),
+            .expect("ordinary token skips descending into Codex account subtree"),
         RootAccess::Private
     );
 }
 
 #[test]
-fn codex_account_root_and_non_sandbox_files_still_enforce_owner_and_acl_checks() {
+fn codex_account_root_and_other_vendor_accounts_still_enforce_owner_and_acl_checks() {
     let layout = Layout::new();
     layout.secure().expect("created");
-    let account = layout
+    let codex_account = layout
         .root
         .join("agents")
         .join("accounts")
         .join("codex")
         .join("acct-1");
-    let secrets_dir = account.join(".sandbox-secrets");
-    let sibling_dir = account.join(".other-dir");
-    fs::create_dir_all(&secrets_dir).expect("secrets dir");
-    fs::create_dir_all(&sibling_dir).expect("sibling dir");
-    let auth_json = account.join("auth.json");
-    fs::write(&auth_json, b"{}").expect("auth json");
+    let claude_account = layout
+        .root
+        .join("agents")
+        .join("accounts")
+        .join("claude")
+        .join("acct-1");
+    fs::create_dir_all(&codex_account).expect("codex account dir");
+    fs::create_dir_all(&claude_account).expect("claude account dir");
+    let claude_auth = claude_account.join("auth.json");
+    fs::write(&claude_auth, b"{}").expect("claude auth json");
 
-    let admin_auth_disk = TestDisk {
-        administrators_own: vec![auth_json.clone()],
+    let admin_account_disk = TestDisk {
+        administrators_own: vec![codex_account.clone()],
         ..TestDisk::default()
     };
     assert_eq!(
-        refused_paths(layout.secure_for_token(user(), user(), &admin_auth_disk)),
-        ("foreign", vec![auth_json.clone()])
+        refused_paths(layout.secure_for_token(user(), user(), &admin_account_disk)),
+        ("foreign", vec![codex_account.clone()])
     );
 
-    let stranger_auth_disk = foreign(vec![auth_json.clone()]);
+    let stranger_codex_disk = foreign(vec![codex_account.clone()]);
     assert_eq!(
-        refused_paths(layout.secure_for_token(user(), user(), &stranger_auth_disk)),
-        ("foreign", vec![auth_json])
+        refused_paths(layout.secure_for_token(user(), user(), &stranger_codex_disk)),
+        ("foreign", vec![codex_account.clone()])
     );
 
-    set_dacl(&sibling_dir, "D:(A;;FA;;;WD)", false).expect("grant everyone on sibling dir");
+    let stranger_claude_disk = foreign(vec![claude_auth.clone()]);
+    assert_eq!(
+        refused_paths(layout.secure_for_token(user(), user(), &stranger_claude_disk)),
+        ("foreign", vec![claude_auth.clone()])
+    );
+
+    set_dacl(&claude_auth, "D:(A;;FA;;;WD)", false).expect("grant everyone on claude auth");
     assert_eq!(
         refused_paths(layout.secure_for_token(user(), user(), &RealDisk)),
-        ("writable", vec![sibling_dir.clone()])
+        ("writable", vec![claude_auth.clone()])
     );
     set_dacl(
-        &sibling_dir,
+        &claude_auth,
         &format!("D:P(A;OICI;FA;;;{})", user_string()),
         false,
     )
-    .expect("restore sibling dir");
+    .expect("restore claude auth");
 
-    set_dacl(&account, "D:(A;;FA;;;WD)", false).expect("grant everyone on account dir");
+    set_dacl(&codex_account, "D:(A;;FA;;;WD)", false).expect("grant everyone on codex account dir");
     assert_eq!(
         refused_paths(layout.secure_for_token(user(), user(), &RealDisk)),
-        ("writable", vec![account])
+        ("writable", vec![codex_account])
     );
 }

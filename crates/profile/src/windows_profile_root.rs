@@ -458,11 +458,8 @@ fn scan_entries(
             let entry = entry?;
             let path = entry.path();
             let is_dir = entry.file_type()?.is_dir();
-            if is_dir && is_codex_sandbox_dir(root, &path) {
-                continue;
-            }
             if unchanged {
-                if is_dir && !is_desktop_browser_dir(root, &path) {
+                if is_dir && !is_engine_managed_dir(root, &path) {
                     pending.push(path);
                 }
                 continue;
@@ -482,7 +479,7 @@ fn scan_entries(
                     } else if descriptor.grants_write_to_others(trusted) {
                         clean = false;
                         findings.add_writable(path);
-                    } else if is_dir && !is_desktop_browser_dir(root, &path) {
+                    } else if is_dir && !is_engine_managed_dir(root, &path) {
                         pending.push(path);
                     }
                 }
@@ -504,6 +501,12 @@ fn scan_entries(
     Ok((findings, scanned))
 }
 
+/// Engine-managed subtrees whose directory root itself is audited, while internal runtime
+/// subfolders managed by WebView2 or Codex Windows Sandbox skip recursive descent.
+fn is_engine_managed_dir(root: &Path, path: &Path) -> bool {
+    is_desktop_browser_dir(root, path) || is_codex_account_dir(root, path)
+}
+
 /// Embedded browser internals under `<profile>/desktop/browser` receive sandbox ACLs from WebView2;
 /// `desktop/browser` itself is still checked, while its engine-managed subtree is skipped.
 fn is_desktop_browser_dir(root: &Path, path: &Path) -> bool {
@@ -521,9 +524,11 @@ fn is_desktop_browser_dir(root: &Path, path: &Path) -> bool {
     )
 }
 
-/// Codex CLI's Windows sandbox helper runs elevated and grants sandbox SIDs/Administrators ACLs
-/// on `.sandbox`, `.sandbox-secrets`, and `.sandbox-bin` under `agents/accounts/codex/<account_id>/`.
-fn is_codex_sandbox_dir(root: &Path, path: &Path) -> bool {
+/// Codex CLI creates sandbox and runtime folders (such as `.sandbox`, `.sandbox-secrets`,
+/// `.sandbox-bin`, and `memories_v2`) inside `<profile>/agents/accounts/codex/<account_id>/`
+/// with Windows Sandbox SIDs and elevated Administrators owners. The `<account_id>` root itself
+/// remains checked, while descending into its Codex-managed subtree is skipped.
+fn is_codex_account_dir(root: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(root) else {
         return false;
     };
@@ -535,21 +540,16 @@ fn is_codex_sandbox_dir(root: &Path, path: &Path) -> bool {
             parts.next(),
             parts.next(),
             parts.next(),
-            parts.next(),
         ),
         (
             Some(std::path::Component::Normal(agents)),
             Some(std::path::Component::Normal(accounts)),
             Some(std::path::Component::Normal(codex)),
             Some(std::path::Component::Normal(_account_id)),
-            Some(std::path::Component::Normal(sandbox_dir)),
             None,
         ) if agents.eq_ignore_ascii_case("agents")
             && accounts.eq_ignore_ascii_case("accounts")
             && codex.eq_ignore_ascii_case("codex")
-            && (sandbox_dir.eq_ignore_ascii_case(".sandbox")
-                || sandbox_dir.eq_ignore_ascii_case(".sandbox-secrets")
-                || sandbox_dir.eq_ignore_ascii_case(".sandbox-bin"))
     )
 }
 
