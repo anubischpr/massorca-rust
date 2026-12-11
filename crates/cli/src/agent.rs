@@ -241,7 +241,7 @@ pub struct AgentDelegateArgs {
     /// The child session's title; the first line of the prompt by default.
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
-    /// The child's permission mode, one its kind lists in `agent kinds`; the kind's default otherwise, never the parent's.
+    /// The child's permission mode, one its kind lists in `agent kinds`; inherits the parent's effective permission tier when omitted.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
     /// The child's model, passed to the kind's model flag; a kind that declares no model flag refuses it. Its ids come from
@@ -379,7 +379,7 @@ pub struct AgentStartArgs {
     /// declares no fast mode, or a model that does not take it, refuses the start.
     #[arg(long)]
     pub fast: bool,
-    /// Start the session as a structured chat (`agent.chat.start`) instead of in a terminal. A kind that cannot run as a
+    /// Start the session as a structured chat (via the `agent.chat.start` RPC) instead of in a terminal. A kind that cannot run as a
     /// chat (no chat support, or a CLI version outside its range) is refused with agent.chat_unsupported.
     #[arg(long, conflicts_with = "args")]
     pub chat: bool,

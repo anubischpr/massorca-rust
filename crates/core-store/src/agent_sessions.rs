@@ -767,4 +767,142 @@ impl Store {
             .execute("DELETE FROM agent_sessions WHERE id = ?1", [id])?;
         Ok(removed > 0)
     }
+
+    /// Recursively collects `root_id` and every descendant session by `parent_id` in post-order
+    /// (leaves first, `root_id` last). Returns an empty vector if `root_id` does not exist.
+    pub fn list_agent_subtree_post_order(
+        &self,
+        root_id: &str,
+    ) -> Result<Vec<AgentSessionRow>, StoreError> {
+        let Some(root) = self.get_agent_session(root_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        self.collect_subtree_post_order(root, &mut visited, &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_subtree_post_order(
+        &self,
+        row: AgentSessionRow,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<AgentSessionRow>,
+    ) -> Result<(), StoreError> {
+        if !visited.insert(row.id.clone()) {
+            return Ok(());
+        }
+        for child in self.list_agent_children(&row.id)? {
+            self.collect_subtree_post_order(child, visited, out)?;
+        }
+        out.push(row);
+        Ok(())
+    }
+
+    /// Deletes every session row in `ids` in the given order inside one transaction. Returns how
+    /// many rows were removed.
+    pub fn delete_agent_sessions(&self, ids: &[String]) -> Result<usize, StoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        let mut removed = 0;
+        for id in ids {
+            removed += transaction.execute("DELETE FROM agent_sessions WHERE id = ?1", [id])?;
+        }
+        transaction.commit()?;
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ProjectKind, ProjectRow, WorkspaceKind, WorkspaceRow, WorkspaceState, new_id, now_ms,
+    };
+
+    #[test]
+    fn subtree_post_order_and_cascade_delete_remove_leaves_before_parent() {
+        let store = Store::open_in_memory().unwrap();
+        let project = ProjectRow {
+            id: new_id(),
+            kind: ProjectKind::Folder,
+            path: "/repos/app".to_owned(),
+            path_key: "/repos/app".to_owned(),
+            name: "app".to_owned(),
+            workspaces_root: "/repos/app-ws".to_owned(),
+            added_at: now_ms(),
+            base_ref: None,
+            icon: None,
+        };
+        store.insert_project(&project).unwrap();
+        let ws = WorkspaceRow {
+            in_place: false,
+            id: new_id(),
+            project_id: project.id,
+            kind: WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: "/repos/app".to_owned(),
+            path_key: "/repos/app".to_owned(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        };
+        store.insert_workspace(&ws).unwrap();
+
+        let make = |id: &str, parent_id: Option<&str>, created_at: i64| AgentSessionRow {
+            id: id.to_owned(),
+            kind: "fake".to_owned(),
+            workspace_id: ws.id.clone(),
+            parent_id: parent_id.map(str::to_owned),
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at,
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        for row in [
+            make("p", None, 1),
+            make("c1", Some("p"), 2),
+            make("c2", Some("p"), 3),
+            make("g1", Some("c1"), 4),
+        ] {
+            store.insert_agent_session(&row).unwrap();
+        }
+
+        let order: Vec<String> = store
+            .list_agent_subtree_post_order("p")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(order, vec!["g1", "c1", "c2", "p"]);
+        assert!(
+            store
+                .list_agent_subtree_post_order("missing")
+                .unwrap()
+                .is_empty()
+        );
+
+        let removed = store.delete_agent_sessions(&order).unwrap();
+        assert_eq!(removed, 4);
+        assert!(store.list_agent_sessions(None).unwrap().is_empty());
+    }
 }

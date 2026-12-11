@@ -68,9 +68,15 @@ pub struct AgentCommand {
     pub args_schema: Option<Value>,
 }
 
-/// Joins the service's command table with this CLI's local commands, whose summaries come from the clap definition.
+/// Joins the service's command table with this CLI's local commands, keeping only entries that map to real clap
+/// subcommands in `root` (service-only or palette-only descriptors without a CLI command are omitted).
 pub fn build(table: &CommandTable, root: &clap::Command) -> AgentContext {
-    let mut commands: Vec<AgentCommand> = table.commands.iter().map(remote_command).collect();
+    let mut commands: Vec<AgentCommand> = table
+        .commands
+        .iter()
+        .filter(|entry| has_cli_command(root, &entry.id))
+        .map(remote_command)
+        .collect();
     commands.extend(
         LOCAL_COMMANDS
             .iter()
@@ -82,6 +88,14 @@ pub fn build(table: &CommandTable, root: &clap::Command) -> AgentContext {
         command_count: commands.len(),
         commands,
     }
+}
+
+/// Whether `dotted_id` resolves to a visible leaf subcommand in `root`.
+fn has_cli_command(root: &clap::Command, dotted_id: &str) -> bool {
+    dotted_id
+        .split('.')
+        .try_fold(root, |command, name| command.find_subcommand(name))
+        .is_some_and(|leaf| !leaf.is_hide_set() && !leaf.has_subcommands())
 }
 
 fn remote_command(entry: &CommandEntry) -> AgentCommand {

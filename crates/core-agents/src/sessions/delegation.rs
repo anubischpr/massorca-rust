@@ -178,25 +178,41 @@ impl Agents {
         }
         let kind = params.kind.unwrap_or_else(|| parent.kind.clone());
         // Checked before a child workspace exists, so an unknown or missing kind, or a mode it does not declare, leaves
-        // nothing behind. The child's mode is its own request or its kind's default, never the parent's (decision 0083).
-        // An agent asking (its run token is on the call) never picks a bypass mode for its child: that is the person's call
-        // to make, through agent.start (decision 0083, R1).
+        // nothing behind. When `permission_mode` is omitted, the child inherits the parent's effective permission tier
+        // (same kind directly, cross-kind mapped by tier; decision 0083, amended).
+        let child_decl = self.declared_kind(&kind)?;
+        let parent_decl = self.declared_kind(&parent.kind).ok();
+        let parent_tier = parent_effective_tier(&parent, parent_decl.as_ref());
+        // An agent asking (its run token is on the call) may inherit or step down from its parent's tier, never
+        // escalate above it (decision 0083, R1 amended).
         if params.token.is_some()
             && let Some(mode) = params.permission_mode.as_deref()
-            && self
-                .declared_kind(&kind)?
-                .permission_mode(mode)
-                .is_some_and(|declared| declared.bypass)
+            && let Some(declared) = child_decl.permission_mode(mode)
         {
-            return Err(AgentError::new(
-                codes::AGENT_MODE_UNAVAILABLE,
-                format!(
-                    "an agent cannot delegate in bypass mode {mode}; a bypass mode must be chosen by the person, through agent.start"
-                ),
-            ));
+            let requested_tier = mode_tier(&child_decl.id, &declared.id, Some(&child_decl));
+            if requested_tier > parent_tier {
+                let message = if requested_tier == PermissionTier::Bypass {
+                    format!(
+                        "an agent cannot delegate in bypass mode {mode}; a bypass mode must be chosen by the person, through agent.start"
+                    )
+                } else {
+                    format!(
+                        "an agent in mode {} cannot escalate a child to mode {mode}; a higher permission tier must be chosen by the person, through agent.start",
+                        parent.mode.permission_mode.as_deref().unwrap_or("default")
+                    )
+                };
+                return Err(AgentError::new(codes::AGENT_MODE_UNAVAILABLE, message));
+            }
         }
+        let effective_mode = resolve_delegate_permission_mode(
+            &parent,
+            parent_decl.as_ref(),
+            &child_decl,
+            params.permission_mode.as_deref(),
+            params.read_only,
+        );
         let (decl, _) = self.startable_kind(&kind)?;
-        modes::plan_start(&decl, params.permission_mode.as_deref(), None)?;
+        modes::plan_start(&decl, effective_mode.as_deref(), None)?;
         // The child's model, effort and fast mode are checked as `agent.start` checks them, against the child's own kind,
         // before a workspace exists, so a refused option leaves no child behind (decisions 0094, 0096, 0165).
         decl.option_args(params.model.as_deref(), params.effort.as_deref())?;
@@ -265,7 +281,7 @@ impl Agents {
             cols: None,
             rows: None,
             request_id: params.request_id,
-            permission_mode: params.permission_mode,
+            permission_mode: effective_mode,
             model: params.model,
             effort: params.effort,
             fast: params.fast,
@@ -330,9 +346,10 @@ impl Agents {
             .config
             .workspaces
             .show_workspace(&parent.workspace_id)?;
+        let parent_decl = self.declared_kind(&parent.kind).ok();
         let candidates = self
             .collect_startable_kinds(Some(&parent_workspace.project_id), |decl| {
-                self.kind_matches_delegate_params(decl, params)
+                Self::kind_matches_delegate_params(&parent, parent_decl.as_ref(), decl, params)
             })?;
         Ok(DelegationPool {
             parent_kind: parent.kind,
@@ -407,16 +424,28 @@ impl Agents {
         self.usable_account_for_project(&decl, project_id)
     }
 
-    fn kind_matches_delegate_params(&self, decl: &KindDecl, params: &AgentDelegateParams) -> bool {
+    fn kind_matches_delegate_params(
+        parent: &AgentSessionRow,
+        parent_decl: Option<&KindDecl>,
+        decl: &KindDecl,
+        params: &AgentDelegateParams,
+    ) -> bool {
+        let parent_tier = parent_effective_tier(parent, parent_decl);
         if params.token.is_some()
             && let Some(mode) = params.permission_mode.as_deref()
-            && decl
-                .permission_mode(mode)
-                .is_some_and(|declared| declared.bypass)
+            && let Some(declared) = decl.permission_mode(mode)
+            && mode_tier(&decl.id, &declared.id, Some(decl)) > parent_tier
         {
             return false;
         }
-        if modes::plan_start(decl, params.permission_mode.as_deref(), None).is_err() {
+        let effective_mode = resolve_delegate_permission_mode(
+            parent,
+            parent_decl,
+            decl,
+            params.permission_mode.as_deref(),
+            params.read_only,
+        );
+        if modes::plan_start(decl, effective_mode.as_deref(), None).is_err() {
             return false;
         }
         if decl
@@ -986,6 +1015,154 @@ impl Drop for MergeClaim<'_> {
     }
 }
 
+/// Coarse permission tier used for cross-kind inheritance and R1 escalation checks (decision 0083, amended).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PermissionTier {
+    /// Plan or read-only browsing (lowest).
+    ReadOnly = 0,
+    /// Interactive manual confirmation.
+    Manual = 1,
+    /// Workspace-scoped autonomous / accept-edits / vendor default.
+    Auto = 2,
+    /// Unrestricted bypass mode (`bypass == true`, highest).
+    Bypass = 3,
+}
+
+fn mode_tier(kind: &str, mode_id: &str, decl: Option<&KindDecl>) -> PermissionTier {
+    if decl
+        .and_then(|d| d.permission_mode(mode_id))
+        .is_some_and(|m| m.bypass)
+    {
+        return PermissionTier::Bypass;
+    }
+    match (kind, mode_id) {
+        ("claude", "plan")
+        | ("codex", "read-only" | "read-only-never")
+        | ("antigravity", "plan") => PermissionTier::ReadOnly,
+        ("claude", "default") | ("gentle-shell", "normal") => PermissionTier::Manual,
+        ("claude", "auto" | "acceptEdits" | "dontAsk")
+        | ("codex", "auto" | "auto-review")
+        | ("antigravity", "auto" | "accept-edits")
+        | ("gentle-shell", "auto" | "yolo") => PermissionTier::Auto,
+        ("claude", "bypassPermissions")
+        | ("codex", "full-access")
+        | ("antigravity", "always-proceed")
+        | ("gentle-shell", "super-yolo") => PermissionTier::Bypass,
+        _ => {
+            let lower = mode_id.to_ascii_lowercase();
+            if lower.contains("plan") || lower.contains("read-only") || lower.contains("readonly") {
+                PermissionTier::ReadOnly
+            } else if matches!(lower.as_str(), "default" | "manual" | "normal") {
+                PermissionTier::Manual
+            } else {
+                PermissionTier::Auto
+            }
+        }
+    }
+}
+
+fn parent_effective_tier(
+    parent: &AgentSessionRow,
+    parent_decl: Option<&KindDecl>,
+) -> PermissionTier {
+    if let Some(mode_id) = parent.mode.permission_mode.as_deref() {
+        return mode_tier(&parent.kind, mode_id, parent_decl);
+    }
+    if let Some(default_id) = parent_decl.and_then(|d| d.default_permission_mode.as_deref()) {
+        return mode_tier(&parent.kind, default_id, parent_decl);
+    }
+    PermissionTier::Auto
+}
+
+fn pick_first_mode(decl: &KindDecl, candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|&&id| decl.permission_mode(id).is_some())
+        .map(|&id| id.to_owned())
+}
+
+fn map_cross_kind_mode(
+    parent_kind: &str,
+    parent_mode: &str,
+    parent_decl: Option<&KindDecl>,
+    child_decl: &KindDecl,
+    read_only: bool,
+) -> Option<String> {
+    if child_decl.permission_modes.is_empty() {
+        return None;
+    }
+    match mode_tier(parent_kind, parent_mode, parent_decl) {
+        PermissionTier::Bypass => {
+            if child_decl.id == "codex"
+                && read_only
+                && let Some(mode) = pick_first_mode(child_decl, &["read-only-never", "read-only"])
+            {
+                return Some(mode);
+            }
+            child_decl
+                .permission_modes
+                .iter()
+                .find(|m| m.bypass)
+                .map(|m| m.id.clone())
+                .or_else(|| {
+                    pick_first_mode(
+                        child_decl,
+                        &["auto", "acceptEdits", "accept-edits", "normal", "default"],
+                    )
+                })
+                .or_else(|| child_decl.default_permission_mode.clone())
+        }
+        PermissionTier::Auto => {
+            let candidates: &[&str] = match parent_mode {
+                "acceptEdits" | "accept-edits" => &["acceptEdits", "accept-edits", "auto"],
+                "yolo" => &["yolo", "auto"],
+                "auto-review" => &["auto-review", "auto"],
+                _ => &["auto", "acceptEdits", "accept-edits"],
+            };
+            pick_first_mode(child_decl, candidates)
+                .or_else(|| child_decl.default_permission_mode.clone())
+        }
+        PermissionTier::Manual => {
+            pick_first_mode(child_decl, &["default", "normal"]).or_else(|| {
+                read_only
+                    .then(|| pick_first_mode(child_decl, &["read-only", "plan"]))
+                    .flatten()
+            })
+        }
+        PermissionTier::ReadOnly => {
+            let candidates: &[&str] = if parent_mode == "read-only-never" {
+                &["read-only-never", "read-only", "plan", "normal", "default"]
+            } else {
+                &["plan", "read-only", "read-only-never", "normal", "default"]
+            };
+            pick_first_mode(child_decl, candidates)
+        }
+    }
+}
+
+fn resolve_delegate_permission_mode(
+    parent: &AgentSessionRow,
+    parent_decl: Option<&KindDecl>,
+    child_decl: &KindDecl,
+    requested: Option<&str>,
+    read_only: bool,
+) -> Option<String> {
+    if let Some(mode) = requested {
+        return Some(mode.to_owned());
+    }
+    let parent_mode = parent.mode.permission_mode.as_deref()?;
+    if child_decl.id == parent.kind {
+        return Some(parent_mode.to_owned());
+    }
+    map_cross_kind_mode(
+        &parent.kind,
+        parent_mode,
+        parent_decl,
+        child_decl,
+        read_only,
+    )
+}
+
 /// The refusal for a delegation chain that loops or is longer than [`MAX_CHAIN_WALK`].
 fn chain_too_long(session: &str) -> AgentError {
     AgentError::new(
@@ -1499,6 +1676,463 @@ then report"
                 "{token:?} {mode}"
             );
         }
+    }
+
+    #[test]
+    fn a_parent_grants_its_tier_or_steps_down_but_never_escalates() {
+        let (agents, workspace_id, _profile) = service_searching(
+            std::sync::Arc::new(crate::BuiltInPackages),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let with_mode = |kind: &str, mode: Option<&str>| {
+            let mut row = session_row(&workspace_id, None);
+            row.kind = kind.to_owned();
+            row.mode = massorca_core_store::RunMode {
+                permission_mode: mode.map(str::to_owned),
+                source: Some(crate::modes::SOURCE_CHOSEN.to_owned()),
+                confirmed: mode.is_some(),
+            };
+            agents.store().insert_agent_session(&row).unwrap();
+            live_run(&agents, &row.id, "parent-token");
+            row
+        };
+        let call = |parent: &AgentSessionRow, child_kind: &str, mode: Option<&str>| {
+            agents.delegate(
+                AgentDelegateParams {
+                    kind: Some(child_kind.to_owned()),
+                    token: Some("parent-token".to_owned()),
+                    permission_mode: mode.map(str::to_owned),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Provide,
+            )
+        };
+
+        // Bypass parent may inherit bypass (same kind and cross-kind) or step down to any lower tier.
+        let bypass_parent = with_mode("claude", Some("bypassPermissions"));
+        for (child_kind, allowed_mode) in [
+            ("claude", Some("bypassPermissions")),
+            ("claude", Some("acceptEdits")),
+            ("claude", Some("plan")),
+            ("claude", None),
+            ("codex", Some("full-access")),
+            ("codex", Some("read-only-never")),
+            ("antigravity", Some("always-proceed")),
+            ("gentle-shell", Some("super-yolo")),
+        ] {
+            let err = call(&bypass_parent, child_kind, allowed_mode).unwrap_err();
+            assert_ne!(
+                err.code,
+                codes::AGENT_MODE_UNAVAILABLE,
+                "{child_kind} {allowed_mode:?}: {err}"
+            );
+        }
+
+        // Auto parent may stay at auto or step down to manual/plan, never escalate to bypass.
+        let auto_parent = with_mode("claude", Some("acceptEdits"));
+        for allowed in ["auto", "default", "plan"] {
+            let err = call(&auto_parent, "claude", Some(allowed)).unwrap_err();
+            assert_ne!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{allowed}: {err}");
+        }
+        for refused_kind_mode in [
+            ("claude", "bypassPermissions"),
+            ("codex", "full-access"),
+            ("antigravity", "always-proceed"),
+            ("gentle-shell", "super-yolo"),
+        ] {
+            let err =
+                call(&auto_parent, refused_kind_mode.0, Some(refused_kind_mode.1)).unwrap_err();
+            assert_eq!(
+                err.code,
+                codes::AGENT_MODE_UNAVAILABLE,
+                "{refused_kind_mode:?}"
+            );
+        }
+
+        // Manual parent may inherit manual or step down to plan, never escalate to auto or bypass.
+        let manual_parent = with_mode("claude", Some("default"));
+        for allowed in ["default", "plan"] {
+            let err = call(&manual_parent, "claude", Some(allowed)).unwrap_err();
+            assert_ne!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{allowed}: {err}");
+        }
+        for escalated in ["acceptEdits", "auto", "bypassPermissions"] {
+            let err = call(&manual_parent, "claude", Some(escalated)).unwrap_err();
+            assert_eq!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{escalated}");
+        }
+
+        // Plan parent may only stay in plan/read-only, never escalate to default/auto/bypass.
+        let plan_parent = with_mode("claude", Some("plan"));
+        for (child_kind, allowed) in [
+            ("claude", "plan"),
+            ("codex", "read-only"),
+            ("antigravity", "plan"),
+        ] {
+            let err = call(&plan_parent, child_kind, Some(allowed)).unwrap_err();
+            assert_ne!(
+                err.code,
+                codes::AGENT_MODE_UNAVAILABLE,
+                "{child_kind}:{allowed}"
+            );
+        }
+        for escalated in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+            let err = call(&plan_parent, "claude", Some(escalated)).unwrap_err();
+            assert_eq!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{escalated}");
+        }
+    }
+
+    #[test]
+    fn omitted_permission_mode_inherits_same_kind_and_maps_cross_kind_by_tier() {
+        let profile = tempfile::tempdir().unwrap();
+        let catalog = crate::catalog::Catalog::load(&crate::BuiltInPackages, profile.path());
+        let decl_of = |id: &str| catalog.find(id).unwrap().valid().unwrap().clone();
+        let claude = decl_of("claude");
+        let codex = decl_of("codex");
+        let antigravity = decl_of("antigravity");
+        let gentle = decl_of("gentle-shell");
+
+        let parent_in = |kind: &str, mode: Option<&str>| AgentSessionRow {
+            kind: kind.to_owned(),
+            mode: massorca_core_store::RunMode {
+                permission_mode: mode.map(str::to_owned),
+                source: Some(crate::modes::SOURCE_CHOSEN.to_owned()),
+                confirmed: mode.is_some(),
+            },
+            ..session_row("ws-1", None)
+        };
+
+        // Same kind inherits directly.
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("claude", Some("bypassPermissions")),
+                Some(&claude),
+                &claude,
+                None,
+                true,
+            )
+            .as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("codex", Some("full-access")),
+                Some(&codex),
+                &codex,
+                None,
+                true,
+            )
+            .as_deref(),
+            Some("full-access")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("claude", None),
+                Some(&claude),
+                &claude,
+                None,
+                false,
+            ),
+            None
+        );
+
+        // Cross-kind bypass tier: codex uses read-only-never when read_only == true and full-access when writing.
+        let bypass_parents = [
+            ("claude", "bypassPermissions", &claude),
+            ("codex", "full-access", &codex),
+            ("antigravity", "always-proceed", &antigravity),
+            ("gentle-shell", "super-yolo", &gentle),
+        ];
+        for (p_kind, p_mode, p_decl) in bypass_parents {
+            let parent = parent_in(p_kind, Some(p_mode));
+            assert_eq!(
+                super::resolve_delegate_permission_mode(
+                    &parent,
+                    Some(p_decl),
+                    &claude,
+                    None,
+                    false
+                )
+                .as_deref(),
+                Some("bypassPermissions"),
+                "{p_kind}:{p_mode} -> claude"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(&parent, Some(p_decl), &codex, None, false)
+                    .as_deref(),
+                Some("full-access"),
+                "{p_kind}:{p_mode} -> codex writing"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(&parent, Some(p_decl), &codex, None, true)
+                    .as_deref(),
+                if p_kind == "codex" {
+                    Some("full-access")
+                } else {
+                    Some("read-only-never")
+                },
+                "{p_kind}:{p_mode} -> codex read-only"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(
+                    &parent,
+                    Some(p_decl),
+                    &antigravity,
+                    None,
+                    false
+                )
+                .as_deref(),
+                Some("always-proceed"),
+                "{p_kind}:{p_mode} -> antigravity"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(
+                    &parent,
+                    Some(p_decl),
+                    &gentle,
+                    None,
+                    false
+                )
+                .as_deref(),
+                Some("super-yolo"),
+                "{p_kind}:{p_mode} -> gentle-shell"
+            );
+        }
+
+        // Plan/read-only tier maps equivalently.
+        let plan_parent = parent_in("claude", Some("plan"));
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &plan_parent,
+                Some(&claude),
+                &codex,
+                None,
+                true
+            )
+            .as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &plan_parent,
+                Some(&claude),
+                &antigravity,
+                None,
+                true
+            )
+            .as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("codex", Some("read-only-never")),
+                Some(&codex),
+                &claude,
+                None,
+                true
+            )
+            .as_deref(),
+            Some("plan")
+        );
+
+        // Auto / accept-edits tier maps equivalently.
+        let accept_parent = parent_in("claude", Some("acceptEdits"));
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &accept_parent,
+                Some(&claude),
+                &antigravity,
+                None,
+                false
+            )
+            .as_deref(),
+            Some("accept-edits")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &accept_parent,
+                Some(&claude),
+                &codex,
+                None,
+                false
+            )
+            .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("gentle-shell", Some("auto")),
+                Some(&gentle),
+                &claude,
+                None,
+                false
+            )
+            .as_deref(),
+            Some("auto")
+        );
+    }
+
+    #[test]
+    fn delegate_inherits_parent_permission_mode_into_started_child_session() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+
+        #[cfg(windows)]
+        let prog = {
+            let ps_path = profile.path().join("fake-mode-worker.ps1");
+            std::fs::write(&ps_path, "Start-Sleep -Seconds 30").unwrap();
+            let cmd = profile.path().join("fake-mode-worker.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            let sh_path = profile.path().join("fake-mode-worker.sh");
+            std::fs::write(&sh_path, "#!/bin/sh\nsleep 30\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        let write_kind = |id: &str, modes: serde_json::Value, default_mode: &str| {
+            std::fs::write(
+                kinds_dir.join(format!("{id}.json")),
+                serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "program": [prog.to_string_lossy()],
+                    "prompt": { "mode": "argv" },
+                    "status": { "mechanism": "none" },
+                    "permission_modes": modes,
+                    "default_permission_mode": default_mode,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_kind(
+            "claude",
+            serde_json::json!([
+                { "id": "auto", "label": "Auto", "args": ["--permission-mode", "auto"] },
+                { "id": "plan", "label": "Plan", "args": ["--permission-mode", "plan"] },
+                { "id": "bypassPermissions", "label": "Bypass", "args": ["--permission-mode", "bypassPermissions"], "bypass": true }
+            ]),
+            "auto",
+        );
+        write_kind(
+            "codex",
+            serde_json::json!([
+                { "id": "auto", "label": "Auto", "args": ["--sandbox", "workspace-write"] },
+                { "id": "read-only", "label": "Read-only", "args": ["--sandbox", "read-only"] },
+                { "id": "read-only-never", "label": "Read-only never", "args": ["--sandbox", "read-only", "--ask-for-approval", "never"] },
+                { "id": "full-access", "label": "Full access", "args": ["--dangerously-bypass-approvals-and-sandbox"], "bypass": true }
+            ]),
+            "auto",
+        );
+
+        let parent = agents
+            .start(
+                AgentStartParams {
+                    workspace: Some(workspace_id),
+                    kind: "claude".to_owned(),
+                    prompt: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    read_only: false,
+                    title: None,
+                    cols: None,
+                    rows: None,
+                    request_id: None,
+                    permission_mode: Some("bypassPermissions".to_owned()),
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    account: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("start bypass parent");
+        assert_eq!(parent.permission_mode.as_deref(), Some("bypassPermissions"));
+        let parent_token = lock(&agents.inner.status)
+            .get(&parent.id)
+            .expect("live parent")
+            .token
+            .clone();
+
+        // Same-kind inheritance with no explicit permission_mode inherits bypassPermissions.
+        let same_kind = agents
+            .delegate(
+                AgentDelegateParams {
+                    token: Some(parent_token.clone()),
+                    permission_mode: None,
+                    read_only: true,
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("same-kind bypass inheritance");
+        assert_eq!(
+            same_kind.session.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+
+        // Cross-kind read-only delegation from bypass claude into codex maps to read-only-never.
+        let codex_ro = agents
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("codex".to_owned()),
+                    token: Some(parent_token.clone()),
+                    permission_mode: None,
+                    read_only: true,
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("cross-kind bypass -> codex read-only-never");
+        assert_eq!(
+            codex_ro.session.permission_mode.as_deref(),
+            Some("read-only-never")
+        );
+
+        // Stepping down explicitly to plan works even with a run token.
+        let stepped_down = agents
+            .delegate(
+                AgentDelegateParams {
+                    token: Some(parent_token),
+                    permission_mode: Some("plan".to_owned()),
+                    read_only: true,
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Withhold("test"),
+            )
+            .expect("step down to plan");
+        assert_eq!(
+            stepped_down.session.permission_mode.as_deref(),
+            Some("plan")
+        );
+
+        agents.stop(&same_kind.session.id, true).unwrap();
+        agents.stop(&codex_ro.session.id, true).unwrap();
+        agents.stop(&stepped_down.session.id, true).unwrap();
+        agents.stop(&parent.id, true).unwrap();
     }
 
     #[test]

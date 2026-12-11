@@ -990,14 +990,15 @@ impl Agents {
                 runs.remove(session);
             }
         }
-        let stderr_trimmed = stderr.trim();
+        let stderr_cleaned = strip_ansi_escapes(&stderr);
+        let stderr_trimmed = stderr_cleaned.trim();
         let has_journal = self
             .store()
             .chat_journal_head(session)
             .ok()
             .flatten()
             .is_some();
-        if !stderr_trimmed.is_empty() && (exit_failed || stopped) && has_journal {
+        if !stderr_trimmed.is_empty() && exit_failed && has_journal {
             let _ = self.change_journal(session, |writer| {
                 writer.apply(JournalOp::Add {
                     key: None,
@@ -1323,5 +1324,236 @@ impl Agents {
         lock(&self.inner.chat_runs).insert(session.to_owned(), Arc::clone(&run));
         run.pipe.release();
         run
+    }
+}
+
+/// Strips ANSI CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) escape sequences from `text`.
+fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{07}' {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(next) if ('\u{20}'..='\u{2f}').contains(&next) => {
+                chars.next();
+                for follow in chars.by_ref() {
+                    if ('\u{30}'..='\u{7e}').contains(&follow) {
+                        break;
+                    }
+                }
+            }
+            Some(next) if ('\u{40}'..='\u{7e}').contains(&next) => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_core_store::{AgentSessionRow, RunExit, RunExitReason, RunMode, new_id, now_ms};
+    use massorca_protocol::methods::chat::{ChatItemBody, NoticeLevel};
+
+    use super::super::tests::service;
+    use super::strip_ansi_escapes;
+    use crate::chat::journal::JournalState;
+
+    #[test]
+    fn strip_ansi_escapes_removes_csi_and_osc_sequences() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[31merror:\x1b[0m bad input\n\x1b[1;33mhint\x1b[0m"),
+            "error: bad input\nhint"
+        );
+        assert_eq!(
+            strip_ansi_escapes(
+                "\x1b]0;Window Title\x07\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+            ),
+            "link"
+        );
+        assert_eq!(strip_ansi_escapes("\x1b[31m   \x1b[0m").trim(), "");
+    }
+
+    #[test]
+    fn on_chat_exit_only_logs_stderr_notice_on_failure_and_strips_ansi() {
+        let (agents, workspace_id, profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let spawn_stderr_exit = |session_id: &str, exit_code: i32| {
+            let row = AgentSessionRow {
+                id: session_id.to_owned(),
+                kind: "fake".to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+            };
+            let run_id = new_id();
+            agents
+                .store()
+                .insert_agent_session_started(
+                    &row,
+                    &massorca_core_store::SessionOrigin::default(),
+                    Some(&run_id),
+                    false,
+                )
+                .unwrap();
+            {
+                let mut journals = super::super::lock(&agents.inner.journals);
+                let state = JournalState::open(agents.store(), session_id).unwrap();
+                journals.insert(session_id.to_owned(), state);
+            }
+
+            #[cfg(windows)]
+            let (program, args) = {
+                let ps = profile.path().join(format!("stderr-{session_id}.ps1"));
+                std::fs::write(
+                    &ps,
+                    format!(
+                        "$esc = [char]27; [Console]::Error.WriteLine((\"$esc[31mboom$esc[0m\")); Start-Sleep -Milliseconds 50; exit {exit_code}"
+                    ),
+                )
+                .unwrap();
+                (
+                    std::path::PathBuf::from("powershell.exe"),
+                    vec![
+                        "-NoProfile".to_owned(),
+                        "-ExecutionPolicy".to_owned(),
+                        "Bypass".to_owned(),
+                        "-File".to_owned(),
+                        ps.to_string_lossy().into_owned(),
+                    ],
+                )
+            };
+            #[cfg(not(windows))]
+            let (program, args) = (
+                std::path::PathBuf::from("/bin/sh"),
+                vec![
+                    "-c".to_owned(),
+                    format!("printf '\\033[31mboom\\033[0m\\n' >&2; sleep 0.05; exit {exit_code}"),
+                ],
+            );
+
+            let run = agents.spawn_test_chat_run(
+                session_id,
+                program,
+                args,
+                std::path::PathBuf::from(&workspace_path),
+                Box::new(crate::chat::TestAdapter::default()),
+            );
+            (run.run_id.clone(), run)
+        };
+
+        // 1. Real exit failure: ANSI sequences are stripped and NoticeLevel::Error is recorded.
+        let failed_id = new_id();
+        let (_run_id, _run) = spawn_stderr_exit(&failed_id, 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while agents.chat_run(&failed_id).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let history = agents
+            .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                session: failed_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::Notice {
+                    level: NoticeLevel::Error,
+                    text
+                } if text == "boom"
+            )),
+            "expected ANSI-cleaned error notice, got: {:?}",
+            history.items
+        );
+
+        // 2. Clean user stop (`stopped && !exit_failed`): no Error notice emitted even if stderr had output.
+        let stopped_id = new_id();
+        let (stopped_run_id, _stopped_run) = spawn_stderr_exit(&stopped_id, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while agents.chat_run(&stopped_id).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Also verify directly with `stopped && !exit_failed` via on_chat_exit.
+        let direct_stopped_id = new_id();
+        let (direct_run_id, _direct_run) = spawn_stderr_exit(&direct_stopped_id, 0);
+        // Wait briefly so stderr is flushed into pipe before simulating a clean stop exit.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        agents.on_chat_exit(
+            &direct_stopped_id,
+            &direct_run_id,
+            RunExit {
+                code: Some(0),
+                signal: None,
+                reason: RunExitReason::Killed,
+                at: now_ms(),
+            },
+        );
+        let clean_history = agents
+            .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                session: direct_stopped_id,
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !clean_history.items.iter().any(|item| matches!(
+                item.body,
+                ChatItemBody::Notice {
+                    level: NoticeLevel::Error,
+                    ..
+                }
+            )),
+            "clean user stop must not emit error notice: {:?}",
+            clean_history.items
+        );
+        let _ = stopped_run_id;
     }
 }

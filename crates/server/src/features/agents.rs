@@ -533,7 +533,10 @@ async fn forget(ctx: RequestCtx, params: AgentForgetParams) -> Result<AgentForgo
     };
     if stop_if_running {
         let selector = session.clone();
-        on_agents(&ctx, move |agents| agents.stop(&selector, false)).await?;
+        on_agents(&ctx, move |agents| {
+            agents.stop_tree_post_order(&selector, false)
+        })
+        .await?;
     }
     let forgotten = on_agents(&ctx, move |agents| agents.forget(&session)).await?;
     let mut result = AgentForgotten {

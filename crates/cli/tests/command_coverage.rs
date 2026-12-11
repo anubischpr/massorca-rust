@@ -348,3 +348,50 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
         );
     }
 }
+
+#[test]
+fn every_command_advertised_by_agent_context_parses_cleanly_against_clap() {
+    use massorca_cli::agent_context::build;
+    use massorca_protocol::methods::commands::{CommandEntry, CommandTable};
+
+    let entries = core_commands()
+        .into_iter()
+        .map(|descriptor| CommandEntry {
+            id: descriptor.id,
+            title: descriptor.title,
+            method: descriptor.method,
+            capability: Some("test/1".to_owned()),
+            permission: Some("read".to_owned()),
+            args_schema: descriptor.args_schema,
+        })
+        .collect();
+    let table = CommandTable { commands: entries };
+    let root = Cli::command();
+    let context = build(&table, &root);
+
+    assert!(
+        !context.commands.is_empty(),
+        "agent_context must advertise CLI commands"
+    );
+    for advertised in &context.commands {
+        assert!(
+            !advertised.command.starts_with("agent chat"),
+            "agent_context must never advertise nonexistent `massorca agent chat ...`: {}",
+            advertised.command
+        );
+        let argv: Vec<&str> = std::iter::once("massorca")
+            .chain(advertised.command.split_whitespace())
+            .chain(std::iter::once("--help"))
+            .collect();
+        let err = root
+            .clone()
+            .try_get_matches_from(argv.clone())
+            .expect_err("`--help` terminates clap parsing cleanly");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::DisplayHelp,
+            "advertised command `{}` ({argv:?}) failed to parse against Cli::command(): {err}",
+            advertised.command
+        );
+    }
+}

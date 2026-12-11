@@ -2617,6 +2617,20 @@ impl Agents {
         self.view(row)
     }
 
+    /// Stops all running descendants first (leaves first), then stops the root session itself.
+    pub fn stop_tree_post_order(
+        &self,
+        selector: &str,
+        force: bool,
+    ) -> Result<AgentSession, AgentError> {
+        let root = self.resolve(selector)?;
+        for row in self.store().list_agent_subtree_post_order(&root.id)? {
+            self.stop_run(&row.id, force)?;
+        }
+        let row = self.reload(&root.id)?;
+        self.view(row)
+    }
+
     /// Ends the run of one session that has a live run, as [`Agents::stop`] does for each session in its tree.
     fn stop_run(&self, id: &str, force: bool) -> Result<(), AgentError> {
         let row = self.reload(id)?;
@@ -2645,32 +2659,59 @@ impl Agents {
         Ok(())
     }
 
-    /// Deletes the record of a session whose run has ended, with its terminal and generated files.
+    /// Deletes the record of a session and all its descendants (post-order, leaves first) once every
+    /// session in the tree has exited, closing their terminals, removing their run directories, and
+    /// emitting `Change::Forgotten` per session. Fails with `agent.busy` before deleting anything if
+    /// the parent or any descendant is still running.
     pub fn forget(&self, selector: &str) -> Result<AgentSession, AgentError> {
         let id = self.resolve(selector)?.id;
         let mut live = lock(&self.inner.status);
-        let row = self.reload(&id)?;
-        let session = self.view_with(&mut live, row)?;
-        if session.execution.state != TerminalState::Exited {
+        let rows = self.store().list_agent_subtree_post_order(&id)?;
+        if rows.is_empty() {
             return Err(AgentError::new(
-                codes::AGENT_BUSY,
-                format!("session {} is still running; stop it first", session.id),
+                codes::AGENT_NOT_FOUND,
+                format!("no agent session {id}"),
             ));
         }
-        self.store().delete_agent_session(&session.id)?;
-        live.remove(&session.id);
-        lock(&self.inner.chosen_fast).remove(&session.id);
-        lock(&self.inner.started).remove(&session.id);
-        lock(&self.inner.exit_outputs).remove(&session.id);
-        self.forget_chat(&session.id);
-        self.notify(Change::Forgotten(session.id.clone()));
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in rows {
+            sessions.push(self.view_with(&mut live, row)?);
+        }
+        if let Some(running) = sessions
+            .iter()
+            .find(|session| session.execution.state != TerminalState::Exited)
+        {
+            return Err(AgentError::new(
+                codes::AGENT_BUSY,
+                format!("session {} is still running; stop it first", running.id),
+            ));
+        }
+        let ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+        self.store().delete_agent_sessions(&ids)?;
+        for session in &sessions {
+            live.remove(&session.id);
+            lock(&self.inner.chosen_fast).remove(&session.id);
+            lock(&self.inner.started).remove(&session.id);
+            lock(&self.inner.exit_outputs).remove(&session.id);
+            self.forget_chat(&session.id);
+            if let Some(terminal) = &session.terminal_id {
+                let _ = self
+                    .store()
+                    .delete_terminal_references_by_terminal(terminal);
+            }
+        }
         // Closed once the status lock is released: a close can wait for the terminal's kill grace.
         drop(live);
-        if let Some(terminal) = &session.terminal_id {
-            let _ = self.inner.config.terminals.close(terminal);
+        for session in &sessions {
+            if let Some(terminal) = &session.terminal_id {
+                let _ = self.inner.config.terminals.close(terminal);
+            }
+            remove_dir(&paths::run_dir(self.profile_dir(), &session.id));
+            self.notify(Change::Forgotten(session.id.clone()));
         }
-        remove_dir(&paths::run_dir(self.profile_dir(), &session.id));
-        Ok(session)
+        Ok(sessions
+            .pop()
+            .expect("non-empty post-order subtree always ends with root"))
     }
 
     /// Imports a local external conversation into `workspace_selector` as an exited chat session (decision 0246).
@@ -6796,5 +6837,149 @@ mod extension_runtime_tests {
             "expected delegation instructions injected into first antigravity session/prompt: {log_text}"
         );
         agents.stop(&started.id, true).unwrap();
+    }
+
+    #[test]
+    fn forget_cascades_descendants_post_order_refuses_running_child_and_closes_terminals() {
+        use massorca_core_terminal::CreateSpec;
+        use massorca_core_terminal::pty::PtySize;
+        use std::sync::{Arc, Mutex};
+
+        let (agents, workspace_id, profile) = super::tests::service();
+        let forgotten = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&forgotten);
+        agents.set_listener(Box::new(move |change| {
+            if let Change::Forgotten(id) = change {
+                recorded.lock().unwrap().push(id);
+            }
+        }));
+
+        let make_terminal = |title: &str| {
+            let info = agents
+                .terminals()
+                .create(CreateSpec {
+                    cwd: profile.path().to_path_buf(),
+                    workspace_id: workspace_id.clone(),
+                    shell: None,
+                    env: BTreeMap::new(),
+                    size: PtySize { cols: 80, rows: 24 },
+                    title: Some(title.to_owned()),
+                    request_id: None,
+                    holds_secrets: false,
+                })
+                .expect("create terminal");
+            info.id
+        };
+        let insert_row = |id: &str, parent_id: Option<&str>, terminal_id: String, exited: bool| {
+            let row = AgentSessionRow {
+                id: id.to_owned(),
+                kind: "fake".to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: parent_id.map(str::to_owned),
+                title: None,
+                read_only: parent_id.is_some(),
+                agent_ref: None,
+                terminal_id: Some(terminal_id),
+                request_id: None,
+                created_at: now_ms(),
+                exit: exited.then(|| RunExit {
+                    code: Some(0),
+                    signal: None,
+                    reason: RunExitReason::Exited,
+                    at: now_ms(),
+                }),
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+            };
+            agents.store().insert_agent_session(&row).unwrap();
+            std::fs::create_dir_all(paths::run_dir(profile.path(), id)).unwrap();
+        };
+
+        let parent_term = make_terminal("parent");
+        let child_term = make_terminal("child");
+        let grandchild_term = make_terminal("grandchild");
+        let _ = agents.terminals().kill(&parent_term, true);
+        let _ = agents.terminals().kill(&child_term, true);
+
+        insert_row("parent-1", None, parent_term.clone(), true);
+        insert_row("child-1", Some("parent-1"), child_term.clone(), true);
+        insert_row(
+            "grandchild-1",
+            Some("child-1"),
+            grandchild_term.clone(),
+            false,
+        );
+
+        // Live descendant causes forget to fail with AGENT_BUSY BEFORE deleting anything.
+        let busy = agents.forget("parent-1").unwrap_err();
+        assert_eq!(busy.code, codes::AGENT_BUSY);
+        assert!(
+            agents
+                .store()
+                .get_agent_session("parent-1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            agents
+                .store()
+                .get_agent_session("child-1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            agents
+                .store()
+                .get_agent_session("grandchild-1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(forgotten.lock().unwrap().is_empty());
+
+        // Stop descendants first, then forget cascades leaves-first and closes every terminal.
+        agents.stop_tree_post_order("parent-1", true).unwrap();
+        let root_forgotten = agents.forget("parent-1").unwrap();
+        assert_eq!(root_forgotten.id, "parent-1");
+        assert!(
+            agents
+                .store()
+                .get_agent_session("parent-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            agents
+                .store()
+                .get_agent_session("child-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            agents
+                .store()
+                .get_agent_session("grandchild-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!paths::run_dir(profile.path(), "parent-1").exists());
+        assert!(!paths::run_dir(profile.path(), "child-1").exists());
+        assert!(!paths::run_dir(profile.path(), "grandchild-1").exists());
+        assert!(agents.terminals().get(&parent_term).is_err());
+        assert!(agents.terminals().get(&child_term).is_err());
+        assert!(agents.terminals().get(&grandchild_term).is_err());
+        assert_eq!(
+            *forgotten.lock().unwrap(),
+            vec![
+                "grandchild-1".to_owned(),
+                "child-1".to_owned(),
+                "parent-1".to_owned(),
+            ]
+        );
     }
 }

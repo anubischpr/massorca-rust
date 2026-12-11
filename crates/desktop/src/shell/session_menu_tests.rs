@@ -299,6 +299,59 @@ fn cancel_closes_the_confirm_and_sends_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn delete_confirm_shows_descendant_session_count_and_stops_running_children(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let parent = ended_s1();
+    let mut child = agent("c1", "w1", 20);
+    child.parent_id = Some("s1".to_owned());
+    child.execution.state = TerminalState::Live;
+    let mut grandchild = agent("gc1", "w1", 30);
+    grandchild.parent_id = Some("c1".to_owned());
+    grandchild.execution.state = TerminalState::Exited;
+
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![parent, child, grandchild]);
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Delete, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let copy = rig.shell.read_with(cx, |shell, _| {
+        let flow = shell
+            .dialogs
+            .delete_session
+            .as_ref()
+            .expect("the delete confirm is open");
+        assert_eq!(flow.descendant_count(), 2);
+        assert!(flow.running(), "a live child marks the tree as running");
+        flow.copy()
+    });
+    assert!(copy.body.contains("2 child sessions"), "{}", copy.body);
+    assert!(
+        copy.loss
+            .iter()
+            .any(|line| line.contains("2 child sessions")),
+        "{:?}",
+        copy.loss
+    );
+    assert_eq!(copy.action, "Stop and delete session");
+
+    rig.shell
+        .update(cx, |shell, cx| shell.confirm_session_delete(cx));
+    cx.run_until_parked();
+    let (params, reply) = forget_call(&mut rig.script).expect("a forget call");
+    assert!(
+        params.stop_if_running,
+        "live descendant requires stop_if_running"
+    );
+    reply.send(Ok(ended_s1())).expect("the shell listens");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 fn confirm_sends_a_plain_forget_for_the_session(cx: &mut TestAppContext) {
     setup(cx);
     let (mut rig, cx) = session_rig(cx, kinds(), vec![ended_s1()]);

@@ -124,12 +124,85 @@ impl HostPrograms {
     }
 }
 
-/// The absolute entries of a search path, in order.
+struct ResolvedHookProgram {
+    executable: PathBuf,
+    script_arg: Option<PathBuf>,
+}
+
+fn env_var_from(service_env: Option<&HashMap<String, OsString>>, name: &str) -> Option<OsString> {
+    match service_env {
+        Some(env) => env.get(name).cloned(),
+        None => std::env::var_os(name),
+    }
+}
+
+fn is_posix_shell_name(program: &str) -> bool {
+    matches!(
+        program.to_ascii_lowercase().as_str(),
+        "sh" | "sh.exe" | "bash" | "bash.exe"
+    )
+}
+
+fn windows_shell_exe_name(program: &str) -> &'static str {
+    if program.to_ascii_lowercase().starts_with("bash") {
+        "bash.exe"
+    } else {
+        "sh.exe"
+    }
+}
+
+/// Resolves `sh.exe` or `bash.exe` on Windows from `search`, beside `git` on `search`, or from
+/// standard Git for Windows installation directories.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_git_shell(
+    program: &str,
+    search: &SearchEnv,
+    service_env: Option<&HashMap<String, OsString>>,
+) -> Option<PathBuf> {
+    if let Some(found) = resolve(program, search) {
+        return Some(found);
+    }
+    let exe_name = windows_shell_exe_name(program);
+    let mut candidates = Vec::new();
+    if let Some(git_path) = resolve("git", search)
+        && let Some(git_dir) = git_path.parent()
+    {
+        candidates.push(git_dir.join(exe_name));
+        if let Some(git_root) = git_dir.parent() {
+            candidates.push(git_root.join("bin").join(exe_name));
+            candidates.push(git_root.join("usr").join("bin").join(exe_name));
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(root) = env_var_from(service_env, var) {
+            let base = PathBuf::from(root).join("Git");
+            candidates.push(base.join("bin").join(exe_name));
+            candidates.push(base.join("usr").join("bin").join(exe_name));
+        }
+    }
+    if let Some(local_app_data) = env_var_from(service_env, "LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data).join("Programs").join("Git");
+        candidates.push(base.join("bin").join(exe_name));
+        candidates.push(base.join("usr").join("bin").join(exe_name));
+    }
+    if service_env.is_none() {
+        for base in [r"C:\Program Files\Git", r"C:\Program Files (x86)\Git"] {
+            let base = Path::new(base);
+            candidates.push(base.join("bin").join(exe_name));
+            candidates.push(base.join("usr").join("bin").join(exe_name));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Resolves an extension hook command, keeping path commands inside `package_root` and resolving
+/// `.sh` / `sh` hooks via Git Bash on Windows when `sh` is absent from PATH.
 fn resolve_hook_program(
     package_root: &Path,
     program: &str,
     search: &SearchEnv,
-) -> io::Result<PathBuf> {
+    service_env: Option<&HashMap<String, OsString>>,
+) -> io::Result<ResolvedHookProgram> {
     if program.trim().is_empty() || program.chars().any(char::is_control) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -157,13 +230,53 @@ fn resolve_hook_program(
                 "hook command escaped package root or is not a file",
             ));
         }
-        return Ok(canon_prog);
+        #[cfg(windows)]
+        if canon_prog
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+        {
+            let sh = resolve_windows_git_shell("sh", search, service_env).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "`sh` was not found on PATH or standard Git Bash install paths",
+                )
+            })?;
+            return Ok(ResolvedHookProgram {
+                executable: sh,
+                script_arg: Some(canon_prog),
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = service_env;
+        return Ok(ResolvedHookProgram {
+            executable: canon_prog,
+            script_arg: None,
+        });
     }
-    resolve(program, search).ok_or_else(|| {
+    #[cfg(windows)]
+    if is_posix_shell_name(program) {
+        let sh = resolve_windows_git_shell(program, search, service_env).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("`{program}` was not found on PATH or standard Git Bash install paths"),
+            )
+        })?;
+        return Ok(ResolvedHookProgram {
+            executable: sh,
+            script_arg: None,
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (is_posix_shell_name(program), service_env);
+    let resolved = resolve(program, search).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("`{program}` was not found on PATH"),
         )
+    })?;
+    Ok(ResolvedHookProgram {
+        executable: resolved,
+        script_arg: None,
     })
 }
 
@@ -240,7 +353,12 @@ impl HostPrograms {
     /// Runs an extension lifecycle hook with bounded stdin JSON, clean `env_clear()`, and process-tree timeout.
     pub(crate) fn run_extension_hook(&self, run: ExtensionHookRun<'_>) -> io::Result<Exit> {
         let (search, _) = self.search_path();
-        let resolved = resolve_hook_program(run.package_root, run.command_name, &search)?;
+        let resolved = resolve_hook_program(
+            run.package_root,
+            run.command_name,
+            &search,
+            self.service_env.as_ref(),
+        )?;
         let fallback_work =
             if run.workspace_dir.is_some_and(Path::is_dir) || run.package_root.is_dir() {
                 None
@@ -254,7 +372,10 @@ impl HostPrograms {
             .or_else(|| fallback_work.as_ref().map(WorkDir::path))
             .unwrap_or_else(|| Path::new("."));
 
-        let mut command = massorca_process::command(&resolved);
+        let mut command = massorca_process::command(&resolved.executable);
+        if let Some(script) = &resolved.script_arg {
+            command.arg(script);
+        }
         command
             .args(run.args)
             .current_dir(cwd)
@@ -1168,5 +1289,57 @@ mod tests {
             .expect("the command printed its PATH");
         let entries: Vec<PathBuf> = std::env::split_paths(path).collect();
         assert_eq!(entries, vec![dir.path().to_path_buf()], "{text}");
+    }
+
+    #[test]
+    fn windows_git_shell_resolves_beside_git_or_program_files_and_wraps_sh_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_root = dir.path().join("Git");
+        let git_cmd = git_root.join("cmd");
+        let git_bin = git_root.join("bin");
+        fs::create_dir_all(&git_cmd).unwrap();
+        fs::create_dir_all(&git_bin).unwrap();
+        fs::write(git_cmd.join("git.exe"), "").unwrap();
+        fs::write(git_bin.join("sh.exe"), "").unwrap();
+
+        let search_with_git = SearchEnv {
+            path: Some(git_cmd.as_os_str().to_owned()),
+            pathext: Some(".EXE".to_owned()),
+        };
+        assert_eq!(
+            super::resolve_windows_git_shell("sh", &search_with_git, None),
+            Some(git_bin.join("sh.exe"))
+        );
+
+        let pf_root = dir.path().join("ProgramFiles");
+        let pf_git_bin = pf_root.join("Git").join("bin");
+        fs::create_dir_all(&pf_git_bin).unwrap();
+        fs::write(pf_git_bin.join("sh.exe"), "").unwrap();
+        let service_env =
+            HashMap::from([("ProgramFiles".to_owned(), pf_root.as_os_str().to_owned())]);
+        let empty_search = SearchEnv::default();
+        assert_eq!(
+            super::resolve_windows_git_shell("sh", &empty_search, Some(&service_env)),
+            Some(pf_git_bin.join("sh.exe"))
+        );
+
+        let pkg_root = dir.path().join("pkg");
+        let hooks_dir = pkg_root.join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let script = hooks_dir.join("check.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let resolved = super::resolve_hook_program(
+            &pkg_root,
+            "hooks/check.sh",
+            &empty_search,
+            Some(&service_env),
+        )
+        .expect("sh hook resolves");
+        if cfg!(windows) {
+            assert_eq!(resolved.executable, pf_git_bin.join("sh.exe"));
+            assert!(resolved.script_arg.is_some());
+        } else {
+            assert!(resolved.script_arg.is_none());
+        }
     }
 }

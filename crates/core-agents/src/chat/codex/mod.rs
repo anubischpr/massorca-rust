@@ -258,6 +258,12 @@ const SKIPPED_METHODS: &[&str] = &[
     "thread/archived",
     "thread/unarchived",
     "turn/diff/updated",
+    "turn/moderationMetadata",
+    "hook/started",
+    "hook/completed",
+    "remoteControl/status/changed",
+    "thread/readState/changed",
+    "thread/goal/cleared",
     "item/reasoning/textDelta",
     "item/reasoning/summaryPartAdded",
     "item/fileChange/outputDelta",
@@ -368,6 +374,21 @@ impl CodexAdapter {
             "thread/tokenUsage/updated" => self.usage(params),
             "error" => self.error(params),
             "configWarning" | "deprecationNotice" => self.warning(params),
+            "warning" => {
+                let ops = self.warning(params);
+                if !ops.is_empty() {
+                    ops
+                } else if let Some(text) =
+                    text_of(&params["text"]).or_else(|| text_of(&params["reason"]))
+                {
+                    vec![notice(
+                        NoticeLevel::Warning,
+                        crate::chat::claude::bounded(text).0,
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
             other => self.unknown("message", other),
         }
     }
@@ -375,3 +396,54 @@ impl CodexAdapter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v0172_notification_tests {
+    use massorca_protocol::methods::chat::{ChatItemBody, NoticeLevel};
+    use serde_json::json;
+
+    use super::CodexAdapter;
+    use crate::chat::adapter::{ChatAdapter, JournalOp};
+
+    #[test]
+    fn codex_v0172_notifications_are_skipped_without_unknown_warnings() {
+        let mut adapter = CodexAdapter::new();
+        for method in [
+            "turn/moderationMetadata",
+            "hook/started",
+            "hook/completed",
+            "remoteControl/status/changed",
+            "thread/readState/changed",
+            "thread/goal/cleared",
+        ] {
+            let line = json!({ "method": method, "params": { "threadId": "thr-1" } }).to_string();
+            let ops = adapter.translate(&line);
+            assert!(ops.is_empty(), "{method} must be skipped cleanly: {ops:?}");
+        }
+    }
+
+    #[test]
+    fn codex_warning_notification_never_emits_unknown_message_notice() {
+        let mut adapter = CodexAdapter::new();
+        let with_message = json!({
+            "method": "warning",
+            "params": { "message": "Rate limit approaching" }
+        })
+        .to_string();
+        let ops = adapter.translate(&with_message);
+        assert_eq!(
+            ops,
+            vec![JournalOp::Add {
+                key: None,
+                parent: None,
+                body: ChatItemBody::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Rate limit approaching".to_owned(),
+                },
+            }]
+        );
+
+        let empty_warning = json!({ "method": "warning", "params": {} }).to_string();
+        assert!(adapter.translate(&empty_warning).is_empty());
+    }
+}

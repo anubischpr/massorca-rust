@@ -22,8 +22,10 @@ pub enum SessionDeleteStage {
 pub struct SessionDeleteFlow {
     pub session_id: String,
     pub title: String,
-    /// Whether the session is running, so deleting stops it first.
+    /// Whether the session (or any descendant) is running, so deleting stops it first.
     running: bool,
+    /// Number of descendant sessions that will be cascade-deleted with this session.
+    descendant_count: usize,
     /// Whether the dialog offers the worktree option. A plain folder has no worktree or branch to remove.
     offers_workspace: bool,
     remove_workspace: bool,
@@ -44,6 +46,7 @@ impl SessionDeleteFlow {
             session_id: session_id.into(),
             title: title.into(),
             running,
+            descendant_count: 0,
             offers_workspace,
             remove_workspace: false,
             force: false,
@@ -51,6 +54,15 @@ impl SessionDeleteFlow {
             busy: false,
             error: None,
         }
+    }
+
+    pub fn with_descendant_count(mut self, count: usize) -> Self {
+        self.descendant_count = count;
+        self
+    }
+
+    pub fn descendant_count(&self) -> usize {
+        self.descendant_count
     }
 
     pub fn running(&self) -> bool {
@@ -146,64 +158,138 @@ impl SessionDeleteFlow {
     /// What the current dialog says.
     pub fn copy(&self) -> DialogCopy {
         let title = &self.title;
+        let children_phrase = match self.descendant_count {
+            0 => None,
+            1 => Some("1 child session".to_owned()),
+            n => Some(format!("{n} child sessions")),
+        };
+        let children_loss = match self.descendant_count {
+            0 => None,
+            1 => Some("1 child session is also deleted.".to_owned()),
+            n => Some(format!("{n} child sessions are also deleted.")),
+        };
         match &self.stage {
-            SessionDeleteStage::Confirm if self.running && self.remove_workspace => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "This stops the active session and removes it, its worktree and its branch from This PC. \
-                       The agent's own saved conversation in its account home is never deleted."
-                    .to_owned(),
-                loss: vec![
+            SessionDeleteStage::Confirm if self.running && self.remove_workspace => {
+                let mut loss = vec![
                     "The active session is stopped.".to_owned(),
                     "The worktree folder and its branch are deleted.".to_owned(),
-                ],
-                action: STOP_AND_DELETE_ACTION,
-            },
-            SessionDeleteStage::Confirm if self.running => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "This stops the active session and removes it from This PC. Its worktree and branch stay \
-                       where they are. The agent's own saved conversation in its account home is never deleted."
-                    .to_owned(),
-                loss: vec!["The active session is stopped.".to_owned()],
-                action: STOP_AND_DELETE_ACTION,
-            },
-            SessionDeleteStage::Confirm if self.remove_workspace => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "This removes the session, its worktree and its branch from This PC. The agent's own saved \
-                       conversation in its account home is never deleted."
-                    .to_owned(),
-                loss: vec!["The worktree folder and its branch are deleted.".to_owned()],
-                action: DELETE_ACTION,
-            },
-            SessionDeleteStage::Confirm => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "This removes the session from This PC. Its worktree and branch stay where they are. The \
-                       agent's own saved conversation in its account home is never deleted."
-                    .to_owned(),
-                loss: Vec::new(),
-                action: DELETE_ACTION,
-            },
-            SessionDeleteStage::Dirty if self.running => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "The worktree has changes that are not committed, so nothing is stopped or removed yet."
-                    .to_owned(),
-                loss: vec![
+                ];
+                if let Some(item) = children_loss {
+                    loss.push(item);
+                }
+                let body = match children_phrase {
+                    Some(phrase) => format!(
+                        "This stops the active session and removes it, its {phrase}, its worktree and its branch from This PC. \
+                         The agent's own saved conversation in its account home is never deleted."
+                    ),
+                    None => "This stops the active session and removes it, its worktree and its branch from This PC. \
+                             The agent's own saved conversation in its account home is never deleted."
+                        .to_owned(),
+                };
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body,
+                    loss,
+                    action: STOP_AND_DELETE_ACTION,
+                }
+            }
+            SessionDeleteStage::Confirm if self.running => {
+                let mut loss = vec!["The active session is stopped.".to_owned()];
+                if let Some(item) = children_loss {
+                    loss.push(item);
+                }
+                let body = match children_phrase {
+                    Some(phrase) => format!(
+                        "This stops the active session and removes it and its {phrase} from This PC. Its worktree and branch stay \
+                         where they are. The agent's own saved conversation in its account home is never deleted."
+                    ),
+                    None => "This stops the active session and removes it from This PC. Its worktree and branch stay \
+                             where they are. The agent's own saved conversation in its account home is never deleted."
+                        .to_owned(),
+                };
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body,
+                    loss,
+                    action: STOP_AND_DELETE_ACTION,
+                }
+            }
+            SessionDeleteStage::Confirm if self.remove_workspace => {
+                let mut loss = vec!["The worktree folder and its branch are deleted.".to_owned()];
+                if let Some(item) = children_loss {
+                    loss.push(item);
+                }
+                let body = match children_phrase {
+                    Some(phrase) => format!(
+                        "This removes the session, its {phrase}, its worktree and its branch from This PC. The agent's own saved \
+                         conversation in its account home is never deleted."
+                    ),
+                    None => "This removes the session, its worktree and its branch from This PC. The agent's own saved \
+                             conversation in its account home is never deleted."
+                        .to_owned(),
+                };
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body,
+                    loss,
+                    action: DELETE_ACTION,
+                }
+            }
+            SessionDeleteStage::Confirm => {
+                let loss = children_loss.into_iter().collect();
+                let body = match children_phrase {
+                    Some(phrase) => format!(
+                        "This removes the session and its {phrase} from This PC. Its worktree and branch stay where they are. The \
+                         agent's own saved conversation in its account home is never deleted."
+                    ),
+                    None => "This removes the session from This PC. Its worktree and branch stay where they are. The \
+                             agent's own saved conversation in its account home is never deleted."
+                        .to_owned(),
+                };
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body,
+                    loss,
+                    action: DELETE_ACTION,
+                }
+            }
+            SessionDeleteStage::Dirty if self.running => {
+                let mut loss = vec![
                     "The active session is stopped.".to_owned(),
                     "Uncommitted and untracked changes in the worktree are deleted.".to_owned(),
-                ],
-                action: DISCARD_ACTION,
-            },
-            SessionDeleteStage::Dirty => DialogCopy {
-                kind: DialogKind::Destructive,
-                title: format!("Delete session {title}?"),
-                body: "The worktree has changes that are not committed, so nothing is removed yet.".to_owned(),
-                loss: vec!["Uncommitted and untracked changes in the worktree are deleted.".to_owned()],
-                action: DISCARD_ACTION,
-            },
+                ];
+                if let Some(item) = children_loss {
+                    loss.push(item);
+                }
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body: "The worktree has changes that are not committed, so nothing is stopped or removed yet."
+                        .to_owned(),
+                    loss,
+                    action: DISCARD_ACTION,
+                }
+            }
+            SessionDeleteStage::Dirty => {
+                let mut loss = vec![
+                    "Uncommitted and untracked changes in the worktree are deleted.".to_owned(),
+                ];
+                if let Some(item) = children_loss {
+                    loss.push(item);
+                }
+                DialogCopy {
+                    kind: DialogKind::Destructive,
+                    title: format!("Delete session {title}?"),
+                    body: "The worktree has changes that are not committed, so nothing is removed yet."
+                        .to_owned(),
+                    loss,
+                    action: DISCARD_ACTION,
+                }
+            }
             SessionDeleteStage::Refused { message } => DialogCopy {
                 kind: DialogKind::Error,
                 title: format!("Cannot delete {title}"),
@@ -352,5 +438,48 @@ mod tests {
             ]
         );
         assert!(flow.params().stop_if_running);
+    }
+
+    #[test]
+    fn descendant_count_names_how_many_child_sessions_are_deleted_with_the_parent() {
+        let single = flow(true).with_descendant_count(1);
+        assert_eq!(single.descendant_count(), 1);
+        let single_copy = single.copy();
+        assert!(
+            single_copy.body.contains("1 child session"),
+            "{}",
+            single_copy.body
+        );
+        assert_eq!(single_copy.loss, ["1 child session is also deleted."]);
+
+        let mut many = running_flow(true).with_descendant_count(3);
+        let many_copy = many.copy();
+        assert!(
+            many_copy.body.contains("3 child sessions"),
+            "{}",
+            many_copy.body
+        );
+        assert_eq!(
+            many_copy.loss,
+            [
+                "The active session is stopped.",
+                "3 child sessions are also deleted.",
+            ]
+        );
+        assert!(many.set_remove_workspace(true));
+        let many_ws = many.copy();
+        assert!(
+            many_ws.body.contains("3 child sessions"),
+            "{}",
+            many_ws.body
+        );
+        assert_eq!(
+            many_ws.loss,
+            [
+                "The active session is stopped.",
+                "The worktree folder and its branch are deleted.",
+                "3 child sessions are also deleted.",
+            ]
+        );
     }
 }

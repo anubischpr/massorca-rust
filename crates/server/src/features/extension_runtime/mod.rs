@@ -5,11 +5,11 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use massorca_core_agents::extensions::{
@@ -42,6 +42,8 @@ pub(crate) struct ServerExtensionRuntime {
     points: Arc<ExtensionPoints>,
     vault: Arc<Vault>,
     host_programs: Arc<HostPrograms>,
+    /// Hook keys whose missing executable has already been warned about once (avoids per-session WARN spam).
+    warned_missing_hooks: Mutex<HashSet<String>>,
     #[cfg(test)]
     hook_timeout_override: Option<Duration>,
 }
@@ -61,6 +63,7 @@ impl ServerExtensionRuntime {
             points,
             vault,
             host_programs,
+            warned_missing_hooks: Mutex::new(HashSet::new()),
             #[cfg(test)]
             hook_timeout_override: None,
         }
@@ -285,6 +288,28 @@ impl ExtensionRuntime for ServerExtensionRuntime {
                     tracing::warn!(hook = %entry.key, event = %context.event.wire(), code = ?exit.code, "extension hook exited non-zero");
                 }
                 Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let first_missing = self
+                        .warned_missing_hooks
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(entry.key.clone());
+                    if first_missing {
+                        tracing::warn!(
+                            hook = %entry.key,
+                            event = %context.event.wire(),
+                            %error,
+                            "extension hook executable not found; suppressing further warnings for this hook"
+                        );
+                    } else {
+                        tracing::debug!(
+                            hook = %entry.key,
+                            event = %context.event.wire(),
+                            %error,
+                            "extension hook executable not found"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(hook = %entry.key, event = %context.event.wire(), %error, "extension hook failed to run");
                 }

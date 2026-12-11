@@ -935,13 +935,16 @@ impl Shell {
                 .clone()
                 .or_else(|| workspace.branch.clone())
                 .unwrap_or_else(|| workspace.name.clone());
-            let running = agent.execution.state != TerminalState::Exited;
+            let (descendant_count, any_descendant_running) =
+                count_descendant_sessions(&state.agents, session);
+            let running = agent.execution.state != TerminalState::Exited || any_descendant_running;
             SessionDeleteFlow::new(
                 session,
                 title,
                 running,
                 workspace.kind != WorkspaceKind::Folder,
             )
+            .with_descendant_count(descendant_count)
         };
         if self.dialogs.delete_session.is_none() {
             self.dialogs.delete_session = Some(flow);
@@ -1060,4 +1063,29 @@ impl Shell {
         }
         cx.notify();
     }
+}
+
+/// Counts all descendant sessions of `root_id` by `parent_id` and reports whether any descendant is still live.
+fn count_descendant_sessions(
+    agents: &[massorca_protocol::methods::agents::AgentSession],
+    root_id: &str,
+) -> (usize, bool) {
+    let mut visited = std::collections::HashSet::from([root_id]);
+    let mut queue = std::collections::VecDeque::from([root_id]);
+    let mut count = 0usize;
+    let mut any_running = false;
+    while let Some(parent_id) = queue.pop_front() {
+        for candidate in agents {
+            if candidate.parent_id.as_deref() == Some(parent_id)
+                && visited.insert(candidate.id.as_str())
+            {
+                count += 1;
+                if candidate.execution.state != TerminalState::Exited {
+                    any_running = true;
+                }
+                queue.push_back(candidate.id.as_str());
+            }
+        }
+    }
+    (count, any_running)
 }

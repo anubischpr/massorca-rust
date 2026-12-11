@@ -186,3 +186,31 @@ awaited. A running session's `agent mode` keeps the rule it had: a kind without 
 switch, so nothing is typed into a run that may be busy. A kind with neither an idle state nor a `ready_screen` still
 refuses a switch-only mode at start, as before. The `starts` flag that `agent kinds` would show for such a mode is not
 yet reported.
+
+## Amendment, 2026-12-11 (Parent-to-child permission inheritance on delegation)
+
+Superseding the delegation sentence of D6 ("A delegated child gets the mode its delegation names or the vendor's default,
+never its parent's; a delegation carrying a run token may not name a bypass mode"):
+
+1. **Inheritance when `permission_mode` is omitted.** When `agent.delegate` omits `permission_mode`, the child inherits
+   its parent's effective permission level:
+   - **Same kind:** the child inherits the parent's recorded `permission_mode` directly (`None` keeps the vendor's own
+     default).
+   - **Cross-kind:** the parent's recorded mode is mapped by permission tier:
+     - *Bypass tier* (`bypass: true`): `claude:bypassPermissions` <-> `codex:full-access` <->
+       `antigravity:always-proceed` <-> `gentle-shell:super-yolo`. When delegating with `read_only: true` into `codex`,
+       a bypass parent maps to `codex:read-only-never` (`--sandbox read-only --ask-for-approval never`) so read-only
+       delegation stays read-only without stalling for interactive approvals.
+     - *Auto / accept-edits tier*: `claude:auto` / `acceptEdits` / `dontAsk` <-> `codex:auto` / `auto-review` <->
+       `antigravity:auto` / `accept-edits` <-> `gentle-shell:auto` / `yolo` (preserving `acceptEdits` <-> `accept-edits`
+       when both kinds declare it).
+     - *Manual tier*: `claude:default` <-> `gentle-shell:normal` (when the target kind has no manual mode, read-only
+       delegations fall back to its read-only mode and writing delegations fall back to its vendor default).
+     - *Plan / read-only tier*: `claude:plan` <-> `codex:read-only` / `read-only-never` <-> `antigravity:plan` (and
+       `gentle-shell:normal` as its most restrictive mode).
+2. **R1 guard (no escalation above parent's tier).** An `agent.delegate` call carrying a run token (an agent asking) may
+   inherit its parent's tier or step down to a more restrictive tier (for example, a `bypassPermissions` parent delegating
+   in `plan` or `acceptEdits`, or a `default` parent delegating in `plan`). Any explicit request to escalate above the
+   parent's granted tier (including requesting a bypass mode from a non-bypass parent, or requesting `auto` /
+   `acceptEdits` from a `plan` or `default` parent) continues to be refused with `agent.mode_unavailable`: higher
+   permission tiers must still be granted by the person through `agent.start`.
