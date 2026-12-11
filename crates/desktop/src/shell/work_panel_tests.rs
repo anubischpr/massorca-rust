@@ -9,7 +9,8 @@ use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::{
     AttachMode, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalExit, TerminalState,
 };
-use massorca_ui::components::work_panel_tabs::WorkTabsAction;
+use massorca_ui::components::menu::MenuEntry;
+use massorca_ui::components::work_panel_tabs::{WorkTabKind, WorkTabsAction};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -227,7 +228,7 @@ fn a_new_work_panel_terminal_opens_at_the_grid_its_pane_applies_without_a_resize
 
     cx.update(|window, cx| {
         rig.shell.update(cx, |shell, cx| {
-            shell.work_action(WorkTabsAction::Add, window, cx)
+            shell.work_action(WorkTabsAction::New(WorkTabKind::Terminal), window, cx)
         })
     });
     cx.run_until_parked();
@@ -314,7 +315,7 @@ fn a_pane_that_never_paints_opens_its_terminal_at_the_fixed_size(cx: &mut TestAp
     // The Work panel stays hidden, so its pane never paints and no size arrives: the wait runs out.
     cx.update(|window, cx| {
         rig.shell.update(cx, |shell, cx| {
-            shell.work_action(WorkTabsAction::Add, window, cx)
+            shell.work_action(WorkTabsAction::New(WorkTabKind::Terminal), window, cx)
         })
     });
     cx.run_until_parked();
@@ -668,11 +669,11 @@ fn work_panel_does_not_mount_terminal_already_shown_in_active_session(cx: &mut T
         .expect("the store listens");
     cx.run_until_parked();
 
-    rig.shell.update(cx, |shell, cx| {
-        shell.open_session("s1", cx);
-        shell.model.show_region(Region::WorkPanel);
-        shell.model.select_terminal("w1", "t1");
-        cx.notify();
+    cx.update(|_window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s1", cx);
+            shell.open_session_terminal("w1", "t1", cx);
+        });
     });
     cx.run_until_parked();
     draw(cx);
@@ -684,5 +685,214 @@ fn work_panel_does_not_mount_terminal_already_shown_in_active_session(cx: &mut T
     assert!(
         cx.debug_bounds("work-shown-in-session").is_some(),
         "Work panel avoids dual-mounting the terminal currently shown in Canvas::Session"
+    );
+}
+
+#[test]
+fn work_add_menu_entries_list_all_four_kinds_with_unavailable_reasons() {
+    let unavailable = vec![
+        (
+            WorkTabKind::Browser,
+            crate::model::work_panel::BROWSER_LATER,
+        ),
+        (
+            WorkTabKind::Markdown,
+            crate::model::work_panel::MARKDOWN_LATER,
+        ),
+        (
+            WorkTabKind::MobileEmulator,
+            crate::model::work_panel::MOBILE_LATER,
+        ),
+    ];
+    let entries = super::work_panel::work_add_menu_entries(&unavailable);
+    let rows: Vec<(&str, bool)> = entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item(item) => (item.label().as_ref(), item.is_disabled()),
+            _ => panic!("expected MenuEntry::Item"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("New terminal", false),
+            ("New browser tab", true),
+            ("New Markdown", true),
+            ("New mobile emulator", true),
+        ]
+    );
+}
+
+#[gpui::test]
+fn add_action_opens_tab_kind_menu_and_choosing_terminal_creates_one(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+    while rig.script.next().is_some() {}
+
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.work_action(WorkTabsAction::Add, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        create_call(&mut rig.script).is_none(),
+        "opening the + menu does not create a terminal yet"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.work_add_menu.is_some(),
+            "WorkTabsAction::Add opens the Work panel + menu"
+        );
+    });
+    for selector in ["menu-item-0", "menu-item-1", "menu-item-2", "menu-item-3"] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} should be rendered"
+        );
+    }
+
+    click(cx, "menu-item-0");
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.work_add_menu.is_none(),
+            "choosing a row closes the + menu"
+        );
+    });
+    assert!(
+        create_call(&mut rig.script).is_some(),
+        "choosing New terminal creates a terminal"
+    );
+}
+
+#[gpui::test]
+fn agent_run_terminals_stay_hidden_unless_pinned_and_clear_on_agent_gone(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let mut session = crate::service::fixtures::agent("s1", "w1", 10);
+    session.terminal_id = Some("t-agent".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::TerminalChanged(live("t-agent")))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.show_region(Region::WorkPanel);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("work-tab-0").is_none(),
+        "agent run terminals are hidden from the Work panel strip by default"
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session_terminal("w1", "t-agent", cx);
+    });
+    cx.run_until_parked();
+    let _ = attach_with_stream(&mut rig.script);
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("work-tab-0").is_some(),
+        "opening the session terminal pins it in the Work panel strip"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.pinned_session_terminals.contains_key("t-agent"));
+    });
+
+    rig.updates
+        .send(StoreUpdate::AgentGone("s1".to_owned()))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("work-tab-0").is_none(),
+        "AgentGone evicts the agent terminal tab"
+    );
+    rig.shell.read_with(cx, |shell, cx| {
+        assert!(!shell.pinned_session_terminals.contains_key("t-agent"));
+        assert!(!shell.terminal_views.contains_key("t-agent"));
+        assert!(
+            shell
+                .store
+                .read(cx)
+                .state()
+                .terminals
+                .iter()
+                .all(|terminal| terminal.id != "t-agent")
+        );
+    });
+}
+
+#[gpui::test]
+fn closing_a_tab_that_failed_attach_with_not_found_closes_immediately_and_clears_state(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = start_page(cx);
+    let (_, reply) = start_terminal_create(&mut rig, cx);
+    rig.updates
+        .send(StoreUpdate::TerminalChanged(live("t1")))
+        .expect("the store listens");
+    reply
+        .send(Ok(live("t1")))
+        .expect("the shell waits for its answer");
+    cx.run_until_parked();
+
+    let (_, attach) = attach_call(&mut rig.script).expect("a terminal.attach call");
+    attach
+        .send(Err(Refusal::Failed {
+            code: "terminal.not_found".to_owned(),
+            message: "There is no such terminal.".to_owned(),
+        }))
+        .expect("the view waits for its attach");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-attach-failed").is_some());
+
+    click(cx, "close-0");
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.stop_prompt.is_none(),
+            "terminal.not_found tabs close immediately without asking Stop process?"
+        );
+    });
+
+    let (terminal, close_reply) = close_call(&mut rig.script).expect("a terminal.close call");
+    assert_eq!(terminal, "t1");
+    close_reply
+        .send(Err(Refusal::Failed {
+            code: "terminal.not_found".to_owned(),
+            message: "There is no such terminal.".to_owned(),
+        }))
+        .expect("the shell waits for its close answer");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, cx| {
+        assert!(!shell.terminal_views.contains_key("t1"));
+        assert_eq!(shell.model().terminal_selection().selected("w1"), None);
+        assert!(shell.terminal_notice.is_none());
+        assert!(
+            shell
+                .store
+                .read(cx)
+                .state()
+                .terminals
+                .iter()
+                .all(|item| item.id != "t1")
+        );
+    });
+    assert!(
+        cx.debug_bounds("work-tab-0").is_none(),
+        "the ghost tab is gone"
     );
 }

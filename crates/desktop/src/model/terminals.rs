@@ -1,10 +1,13 @@
 //! Terminals as the work panel and the status bar show them: the store's records turned into
 //! the state words, the exit text and the tab titles (decision 0033; terminals.md).
 
+use std::collections::BTreeSet;
+
 use massorca_protocol::methods::terminals::{
     ExitReason, ShellSpec, Terminal, TerminalCreateParams, TerminalState,
 };
 
+use super::session_ended::is_agent_run_terminal;
 use crate::service::StoreState;
 
 /// A terminal's state in the shared vocabulary: `live`, `unverifiable` or `exited` (terminals.md).
@@ -89,12 +92,35 @@ fn last_segment(path: &str) -> &str {
         .unwrap_or("")
 }
 
-/// The terminals of one workspace, in the order the store keeps them (oldest first).
+/// Whether a protocol error code means the terminal no longer exists in the service.
+pub fn is_terminal_gone_code(code: &str) -> bool {
+    matches!(
+        code,
+        massorca_protocol::codes::TERMINAL_NOT_FOUND | massorca_protocol::codes::TERMINAL_GONE
+    )
+}
+
+/// The terminals of one workspace, in the order the store keeps them (oldest first), hiding
+/// active agent-run terminals by default.
 pub fn workspace_terminals<'a>(state: &'a StoreState, workspace_id: &str) -> Vec<&'a Terminal> {
+    let empty = BTreeSet::new();
+    workspace_terminals_with_pinned(state, workspace_id, &empty)
+}
+
+/// The terminals of one workspace, hiding agent-run terminals unless they are in `pinned`.
+pub fn workspace_terminals_with_pinned<'a>(
+    state: &'a StoreState,
+    workspace_id: &str,
+    pinned: &BTreeSet<String>,
+) -> Vec<&'a Terminal> {
     state
         .terminals
         .iter()
-        .filter(|terminal| terminal.workspace_id == workspace_id)
+        .filter(|terminal| {
+            terminal.workspace_id == workspace_id
+                && (pinned.contains(&terminal.id)
+                    || !is_agent_run_terminal(&state.agents, &terminal.id))
+        })
         .collect()
 }
 
@@ -281,6 +307,36 @@ mod tests {
         ]);
         assert_eq!(running_count(&state), 2);
         assert_eq!(running_count(&StoreState::default()), 0);
+    }
+
+    #[test]
+    fn a_workspace_hides_agent_run_terminals_unless_explicitly_pinned() {
+        let mut state = store_with(vec![
+            terminal("t-plain", "w1", TerminalState::Live),
+            terminal("t-agent-1", "w1", TerminalState::Live),
+            terminal("t-agent-2", "w1", TerminalState::Live),
+        ]);
+        let mut s1 = crate::service::fixtures::agent("s1", "w1", 10);
+        s1.terminal_id = Some("t-agent-1".to_owned());
+        let mut s2 = crate::service::fixtures::agent("s2", "w1", 20);
+        s2.terminal_id = Some("t-agent-2".to_owned());
+        state.apply(
+            StoreUpdate::AgentsResync(vec![s1, s2]),
+            std::time::Instant::now(),
+        );
+
+        let default_ids: Vec<&str> = workspace_terminals(&state, "w1")
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["t-plain"]);
+
+        let pinned = BTreeSet::from(["t-agent-1".to_owned()]);
+        let pinned_ids: Vec<&str> = workspace_terminals_with_pinned(&state, "w1", &pinned)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(pinned_ids, vec!["t-agent-1", "t-plain"]);
     }
 
     #[test]

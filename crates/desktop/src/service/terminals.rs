@@ -162,8 +162,14 @@ pub(super) fn spawn_call(
                     .terminal_close(&terminal)
                     .await
                     .map_err(|error| Refusal::from(&error));
-                if let Ok(closed) = &result {
-                    let _ = updates.send(StoreUpdate::TerminalGone(closed.id.clone()));
+                match &result {
+                    Ok(closed) => {
+                        let _ = updates.send(StoreUpdate::TerminalGone(closed.id.clone()));
+                    }
+                    Err(refusal) if is_terminal_gone_refusal(refusal) => {
+                        let _ = updates.send(StoreUpdate::TerminalGone(terminal));
+                    }
+                    Err(_) => {}
                 }
                 let _ = reply.send(result);
             });
@@ -229,6 +235,13 @@ pub(super) fn refuse_while_down(command: TerminalCommand) {
         }
         TerminalCommand::Write(TerminalWrite::Input { .. }) => {}
     }
+}
+
+/// Whether a `terminal.close` refusal means the terminal is already gone in the service.
+fn is_terminal_gone_refusal(refusal: &Refusal) -> bool {
+    refusal
+        .code()
+        .is_some_and(crate::model::terminals::is_terminal_gone_code)
 }
 
 /// Lists every terminal. A service that predates terminals answers with a remote error, which
@@ -424,6 +437,26 @@ mod tests {
             .expect("the attach waits for its answer");
         let _outcome = attach.await.expect("the attach task ends");
         params.answers_queries
+    }
+
+    #[test]
+    fn terminal_gone_refusal_matches_not_found_and_gone_codes_only() {
+        let not_found = Refusal::Failed {
+            code: massorca_protocol::codes::TERMINAL_NOT_FOUND.to_owned(),
+            message: "missing".to_owned(),
+        };
+        let gone = Refusal::Failed {
+            code: massorca_protocol::codes::TERMINAL_GONE.to_owned(),
+            message: "gone".to_owned(),
+        };
+        let other = Refusal::Failed {
+            code: massorca_protocol::codes::TERMINAL_EXITED.to_owned(),
+            message: "exited".to_owned(),
+        };
+        assert!(is_terminal_gone_refusal(&not_found));
+        assert!(is_terminal_gone_refusal(&gone));
+        assert!(!is_terminal_gone_refusal(&other));
+        assert!(!is_terminal_gone_refusal(&Refusal::unavailable("down")));
     }
 
     #[tokio::test]

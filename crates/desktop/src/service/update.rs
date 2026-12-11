@@ -658,7 +658,22 @@ impl StoreState {
                 }
             }
             StoreUpdate::AgentGone(id) => {
+                let gone_terminals: Vec<String> = self
+                    .agents
+                    .iter()
+                    .filter(|s| s.id == id)
+                    .filter_map(|s| s.terminal_id.clone())
+                    .collect();
                 self.agents.retain(|s| s.id != id);
+                if !gone_terminals.is_empty() {
+                    self.terminals.retain(|t| {
+                        !gone_terminals.contains(&t.id)
+                            || self
+                                .agents
+                                .iter()
+                                .any(|s| s.terminal_id.as_deref() == Some(t.id.as_str()))
+                    });
+                }
                 if let Some(queues) = &mut self.agent_queues {
                     queues.remove(&id);
                 }
@@ -2751,6 +2766,25 @@ mod tests {
         state.apply(StoreUpdate::AgentGone("nope".into()), now);
         let ids: Vec<&str> = state.agents.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["s2"]);
+    }
+
+    #[test]
+    fn agent_gone_evicts_the_deleted_agents_terminal_from_store_terminals() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let mut s1 = agent("s1", "w1", 10);
+        s1.terminal_id = Some("t-agent".to_owned());
+        state.apply(StoreUpdate::AgentsResync(vec![s1]), now);
+        let mut t_agent = crate::service::fixtures::base_terminal();
+        t_agent.id = "t-agent".to_owned();
+        let mut t_plain = crate::service::fixtures::base_terminal();
+        t_plain.id = "t-plain".to_owned();
+        state.apply(StoreUpdate::TerminalsResync(vec![t_agent, t_plain]), now);
+
+        state.apply(StoreUpdate::AgentGone("s1".into()), now);
+
+        let terminal_ids: Vec<&str> = state.terminals.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(terminal_ids, vec!["t-plain"]);
     }
 
     #[test]

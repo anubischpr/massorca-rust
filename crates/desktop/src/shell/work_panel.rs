@@ -5,15 +5,21 @@
 //! 0033), so its tab stays and "Show terminal" attaches it again.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, AsyncApp, Context, Entity, Task, WeakEntity, Window, div, px};
+use gpui::{
+    AnyElement, App, AsyncApp, Context, Entity, Pixels, Point, Subscription, Task, WeakEntity,
+    Window, div, px,
+};
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::Terminal;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
+use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
@@ -28,15 +34,15 @@ use super::Shell;
 use super::session_grid::pane_grid;
 use crate::model::regions::Region;
 use crate::model::session_ended::is_agent_run_terminal;
-use crate::model::terminals::{new_terminal_params, shell_setting};
+use crate::model::terminals::{is_terminal_gone_code, new_terminal_params, shell_setting};
 use crate::model::work_panel::{
     BROWSER_LATER, CloseStep, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS,
-    TerminalStrip, close_step, detached_text, new_terminal_grid, status_banner, terminal_strip,
-    terminal_unavailable,
+    TerminalStrip, close_step, detached_text, new_terminal_grid, status_banner,
+    terminal_strip_with_pinned, terminal_unavailable,
 };
 use crate::service::{
-    AttachRole, ConnectionState, Refusal, ServiceHandle, StoreState, StreamEnd, TerminalStream,
-    TerminalStreamItem, feed_events,
+    AttachRole, ConnectionState, Refusal, ServiceHandle, StoreState, StoreUpdate, StreamEnd,
+    TerminalStream, TerminalStreamItem, feed_events,
 };
 
 /// The shell new terminals start (SET-01); empty uses the host default.
@@ -50,6 +56,17 @@ pub(super) struct TerminalView {
     _follow: Task<()>,
     /// Why the attach was refused; the pane offers Retry until an attach works.
     pub(super) failure: Option<String>,
+    /// The protocol error code for `failure`, if the refusal carried one.
+    pub(super) failure_code: Option<String>,
+}
+
+/// The "+" menu on the Work panel's strip: the core tab kinds and where it opened.
+#[derive(Debug)]
+pub(in crate::shell) struct OpenWorkAddMenu {
+    pub(in crate::shell) menu: Entity<MenuView>,
+    pub(in crate::shell) at: Point<Pixels>,
+    kinds: Vec<WorkTabKind>,
+    _subscription: Subscription,
 }
 
 /// What the Work panel draws this frame, gathered by the shell.
@@ -109,26 +126,25 @@ enum Flow {
 }
 
 impl Shell {
+    /// Returns the set of agent-run terminal IDs explicitly pinned in the Work panel.
+    fn pinned_terminal_ids(&self) -> BTreeSet<String> {
+        self.pinned_session_terminals.keys().cloned().collect()
+    }
+
     /// The Work panel as this frame draws it: the selected workspace's strip, and the body of its
     /// selected terminal.
     pub(super) fn work_frame(&self, shell: WeakEntity<Shell>, cx: &App) -> WorkFrame {
         let state = self.store.read(cx).state();
         let workspace = self.model.current_workspace().map(str::to_owned);
+        let pinned = self.pinned_terminal_ids();
         let strip = match &workspace {
-            Some(id) => terminal_strip(state, id, self.model.terminal_selection()),
+            Some(id) => {
+                terminal_strip_with_pinned(state, id, self.model.terminal_selection(), &pinned)
+            }
             None => TerminalStrip::default(),
         };
-        let mut unavailable = Vec::new();
-        if let Some(reason) =
-            terminal_unavailable(workspace.is_some(), state.connection.is_connected())
-        {
-            unavailable.push((WorkTabKind::Terminal, reason));
-        }
-        unavailable.extend([
-            (WorkTabKind::Browser, BROWSER_LATER),
-            (WorkTabKind::Markdown, MARKDOWN_LATER),
-            (WorkTabKind::MobileEmulator, MOBILE_LATER),
-        ]);
+        let unavailable =
+            work_tab_unavailable(workspace.is_some(), state.connection.is_connected());
         let session_terminal = self.session_mounted_terminal(cx);
         let body = if self.pane_waits > 0 {
             WorkBody::Measuring {
@@ -197,6 +213,15 @@ impl Shell {
         terminal: &str,
         cx: &mut Context<Self>,
     ) {
+        let seen = self
+            .store
+            .read(cx)
+            .state()
+            .terminals
+            .iter()
+            .any(|item| item.id == terminal);
+        self.pinned_session_terminals
+            .insert(terminal.to_owned(), seen);
         self.model.show_region(Region::WorkPanel);
         self.reveal_terminal(workspace, terminal, cx);
     }
@@ -327,6 +352,17 @@ impl Shell {
         terminal: &str,
         cx: &mut Context<Self>,
     ) {
+        let (is_agent, seen) = {
+            let state = self.store.read(cx).state();
+            (
+                is_agent_run_terminal(&state.agents, terminal),
+                state.terminals.iter().any(|item| item.id == terminal),
+            )
+        };
+        if is_agent {
+            self.pinned_session_terminals
+                .insert(terminal.to_owned(), seen);
+        }
         self.model.select_terminal(workspace, terminal);
         self.terminal_notice = None;
         if !self.terminal_views.contains_key(terminal) {
@@ -361,6 +397,7 @@ impl Shell {
                 surface,
                 _follow: follow,
                 failure: None,
+                failure_code: None,
             },
         );
     }
@@ -375,10 +412,12 @@ impl Shell {
         let Some(workspace) = self.model.current_workspace().map(str::to_owned) else {
             return;
         };
-        let strip = terminal_strip(
+        let pinned = self.pinned_terminal_ids();
+        let strip = terminal_strip_with_pinned(
             self.store.read(cx).state(),
             &workspace,
             self.model.terminal_selection(),
+            &pinned,
         );
         match action {
             WorkTabsAction::Select(index) => {
@@ -389,18 +428,64 @@ impl Shell {
             }
             WorkTabsAction::Close(index) => {
                 if let Some(tab) = strip.tabs.get(index) {
-                    match close_step(tab.status) {
-                        CloseStep::Forget => self.close_terminal(&tab.id, cx),
-                        CloseStep::AskWhetherToStop => self.stop_prompt = Some(tab.id.clone()),
+                    let attach_not_found = self
+                        .terminal_views
+                        .get(&tab.id)
+                        .and_then(|view| view.failure_code.as_deref())
+                        .is_some_and(is_terminal_gone_code);
+                    if attach_not_found {
+                        self.close_terminal(&tab.id, cx);
+                    } else {
+                        match close_step(tab.status) {
+                            CloseStep::Forget => self.close_terminal(&tab.id, cx),
+                            CloseStep::AskWhetherToStop => self.stop_prompt = Some(tab.id.clone()),
+                        }
                     }
                 }
             }
-            WorkTabsAction::Add | WorkTabsAction::New(WorkTabKind::Terminal) => {
+            WorkTabsAction::Add => {
+                self.open_work_add_menu(window, cx);
+            }
+            WorkTabsAction::New(WorkTabKind::Terminal) => {
                 self.create_terminal(workspace, window, cx);
             }
             WorkTabsAction::New(_) | WorkTabsAction::Move { .. } => {}
         }
         cx.notify();
+    }
+
+    /// Opens the "+" menu of core Work panel tab kinds anchored at the pointer.
+    fn open_work_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connected = self.store.read(cx).state().connection.is_connected();
+        let entries = work_add_menu_entries(&work_tab_unavailable(true, connected));
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(OverlayLayer::Page));
+        let subscription =
+            cx.subscribe_in(&menu, window, |shell, _, event: &MenuEvent, window, cx| {
+                let open = shell.work_add_menu.take();
+                if let (MenuEvent::Chosen(choice), Some(open)) = (event, open)
+                    && let Some(kind) = open.kinds.get(choice.row).copied()
+                {
+                    shell.work_action(WorkTabsAction::New(kind), window, cx);
+                }
+                cx.notify();
+            });
+        self.work_add_menu = Some(OpenWorkAddMenu {
+            menu,
+            at: window.mouse_position(),
+            kinds: WorkTabKind::ALL.to_vec(),
+            _subscription: subscription,
+        });
+    }
+
+    /// Removes local Work panel view, pin, selection, and notice state for a closed terminal.
+    fn clear_closed_terminal(&mut self, terminal: &str) {
+        self.terminal_views.remove(terminal);
+        self.pinned_session_terminals.remove(terminal);
+        self.model.forget_terminal(terminal);
+        self.terminal_notice = None;
+        if self.stop_prompt.as_deref() == Some(terminal) {
+            self.stop_prompt = None;
+        }
     }
 
     /// `terminal.close`: the process ends and the terminal is forgotten, so its tab and view go.
@@ -415,8 +500,13 @@ impl Shell {
             let _ = shell.update(cx, |shell, cx| {
                 match answer {
                     Ok(_) => {
-                        shell.terminal_views.remove(&terminal);
-                        shell.model.forget_terminal(&terminal);
+                        shell.clear_closed_terminal(&terminal);
+                    }
+                    Err(refusal) if refusal.code().is_some_and(is_terminal_gone_code) => {
+                        shell.clear_closed_terminal(&terminal);
+                        shell.store.update(cx, |store, cx| {
+                            store.apply(vec![StoreUpdate::TerminalGone(terminal.clone())], cx);
+                        });
                     }
                     Err(refusal) => {
                         shell.terminal_notice =
@@ -473,6 +563,19 @@ impl Shell {
                     .any(|session| session.terminal_id.as_deref() == Some(id))
         };
         self.terminal_views.retain(|id, _| listed(id));
+        self.pinned_session_terminals.retain(|id, seen| {
+            if state.terminals.iter().any(|terminal| terminal.id == *id) {
+                *seen = true;
+                true
+            } else if *seen {
+                false
+            } else {
+                state
+                    .agents
+                    .iter()
+                    .any(|session| session.terminal_id.as_deref() == Some(id.as_str()))
+            }
+        });
         if self.stop_prompt.as_deref().is_some_and(|id| !listed(id)) {
             self.stop_prompt = None;
         }
@@ -597,7 +700,7 @@ async fn follow_terminal(
                 continue;
             }
             Err(refusal) => {
-                refuse_view(&this, &terminal, refusal.message(), cx);
+                refuse_view(&this, &terminal, &refusal, cx);
                 return;
             }
         };
@@ -630,7 +733,7 @@ async fn read_attach(
             ) => return Flow::Attach,
             TerminalStreamItem::Ended(StreamEnd::Finished) => return Flow::Done,
             TerminalStreamItem::Ended(StreamEnd::Failed(refusal)) => {
-                refuse_view(this, terminal, refusal.message(), cx);
+                refuse_view(this, terminal, &refusal, cx);
                 return Flow::Done;
             }
         }
@@ -691,10 +794,13 @@ fn forward_replies(view: &mut TerminalSurface, input: impl FnOnce(Vec<u8>)) {
 }
 
 /// Shows why a terminal's attach was refused, with Retry, until the user tries again.
-fn refuse_view(this: &WeakEntity<Shell>, terminal: &str, detail: String, cx: &mut AsyncApp) {
+fn refuse_view(this: &WeakEntity<Shell>, terminal: &str, refusal: &Refusal, cx: &mut AsyncApp) {
+    let detail = refusal.message();
+    let code = refusal.code().map(str::to_owned);
     let _ = this.update(cx, |shell, cx| {
         if let Some(view) = shell.terminal_views.get_mut(terminal) {
             view.failure = Some(detail);
+            view.failure_code = code;
         }
         cx.notify();
     });
@@ -883,6 +989,34 @@ fn unreachable_banner(message: &'static str) -> impl IntoElement {
             BannerVariant::Unreachable,
             message,
         ))
+}
+
+/// The unavailable Work panel tab kinds and the reason each is disabled.
+fn work_tab_unavailable(has_workspace: bool, connected: bool) -> Vec<(WorkTabKind, &'static str)> {
+    let mut unavailable = Vec::new();
+    if let Some(reason) = terminal_unavailable(has_workspace, connected) {
+        unavailable.push((WorkTabKind::Terminal, reason));
+    }
+    unavailable.extend([
+        (WorkTabKind::Browser, BROWSER_LATER),
+        (WorkTabKind::Markdown, MARKDOWN_LATER),
+        (WorkTabKind::MobileEmulator, MOBILE_LATER),
+    ]);
+    unavailable
+}
+
+/// Builds the "+" menu rows in `WorkTabKind::ALL` order, disabling any unavailable kinds with their reason.
+pub(super) fn work_add_menu_entries(unavailable: &[(WorkTabKind, &'static str)]) -> Vec<MenuEntry> {
+    WorkTabKind::ALL
+        .iter()
+        .map(|&kind| {
+            let mut item = MenuItem::new(kind.label()).icon(kind.icon());
+            if let Some((_, reason)) = unavailable.iter().find(|(k, _)| *k == kind) {
+                item = item.disabled(*reason);
+            }
+            MenuEntry::from(item)
+        })
+        .collect()
 }
 
 /// The question before closing a terminal that may still run (X-DLG-01, D-TM-04).

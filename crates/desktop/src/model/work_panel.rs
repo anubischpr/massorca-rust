@@ -2,10 +2,11 @@
 //! strip lists, the tab selected in it, what closing a tab asks, and what a pane says about its
 //! terminal. Free of GPUI, so the rules test without a window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::terminals::{
-    TerminalStatus, may_run, status_of, tab_title, unverifiable_text, workspace_terminals,
+    TerminalStatus, may_run, status_of, tab_title, unverifiable_text,
+    workspace_terminals_with_pinned,
 };
 use crate::service::StoreState;
 
@@ -82,7 +83,18 @@ pub fn terminal_strip(
     workspace: &str,
     selection: &TerminalSelection,
 ) -> TerminalStrip {
-    let tabs: Vec<TerminalTab> = workspace_terminals(state, workspace)
+    let empty = BTreeSet::new();
+    terminal_strip_with_pinned(state, workspace, selection, &empty)
+}
+
+/// The strip of `workspace`, including any agent-run terminals explicitly pinned by the user.
+pub fn terminal_strip_with_pinned(
+    state: &StoreState,
+    workspace: &str,
+    selection: &TerminalSelection,
+    pinned: &BTreeSet<String>,
+) -> TerminalStrip {
+    let tabs: Vec<TerminalTab> = workspace_terminals_with_pinned(state, workspace, pinned)
         .into_iter()
         .map(|terminal| TerminalTab {
             id: terminal.id.clone(),
@@ -285,5 +297,29 @@ mod tests {
         let state = state_with(vec![done]);
         let strip = terminal_strip(&state, "w1", &TerminalSelection::default());
         assert_eq!(strip.tabs[0].status, ended(Some(0), ExitReason::Exited));
+    }
+
+    #[test]
+    fn a_strip_hides_agent_run_terminals_unless_explicitly_pinned() {
+        let mut session = crate::service::fixtures::agent("s1", "w1", 10);
+        session.terminal_id = Some("t-agent".to_owned());
+        let state = StoreState {
+            agents: vec![session],
+            terminals: vec![
+                terminal("t-plain", "w1", TerminalState::Live),
+                terminal("t-agent", "w1", TerminalState::Live),
+            ],
+            ..StoreState::default()
+        };
+
+        let unpinned = terminal_strip(&state, "w1", &TerminalSelection::default());
+        let unpinned_ids: Vec<&str> = unpinned.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(unpinned_ids, vec!["t-plain"]);
+
+        let pinned = BTreeSet::from(["t-agent".to_owned()]);
+        let with_pinned =
+            terminal_strip_with_pinned(&state, "w1", &TerminalSelection::default(), &pinned);
+        let pinned_ids: Vec<&str> = with_pinned.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(pinned_ids, vec!["t-plain", "t-agent"]);
     }
 }
