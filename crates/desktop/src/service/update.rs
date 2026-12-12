@@ -370,6 +370,9 @@ pub struct StoreState {
     pub team_swarm_offered: bool,
     /// The Swarm Mode state read so far, by the service's team id.
     pub team_swarms: TeamSwarms,
+    /// Workspace `/massorca:swarm` snapshots read so far, keyed by `coordinator_session_id`.
+    pub workspace_swarms:
+        BTreeMap<String, massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot>,
     /// The hosts this computer paired with, by name.
     pub hosts: Vec<HostEntry>,
     /// The devices paired with this computer's service, once listed.
@@ -507,6 +510,7 @@ impl Default for StoreState {
             team_rooms: TeamRooms::new(),
             team_swarm_offered: false,
             team_swarms: TeamSwarms::new(),
+            workspace_swarms: BTreeMap::new(),
             hosts: Vec::new(),
             devices: None,
             network: None,
@@ -587,6 +591,7 @@ impl StoreState {
                     self.teams = None;
                     self.team_swarm_offered = false;
                     self.team_swarms.clear();
+                    self.workspace_swarms.clear();
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
@@ -1423,6 +1428,7 @@ pub(crate) mod fixtures {
             effort: None,
             fast: None,
             auto: false,
+            unlisted: false,
         }
     }
 
@@ -1456,6 +1462,7 @@ pub(crate) mod fixtures {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         }
     }
 

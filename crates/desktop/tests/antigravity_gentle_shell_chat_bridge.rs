@@ -411,6 +411,7 @@ async fn verify_antigravity(fake: &Path, root: &Path) {
             force: false,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
         })
         .await
         .expect("second prompt accepted");
@@ -470,6 +471,7 @@ async fn verify_antigravity(fake: &Path, root: &Path) {
             force: false,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
         })
         .await
         .expect("resumed prompt");
@@ -631,6 +633,7 @@ async fn verify_gentle_shell(fake: &Path, root: &Path) {
             force: false,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
         })
         .await
         .expect("second prompt accepted");
@@ -690,6 +693,7 @@ async fn verify_gentle_shell(fake: &Path, root: &Path) {
             force: false,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
         })
         .await
         .expect("gs resumed prompt");
@@ -745,5 +749,6 @@ fn base_start_params() -> AgentStartParams {
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     }
 }

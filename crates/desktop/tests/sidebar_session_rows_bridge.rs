@@ -290,6 +290,7 @@ fn base_agent_delegate_params() -> massorca_protocol::methods::agents::AgentDele
         effort: None,
         fast: None,
         auto: false,
+        unlisted: false,
     }
 }
 
@@ -314,6 +315,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     }
 }
 

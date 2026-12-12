@@ -30,6 +30,7 @@ pub enum WorkTabKind {
     Markdown,
     MobileEmulator,
     SideQuestion,
+    Swarm,
 }
 
 impl WorkTabKind {
@@ -51,6 +52,7 @@ impl WorkTabKind {
             Self::Markdown => "New Markdown",
             Self::MobileEmulator => "New mobile emulator",
             Self::SideQuestion => "Side question",
+            Self::Swarm => "Swarm",
         }
     }
 
@@ -61,6 +63,7 @@ impl WorkTabKind {
             Self::Markdown => IconName::FileText,
             Self::MobileEmulator => IconName::Smartphone,
             Self::SideQuestion => IconName::MessageSquare,
+            Self::Swarm => IconName::Sparkles,
         }
     }
 }

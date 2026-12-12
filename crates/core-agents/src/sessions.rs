@@ -4934,6 +4934,7 @@ pub(crate) mod tests {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         }
     }
 
@@ -6735,6 +6736,7 @@ mod extension_runtime_tests {
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -6869,6 +6871,7 @@ mod extension_runtime_tests {
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )

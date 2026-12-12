@@ -1077,6 +1077,7 @@ impl Shell {
             force: false,
             attachments: Vec::new(),
             reply_to,
+            wire_prompt: None,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();

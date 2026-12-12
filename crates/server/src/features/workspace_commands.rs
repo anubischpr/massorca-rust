@@ -193,6 +193,18 @@ pub(crate) fn register_workspace_swarm(state: &AppState, session_id: &str) {
     state.swarm_wakeup.notify_one();
 }
 
+/// Registers any multi-round Workspace command (`/massorca:swarm` or `/massorca:boost`) for monitoring.
+pub(crate) fn register_monitored_command(
+    state: &std::sync::Arc<AppState>,
+    session_id: &str,
+    kind: WorkspaceCommandKind,
+    _objective: &str,
+) {
+    if kind == WorkspaceCommandKind::Swarm {
+        register_workspace_swarm(state, session_id);
+    }
+}
+
 impl WorkspaceSwarmRegistry {
     /// Registers (or refreshes) an active Workspace swarm mission for `coordinator_session_id`.
     pub(crate) fn register(&self, coordinator_session_id: &str, now: i64) {

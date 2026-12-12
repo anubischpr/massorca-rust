@@ -136,6 +136,7 @@ pub fn delegate_params(
         effort: None,
         fast: None,
         auto,
+        unlisted: false,
     })
 }
 

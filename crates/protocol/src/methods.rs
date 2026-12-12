@@ -35,6 +35,7 @@ pub mod team_room;
 pub mod teams;
 pub mod terminals;
 pub mod usage;
+pub mod workspace_swarm;
 pub mod workspaces;
 
 /// Core never defines methods under this prefix; extensions use it for their own.

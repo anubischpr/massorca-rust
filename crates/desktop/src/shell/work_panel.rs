@@ -182,6 +182,11 @@ enum WorkBody {
     },
     /// An ephemeral read-only side-question chat session opened from a main transcript selection.
     SideQuestion(Box<SideQuestionFrame>),
+    /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
+    Swarm {
+        mission_id: String,
+        coordinator_session_id: String,
+    },
 }
 
 struct SideQuestionFrame {
@@ -330,6 +335,10 @@ impl Shell {
                         None => WorkBody::Empty,
                     }
                 }
+                (Some(_), Some(WorkStripTab::Swarm(tab))) => WorkBody::Swarm {
+                    mission_id: tab.mission_id.clone(),
+                    coordinator_session_id: tab.coordinator_session_id.clone(),
+                },
                 _ => WorkBody::Empty,
             }
         };
@@ -345,6 +354,9 @@ impl Shell {
                     WorkStripTab::SideQuestion(tab) => {
                         WorkTab::new(WorkTabKind::SideQuestion, tab.title.clone())
                             .loading(tab.loading)
+                    }
+                    WorkStripTab::Swarm(tab) => {
+                        WorkTab::new(WorkTabKind::Swarm, tab.title.clone()).loading(tab.active)
                     }
                 })
                 .collect(),
@@ -446,6 +458,7 @@ impl Shell {
                 trust_vendor_home: None,
                 unlisted: true,
                 side_question_of: Some(parent_session_id.to_owned()),
+                wire_prompt: None,
             };
             let shell = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
@@ -930,7 +943,7 @@ impl Shell {
                         composer.update(cx, |composer, cx| composer.focus(window, cx));
                     }
                 }
-                None => {}
+                Some(WorkStripTab::Swarm(_)) | None => {}
             },
             WorkTabsAction::Close(index) => match strip.tabs.get(index) {
                 Some(WorkStripTab::Terminal(tab)) => {
@@ -952,7 +965,7 @@ impl Shell {
                     let tab_id = tab.id.clone();
                     self.close_side_question(&tab_id, cx);
                 }
-                None => {}
+                Some(WorkStripTab::Swarm(_)) | None => {}
             },
             WorkTabsAction::Add => {
                 self.open_work_add_menu(window, cx);
@@ -1363,14 +1376,19 @@ pub(super) fn work_panel(frame: WorkFrame, cx: &mut App) -> AnyElement {
         column.child(div().flex_1().min_h_0().child(strip))
     };
     if has_tabs || measuring {
-        column = column.child(body_element(body, &shell, &theme));
+        column = column.child(body_element(body, &shell, &theme, cx));
     }
     column.into_any_element()
 }
 
 /// The selected tab's body. A terminal with a view shows its pane; one without shows the note
 /// that it runs on, with "Show terminal" to attach it.
-fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> AnyElement {
+fn body_element(
+    body: WorkBody,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+    cx: &mut App,
+) -> AnyElement {
     let pane = div().flex_1().min_h_0().min_w_0().flex().flex_col();
     match body {
         WorkBody::Empty => pane.into_any_element(),
@@ -1454,6 +1472,14 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
             }
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
+        WorkBody::Swarm {
+            mission_id,
+            coordinator_session_id,
+        } => shell
+            .update(cx, |shell, cx| {
+                shell.render_workspace_swarm_panel(&mission_id, &coordinator_session_id, cx)
+            })
+            .unwrap_or_else(|_| pane.into_any_element()),
     }
 }
 

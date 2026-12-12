@@ -234,6 +234,7 @@ async fn auto_rejects_explicit_bot_and_explicit_kind_with_invalid_params() {
                 effort: None,
                 fast: None,
                 auto: true,
+                unlisted: false,
             },
         )
         .await

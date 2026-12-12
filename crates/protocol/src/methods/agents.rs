@@ -629,6 +629,9 @@ pub struct AgentStartParams {
     /// The parent session id when this session is an ephemeral side question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_question_of: Option<String>,
+    /// Internal prompt text sent to the agent CLI while keeping `prompt` clean in the user transcript and title generator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_prompt: Option<String>,
 }
 
 /// Params of `agent.list`.
@@ -695,6 +698,9 @@ pub struct AgentPromptParams {
     pub attachments: Vec<PromptAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ChatReplyRef>,
+    /// Internal prompt text sent to the agent CLI while keeping `text` clean in the user transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_prompt: Option<String>,
 }
 
 /// What `agent.prompt` can honestly say about a delivery (0054).
@@ -905,6 +911,9 @@ pub struct AgentDelegateParams {
     /// Cannot be combined with `kind`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
+    /// Hide the delegated child from normal workspace session lists and child session cards (used by ephemeral swarm workers).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlisted: bool,
 }
 
 /// One candidate evaluated during automatic usage-based routing (`auto-route/1`, decision 0247).
@@ -1102,6 +1111,7 @@ impl std::fmt::Debug for AgentStartParams {
             .field("trust_vendor_home", &self.trust_vendor_home)
             .field("unlisted", &self.unlisted)
             .field("side_question_of", &self.side_question_of)
+            .field("wire_prompt", &self.wire_prompt.as_ref().map(|w| w.len()))
             .finish()
     }
 }

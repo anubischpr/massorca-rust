@@ -481,6 +481,7 @@ mod tests {
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -545,6 +546,7 @@ mod tests {
                     effort: None,
                     fast: None,
                     auto: false,
+                    unlisted: false,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -567,6 +569,7 @@ mod tests {
                     effort: None,
                     fast: None,
                     auto: false,
+                    unlisted: false,
                 },
                 SecretGrant::Withhold("test"),
             )

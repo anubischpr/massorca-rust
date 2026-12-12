@@ -818,6 +818,7 @@ async fn agent_delegate_honors_explicit_kind_persists_token_on_resume_and_smart_
                 effort: None,
                 fast: None,
                 auto: false,
+                unlisted: false,
             },
         )
         .await
@@ -844,6 +845,7 @@ async fn agent_delegate_honors_explicit_kind_persists_token_on_resume_and_smart_
                 effort: None,
                 fast: None,
                 auto: false,
+                unlisted: false,
             },
         )
         .await
@@ -1072,6 +1074,7 @@ async fn chat_first_delegation_resolves_until_done_populates_result_notifies_cha
                 effort: None,
                 fast: None,
                 auto: false,
+                unlisted: false,
             },
         )
         .await
@@ -1185,6 +1188,7 @@ async fn chat_first_delegation_resolves_until_done_populates_result_notifies_cha
                 effort: None,
                 fast: None,
                 auto: false,
+                unlisted: false,
             },
         )
         .await

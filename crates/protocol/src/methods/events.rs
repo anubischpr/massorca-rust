@@ -29,6 +29,8 @@ pub const TOPIC_TEAM_CHANGED: &str = "team.changed";
 pub const TOPIC_TEAM_ROOM_CHANGED: &str = "team.room_changed";
 /// A team's Swarm state (system roles, config, missions, workers, queue) changed; the id is the team id (capability `team-swarm/1`).
 pub const TOPIC_TEAM_SWARM_CHANGED: &str = "team.swarm_changed";
+/// A Workspace Swarm mission, member set, or board changed; the id is the coordinator session id (capability `workspace-swarm/1`).
+pub const TOPIC_WORKSPACE_SWARM_CHANGED: &str = "workspace.swarm_changed";
 /// A task was created, changed, finished, reopened or removed; the id is the task id.
 pub const TOPIC_TASK_CHANGED: &str = "task.changed";
 /// A secret was set, rotated, linked, unlinked or removed. The id is `<scope>/<name>`; never a value.

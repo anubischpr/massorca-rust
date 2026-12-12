@@ -297,6 +297,7 @@ impl Agents {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         };
         let started = match self.start_chat_session_as(start_params.clone(), Some(&parent), grant) {
             Err(error) if error.code == codes::AGENT_CHAT_UNSUPPORTED => {
@@ -1383,6 +1384,8 @@ impl Agents {
             host_admin: true,
             attachments_json: "[]".to_owned(),
             reply_to_json: None,
+            wire_text: None,
+            internal: false,
         });
         match stored {
             Ok(row) => {
@@ -1683,6 +1686,7 @@ then report"
             effort: None,
             fast: None,
             auto: false,
+            unlisted: false,
         }
     }
 
@@ -2115,6 +2119,7 @@ then report"
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -2260,6 +2265,7 @@ then report"
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Provide,
             )
@@ -2351,6 +2357,7 @@ then report"
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Provide,
             )
@@ -3142,6 +3149,7 @@ then report"
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -3572,6 +3580,7 @@ then report"
                     trust_vendor_home: None,
                     unlisted: false,
                     side_question_of: None,
+                    wire_prompt: None,
                 },
                 SecretGrant::Withhold("test"),
             )

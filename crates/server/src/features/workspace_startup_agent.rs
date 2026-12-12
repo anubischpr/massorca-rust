@@ -58,6 +58,7 @@ pub(super) async fn start(
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     };
     let grant = secret_grant(ctx);
     let started = on_agents(ctx, move |agents| {

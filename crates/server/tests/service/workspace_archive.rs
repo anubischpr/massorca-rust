@@ -612,6 +612,7 @@ async fn agent_forget_rejects_live_session_without_stop_if_running_and_deletes_w
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         })
         .await
         .expect("start live terminal session");

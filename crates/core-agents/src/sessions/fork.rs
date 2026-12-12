@@ -111,6 +111,7 @@ impl Agents {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         };
         let from = ForkFrom {
             source_id: source.id.clone(),

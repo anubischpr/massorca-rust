@@ -292,6 +292,7 @@ fn start_params(
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     }
 }
 

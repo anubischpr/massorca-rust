@@ -124,11 +124,77 @@ impl Agents {
             host_admin,
             attachments_json,
             reply_to_json,
+            wire_text: None,
+            internal: false,
         })?;
         self.notify(Change::Queue(row.id.clone()));
         let shown = self.queued_item(&mut live, &row.id, &stored.id)?;
         drop(live);
         // An idle agent takes the new prompt at once; a busy one takes it at its next idle (decision 0084, D3).
+        self.drain_queue(&row.id);
+        Ok(shown)
+    }
+
+    /// Enqueues an internal swarm wakeup/coordination prompt (hidden from user-visible queue/chat headlines).
+    pub fn queue_internal_prompt(
+        &self,
+        selector: &str,
+        text: &str,
+        request_id: Option<&str>,
+    ) -> Result<QueuedPrompt, AgentError> {
+        launch::check_prompt(text)?;
+        let row = self.resolve(selector)?;
+        let chat = self.run_type_of(&row.id)? == RunType::Chat;
+        if !chat {
+            self.require_queue_kind(&row.kind)?;
+        }
+        let mut live = lock(&self.inner.status);
+        let row = self.reload(&row.id)?;
+        if let Some(request_id) = request_id
+            && let Some(existing) = self
+                .store()
+                .find_queued_prompt_by_request_id(&row.id, request_id)?
+        {
+            return self.queued_item(&mut live, &existing.session_id, &existing.id);
+        }
+        if let Some(request_id) = request_id
+            && self
+                .store()
+                .find_delivered_request(&row.id, request_id)?
+                .is_some()
+        {
+            return Err(AgentError::new(
+                codes::AGENT_QUEUE_ALREADY_DELIVERED,
+                format!(
+                    "the prompt with request id {request_id} was already delivered to session {}",
+                    row.id
+                ),
+            ));
+        }
+        if self.store().list_queued_prompts(&row.id)?.len() >= MAX_QUEUED_PROMPTS {
+            return Err(AgentError::new(
+                codes::AGENT_QUEUE_FULL,
+                format!(
+                    "session {} already holds {MAX_QUEUED_PROMPTS} queued prompts; remove one first",
+                    row.id
+                ),
+            ));
+        }
+        let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
+            id: new_id(),
+            session_id: row.id.clone(),
+            text: text.to_owned(),
+            request_id: request_id.map(str::to_owned),
+            at: now_ms(),
+            host_admin: true,
+            attachments_json: "[]".to_owned(),
+            reply_to_json: None,
+            wire_text: None,
+            internal: true,
+        })?;
+        self.notify(Change::Queue(row.id.clone()));
+        let shown = self.queued_item(&mut live, &row.id, &stored.id)?;
+        drop(live);
         self.drain_queue(&row.id);
         Ok(shown)
     }
@@ -983,6 +1049,8 @@ mod tests {
                     host_admin: false,
                     attachments_json: "[]".to_owned(),
                     reply_to_json: None,
+                    wire_text: None,
+                    internal: false,
                 })
                 .unwrap();
         }
@@ -1270,6 +1338,8 @@ mod tests {
                 host_admin: false,
                 attachments_json: "[]".to_owned(),
                 reply_to_json: None,
+                wire_text: None,
+                internal: false,
             })
             .unwrap();
 

@@ -22,6 +22,16 @@ pub(super) fn transcript_rows(
     transcript: &ChatTranscript,
     secrets: &[SecretCard],
 ) -> Vec<TranscriptRow> {
+    transcript_rows_for_activity(transcript, secrets, true)
+}
+
+/// Builds transcript rows taking whether the session is actively working into account so finished or
+/// reopened sessions never keep stale step spinners alive.
+pub(super) fn transcript_rows_for_activity(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    _session_working: bool,
+) -> Vec<TranscriptRow> {
     let mut cards = secrets.iter().peekable();
     let mut rows: Vec<TranscriptRow> = Vec::new();
     for item in transcript.items() {

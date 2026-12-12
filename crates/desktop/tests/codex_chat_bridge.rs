@@ -262,6 +262,7 @@ fn base_agent_start_params() -> AgentStartParams {
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     }
 }
 

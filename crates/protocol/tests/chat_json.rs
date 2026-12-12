@@ -103,6 +103,7 @@ fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         },
     };
     assert_wire(

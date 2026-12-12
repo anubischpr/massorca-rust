@@ -467,6 +467,7 @@ fn start_params_default_every_optional_field() {
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         }
     );
 }
@@ -494,6 +495,7 @@ fn a_start_without_a_workspace_omits_the_key() {
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     };
     assert_wire(&no_project, &json!({ "kind": "fake", "read_only": false }));
     let decoded: AgentStartParams =
@@ -523,6 +525,7 @@ fn a_start_with_a_model_and_an_effort_carries_both_keys() {
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     };
     assert_wire(
         &chosen,
@@ -932,6 +935,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             force: false,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
         },
         &json!({ "session": "s-1", "text": "look", "force": false }),
     );
@@ -944,6 +948,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
                 path: "shots/a.png".to_owned(),
             }],
             reply_to: None,
+            wire_prompt: None,
         },
         &json!({ "session": "s-1", "text": "look", "force": true, "attachments": [{ "path": "shots/a.png" }] }),
     );
@@ -1458,6 +1463,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     };
     assert_wire(
         &asked,

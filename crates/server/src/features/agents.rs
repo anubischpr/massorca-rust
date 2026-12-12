@@ -459,10 +459,13 @@ async fn start(ctx: RequestCtx, mut params: AgentStartParams) -> Result<AgentSes
         agents.start(params, grant)
     })
     .await?;
-    if let Some(cmd) = intercepted
-        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
-    {
-        workspace_commands::register_workspace_swarm(&ctx.state, &session.id);
+    if let Some(cmd) = intercepted {
+        workspace_commands::register_monitored_command(
+            &ctx.state,
+            &session.id,
+            cmd.kind,
+            &cmd.objective,
+        );
     }
     first_prompt_rename::note_started(&ctx.state, &session, model, original_prompt.as_deref());
     Ok(for_caller(&ctx, session))
@@ -766,10 +769,13 @@ async fn prompt(ctx: RequestCtx, params: AgentPromptParams) -> Result<PromptRece
         Ok((receipt, resolved_id))
     })
     .await?;
-    if let (Some(cmd), Some(session_id)) = (intercepted, resolved_id)
-        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
-    {
-        workspace_commands::register_workspace_swarm(&ctx.state, &session_id);
+    if let (Some(cmd), Some(session_id)) = (intercepted, resolved_id) {
+        workspace_commands::register_monitored_command(
+            &ctx.state,
+            &session_id,
+            cmd.kind,
+            &cmd.objective,
+        );
     }
     Ok(receipt)
 }
@@ -796,10 +802,13 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
         )
     })
     .await?;
-    if let Some(cmd) = intercepted
-        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
-    {
-        workspace_commands::register_workspace_swarm(&ctx.state, &queued.session);
+    if let Some(cmd) = intercepted {
+        workspace_commands::register_monitored_command(
+            &ctx.state,
+            &queued.session,
+            cmd.kind,
+            &cmd.objective,
+        );
     }
     Ok(queued)
 }
@@ -1733,6 +1742,7 @@ mod tests {
             effort: None,
             fast: None,
             auto: false,
+            unlisted: false,
         }
     }
 

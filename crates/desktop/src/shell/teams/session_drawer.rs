@@ -1120,6 +1120,7 @@ impl Shell {
                         force: false,
                         attachments: Vec::new(),
                         reply_to: None,
+                        wire_prompt: None,
                     })
                     .await
                     .err()

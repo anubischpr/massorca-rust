@@ -58,6 +58,8 @@ fn queue(store: &Store, session: &str, text: &str, request_id: Option<&str>) -> 
             host_admin: false,
             attachments_json: "[]".to_owned(),
             reply_to_json: None,
+            wire_text: None,
+            internal: false,
         })
         .unwrap()
 }
@@ -125,6 +127,8 @@ fn a_request_id_is_unique_within_its_session_only() {
         host_admin: false,
         attachments_json: "[]".to_owned(),
         reply_to_json: None,
+        wire_text: None,
+        internal: false,
     });
     assert_conflict(
         again.map(|_| ()),
@@ -147,6 +151,8 @@ fn a_request_id_is_unique_within_its_session_only() {
         host_admin: false,
         attachments_json: "[]".to_owned(),
         reply_to_json: None,
+        wire_text: None,
+        internal: false,
     });
     assert!(
         elsewhere.is_ok(),
@@ -291,6 +297,8 @@ fn a_prompt_must_belong_to_a_session() {
         host_admin: false,
         attachments_json: "[]".to_owned(),
         reply_to_json: None,
+        wire_text: None,
+        internal: false,
     });
     assert!(
         matches!(orphan, Err(StoreError::Constraint { .. })),
@@ -311,6 +319,8 @@ fn a_queued_prompt_keeps_whether_its_caller_held_host_admin() {
             host_admin: true,
             attachments_json: "[]".to_owned(),
             reply_to_json: None,
+            wire_text: None,
+            internal: false,
         })
         .unwrap();
 
@@ -373,6 +383,8 @@ fn a_queued_prompt_keeps_the_attachments_it_was_queued_with() {
             host_admin: false,
             attachments_json: r#"["notes/a.txt","shots/b.png"]"#.to_owned(),
             reply_to_json: None,
+            wire_text: None,
+            internal: false,
         })
         .unwrap();
     let plain = queue(&store, &session, "plain", None);

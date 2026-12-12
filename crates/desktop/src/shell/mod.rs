@@ -65,6 +65,7 @@ mod tooltip;
 mod transcript_rows;
 mod usage_popover;
 mod work_panel;
+mod work_panel_swarm;
 mod workspace_dialog_views;
 mod workspace_dialogs;
 mod zones;
@@ -430,6 +431,8 @@ pub struct Shell {
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
     /// Ephemeral side-question chat tabs hosted in the Work panel.
     side_questions: work_panel::SideQuestionsState,
+    /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
+    work_panel_swarm: work_panel_swarm::WorkPanelSwarmState,
     /// Agent-run terminals explicitly pinned in the Work panel via "Open in Work panel"
     /// (`terminal_id -> seen in store.terminals`).
     pinned_session_terminals: BTreeMap<String, bool>,
@@ -886,6 +889,7 @@ impl Shell {
             marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
             side_questions: work_panel::SideQuestionsState::default(),
+            work_panel_swarm: work_panel_swarm::WorkPanelSwarmState::default(),
             pinned_session_terminals: BTreeMap::new(),
             remote_terminal: None,
             work_panel_size: Rc::default(),

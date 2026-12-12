@@ -105,10 +105,13 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
         agents.start_chat_session(start, grant)
     })
     .await?;
-    if let Some(cmd) = intercepted
-        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
-    {
-        workspace_commands::register_workspace_swarm(&ctx.state, &session.id);
+    if let Some(cmd) = intercepted {
+        workspace_commands::register_monitored_command(
+            &ctx.state,
+            &session.id,
+            cmd.kind,
+            &cmd.objective,
+        );
     }
     Ok(for_caller(&ctx, session))
 }

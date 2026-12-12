@@ -366,6 +366,7 @@ async fn extension_contributions_settings_secrets_and_hooks_flow_through_agent_r
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         })
         .await
         .expect("start session 1");
@@ -510,6 +511,7 @@ async fn extension_contributions_settings_secrets_and_hooks_flow_through_agent_r
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         })
         .await
         .expect("start session 2");

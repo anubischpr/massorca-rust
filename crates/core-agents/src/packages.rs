@@ -543,6 +543,7 @@ mod tests {
             effort: None,
             fast: None,
             auto: false,
+            unlisted: false,
         };
         assert_not_enabled(
             agents.delegate(params, SecretGrant::Provide),

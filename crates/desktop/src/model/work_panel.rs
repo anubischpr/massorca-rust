@@ -87,11 +87,22 @@ pub struct SideQuestionTab {
     pub loading: bool,
 }
 
-/// One tab in a workspace's Work panel strip: either a terminal or an ephemeral side question.
+/// Metadata for a Workspace `/massorca:swarm` panel tab shown in the Work panel strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmTab {
+    pub mission_id: String,
+    pub workspace_id: String,
+    pub coordinator_session_id: String,
+    pub title: String,
+    pub active: bool,
+}
+
+/// One tab in a workspace's Work panel strip: a terminal, an ephemeral side question, or a Swarm panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkStripTab {
     Terminal(TerminalTab),
     SideQuestion(SideQuestionTab),
+    Swarm(SwarmTab),
 }
 
 /// Per-workspace override selecting an active side-question tab over the workspace's terminal tab.
@@ -155,7 +166,7 @@ pub fn work_strip(
     let chosen_sq = selection.selected_side_question(workspace).and_then(|id| {
         tabs.iter().position(|tab| match tab {
             WorkStripTab::SideQuestion(sq) => sq.id == id,
-            WorkStripTab::Terminal(_) => false,
+            WorkStripTab::Terminal(_) | WorkStripTab::Swarm(_) => false,
         })
     });
     let selected = chosen_sq

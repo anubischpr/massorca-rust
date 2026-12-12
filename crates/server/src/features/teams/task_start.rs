@@ -856,6 +856,7 @@ fn spawn_actor(
             trust_vendor_home: None,
             unlisted: false,
             side_question_of: None,
+            wire_prompt: None,
         },
         grant,
     )
@@ -1001,6 +1002,7 @@ fn start_room_session(
         trust_vendor_home: None,
         unlisted: false,
         side_question_of: None,
+        wire_prompt: None,
     };
     if prefer_chat {
         start_agent_session(agents, params, grant)

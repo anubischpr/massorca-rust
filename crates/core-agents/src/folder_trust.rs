@@ -1340,6 +1340,7 @@ mod tests {
                         trust_vendor_home,
                         unlisted: false,
                         side_question_of: None,
+                        wire_prompt: None,
                     },
                     SecretGrant::Withhold("test"),
                 )

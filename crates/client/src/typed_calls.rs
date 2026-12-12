@@ -42,6 +42,13 @@ use massorca_protocol::methods::terminals::{
     TerminalWait, TerminalWaitParams,
 };
 use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
+use massorca_protocol::methods::workspace_swarm::{
+    self, WorkspaceSwarmAddParams, WorkspaceSwarmCloseParams, WorkspaceSwarmGetParams,
+    WorkspaceSwarmGetResult, WorkspaceSwarmInitParams, WorkspaceSwarmKillParams,
+    WorkspaceSwarmMember, WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmModelParams,
+    WorkspaceSwarmPostParams, WorkspaceSwarmReadParams, WorkspaceSwarmReadResult,
+    WorkspaceSwarmSnapshot, WorkspaceSwarmStatusParams,
+};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
@@ -1140,6 +1147,69 @@ impl Client {
         self.skill_delete_call(skill_delete::TRASH_PURGE, params)
             .await
     }
+
+    pub async fn workspace_swarm_get(
+        &self,
+        params: &WorkspaceSwarmGetParams,
+    ) -> Result<WorkspaceSwarmGetResult, ClientError> {
+        self.call(workspace_swarm::GET, params).await
+    }
+
+    pub async fn workspace_swarm_init(
+        &self,
+        params: &WorkspaceSwarmInitParams,
+    ) -> Result<WorkspaceSwarmMission, ClientError> {
+        self.call(workspace_swarm::INIT, params).await
+    }
+
+    pub async fn workspace_swarm_add(
+        &self,
+        params: &WorkspaceSwarmAddParams,
+    ) -> Result<WorkspaceSwarmMember, ClientError> {
+        self.call(workspace_swarm::ADD, params).await
+    }
+
+    pub async fn workspace_swarm_post(
+        &self,
+        params: &WorkspaceSwarmPostParams,
+    ) -> Result<WorkspaceSwarmMessage, ClientError> {
+        self.call(workspace_swarm::POST, params).await
+    }
+
+    pub async fn workspace_swarm_read(
+        &self,
+        params: &WorkspaceSwarmReadParams,
+    ) -> Result<WorkspaceSwarmReadResult, ClientError> {
+        self.call(workspace_swarm::READ, params).await
+    }
+
+    pub async fn workspace_swarm_status(
+        &self,
+        params: &WorkspaceSwarmStatusParams,
+    ) -> Result<WorkspaceSwarmSnapshot, ClientError> {
+        self.call(workspace_swarm::STATUS, params).await
+    }
+
+    pub async fn workspace_swarm_model(
+        &self,
+        params: &WorkspaceSwarmModelParams,
+    ) -> Result<WorkspaceSwarmMember, ClientError> {
+        self.call(workspace_swarm::MODEL, params).await
+    }
+
+    pub async fn workspace_swarm_kill(
+        &self,
+        params: &WorkspaceSwarmKillParams,
+    ) -> Result<WorkspaceSwarmMember, ClientError> {
+        self.call(workspace_swarm::KILL, params).await
+    }
+
+    pub async fn workspace_swarm_close(
+        &self,
+        params: &WorkspaceSwarmCloseParams,
+    ) -> Result<WorkspaceSwarmMission, ClientError> {
+        self.call(workspace_swarm::CLOSE, params).await
+    }
 }
 
 fn kind_ref(kind: &str) -> CredentialsKindRef {
@@ -1182,6 +1252,7 @@ mod delegate_options_tests {
             effort: None,
             fast: None,
             auto: false,
+            unlisted: false,
         }
     }
 

@@ -608,6 +608,7 @@ pub async fn execute(
                 trust_vendor_home: args.no_trust_vendor_home.then_some(false),
                 unlisted: false,
                 side_question_of: None,
+                wire_prompt: None,
             };
             let started = if args.chat {
                 client.agent_chat_start(&params).await?
@@ -667,6 +668,7 @@ pub async fn execute(
                         .map(|path| PromptAttachment { path })
                         .collect(),
                     reply_to: None,
+                    wire_prompt: None,
                 })
                 .await?;
             let lines = [format!("handed to the terminal: {} bytes", receipt.bytes)];
@@ -855,6 +857,7 @@ pub async fn execute(
                     effort: args.effort,
                     fast: args.fast.then_some(true),
                     auto: args.auto,
+                    unlisted: false,
                 })
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);
