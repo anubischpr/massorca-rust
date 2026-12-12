@@ -128,11 +128,11 @@ lists every command it takes, and the massorca skill says how to use them. When 
 delegated session, or work in its own session or worktree, use massorca agent delegate as the section Starting a \
 child session of the massorca skill says; when an agent is named (e.g. @claude, @codex, @gemini, @gentle-shell), \
 pass --kind AGENT to honor it and never substitute internal subagents. MASSORCA_AGENT_SESSION and \
-MASSORCA_AGENT_TOKEN are set: massorca agent tree lists children; massorca agent status CHILD --until done waits, \
-and for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS; \
-massorca agent status CHILD --json shows results; massorca agent stop CHILD stops; massorca agent bring-back CHILD \
-merges a writing child. Your own subagents are separate: you may still use them locally, but the person cannot see \
-them in the Sidebar.";
+MASSORCA_AGENT_TOKEN are set: massorca agent tree lists children; massorca agent status CHILD --until done waits \
+for any chat child (including Antigravity, Claude, Codex, and Gentle Shell), or wait for the automatic MassOrca \
+completion notice; massorca agent status CHILD --json shows results; massorca agent stop CHILD stops; massorca \
+agent bring-back CHILD merges a writing child. Your own subagents are separate: you may still use them locally, \
+but the person cannot see them in the Sidebar.";
 
 /// Normalizes extension markdown/text into a single safe line free of `.cmd` shim metacharacters and TOML quotes.
 #[must_use]
@@ -401,10 +401,10 @@ mod tests {
     }
 
     #[test]
-    fn a_child_without_a_done_signal_is_awaited_until_it_exits() {
-        assert!(DELEGATION_INSTRUCTIONS.contains(
-            "for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS"
-        ));
+    fn chat_children_use_until_done_or_automatic_notice_never_until_exited() {
+        assert!(DELEGATION_INSTRUCTIONS.contains("massorca agent status CHILD --until done"));
+        assert!(DELEGATION_INSTRUCTIONS.contains("automatic MassOrca completion notice"));
+        assert!(!DELEGATION_INSTRUCTIONS.contains("--until exited"));
     }
 
     #[test]

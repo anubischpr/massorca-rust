@@ -93,6 +93,8 @@ impl AntigravityAdapter {
             if let Some(mode) =
                 text_of(&update["currentModeId"]).or_else(|| text_of(&update["modeId"]))
             {
+                // Update tracked server mode without touching `self.bypass`, so a server-pushed
+                // mode notification can never disable bypass auto-approval.
                 self.plan.mode = Some(mode.to_owned());
             }
             return Vec::new();
@@ -127,6 +129,13 @@ impl AntigravityAdapter {
         let text = chunk_text(update);
         if text.is_empty() {
             return Vec::new();
+        }
+        // Switching between thinking and assistant text closes the opposite stream key so later
+        // blocks append at the bottom of the transcript in chronological order.
+        if thinking {
+            self.message_key = None;
+        } else {
+            self.thinking_key = None;
         }
         let slot = if thinking {
             &mut self.thinking_key
@@ -163,6 +172,10 @@ impl AntigravityAdapter {
         let Some(id) = text_of(&update["toolCallId"]) else {
             return Vec::new();
         };
+        if !is_update {
+            self.message_key = None;
+            self.thinking_key = None;
+        }
         let mut entry = self.tools.remove(id).unwrap_or_else(|| Tool {
             item: ToolUse {
                 tool_use_id: id.to_owned(),
@@ -201,6 +214,10 @@ impl AntigravityAdapter {
         let body = ChatItemBody::ToolUse(entry.item.clone());
         let completed = entry.item.status == ToolStatus::Completed;
         let seen = !self.seen.insert(key.clone());
+        if !seen {
+            self.message_key = None;
+            self.thinking_key = None;
+        }
         self.tools.insert(id.to_owned(), entry);
         let mut ops = vec![if seen {
             JournalOp::Replace { key, body }
@@ -212,7 +229,12 @@ impl AntigravityAdapter {
             }
         }];
         if completed {
-            ops.extend(self.diff_items(id, &update["content"]));
+            let diffs = self.diff_items(id, &update["content"]);
+            if !diffs.is_empty() {
+                self.message_key = None;
+                self.thinking_key = None;
+            }
+            ops.extend(diffs);
         }
         ops
     }

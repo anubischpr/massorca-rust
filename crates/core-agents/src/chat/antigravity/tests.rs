@@ -57,6 +57,8 @@ fn launch_args_extracts_acp_session_plan_and_keeps_bypass_flag() {
     let bypass_args = bypass.launch_args(vec!["--dangerously-skip-permissions".to_owned()]);
     assert_eq!(bypass_args, vec!["acp", "--dangerously-skip-permissions"]);
     assert_eq!(bypass.plan.mode.as_deref(), Some("always-proceed"));
+    assert!(bypass.plan.bypass);
+    assert!(bypass.is_bypass_mode());
 }
 
 #[test]
@@ -276,6 +278,10 @@ fn permissions_live_mode_switch_and_interrupt_work() {
     assert_eq!(adapter.plan.mode.as_deref(), Some("accept-edits"));
 
     adapter.session = Session::Open("agy-2".to_owned());
+    adapter.available_modes = ["auto", "accept-edits", "plan"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let live_switch = parse_lines(
         adapter
             .encode_set_mode(&mode_decl("plan", false))
@@ -284,16 +290,25 @@ fn permissions_live_mode_switch_and_interrupt_work() {
     assert_eq!(live_switch[0]["method"], "session/set_mode");
     assert_eq!(live_switch[0]["params"]["modeId"], "plan");
 
-    // Bypass mode `always-proceed` is supported live; genuinely unknown modes still return None.
-    let bypass_switch = parse_lines(
-        adapter
-            .encode_set_mode(&mode_decl("always-proceed", true))
-            .expect("always-proceed supported live"),
+    // Bypass mode `always-proceed` is supported live without sending an unknown `session/set_mode`
+    // when not advertised in `available_modes`; genuinely unknown modes still return None.
+    let bypass_switch = adapter
+        .encode_set_mode(&mode_decl("always-proceed", true))
+        .expect("always-proceed supported live");
+    assert!(
+        bypass_switch.is_empty(),
+        "must not send session/set_mode for unadvertised always-proceed"
     );
-    assert_eq!(bypass_switch[0]["method"], "session/set_mode");
-    assert_eq!(bypass_switch[0]["params"]["modeId"], "always-proceed");
+    assert!(adapter.is_bypass_mode());
     // Switch back to a non-bypass mode before testing pending approval below.
-    adapter.encode_set_mode(&mode_decl("auto", false));
+    let back_to_auto = parse_lines(
+        adapter
+            .encode_set_mode(&mode_decl("auto", false))
+            .expect("auto mode supported live"),
+    );
+    assert_eq!(back_to_auto[0]["method"], "session/set_mode");
+    assert_eq!(back_to_auto[0]["params"]["modeId"], "auto");
+    assert!(!adapter.is_bypass_mode());
     assert_eq!(
         adapter.encode_set_mode(&mode_decl("unknown-mode", true)),
         None
@@ -496,4 +511,259 @@ fn bypass_mode_auto_approves_permission_requests_while_non_bypass_stays_pending(
     );
     let live_ops = normal.translate(&permission_req(12));
     assert!(matches!(live_ops.as_slice(), [JournalOp::Send { .. }]));
+}
+
+#[test]
+fn bypass_persists_across_current_mode_update_and_skips_unadvertised_set_mode() {
+    let mut adapter = AntigravityAdapter::new();
+    let args = adapter.launch_args(vec!["--dangerously-skip-permissions".to_owned()]);
+    assert_eq!(args, vec!["acp", "--dangerously-skip-permissions"]);
+    assert!(adapter.is_bypass_mode());
+
+    let init = parse_lines(adapter.opening());
+    let open_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init[0]["id"],
+            "result": { "protocolVersion": 1 }
+        })
+        .to_string(),
+    );
+    let [JournalOp::Send { bytes }] = open_ops.as_slice() else {
+        panic!("expected session/new: {open_ops:?}");
+    };
+    let open_req = parse_lines(bytes.clone());
+
+    // Server advertises auto/accept-edits/plan but NOT always-proceed.
+    let opened_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": open_req[0]["id"],
+            "result": {
+                "sessionId": "agy-bypass-2",
+                "modes": {
+                    "currentModeId": "auto",
+                    "availableModes": [
+                        { "id": "auto" },
+                        { "id": "accept-edits" },
+                        { "id": "plan" }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    );
+    // Must only learn ref; no `session/set_mode` with `always-proceed` should be sent.
+    assert_eq!(
+        opened_ops,
+        vec![JournalOp::LearnRef {
+            agent_ref: "agy-bypass-2".to_owned()
+        }]
+    );
+    assert!(adapter.is_bypass_mode());
+
+    // A server-pushed `current_mode_update` reporting `auto` must NEVER turn off bypass.
+    let mode_update_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bypass-2",
+                "update": {
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": "auto"
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert!(mode_update_ops.is_empty());
+    assert_eq!(adapter.plan.mode.as_deref(), Some("auto"));
+    assert!(
+        adapter.is_bypass_mode(),
+        "current_mode_update must never disable bypass mode"
+    );
+
+    // Permission requests are still auto-approved immediately.
+    let req_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "agy-bypass-2",
+                "toolCall": { "toolCallId": "tc-77", "title": "run_command", "rawInput": "cargo test" },
+                "options": [
+                    { "optionId": "opt-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "opt-always", "name": "Allow always", "kind": "allow_always" }
+                ]
+            }
+        })
+        .to_string(),
+    );
+    assert!(matches!(req_ops.as_slice(), [JournalOp::Send { .. }]));
+
+    // If user switches to an advertised non-bypass mode (`plan`) and the server refuses it, bypass is restored.
+    let switch_bytes = adapter
+        .encode_set_mode(&mode_decl("plan", false))
+        .expect("plan is in available_modes");
+    let switch_req = parse_lines(switch_bytes);
+    assert_eq!(switch_req[0]["method"], "session/set_mode");
+    assert!(!adapter.is_bypass_mode());
+    let refusal = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": switch_req[0]["id"],
+            "error": { "code": -32602, "message": "cannot switch" }
+        })
+        .to_string(),
+    );
+    assert!(matches!(
+        refusal.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert!(
+        adapter.is_bypass_mode(),
+        "refused mode switch must restore previous bypass state"
+    );
+}
+
+#[test]
+fn tool_calls_and_stream_switches_keep_messages_in_chronological_order() {
+    let mut adapter = AntigravityAdapter::new();
+    adapter.session = Session::Open("agy-order".to_owned());
+    let _ = adapter.encode_prompt("audit repo");
+
+    let notify = |update: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "agy-order", "update": update }
+        })
+        .to_string()
+    };
+
+    // 1. Initial thinking block (two chunks coalesce).
+    let t1 = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": { "type": "text", "text": "Step 1" }
+    })));
+    let JournalOp::Add {
+        key: Some(t1_key), ..
+    } = &t1[0]
+    else {
+        panic!("expected Add for first thought: {t1:?}");
+    };
+    let t1_cont = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": { "type": "text", "text": " cont" }
+    })));
+    assert_eq!(
+        t1_cont,
+        vec![JournalOp::Append {
+            key: t1_key.clone(),
+            text: " cont".to_owned(),
+        }]
+    );
+
+    // 2. Switching to assistant message starts a new message key and closes thinking key.
+    let m1 = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "Checking files..." }
+    })));
+    let JournalOp::Add {
+        key: Some(m1_key), ..
+    } = &m1[0]
+    else {
+        panic!("expected Add for first message: {m1:?}");
+    };
+    assert_ne!(m1_key, t1_key);
+
+    // 3. Switching back to thought opens a NEW thought item (does not append to t1).
+    let t2 = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": { "type": "text", "text": "Step 2" }
+    })));
+    let JournalOp::Add {
+        key: Some(t2_key), ..
+    } = &t2[0]
+    else {
+        panic!("expected new Add for second thought: {t2:?}");
+    };
+    assert_ne!(t2_key, t1_key);
+
+    // 4. Switching back to message opens a NEW message item (does not append to m1).
+    let m2 = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "Running tool" }
+    })));
+    let JournalOp::Add {
+        key: Some(m2_key), ..
+    } = &m2[0]
+    else {
+        panic!("expected new Add for second message: {m2:?}");
+    };
+    assert_ne!(m2_key, m1_key);
+
+    // 5. A tool_call arrives: closes both message_key and thinking_key.
+    let tc1 = adapter.translate(&notify(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-1",
+        "title": "read_file",
+        "status": "in_progress"
+    })));
+    assert!(matches!(
+        tc1.as_slice(),
+        [JournalOp::Add {
+            body: ChatItemBody::ToolUse(_),
+            ..
+        }]
+    ));
+
+    // 6. Assistant progress message after tool_call MUST emit a new Add (at bottom), never Append to m2.
+    let m3 = adapter.translate(&notify(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "Done reading!" }
+    })));
+    let JournalOp::Add {
+        key: Some(m3_key),
+        body: ChatItemBody::AssistantMessage { text, .. },
+        ..
+    } = &m3[0]
+    else {
+        panic!("expected new Add after tool_call, got: {m3:?}");
+    };
+    assert_eq!(text, "Done reading!");
+    assert_ne!(m3_key, m2_key);
+    assert_ne!(m3_key, m1_key);
+}
+
+#[test]
+fn server_cancelled_prompt_emits_interrupted_turn_with_cancelled_outcome() {
+    let mut adapter = AntigravityAdapter::new();
+    adapter.session = Session::Open("agy-cancel".to_owned());
+    let prompt = parse_lines(adapter.encode_prompt("long task"));
+    let prompt_id = prompt[0]["id"].clone();
+
+    let ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_id,
+            "result": { "stopReason": "cancelled" }
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        ops,
+        vec![JournalOp::EndTurn {
+            state: TurnState::Interrupted,
+            outcome: Some(Outcome::Cancelled),
+        }]
+    );
 }

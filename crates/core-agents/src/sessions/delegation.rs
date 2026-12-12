@@ -82,6 +82,10 @@ const MAX_CHILD_SUFFIX: u32 = 1000;
 const MAX_QUOTED_RESULT: usize = 4 * 1024;
 /// What the result of a writing child's delegation says (0055).
 const NOT_CARRIED_OVER: &str = "the child starts from the parent branch's last commit; uncommitted changes in the parent's worktree are not carried over";
+/// Instruction prepended to a read-only delegated child running under a bypass permission mode so read-only
+/// discipline is enforced without restricting network or tool execution.
+const READ_ONLY_DELEGATION_INSTRUCTION: &str = "[MassOrca read-only delegation: inspect and analyze only; do not modify, create, or delete workspace files, and do not run git write commands.]";
+
 /// What the start result and the record of a writing child of a plain folder say (decision 0161).
 pub const FOLDER_CHILD_NOTE: &str = "This workspace has no Git, so the child works in this folder.";
 /// What the start result and the record of a writing child picked into its parent's worktree say (decision 0170).
@@ -269,12 +273,17 @@ impl Agents {
                 Some(child),
             )
         };
+        let effective_is_bypass = effective_mode.as_deref().is_some_and(|mode| {
+            mode_tier(&child_decl.id, mode, Some(&child_decl)) == PermissionTier::Bypass
+        });
+        let child_prompt =
+            delegated_child_prompt(&params.prompt, params.read_only, effective_is_bypass);
         let start_params = AgentStartParams {
             account: None,
             workspace: Some(workspace),
             kind,
             title: child_title(params.title.as_deref(), &params.prompt),
-            prompt: Some(params.prompt),
+            prompt: Some(child_prompt),
             args: Vec::new(),
             env: BTreeMap::new(),
             read_only: params.read_only,
@@ -1094,26 +1103,18 @@ fn map_cross_kind_mode(
         return None;
     }
     match mode_tier(parent_kind, parent_mode, parent_decl) {
-        PermissionTier::Bypass => {
-            if child_decl.id == "codex"
-                && read_only
-                && let Some(mode) = pick_first_mode(child_decl, &["read-only-never", "read-only"])
-            {
-                return Some(mode);
-            }
-            child_decl
-                .permission_modes
-                .iter()
-                .find(|m| m.bypass)
-                .map(|m| m.id.clone())
-                .or_else(|| {
-                    pick_first_mode(
-                        child_decl,
-                        &["auto", "acceptEdits", "accept-edits", "normal", "default"],
-                    )
-                })
-                .or_else(|| child_decl.default_permission_mode.clone())
-        }
+        PermissionTier::Bypass => child_decl
+            .permission_modes
+            .iter()
+            .find(|m| m.bypass)
+            .map(|m| m.id.clone())
+            .or_else(|| {
+                pick_first_mode(
+                    child_decl,
+                    &["auto", "acceptEdits", "accept-edits", "normal", "default"],
+                )
+            })
+            .or_else(|| child_decl.default_permission_mode.clone()),
         PermissionTier::Auto => {
             let candidates: &[&str] = match parent_mode {
                 "acceptEdits" | "accept-edits" => &["acceptEdits", "accept-edits", "auto"],
@@ -1316,6 +1317,28 @@ impl Agents {
         key: &str,
     ) -> Option<String> {
         let parent_id = child.parent_id.clone()?;
+        if self
+            .store()
+            .agent_session_archived_at(&child.id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            tracing::info!(
+                parent = %parent_id,
+                child = %child.id,
+                "a child finished after being archived; skipping parent notice"
+            );
+            return None;
+        }
+        if self.was_stopped_by_parent(&child.id) {
+            tracing::info!(
+                parent = %parent_id,
+                child = %child.id,
+                "a child was stopped by its parent; skipping parent notice"
+            );
+            return None;
+        }
         let parent = self.store().get_agent_session(&parent_id).ok().flatten()?;
         let request_id = format!("delegation-notice:{}:{key}", child.id);
         let seen = self
@@ -1380,6 +1403,14 @@ impl Agents {
             }
         }
         Some(parent.id)
+    }
+
+    /// Whether `session`'s active chat run was explicitly stopped or interrupted by its parent.
+    fn was_stopped_by_parent(&self, session: &str) -> bool {
+        self.chat_run(session).is_some_and(|run| {
+            run.stopped_by_parent
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Drains `parent`'s queue on a thread of its own, for a caller that holds the status lock (decision 0170).
@@ -1467,6 +1498,20 @@ fn one_line(text: &str, max: usize) -> String {
         line.push(c);
     }
     line.trim().to_owned()
+}
+
+/// Prepends read-only delegation discipline instructions when a read-only child inherits a bypass permission mode,
+/// keeping the original prompt intact when writing, non-bypass, or if prepending would exceed prompt limits.
+fn delegated_child_prompt(prompt: &str, read_only: bool, bypass_mode: bool) -> String {
+    if !read_only || !bypass_mode || prompt.trim().is_empty() {
+        return prompt.to_owned();
+    }
+    let candidate = format!("{READ_ONLY_DELEGATION_INSTRUCTION}\n\n{prompt}");
+    if launch::check_prompt(&candidate).is_ok() {
+        candidate
+    } else {
+        prompt.to_owned()
+    }
 }
 
 /// The most characters a delegated child's title keeps.
@@ -1839,7 +1884,8 @@ then report"
             None
         );
 
-        // Cross-kind bypass tier: codex uses read-only-never when read_only == true and full-access when writing.
+        // Cross-kind bypass tier: all kinds (including read-only codex) inherit bypass consistently;
+        // read-only discipline is enforced via delegation instructions.
         let bypass_parents = [
             ("claude", "bypassPermissions", &claude),
             ("codex", "full-access", &codex),
@@ -1869,11 +1915,7 @@ then report"
             assert_eq!(
                 super::resolve_delegate_permission_mode(&parent, Some(p_decl), &codex, None, true)
                     .as_deref(),
-                if p_kind == "codex" {
-                    Some("full-access")
-                } else {
-                    Some("read-only-never")
-                },
+                Some("full-access"),
                 "{p_kind}:{p_mode} -> codex read-only"
             );
             assert_eq!(
@@ -2101,7 +2143,7 @@ then report"
             Some("bypassPermissions")
         );
 
-        // Cross-kind read-only delegation from bypass claude into codex maps to read-only-never.
+        // Cross-kind read-only delegation from bypass claude into codex inherits full-access consistently.
         let codex_ro = agents
             .delegate(
                 AgentDelegateParams {
@@ -2113,10 +2155,10 @@ then report"
                 },
                 SecretGrant::Withhold("test"),
             )
-            .expect("cross-kind bypass -> codex read-only-never");
+            .expect("cross-kind bypass -> codex full-access");
         assert_eq!(
             codex_ro.session.permission_mode.as_deref(),
-            Some("read-only-never")
+            Some("full-access")
         );
 
         // Stepping down explicitly to plan works even with a run token.
@@ -3627,5 +3669,115 @@ then report"
 
         agents.stop(&fallback.session.id, true).unwrap();
         agents.stop(&parent.id, true).unwrap();
+    }
+
+    #[test]
+    fn read_only_bypass_delegation_prepends_read_only_discipline_instruction() {
+        let augmented = super::delegated_child_prompt("Audit auth flow", true, true);
+        assert!(augmented.starts_with(super::READ_ONLY_DELEGATION_INSTRUCTION));
+        assert!(augmented.ends_with("Audit auth flow"));
+        check_prompt(&augmented).unwrap();
+
+        // Writing or non-bypass prompts stay untouched.
+        assert_eq!(
+            super::delegated_child_prompt("Audit auth flow", false, true),
+            "Audit auth flow"
+        );
+        assert_eq!(
+            super::delegated_child_prompt("Audit auth flow", true, false),
+            "Audit auth flow"
+        );
+    }
+
+    #[test]
+    fn queue_child_notice_skips_archived_and_parent_stopped_children() {
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let parent = claude_row(&workspace_id, None);
+        agents.store().insert_agent_session(&parent).unwrap();
+
+        // 1. An archived child must never enqueue a notice on its parent.
+        let archived_child = session_row(&workspace_id, Some(&parent.id));
+        agents
+            .store()
+            .insert_agent_session(&archived_child)
+            .unwrap();
+        agents
+            .store()
+            .set_agent_session_archived(&archived_child.id, Some(now_ms()))
+            .unwrap();
+        {
+            let live = lock(&agents.inner.status);
+            assert_eq!(
+                agents.queue_child_notice(&live, &archived_child, "done", "done:archived"),
+                None
+            );
+        }
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+
+        // 2. A chat child explicitly stopped by its parent must never enqueue a notice.
+        let stopped_child = AgentSessionRow {
+            terminal_id: None,
+            exit: None,
+            ..session_row(&workspace_id, Some(&parent.id))
+        };
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        let child_run = agents.spawn_test_chat_run(
+            &stopped_child.id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(crate::chat::TestAdapter::default()),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &stopped_child,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&child_run.run_id),
+                false,
+            )
+            .unwrap();
+
+        let project_id = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .project_id;
+        let parent_identity = std::sync::Arc::new(crate::RunIdentity {
+            session: parent.id.clone(),
+            workspace: workspace_id.clone(),
+            project: project_id,
+            workspace_only: false,
+        });
+        let parent_caller = agents.for_caller(Some(parent_identity));
+        parent_caller.stop_chat_run(&stopped_child.id, true);
+
+        // Wait for the child pipe exit to complete and verify zero notices reached the parent.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agents.chat_run(&stopped_child.id).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            agents.queue_list(&parent.id).unwrap().items.is_empty(),
+            "parent-stopped child must not enqueue a notice on its parent"
+        );
     }
 }

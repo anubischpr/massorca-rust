@@ -15,6 +15,8 @@ pub(super) struct SessionPlan {
     /// Existing conversation id to resume (`session/resume`); a new session starts without one.
     pub resume: Option<String>,
     pub mode: Option<String>,
+    /// Whether bypass permission mode was requested at launch (`--dangerously-skip-permissions` or `always-proceed`).
+    pub bypass: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub instructions: Option<String>,
@@ -37,8 +39,15 @@ pub(super) fn plan(planned: Vec<String>) -> (Vec<String>, SessionPlan) {
             "--conversation" | "--resume" | "-r" if session.resume.is_none() => {
                 session.resume = value();
             }
-            "--mode" => session.mode = value(),
+            "--mode" => {
+                let mode = value();
+                if mode.as_deref() == Some("always-proceed") {
+                    session.bypass = true;
+                }
+                session.mode = mode;
+            }
             "--dangerously-skip-permissions" => {
+                session.bypass = true;
                 session.mode = Some("always-proceed".to_owned());
                 args.push(name);
             }

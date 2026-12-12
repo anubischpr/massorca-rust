@@ -82,7 +82,10 @@ pub struct AntigravityAdapter {
     tools: HashMap<String, Tool>,
     requests: HashMap<String, Request>,
     available_modes: HashSet<String>,
-    pending_modes: HashMap<u64, Option<String>>,
+    /// Client-side bypass state, tracked separately from `plan.mode` so server-pushed
+    /// `current_mode_update` notifications can never turn off bypass auto-approval.
+    bypass: bool,
+    pending_modes: HashMap<u64, (Option<String>, bool)>,
     warned: HashSet<String>,
     instructions: Option<String>,
     instructions_sent: bool,
@@ -114,6 +117,7 @@ impl AntigravityAdapter {
             tools: HashMap::new(),
             requests: HashMap::new(),
             available_modes: HashSet::new(),
+            bypass: false,
             pending_modes: HashMap::new(),
             warned: HashSet::new(),
             instructions: None,
@@ -206,12 +210,13 @@ impl AntigravityAdapter {
             (Sent::Prompt, true) => self.prompt_failed(error_message(message)),
             (Sent::SetMode | Sent::SetModel | Sent::SetConfig, true) => {
                 if sent == Sent::SetMode
-                    && let Some(previous) = message["id"]
+                    && let Some((previous_mode, previous_bypass)) = message["id"]
                         .as_u64()
                         .and_then(|id| self.pending_modes.remove(&id))
                     && self.pending_modes.is_empty()
                 {
-                    self.plan.mode = previous;
+                    self.plan.mode = previous_mode;
+                    self.bypass = previous_bypass;
                 }
                 vec![notice(
                     NoticeLevel::Warning,
@@ -264,7 +269,7 @@ impl AntigravityAdapter {
         }];
         let mut outbound = Vec::new();
         if let Some(mode) = self.plan.mode.clone()
-            && self.supports_live_mode(&mode)
+            && self.available_modes.contains(&mode)
         {
             outbound.extend(self.send(
                 Sent::SetMode,
@@ -323,7 +328,7 @@ impl AntigravityAdapter {
             let end = match reason {
                 "cancelled" => JournalOp::EndTurn {
                     state: TurnState::Interrupted,
-                    outcome: None,
+                    outcome: Some(Outcome::Cancelled),
                 },
                 "refusal" => {
                     ops.push(notice(
@@ -372,7 +377,7 @@ impl AntigravityAdapter {
     }
 
     pub(super) fn is_bypass_mode(&self) -> bool {
-        self.plan.mode.as_deref() == Some("always-proceed")
+        self.bypass
     }
 
     fn queue_or_send_prompt(&mut self, text: &str, images: &[PromptImage]) -> Vec<u8> {
@@ -453,6 +458,7 @@ impl ChatAdapter for AntigravityAdapter {
         if self.instructions.is_none() {
             self.instructions = plan.instructions.clone();
         }
+        self.bypass = plan.bypass;
         self.plan = plan;
         args
     }
@@ -551,21 +557,35 @@ impl ChatAdapter for AntigravityAdapter {
         if !self.supports_live_mode(&mode.id) {
             return None;
         }
+        let target_bypass = mode.bypass || mode.id == "always-proceed";
         match &self.session {
             Session::Opening => {
                 self.plan.mode = Some(mode.id.clone());
+                self.bypass = target_bypass;
                 Some(Vec::new())
             }
             Session::Open(session_id) => {
-                let session_id = session_id.clone();
-                let previous = self.plan.mode.replace(mode.id.clone());
-                let bytes = self.send(
-                    Sent::SetMode,
-                    "session/set_mode",
-                    json!({ "sessionId": session_id, "modeId": mode.id }),
-                );
-                self.pending_modes.insert(self.next_id, previous);
-                Some(bytes)
+                if self.available_modes.contains(&mode.id) {
+                    let session_id = session_id.clone();
+                    let previous_mode = self.plan.mode.replace(mode.id.clone());
+                    let previous_bypass = std::mem::replace(&mut self.bypass, target_bypass);
+                    let bytes = self.send(
+                        Sent::SetMode,
+                        "session/set_mode",
+                        json!({ "sessionId": session_id, "modeId": mode.id }),
+                    );
+                    self.pending_modes
+                        .insert(self.next_id, (previous_mode, previous_bypass));
+                    Some(bytes)
+                } else if target_bypass {
+                    // Bypass mode (e.g. `always-proceed`) is enforced via `--dangerously-skip-permissions`
+                    // and client-side auto-approval; avoid sending an unknown `session/set_mode`.
+                    self.plan.mode = Some(mode.id.clone());
+                    self.bypass = true;
+                    Some(Vec::new())
+                } else {
+                    None
+                }
             }
             Session::Failed => None,
         }

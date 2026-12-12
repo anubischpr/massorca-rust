@@ -72,6 +72,8 @@ pub(crate) struct ChatRun {
     /// Whether the current (or newest) turn has completed (`Done`), updated in `change_journal` so `unfinished()`
     /// can read it under `status` without taking `journals`.
     pub(crate) finished: AtomicBool,
+    /// Whether the session's parent explicitly stopped or interrupted this chat run, suppressing spurious notices.
+    pub(crate) stopped_by_parent: AtomicBool,
     /// How the run's kind names an attached file, `{path}` for its path (decision 0172).
     mention: Option<String>,
     /// Mode held before an in-flight live switch, restored if the CLI refuses the switch.
@@ -299,6 +301,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            stopped_by_parent: AtomicBool::new(false),
             mention,
             previous_mode: Mutex::new(None),
         });
@@ -545,10 +548,30 @@ impl Agents {
                 return Ok(());
             };
             let mut writer = JournalWriter::new(self.store(), session, state);
+            let had_open_turn = writer.open_turn().is_some();
             let applied = change(&mut writer);
             let activity = writer.activity_change();
             let result = writer.last_result().map(str::to_owned);
             let batch = writer.finish();
+            let interrupted_outcome = had_open_turn
+                .then(|| {
+                    batch.as_ref().and_then(|batch| {
+                        batch.updates.iter().rev().find_map(|update| match update {
+                            massorca_protocol::methods::chat::ChatUpdate::Item { item } => {
+                                match &item.body {
+                                    ChatItemBody::Turn(turn)
+                                        if turn.state == TurnState::Interrupted =>
+                                    {
+                                        Some(turn.outcome)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        })
+                    })
+                })
+                .flatten();
             let chat_run = self.chat_run(session);
             let recorded = activity
                 .filter(|_| chat_run.is_some())
@@ -556,19 +579,23 @@ impl Agents {
                     let newly_finished = match (&chat_run, activity) {
                         (Some(run), ChatActivity::Working) => {
                             run.finished.store(false, Ordering::SeqCst);
+                            run.stopped_by_parent.store(false, Ordering::SeqCst);
                             false
                         }
                         (Some(run), ChatActivity::Done(_)) => {
                             !run.finished.swap(true, Ordering::SeqCst)
                         }
+                        (Some(run), ChatActivity::Idle) if interrupted_outcome.is_some() => {
+                            !run.finished.swap(true, Ordering::SeqCst)
+                        }
                         _ => false,
                     };
                     self.record_chat_activity(session, activity, result.as_deref())
-                        .map(|wire| (activity, newly_finished, wire))
+                        .map(|wire| (activity, newly_finished, interrupted_outcome, wire))
                 });
             // What was applied before a failure is announced, so the stream matches the store.
             if let Some(mut batch) = batch {
-                batch.activity = recorded.as_ref().map(|(_, _, wire)| wire.clone());
+                batch.activity = recorded.as_ref().map(|(_, _, _, wire)| wire.clone());
                 self.notify(Change::Chat(Box::new(ChatChanged {
                     session: session.to_owned(),
                     batch,
@@ -576,22 +603,32 @@ impl Agents {
             }
             (applied, recorded)
         };
-        if let Some((activity, newly_finished, wire)) = activity {
+        if let Some((activity, newly_finished, interrupted_outcome, wire)) = activity {
             let mut parent = None;
             let shown = {
                 let mut live = lock(&self.inner.status);
                 if newly_finished
-                    && matches!(activity, ChatActivity::Done(_))
                     && let Ok(Some(row)) = self.store().get_agent_session(session)
                     && row.parent_id.is_some()
                 {
-                    let outcome = super::delegation::turn_outcome(
-                        row.activity
-                            .as_ref()
-                            .and_then(|stored| stored.outcome.as_deref()),
-                    );
-                    let key = format!("done:{}", wire.at_ms);
-                    parent = self.queue_child_notice(&live, &row, &outcome, &key);
+                    if matches!(activity, ChatActivity::Done(_)) {
+                        let outcome = super::delegation::turn_outcome(
+                            row.activity
+                                .as_ref()
+                                .and_then(|stored| stored.outcome.as_deref()),
+                        );
+                        let key = format!("done:{}", wire.at_ms);
+                        parent = self.queue_child_notice(&live, &row, &outcome, &key);
+                    } else if let Some(turn_outcome) = interrupted_outcome {
+                        let outcome = match turn_outcome {
+                            Some(massorca_protocol::methods::agents::Outcome::Cancelled) => {
+                                "cancelled"
+                            }
+                            _ => "interrupted",
+                        };
+                        let key = format!("{outcome}:{}", wire.at_ms);
+                        parent = self.queue_child_notice(&live, &row, outcome, &key);
+                    }
                 }
                 self.store()
                     .get_agent_session(session)
@@ -742,6 +779,9 @@ impl Agents {
         let Some(run) = self.chat_run(&session).filter(|run| !run.pipe.has_exited()) else {
             return Ok(not_interrupted);
         };
+        if self.caller_is_parent_of(&session) {
+            run.stopped_by_parent.store(true, Ordering::SeqCst);
+        }
         let mut sent = None;
         self.change_journal(&session, |writer| {
             let Some(turn) = writer.open_turn() else {
@@ -1120,8 +1160,22 @@ impl Agents {
     /// then its tree is killed (at once with `force`). Called without the status lock: the end it waits for takes it.
     pub(super) fn stop_chat_run(&self, session: &str, force: bool) {
         if let Some(run) = self.chat_run(session) {
+            if self.caller_is_parent_of(session) {
+                run.stopped_by_parent.store(true, Ordering::SeqCst);
+            }
             run.pipe.stop(force, RunExitReason::Killed, KILL_GRACE);
         }
+    }
+
+    fn caller_is_parent_of(&self, session: &str) -> bool {
+        let Some(caller) = &self.caller else {
+            return false;
+        };
+        self.store()
+            .get_agent_session(session)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.parent_id.as_deref() == Some(caller.session.as_str()))
     }
 
     /// Ends every chat run as the service stops; each end is recorded as `service_stopped`.
@@ -1336,6 +1390,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            stopped_by_parent: AtomicBool::new(false),
             mention: None,
             previous_mode: Mutex::new(None),
         });
@@ -1575,5 +1630,256 @@ mod tests {
             clean_history.items
         );
         let _ = stopped_run_id;
+    }
+
+    #[test]
+    fn delegated_child_interrupt_and_acp_cancel_notify_parent_without_breaking_top_level_idle() {
+        use massorca_protocol::methods::agents::ActivityState;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let insert_chat = |session_id: &str,
+                           kind: &str,
+                           parent_id: Option<&str>,
+                           adapter: Box<dyn crate::chat::ChatAdapter>| {
+            let row = AgentSessionRow {
+                id: session_id.to_owned(),
+                kind: kind.to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: parent_id.map(str::to_owned),
+                title: None,
+                read_only: parent_id.is_some(),
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            };
+            let run = agents.spawn_test_chat_run(
+                session_id,
+                program.clone(),
+                args.clone(),
+                std::path::PathBuf::from(&workspace_path),
+                adapter,
+            );
+            agents
+                .store()
+                .insert_agent_session_started(
+                    &row,
+                    &massorca_core_store::SessionOrigin::default(),
+                    Some(&run.run_id),
+                    false,
+                )
+                .unwrap();
+            {
+                let mut journals = super::super::lock(&agents.inner.journals);
+                let state = JournalState::open(agents.store(), session_id).unwrap();
+                journals.insert(session_id.to_owned(), state);
+            }
+            run
+        };
+
+        // 1. Top-level session interrupted transitions to Idle (no parent to notify).
+        let parent_id = new_id();
+        let _parent_run = insert_chat(
+            &parent_id,
+            "claude",
+            None,
+            Box::<crate::chat::TestAdapter>::default(),
+        );
+        agents.prompt(&parent_id, "top-level task", false).unwrap();
+        let interrupted = agents.chat_interrupt(&parent_id).unwrap();
+        assert!(interrupted.interrupted);
+        assert_eq!(
+            agents.show(&parent_id).unwrap().activity.map(|a| a.state),
+            Some(ActivityState::Idle)
+        );
+        assert!(agents.queue_list(&parent_id).unwrap().items.is_empty());
+
+        // 2. Delegated child interrupted by user notifies parent with `interrupted`.
+        let child_int_id = new_id();
+        let child_int_run = insert_chat(
+            &child_int_id,
+            "claude",
+            Some(&parent_id),
+            Box::<crate::chat::TestAdapter>::default(),
+        );
+        agents.prompt(&child_int_id, "child work", false).unwrap();
+        let child_int = agents.chat_interrupt(&child_int_id).unwrap();
+        assert!(child_int.interrupted);
+        assert!(child_int_run.finished.load(Ordering::SeqCst));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let noticed = loop {
+            let items = agents.store().list_queued_prompts(&parent_id).unwrap();
+            if let Some(item) = items.iter().find(|row| {
+                row.text.contains(&child_int_id) && row.text.contains("finished: interrupted.")
+            }) {
+                break item.text.clone();
+            }
+            // If parent drained it already, check delivered requests.
+            if agents.show(&parent_id).unwrap().activity.map(|a| a.state)
+                == Some(ActivityState::Working)
+            {
+                let history = agents
+                    .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                        session: parent_id.clone(),
+                        before: None,
+                        limit: None,
+                    })
+                    .unwrap();
+                if let Some(text) = history.items.iter().find_map(|item| match &item.body {
+                    ChatItemBody::UserMessage { text, .. }
+                        if text.contains(&child_int_id)
+                            && text.contains("finished: interrupted.") =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                }) {
+                    break text;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for parent interrupt notice"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(noticed.contains("finished: interrupted."), "{noticed}");
+
+        // 3. Delegated Antigravity ACP child cancelled via `stopReason: "cancelled"` notifies parent with `cancelled`.
+        let child_acp_id = new_id();
+        let child_acp_run = insert_chat(
+            &child_acp_id,
+            "antigravity",
+            Some(&parent_id),
+            Box::<crate::chat::AntigravityAdapter>::default(),
+        );
+        // Simulate opening handshake and turn in flight on the ACP adapter.
+        let init_line = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
+        let _ = super::super::lock(&child_acp_run.adapter).opening();
+        agents.on_chat_line(
+            &child_acp_id,
+            &child_acp_run.run_id,
+            crate::chat::pipe::Line::Text(init_line.to_owned()),
+        );
+        let open_line = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-child-1"}}"#;
+        agents.on_chat_line(
+            &child_acp_id,
+            &child_acp_run.run_id,
+            crate::chat::pipe::Line::Text(open_line.to_owned()),
+        );
+        agents
+            .prompt(&child_acp_id, "acp child work", false)
+            .unwrap();
+        let cancel_line = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#;
+        agents.on_chat_line(
+            &child_acp_id,
+            &child_acp_run.run_id,
+            crate::chat::pipe::Line::Text(cancel_line.to_owned()),
+        );
+        assert!(child_acp_run.finished.load(Ordering::SeqCst));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let queued = agents.store().list_queued_prompts(&parent_id).unwrap();
+            let in_queue = queued.iter().any(|row| {
+                row.text.contains(&child_acp_id) && row.text.contains("finished: cancelled.")
+            });
+            let history = agents
+                .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                    session: parent_id.clone(),
+                    before: None,
+                    limit: None,
+                })
+                .unwrap();
+            let in_history = history.items.iter().any(|item| match &item.body {
+                ChatItemBody::UserMessage { text, .. } => {
+                    text.contains(&child_acp_id) && text.contains("finished: cancelled.")
+                }
+                _ => false,
+            });
+            if in_queue || in_history {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for parent ACP cancelled notice"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 4. Delegated child interrupted by its own parent does NOT enqueue a notice.
+        let child_by_parent_id = new_id();
+        let _child_by_parent_run = insert_chat(
+            &child_by_parent_id,
+            "claude",
+            Some(&parent_id),
+            Box::<crate::chat::TestAdapter>::default(),
+        );
+        agents
+            .prompt(&child_by_parent_id, "parent will cancel me", false)
+            .unwrap();
+        let project_id = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .project_id;
+        let parent_identity = Arc::new(crate::RunIdentity {
+            session: parent_id.clone(),
+            workspace: workspace_id.clone(),
+            project: project_id,
+            workspace_only: false,
+        });
+        let parent_caller = agents.for_caller(Some(parent_identity));
+        assert!(
+            parent_caller
+                .chat_interrupt(&child_by_parent_id)
+                .unwrap()
+                .interrupted
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let queued = agents.store().list_queued_prompts(&parent_id).unwrap();
+        assert!(
+            !queued
+                .iter()
+                .any(|row| row.text.contains(&child_by_parent_id)),
+            "parent-interrupted child must not notify parent: {queued:?}"
+        );
+
+        agents.stop_chat_run(&child_int_id, true);
+        agents.stop_chat_run(&child_acp_id, true);
+        agents.stop_chat_run(&child_by_parent_id, true);
+        agents.stop_chat_run(&parent_id, true);
     }
 }

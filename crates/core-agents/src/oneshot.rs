@@ -3,6 +3,7 @@
 //! scratch folder outside every workspace that is removed afterwards, and keeps no session row, terminal or transcript.
 //! The naming rules live in [`crate::title`]; the output is matched there and never logged or returned, except as the slug.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,13 +15,17 @@ use massorca_core_store::new_id;
 use massorca_protocol::codes;
 
 use crate::account_check::{account_command, account_strip_names, collect, read_limited};
+use crate::catalog::Catalog;
 use crate::credentials;
 use crate::kind::{CredentialsDecl, KindDecl, OneshotDecl, OptionalArgDecl, PROMPT_PLACEHOLDER};
 use crate::probe::cached_probe;
 use crate::process_tree;
 use crate::sessions::{AgentError, Agents};
 use crate::state_file;
-use crate::title::{plain_reply, title_prompt, title_slug, validated_prompt};
+use crate::title::{
+    derive_human_title, human_title, human_title_prompt, plain_reply, title_prompt, title_slug,
+    validated_prompt,
+};
 
 /// How often a running title run is checked for its end.
 const POLL: Duration = Duration::from_millis(25);
@@ -45,6 +50,15 @@ pub struct TitleRequest {
     pub model: Option<String>,
     pub prompt: String,
     pub reply: Option<String>,
+}
+
+/// Result of generating a human-readable chat title, with optional fallback across kinds or deterministic derivation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedTitle {
+    /// Human-readable title (2-6 words preserving prompt language and capitalization).
+    pub title: String,
+    /// Whether the title came from an LLM one-shot run (`true`) or deterministic prompt derivation (`false`).
+    pub from_oneshot: bool,
 }
 
 /// The time limit of a title run: [`TITLE_TIMEOUT`], unless [`TITLE_TIMEOUT_ENV`] shortens it.
@@ -237,11 +251,24 @@ fn wait_until(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
 /// The title a run names, or the refusal it ends with. A run that exits with a failure, prints no usable title or does
 /// not start is `agent.oneshot_failed`; one past its limit is `agent.oneshot_timeout`. Output is never in the error.
 pub(crate) fn title_of(run: OneshotRun, kind: &str) -> Result<String, AgentError> {
+    extract_title(run, kind, title_slug)
+}
+
+/// The human-readable title a run names, preserving language and capitalization, or the refusal it ends with.
+pub(crate) fn human_title_of(run: OneshotRun, kind: &str) -> Result<String, AgentError> {
+    extract_title(run, kind, human_title)
+}
+
+fn extract_title(
+    run: OneshotRun,
+    kind: &str,
+    parse: fn(&str) -> Option<String>,
+) -> Result<String, AgentError> {
     match run {
         OneshotRun::Finished {
             code: Some(0),
             output,
-        } => title_slug(&output).ok_or_else(|| failed(kind, "it printed no usable title")),
+        } => parse(&output).ok_or_else(|| failed(kind, "it printed no usable title")),
         OneshotRun::Finished {
             code: Some(code), ..
         } => Err(failed(kind, &format!("it exited with status {code}"))),
@@ -300,12 +327,140 @@ impl Agents {
             .ok_or_else(|| no_usable_account(&decl.id))?;
         let account = self.title_account(&decl.id, request.account.as_deref())?;
         let home = self.title_home(&decl.id, &account, credentials)?;
-        let model_args = match (request.model.as_deref(), oneshot.model_flag_reuse) {
+        let run = self.execute_oneshot(
+            &decl,
+            &program,
+            oneshot,
+            credentials,
+            &home,
+            request.model.as_deref(),
+            &text,
+            timeout,
+        )?;
+        title_of(run, &decl.id)
+    }
+
+    /// Generates a human-readable session title (2 to 6 words preserving the prompt's language and capitalization).
+    ///
+    /// Uses `request.kind`'s one-shot form when declared and backed by a usable account; otherwise falls back to
+    /// another enabled kind that declares `oneshot` with an active account, or deterministically derives a clean
+    /// human-readable 2-6 word title from the first prompt.
+    pub fn generate_human_title(
+        &self,
+        request: TitleRequest,
+        timeout: Duration,
+    ) -> Result<GeneratedTitle, AgentError> {
+        let prompt = validated_prompt(&request.prompt)?;
+        let reply = request.reply.as_deref().map(plain_reply);
+        let text = human_title_prompt(&prompt, reply.as_deref());
+
+        if let Ok((decl, program)) = self.startable_kind(&request.kind)
+            && let Some(oneshot) = decl.oneshot.as_ref()
+            && let Some(credentials) = decl.credentials.as_ref()
+            && let Ok(account) = self.title_account(&decl.id, request.account.as_deref())
+            && let Ok(home) = self.title_home(&decl.id, &account, credentials)
+        {
+            let run = self.execute_oneshot(
+                &decl,
+                &program,
+                oneshot,
+                credentials,
+                &home,
+                request.model.as_deref(),
+                &text,
+                timeout,
+            )?;
+            let title = human_title_of(run, &decl.id)?;
+            return Ok(GeneratedTitle {
+                title,
+                from_oneshot: true,
+            });
+        }
+
+        if let Some(title) = self.try_fallback_oneshot(&request.kind, &text, timeout) {
+            return Ok(GeneratedTitle {
+                title,
+                from_oneshot: true,
+            });
+        }
+
+        derive_human_title(&prompt)
+            .map(|title| GeneratedTitle {
+                title,
+                from_oneshot: false,
+            })
+            .ok_or_else(|| failed(&request.kind, "the prompt holds no usable title"))
+    }
+
+    /// Tries other enabled kinds that declare `oneshot` and have a usable active account, without forwarding the
+    /// original kind's model id.
+    fn try_fallback_oneshot(
+        &self,
+        excluded_kind: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Option<String> {
+        let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let mut seen = HashSet::new();
+        for entry in &catalog.entries {
+            if entry.id == excluded_kind || !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            let Ok((decl, program)) = self.startable_kind(&entry.id) else {
+                continue;
+            };
+            let Some(oneshot) = decl.oneshot.as_ref() else {
+                continue;
+            };
+            let Some(credentials) = decl.credentials.as_ref() else {
+                continue;
+            };
+            let Ok(Some(account)) = self.store().get_active_agent_account(&decl.id) else {
+                continue;
+            };
+            let Ok(home) = self.title_home(&decl.id, &account, credentials) else {
+                continue;
+            };
+            let Ok(run) = self.execute_oneshot(
+                &decl,
+                &program,
+                oneshot,
+                credentials,
+                &home,
+                None,
+                text,
+                timeout,
+            ) else {
+                continue;
+            };
+            if let Ok(title) = human_title_of(run, &decl.id) {
+                return Some(title);
+            }
+        }
+        None
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared one-shot runner for both slug and human-readable title generation"
+    )]
+    fn execute_oneshot(
+        &self,
+        decl: &KindDecl,
+        program: &Path,
+        oneshot: &OneshotDecl,
+        credentials: &CredentialsDecl,
+        home: &Path,
+        model: Option<&str>,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<OneshotRun, AgentError> {
+        let model_args = match (model, oneshot.model_flag_reuse) {
             (Some(model), true) => decl.option_args(Some(model), None)?,
             _ => Vec::new(),
         };
-        let optional_args = listed_optional_args(&decl, &program, oneshot);
-        let args = oneshot_args(oneshot, &text, &optional_args, &model_args);
+        let optional_args = listed_optional_args(decl, program, oneshot);
+        let args = oneshot_args(oneshot, text, &optional_args, &model_args);
         let scratch = Scratch::create(self.profile_dir()).map_err(|error| {
             AgentError::new(
                 codes::AGENT_ONESHOT_FAILED,
@@ -316,16 +471,16 @@ impl Agents {
             )
         })?;
         let mut command = oneshot_command(
-            &program,
+            program,
             &args,
-            &home,
+            home,
             &credentials.home_env,
-            &account_strip_names(&decl),
+            &account_strip_names(decl),
             scratch.path(),
         );
         let run = run_title(&mut command, timeout);
         drop(scratch);
-        title_of(run, &decl.id)
+        Ok(run)
     }
 
     /// The account a title run uses: the one `account` names, else the kind's active one. Any account that is not there is
@@ -687,5 +842,115 @@ mod tests {
             )
             .expect_err("refused");
         assert_eq!(unknown.code, codes::AGENT_CREDENTIALS_INVALID);
+    }
+
+    #[test]
+    fn generate_human_title_derives_clean_title_when_no_oneshot_kind_is_available() {
+        let (agents, _, _profile) =
+            crate::sessions::tests::service_with(Arc::new(OneKind(fake_kind(None))));
+        let mut req = request("fake", None);
+        req.prompt = "Explora el proyecto y explícame la arquitectura del backend".to_owned();
+        let generated = agents
+            .generate_human_title(req, Duration::from_secs(1))
+            .expect("deterministic fallback");
+        assert!(!generated.from_oneshot);
+        assert_eq!(generated.title, "Explora el proyecto y explícame");
+    }
+
+    #[test]
+    fn generate_human_title_falls_back_to_another_enabled_oneshot_kind_with_active_account() {
+        struct TwoKinds(Vec<PackageKind>);
+        impl KindPackages for TwoKinds {
+            fn kinds(&self) -> Vec<PackageKind> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir for script");
+        #[cfg(windows)]
+        let helper_prog = {
+            let cmd = dir.path().join("title-helper.cmd");
+            fs::write(&cmd, "@echo off\r\necho Refactor OAuth Session Cache\r\n").unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let helper_prog = {
+            let sh = dir.path().join("title-helper.sh");
+            fs::write(&sh, "#!/bin/sh\necho 'Refactor OAuth Session Cache'\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&sh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sh, perms).unwrap();
+            sh
+        };
+
+        let no_oneshot = json!({
+            "id": "codex-like",
+            "name": "Codex Like",
+            "program": [std::env::current_exe().unwrap().to_string_lossy()],
+            "credentials": { "home_env": "CODEX_FAKE_HOME", "files": ["token.json"] }
+        })
+        .to_string();
+        let with_oneshot = json!({
+            "id": "claude-like",
+            "name": "Claude Like",
+            "program": [helper_prog.to_string_lossy()],
+            "credentials": { "home_env": "CLAUDE_FAKE_HOME", "files": ["token.json"] },
+            "oneshot": { "args": ["-p", "{prompt}"] }
+        })
+        .to_string();
+
+        let kinds = TwoKinds(vec![
+            PackageKind {
+                kind_id: "codex-like".to_owned(),
+                package_id: "massorca.codex-like".to_owned(),
+                version: "0.1.0".to_owned(),
+                state: PackageState::Enabled,
+                decl: Ok(no_oneshot),
+            },
+            PackageKind {
+                kind_id: "claude-like".to_owned(),
+                package_id: "massorca.claude-like".to_owned(),
+                version: "0.1.0".to_owned(),
+                state: PackageState::Enabled,
+                decl: Ok(with_oneshot),
+            },
+        ]);
+        let (agents, _, profile) = crate::sessions::tests::service_with(Arc::new(kinds));
+
+        // Create and activate an account for `claude-like` in the temporary profile.
+        let account_id = new_id();
+        let home = profile
+            .path()
+            .join("agents")
+            .join("accounts")
+            .join("claude-like")
+            .join(&account_id);
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("token.json"), r#"{"ok":true}"#).unwrap();
+        agents
+            .store()
+            .insert_agent_account(&massorca_core_store::AgentAccountRow {
+                id: account_id.clone(),
+                kind: "claude-like".to_owned(),
+                label: "work".to_owned(),
+                created_at: massorca_core_store::now_ms(),
+                identity: None,
+                state: "signed_in".to_owned(),
+                origin: "import".to_owned(),
+            })
+            .unwrap();
+        agents
+            .store()
+            .set_active_agent_account("claude-like", &account_id)
+            .unwrap();
+
+        let mut req = request("codex-like", None);
+        req.model = Some("o3-codex-only".to_owned());
+        let generated = agents
+            .generate_human_title(req, Duration::from_secs(5))
+            .expect("fallback oneshot succeeds");
+        assert!(generated.from_oneshot);
+        assert_eq!(generated.title, "Refactor OAuth Session Cache");
     }
 }

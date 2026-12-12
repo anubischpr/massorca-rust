@@ -6,14 +6,25 @@ use massorca_protocol::codes;
 use crate::launch::check_prompt;
 use crate::sessions::AgentError;
 
-/// Most words of a title.
+/// Most words of a workspace slug.
 const TITLE_WORDS: usize = 4;
-/// Most characters of a title.
+/// Most characters of a workspace slug.
 const TITLE_MAX_CHARS: usize = 48;
+/// Most words of a human-readable session title.
+const HUMAN_TITLE_MAX_WORDS: usize = 6;
+/// Most characters of a human-readable session title.
+const HUMAN_TITLE_MAX_CHARS: usize = 80;
 /// The most of a reply the title request carries, in bytes; a title of four words needs little more.
 const TITLE_REPLY_BYTES: usize = 4 * 1024;
-/// The request for the title: English ASCII of two to four words, one line, whatever language the chat is in.
+/// The request for a workspace slug: English ASCII of two to four words, one line, whatever language the chat is in.
 const TITLE_INSTRUCTION: &str = "Name this coding chat with a short task title of 2 to 4 English words, using only ASCII letters, digits and spaces, whatever language the request is in. Output ONLY the title on one line, with no quotes, labels or punctuation, and nothing else.";
+/// The request for a human-readable session title: 2 to 6 words preserving the prompt's language and capitalization.
+const HUMAN_TITLE_INSTRUCTION: &str = "Name this coding chat with a concise human-readable title of 2 to 6 words in the same language as the request, preserving natural capitalization. Output ONLY the title on one line, with no quotes, labels, markdown or trailing punctuation, and nothing else.";
+/// Trailing connector words trimmed when a long prompt is deterministically truncated to a 2-6 word title.
+const DANGLING_CONNECTORS: [&str; 26] = [
+    "a", "an", "and", "at", "but", "con", "de", "del", "el", "en", "for", "in", "la", "las", "los",
+    "o", "of", "on", "or", "para", "por", "que", "the", "to", "with", "y",
+];
 /// The labels a reply may put before its title, compared without case: `Title: Fix login` names the title `Fix login`.
 const TITLE_LABELS: [&str; 6] = [
     "title",
@@ -132,12 +143,150 @@ fn fold_letter(ch: char) -> Option<&'static str> {
 /// when there is one, the agent's first reply (cut to [`TITLE_REPLY_BYTES`]). Every line break and run of whitespace becomes
 /// one space: a Windows `.cmd` launcher refuses an argument that holds a line break (decision 0167).
 pub fn title_prompt(prompt: &str, reply: Option<&str>) -> String {
-    let mut text = format!("{TITLE_INSTRUCTION} First request: {}", prompt.trim());
+    build_title_prompt(TITLE_INSTRUCTION, prompt, reply)
+}
+
+/// The one line a human-readable session title run receives as its prompt: 2 to 6 words preserving the prompt's
+/// language and capitalization, collapsed onto one line for Windows `.cmd` launchers.
+pub fn human_title_prompt(prompt: &str, reply: Option<&str>) -> String {
+    build_title_prompt(HUMAN_TITLE_INSTRUCTION, prompt, reply)
+}
+
+fn build_title_prompt(instruction: &str, prompt: &str, reply: Option<&str>) -> String {
+    let mut text = format!("{instruction} First request: {}", prompt.trim());
     if let Some(reply) = reply.map(str::trim).filter(|reply| !reply.is_empty()) {
         text.push_str(" The agent's first reply: ");
         text.push_str(cut_at_char_boundary(reply, TITLE_REPLY_BYTES));
     }
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extracts a human-readable session title (2 to 6 words preserving language and capitalization, at most
+/// [`HUMAN_TITLE_MAX_CHARS`] characters, no control characters) from an agent's one-shot reply.
+pub fn human_title(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| human_title_of_line(line, false))
+}
+
+/// Deterministically derives a clean human-readable 2 to 6 word title from the user's first prompt, preserving its
+/// language and capitalization when no one-shot LLM title is available.
+pub fn derive_human_title(prompt: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in prompt.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(title) = human_title_of_line(line, true) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+/// Extracts a cleaned human-readable title from one line. When `trim_dangling` is true and the line has more than
+/// [`HUMAN_TITLE_MAX_WORDS`] words, trailing connector words left by truncation are dropped while keeping at least 2 words.
+fn human_title_of_line(line: &str, trim_dangling: bool) -> Option<String> {
+    let stripped = strip_list_prefix(without_label(line));
+    let cleaned: String = stripped
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let all_words: Vec<&str> = cleaned
+        .split_whitespace()
+        .map(clean_human_token)
+        .filter(|word| !word.is_empty() && word.chars().any(char::is_alphanumeric))
+        .collect();
+    if all_words.is_empty() {
+        return None;
+    }
+    let truncated_by_count = all_words.len() > HUMAN_TITLE_MAX_WORDS;
+    let mut words: Vec<&str> = all_words.into_iter().take(HUMAN_TITLE_MAX_WORDS).collect();
+    if trim_dangling && truncated_by_count {
+        while words.len() > 2
+            && DANGLING_CONNECTORS.contains(&words.last().unwrap_or(&"").to_lowercase().as_str())
+        {
+            words.pop();
+        }
+    }
+    let mut title = String::new();
+    let mut char_len = 0usize;
+    for word in words {
+        let word_chars = word.chars().count();
+        let next_len = if title.is_empty() {
+            word_chars
+        } else {
+            char_len + 1 + word_chars
+        };
+        if next_len > HUMAN_TITLE_MAX_CHARS {
+            if title.is_empty() {
+                title = word.chars().take(HUMAN_TITLE_MAX_CHARS).collect();
+            }
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+            char_len += 1;
+        }
+        title.push_str(word);
+        char_len += word_chars;
+    }
+    (!title.is_empty()).then_some(title)
+}
+
+/// Removes leading markdown heading markers, blockquotes, bullets, or numbered list prefixes (`1. `, `2) `).
+fn strip_list_prefix(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(after) = rest
+            .strip_prefix('#')
+            .or_else(|| rest.strip_prefix('>'))
+            .or_else(|| rest.strip_prefix('•'))
+        {
+            rest = after.trim_start();
+            continue;
+        }
+        if let Some(after) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+        {
+            rest = after.trim_start();
+            continue;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Some(after_num) = rest.get(digits..)
+            && let Some(after_sep) = after_num
+                .strip_prefix(". ")
+                .or_else(|| after_num.strip_prefix(") "))
+        {
+            rest = after_sep.trim_start();
+            continue;
+        }
+        break;
+    }
+    rest
+}
+
+/// Strips outer markdown/quote wrappers and trailing sentence punctuation while preserving internal characters
+/// (`v2.0`, `C++`, `O'Brien`, accents, and non-Latin scripts).
+fn clean_human_token(raw: &str) -> &str {
+    const WRAPPERS: [char; 11] = ['*', '`', '"', '\'', '“', '”', '‘', '’', '«', '»', '~'];
+    const TRAILING_PUNCT: [char; 8] = ['.', ',', ';', ':', '!', '?', '—', '–'];
+    let mut current = raw;
+    loop {
+        let next = current
+            .trim_matches(WRAPPERS)
+            .trim_end_matches(TRAILING_PUNCT);
+        if next.len() == current.len() {
+            return next;
+        }
+        current = next;
+    }
 }
 
 /// The longest prefix of `text` that is at most `max` bytes long and ends on a character boundary.
@@ -340,5 +489,94 @@ mod tests {
     #[test]
     fn a_reply_keeps_its_line_breaks_and_loses_other_control_characters() {
         assert_eq!(plain_reply("a\u{7}b\nc\td\r"), "ab\nc\td\r");
+    }
+
+    #[test]
+    fn human_title_preserves_language_capitalization_and_up_to_six_words() {
+        assert_eq!(
+            human_title("Fix OAuth Token Refresh Bug").as_deref(),
+            Some("Fix OAuth Token Refresh Bug")
+        );
+        assert_eq!(
+            human_title("Explorar la arquitectura de autenticación").as_deref(),
+            Some("Explorar la arquitectura de autenticación")
+        );
+        assert_eq!(
+            human_title("日本語のログイン修正").as_deref(),
+            Some("日本語のログイン修正")
+        );
+        assert_eq!(
+            human_title("One Two Three Four Five Six Seven Eight").as_deref(),
+            Some("One Two Three Four Five Six")
+        );
+    }
+
+    #[test]
+    fn human_title_strips_labels_markdown_quotes_and_trailing_punctuation() {
+        assert_eq!(
+            human_title("**Title:** \"Fix v2.0 login bug.\"").as_deref(),
+            Some("Fix v2.0 login bug")
+        );
+        assert_eq!(
+            human_title("Título: `Arreglar sesión ACP`!").as_deref(),
+            Some("Arreglar sesión ACP")
+        );
+        assert_eq!(
+            human_title("\n---\n# Update C++ Parser Rules\nsecond line").as_deref(),
+            Some("Update C++ Parser Rules")
+        );
+        assert_eq!(human_title("!!! ??? ..."), None);
+    }
+
+    #[test]
+    fn human_title_prompt_is_one_line_and_preserves_prompt_language() {
+        let text = human_title_prompt("Explora\nel proyecto\r\nauth", Some("Voy a revisar"));
+        assert!(!text.contains('\r') && !text.contains('\n'), "{text:?}");
+        assert!(text.contains("2 to 6 words"), "{text}");
+        assert!(text.contains("same language"), "{text}");
+        assert!(
+            text.contains("First request: Explora el proyecto auth"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("The agent's first reply: Voy a revisar"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn derive_human_title_builds_clean_two_to_six_word_title_from_prompt() {
+        assert_eq!(
+            derive_human_title("Fix the login bug").as_deref(),
+            Some("Fix the login bug")
+        );
+        assert_eq!(
+            derive_human_title("Check why tests fail in the CI pipeline every morning").as_deref(),
+            Some("Check why tests fail")
+        );
+        assert_eq!(
+            derive_human_title("Explora el proyecto y explícame la arquitectura del backend")
+                .as_deref(),
+            Some("Explora el proyecto y explícame")
+        );
+        assert_eq!(
+            derive_human_title("```\ncode\n```\n- 1. Refactor ACP mode switching logic.")
+                .as_deref(),
+            Some("Refactor ACP mode switching logic")
+        );
+        assert_eq!(derive_human_title("   \n\t...!!!"), None);
+    }
+
+    #[test]
+    fn human_title_respects_max_chars_without_control_chars() {
+        let long = format!("{} {}", "A".repeat(50), "B".repeat(50));
+        let title = human_title(&long).expect("title");
+        assert_eq!(title, "A".repeat(50));
+        let single_long = "Z".repeat(120);
+        let cut = human_title(&single_long).expect("cut");
+        assert_eq!(cut.chars().count(), HUMAN_TITLE_MAX_CHARS);
+        let with_ctrl = derive_human_title("Fix\u{7}login\tbug").expect("clean");
+        assert!(!with_ctrl.chars().any(char::is_control));
+        assert_eq!(with_ctrl, "Fix login bug");
     }
 }
