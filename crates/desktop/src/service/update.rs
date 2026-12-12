@@ -150,6 +150,8 @@ pub enum StoreUpdate {
     AutoRouteOffered(bool),
     /// Whether the service offers Bot Teams Swarm Mode (`team-swarm/1`, decision 0250).
     TeamSwarmOffered(bool),
+    /// Whether the service offers Workspace `/massorca:swarm` (`workspace-swarm/1`).
+    WorkspaceSwarmOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -160,6 +162,11 @@ pub enum StoreUpdate {
     TeamRoom(TeamRoomRead),
     /// What a read of one team's Swarm Mode state answered; the newest answer per team is kept.
     TeamSwarm(TeamSwarmRead),
+    /// One coordinator session's Workspace `/massorca:swarm` snapshot, or `None` when none exists.
+    WorkspaceSwarmRead {
+        coordinator_session_id: String,
+        swarm: Option<massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot>,
+    },
     /// What the extension reads learned: the installed packages and the catalogue, each replaced as a whole.
     Extensions(ExtensionsRead),
     /// One installed extension package's settings, read or updated via `extension-settings/1`.
@@ -370,6 +377,8 @@ pub struct StoreState {
     pub team_swarm_offered: bool,
     /// The Swarm Mode state read so far, by the service's team id.
     pub team_swarms: TeamSwarms,
+    /// Whether the service offers Workspace `/massorca:swarm` (`workspace-swarm/1`).
+    pub workspace_swarm_offered: bool,
     /// Workspace `/massorca:swarm` snapshots read so far, keyed by `coordinator_session_id`.
     pub workspace_swarms:
         BTreeMap<String, massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot>,
@@ -510,6 +519,7 @@ impl Default for StoreState {
             team_rooms: TeamRooms::new(),
             team_swarm_offered: false,
             team_swarms: TeamSwarms::new(),
+            workspace_swarm_offered: false,
             workspace_swarms: BTreeMap::new(),
             hosts: Vec::new(),
             devices: None,
@@ -591,6 +601,7 @@ impl StoreState {
                     self.teams = None;
                     self.team_swarm_offered = false;
                     self.team_swarms.clear();
+                    self.workspace_swarm_offered = false;
                     self.workspace_swarms.clear();
                     self.extensions = None;
                     self.extension_settings = false;
@@ -635,6 +646,8 @@ impl StoreState {
                 self.workspaces.retain(|w| w.id != id);
                 self.git.remove(&id);
                 self.awaiting_session.remove(&id);
+                self.workspace_swarms
+                    .retain(|_, snapshot| snapshot.mission.workspace_id != id);
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
                 terminals.sort_by(terminal_order);
@@ -682,6 +695,7 @@ impl StoreState {
                 if let Some(queues) = &mut self.agent_queues {
                     queues.remove(&id);
                 }
+                self.workspace_swarms.remove(&id);
             }
             StoreUpdate::AgentKindsResync(kinds) => {
                 self.declared_agent_kinds = kinds;
@@ -746,6 +760,7 @@ impl StoreState {
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
             StoreUpdate::TeamSwarmOffered(offered) => self.team_swarm_offered = offered,
+            StoreUpdate::WorkspaceSwarmOffered(offered) => self.workspace_swarm_offered = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -779,6 +794,22 @@ impl StoreState {
             }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
             StoreUpdate::TeamSwarm(read) => keep_newest_swarm(&mut self.team_swarms, read),
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id,
+                swarm,
+            } => match swarm {
+                Some(snapshot) => {
+                    let key = if snapshot.mission.coordinator_session_id.is_empty() {
+                        coordinator_session_id
+                    } else {
+                        snapshot.mission.coordinator_session_id.clone()
+                    };
+                    self.workspace_swarms.insert(key, snapshot);
+                }
+                None => {
+                    self.workspace_swarms.remove(&coordinator_session_id);
+                }
+            },
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
             StoreUpdate::ExtensionSettings(settings) => {
                 self.package_settings.insert(settings.id.clone(), settings);
@@ -3254,5 +3285,90 @@ mod tests {
             !state.agent_model_reading.contains("gentle-shell"),
             "an answer ends the read"
         );
+    }
+
+    #[test]
+    fn workspace_swarm_offered_and_snapshots_update_and_clear_on_disconnect_or_gone() {
+        use massorca_protocol::methods::workspace_swarm::{
+            WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+        };
+
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        assert!(!state.workspace_swarm_offered);
+        assert!(state.workspace_swarms.is_empty());
+
+        state.apply(StoreUpdate::WorkspaceSwarmOffered(true), now);
+        assert!(state.workspace_swarm_offered);
+
+        let snap = WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: "m1".to_owned(),
+                workspace_id: "w1".to_owned(),
+                coordinator_session_id: "s1".to_owned(),
+                title: "Refactor auth".to_owned(),
+                goal: "Split auth module".to_owned(),
+                status: WorkspaceSwarmMissionStatus::Active,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+                closed_at_ms: None,
+            },
+            members: Vec::new(),
+            messages: Vec::new(),
+            head_seq: 0,
+        };
+
+        state.apply(
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s1".to_owned(),
+                swarm: Some(snap.clone()),
+            },
+            now,
+        );
+        assert_eq!(state.workspace_swarms.get("s1"), Some(&snap));
+
+        // Reading `None` removes that coordinator's snapshot.
+        state.apply(
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s1".to_owned(),
+                swarm: None,
+            },
+            now,
+        );
+        assert!(!state.workspace_swarms.contains_key("s1"));
+
+        // Re-insert and verify AgentGone removes it.
+        state.apply(
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s1".to_owned(),
+                swarm: Some(snap.clone()),
+            },
+            now,
+        );
+        state.apply(StoreUpdate::AgentGone("s1".to_owned()), now);
+        assert!(!state.workspace_swarms.contains_key("s1"));
+
+        // Re-insert and verify WorkspaceGone removes it.
+        state.apply(
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s1".to_owned(),
+                swarm: Some(snap.clone()),
+            },
+            now,
+        );
+        state.apply(StoreUpdate::WorkspaceGone("w1".to_owned()), now);
+        assert!(!state.workspace_swarms.contains_key("s1"));
+
+        // Re-insert and verify disconnect clears both offered flag and snapshots.
+        state.apply(
+            StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s1".to_owned(),
+                swarm: Some(snap),
+            },
+            now,
+        );
+        state.apply(StoreUpdate::Connection(ConnectionState::Connecting), now);
+        assert!(!state.workspace_swarm_offered);
+        assert!(state.workspace_swarms.is_empty());
     }
 }

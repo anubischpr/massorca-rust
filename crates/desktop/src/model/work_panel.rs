@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use massorca_protocol::methods::workspace_swarm::WorkspaceSwarmMissionStatus;
+
 use super::terminals::{
     TerminalStatus, may_run, status_of, tab_title, unverifiable_text,
     workspace_terminals_with_pinned,
@@ -105,48 +107,145 @@ pub enum WorkStripTab {
     Swarm(SwarmTab),
 }
 
-/// Per-workspace override selecting an active side-question tab over the workspace's terminal tab.
-/// When absent for a workspace, [`work_strip`] defers to the terminal selection.
+/// Which non-terminal tab overrides the terminal selection in a workspace's Work panel strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkPanelTabOverride {
+    SideQuestion(String),
+    Swarm(String),
+}
+
+/// Per-workspace override selecting an active side-question or swarm tab over the workspace's
+/// terminal tab. When absent for a workspace, [`work_strip`] defers to the terminal selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkPanelSelection {
-    side_question_by_workspace: BTreeMap<String, String>,
+    override_by_workspace: BTreeMap<String, WorkPanelTabOverride>,
 }
+
+/// Alias for [`WorkPanelSelection`], which tracks active Workspace Swarm and Side Question tab
+/// overrides alongside terminal selection.
+pub type WorkspaceSwarmSelection = WorkPanelSelection;
 
 impl WorkPanelSelection {
     pub fn select_side_question(&mut self, workspace: &str, tab_id: &str) {
-        self.side_question_by_workspace
-            .insert(workspace.to_owned(), tab_id.to_owned());
+        self.override_by_workspace.insert(
+            workspace.to_owned(),
+            WorkPanelTabOverride::SideQuestion(tab_id.to_owned()),
+        );
     }
 
-    /// Clears any side-question tab override for `workspace`, returning selection to terminals.
+    /// Selects the Workspace Swarm tab (`mission_id`) in `workspace`'s Work panel strip.
+    pub fn select_swarm(&mut self, workspace: &str, mission_id: &str) {
+        self.override_by_workspace.insert(
+            workspace.to_owned(),
+            WorkPanelTabOverride::Swarm(mission_id.to_owned()),
+        );
+    }
+
+    /// Clears any non-terminal tab override for `workspace`, returning selection to terminals.
     pub fn clear_workspace(&mut self, workspace: &str) {
-        self.side_question_by_workspace.remove(workspace);
+        self.override_by_workspace.remove(workspace);
     }
 
     /// Drops any workspace override referencing a closed side-question tab.
     pub fn forget_side_question(&mut self, tab_id: &str) {
-        self.side_question_by_workspace
-            .retain(|_, selected| selected != tab_id);
+        self.override_by_workspace.retain(
+            |_, selected| !matches!(selected, WorkPanelTabOverride::SideQuestion(id) if id == tab_id),
+        );
+    }
+
+    /// Drops any workspace override referencing a closed or dismissed Swarm mission tab.
+    pub fn forget_swarm(&mut self, mission_id: &str) {
+        self.override_by_workspace.retain(
+            |_, selected| !matches!(selected, WorkPanelTabOverride::Swarm(id) if id == mission_id),
+        );
     }
 
     pub fn selected_side_question(&self, workspace: &str) -> Option<&str> {
-        self.side_question_by_workspace
-            .get(workspace)
-            .map(String::as_str)
+        match self.override_by_workspace.get(workspace) {
+            Some(WorkPanelTabOverride::SideQuestion(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn selected_swarm(&self, workspace: &str) -> Option<&str> {
+        match self.override_by_workspace.get(workspace) {
+            Some(WorkPanelTabOverride::Swarm(id)) => Some(id.as_str()),
+            _ => None,
+        }
     }
 }
 
-/// A workspace's combined Work panel strip: terminals first, then ephemeral side-question tabs.
+/// A workspace's combined Work panel strip: terminals first, then side-question tabs, then Swarm tabs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkStrip {
     pub tabs: Vec<WorkStripTab>,
     pub selected: Option<usize>,
 }
 
+/// Builds the [`SwarmTab`] entries visible in `workspace`'s Work panel strip from `state.workspace_swarms`.
+/// Lists non-closed missions for `active_session_id` plus any active missions in `workspace`,
+/// excluding missions locally dismissed via `dismissed_missions`.
+pub fn workspace_swarm_tabs(
+    state: &StoreState,
+    workspace: &str,
+    active_session_id: Option<&str>,
+    dismissed_missions: &BTreeSet<String>,
+) -> Vec<SwarmTab> {
+    let mut tabs: Vec<(bool, i64, SwarmTab)> = state
+        .workspace_swarms
+        .values()
+        .filter(|snapshot| {
+            snapshot.mission.workspace_id == workspace
+                && snapshot.mission.status != WorkspaceSwarmMissionStatus::Closed
+                && !dismissed_missions.contains(&snapshot.mission.id)
+                && (snapshot.mission.status == WorkspaceSwarmMissionStatus::Active
+                    || active_session_id
+                        .is_some_and(|sid| sid == snapshot.mission.coordinator_session_id))
+        })
+        .map(|snapshot| {
+            let active = snapshot.mission.status == WorkspaceSwarmMissionStatus::Active;
+            let title = if snapshot.mission.title.trim().is_empty() {
+                "Swarm".to_owned()
+            } else {
+                snapshot.mission.title.clone()
+            };
+            (
+                active,
+                snapshot.mission.created_at_ms,
+                SwarmTab {
+                    mission_id: snapshot.mission.id.clone(),
+                    workspace_id: snapshot.mission.workspace_id.clone(),
+                    coordinator_session_id: snapshot.mission.coordinator_session_id.clone(),
+                    title,
+                    active,
+                },
+            )
+        })
+        .collect();
+    tabs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.mission_id.cmp(&b.2.mission_id))
+    });
+    tabs.into_iter().map(|(_, _, tab)| tab).collect()
+}
+
 /// Combines a workspace's terminal tabs and ephemeral side-question tabs into one ordered strip.
 pub fn work_strip(
     terminals: &TerminalStrip,
     side_questions: &[SideQuestionTab],
+    workspace: &str,
+    selection: &WorkPanelSelection,
+) -> WorkStrip {
+    work_strip_with_swarm(terminals, side_questions, &[], workspace, selection)
+}
+
+/// Combines a workspace's terminal tabs, ephemeral side-question tabs, and Workspace Swarm tabs
+/// into one ordered strip.
+pub fn work_strip_with_swarm(
+    terminals: &TerminalStrip,
+    side_questions: &[SideQuestionTab],
+    swarms: &[SwarmTab],
     workspace: &str,
     selection: &WorkPanelSelection,
 ) -> WorkStrip {
@@ -163,13 +262,25 @@ pub fn work_strip(
             .cloned()
             .map(WorkStripTab::SideQuestion),
     );
-    let chosen_sq = selection.selected_side_question(workspace).and_then(|id| {
-        tabs.iter().position(|tab| match tab {
-            WorkStripTab::SideQuestion(sq) => sq.id == id,
+    tabs.extend(
+        swarms
+            .iter()
+            .filter(|tab| tab.workspace_id == workspace)
+            .cloned()
+            .map(WorkStripTab::Swarm),
+    );
+    let chosen_override = match selection.override_by_workspace.get(workspace) {
+        Some(WorkPanelTabOverride::SideQuestion(id)) => tabs.iter().position(|tab| match tab {
+            WorkStripTab::SideQuestion(sq) => sq.id == *id,
             WorkStripTab::Terminal(_) | WorkStripTab::Swarm(_) => false,
-        })
-    });
-    let selected = chosen_sq
+        }),
+        Some(WorkPanelTabOverride::Swarm(mission_id)) => tabs.iter().position(|tab| match tab {
+            WorkStripTab::Swarm(sw) => sw.mission_id == *mission_id,
+            WorkStripTab::Terminal(_) | WorkStripTab::SideQuestion(_) => false,
+        }),
+        None => None,
+    };
+    let selected = chosen_override
         .or_else(|| terminals.selected.filter(|&index| index < tabs.len()))
         .or((!tabs.is_empty()).then_some(0));
     WorkStrip { tabs, selected }
@@ -470,5 +581,164 @@ mod tests {
         assert_eq!(only_sq.tabs.len(), 1);
         assert_eq!(only_sq.selected, Some(0));
         assert!(matches!(only_sq.tabs[0], WorkStripTab::SideQuestion(ref sq) if sq.id == "sq-2"));
+    }
+
+    fn swarm_snapshot(
+        mission_id: &str,
+        workspace_id: &str,
+        coordinator_session_id: &str,
+        title: &str,
+        status: WorkspaceSwarmMissionStatus,
+        created_at_ms: i64,
+    ) -> massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot {
+        use massorca_protocol::methods::workspace_swarm::{
+            WorkspaceSwarmMission, WorkspaceSwarmSnapshot,
+        };
+        WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: mission_id.to_owned(),
+                workspace_id: workspace_id.to_owned(),
+                coordinator_session_id: coordinator_session_id.to_owned(),
+                title: title.to_owned(),
+                goal: "Coordinate work".to_owned(),
+                status,
+                created_at_ms,
+                updated_at_ms: created_at_ms,
+                closed_at_ms: None,
+            },
+            members: Vec::new(),
+            messages: Vec::new(),
+            head_seq: 0,
+        }
+    }
+
+    #[test]
+    fn work_strip_with_swarm_orders_and_switches_between_terminal_side_question_and_swarm() {
+        let terminals = terminal_strip(&two_in_w1(), "w1", &TerminalSelection::default());
+        let side_questions = vec![side_q("sq-1", "w1")];
+        let swarms = vec![SwarmTab {
+            mission_id: "m1".to_owned(),
+            workspace_id: "w1".to_owned(),
+            coordinator_session_id: "s1".to_owned(),
+            title: "Auth Swarm".to_owned(),
+            active: true,
+        }];
+        let mut selection = WorkspaceSwarmSelection::default();
+
+        // Ordering: Terminal(t1, t3), SideQuestion(sq-1), Swarm(m1).
+        let initial = work_strip_with_swarm(&terminals, &side_questions, &swarms, "w1", &selection);
+        assert_eq!(initial.tabs.len(), 4);
+        assert_eq!(initial.selected, Some(0));
+        assert!(matches!(initial.tabs[2], WorkStripTab::SideQuestion(_)));
+        assert!(
+            matches!(initial.tabs[3], WorkStripTab::Swarm(ref sw) if sw.mission_id == "m1" && sw.active)
+        );
+
+        // Selecting Swarm switches to index 3.
+        selection.select_swarm("w1", "m1");
+        assert_eq!(selection.selected_swarm("w1"), Some("m1"));
+        assert_eq!(selection.selected_side_question("w1"), None);
+        let on_swarm =
+            work_strip_with_swarm(&terminals, &side_questions, &swarms, "w1", &selection);
+        assert_eq!(on_swarm.selected, Some(3));
+
+        // Switching to SideQuestion replaces Swarm override cleanly.
+        selection.select_side_question("w1", "sq-1");
+        assert_eq!(selection.selected_swarm("w1"), None);
+        let on_sq = work_strip_with_swarm(&terminals, &side_questions, &swarms, "w1", &selection);
+        assert_eq!(on_sq.selected, Some(2));
+
+        // Switching back to Terminal clears the override.
+        selection.clear_workspace("w1");
+        let on_term = work_strip_with_swarm(&terminals, &side_questions, &swarms, "w1", &selection);
+        assert_eq!(on_term.selected, Some(0));
+
+        // Forgetting Swarm falls back to terminal selection.
+        selection.select_swarm("w1", "m1");
+        selection.forget_swarm("m1");
+        let after_forget =
+            work_strip_with_swarm(&terminals, &side_questions, &[], "w1", &selection);
+        assert_eq!(after_forget.tabs.len(), 3);
+        assert_eq!(after_forget.selected, Some(0));
+
+        // Workspace without terminals or side questions selects Swarm tab automatically.
+        let swarm_only = work_strip_with_swarm(
+            &TerminalStrip::default(),
+            &[],
+            &swarms,
+            "w1",
+            &WorkspaceSwarmSelection::default(),
+        );
+        assert_eq!(swarm_only.tabs.len(), 1);
+        assert_eq!(swarm_only.selected, Some(0));
+    }
+
+    #[test]
+    fn workspace_swarm_tabs_filters_by_workspace_status_session_and_dismissed() {
+        let mut state = StoreState::default();
+        state.workspace_swarms.insert(
+            "s-active".to_owned(),
+            swarm_snapshot(
+                "m-active",
+                "w1",
+                "s-active",
+                "Active mission",
+                WorkspaceSwarmMissionStatus::Active,
+                20,
+            ),
+        );
+        state.workspace_swarms.insert(
+            "s-done".to_owned(),
+            swarm_snapshot(
+                "m-done",
+                "w1",
+                "s-done",
+                "",
+                WorkspaceSwarmMissionStatus::Completed,
+                10,
+            ),
+        );
+        state.workspace_swarms.insert(
+            "s-closed".to_owned(),
+            swarm_snapshot(
+                "m-closed",
+                "w1",
+                "s-closed",
+                "Closed mission",
+                WorkspaceSwarmMissionStatus::Closed,
+                30,
+            ),
+        );
+        state.workspace_swarms.insert(
+            "s-other-ws".to_owned(),
+            swarm_snapshot(
+                "m-other",
+                "w2",
+                "s-other-ws",
+                "Other workspace",
+                WorkspaceSwarmMissionStatus::Active,
+                40,
+            ),
+        );
+
+        let empty_dismissed = BTreeSet::new();
+        // Viewing s-done shows both the active mission in w1 and s-done's completed mission (default title "Swarm").
+        let for_done = workspace_swarm_tabs(&state, "w1", Some("s-done"), &empty_dismissed);
+        assert_eq!(for_done.len(), 2);
+        assert_eq!(for_done[0].mission_id, "m-active");
+        assert!(for_done[0].active);
+        assert_eq!(for_done[1].mission_id, "m-done");
+        assert_eq!(for_done[1].title, "Swarm");
+        assert!(!for_done[1].active);
+
+        // Viewing an unrelated session in w1 hides completed m-done and closed m-closed, keeping active m-active.
+        let for_other = workspace_swarm_tabs(&state, "w1", Some("s-other"), &empty_dismissed);
+        assert_eq!(for_other.len(), 1);
+        assert_eq!(for_other[0].mission_id, "m-active");
+
+        // Dismissed missions are excluded.
+        let dismissed = BTreeSet::from(["m-active".to_owned()]);
+        let after_dismiss = workspace_swarm_tabs(&state, "w1", Some("s-other"), &dismissed);
+        assert!(after_dismiss.is_empty());
     }
 }

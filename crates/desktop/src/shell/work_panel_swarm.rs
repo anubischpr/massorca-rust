@@ -1,20 +1,2206 @@
 //! Workspace Swarm panel rendered inside the Work panel when `/massorca:swarm` is active.
+//! Provides `Overview | Board | Members` tabs (`SegmentedStyle::Pill`, default `Overview`) and
+//! an embedded read-only worker transcript drawer without leaving the main session view.
 
-use gpui::{AnyElement, Context, IntoElement, div};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled, StyledText, div, prelude::*, px,
+};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use massorca_protocol::methods::workspace_swarm::{
+    WorkspaceSwarmMember, WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState,
+    WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmMissionStatus,
+    WorkspaceSwarmSnapshot,
+};
+use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind as UiAgentKind};
+use massorca_ui::components::badge::{Badge, BadgeTone};
+use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
+use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
+use massorca_ui::components::segmented_control::{
+    Segment, SegmentedControl, SegmentedSize, SegmentedStyle,
+};
+use massorca_ui::components::transcript::TranscriptView;
+use massorca_ui::tokens::{
+    RADIUS_FULL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
+    TYPE_CAPTION, TYPE_MONO_SM,
+};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 use super::Shell;
+use super::rail::agent_kind;
+use super::transcript_rows::transcript_rows_for_activity;
+use crate::model::agent_sessions::agent_of_kind;
+use crate::model::regions::Region;
+use crate::model::work_panel::{SwarmTab, workspace_swarm_tabs};
+use crate::service::StoreState;
 
+const OVERVIEW_COMPACT_LIMIT: usize = 6;
+const PROGRESS_TRACK_WIDTH: f32 = 36.0;
+
+/// Active tab inside the Work panel's Workspace Swarm view (`Overview | Board | Members`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WorkspaceSwarmPanelTab {
+    #[default]
+    Overview,
+    Board,
+    Members,
+}
+
+impl WorkspaceSwarmPanelTab {
+    pub(super) const ALL: [Self; 3] = [Self::Overview, Self::Board, Self::Members];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Board => "Board",
+            Self::Members => "Members",
+        }
+    }
+
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Board => 1,
+            Self::Members => 2,
+        }
+    }
+
+    pub(super) const fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Board,
+            2 => Self::Members,
+            _ => Self::Overview,
+        }
+    }
+}
+
+/// Shell-owned UI state for Workspace `/massorca:swarm` panels hosted inside the Work panel.
 #[derive(Debug, Default)]
-pub(super) struct WorkPanelSwarmState;
+pub(super) struct WorkPanelSwarmState {
+    active_tab: BTreeMap<String, WorkspaceSwarmPanelTab>,
+    summary_collapsed: BTreeSet<String>,
+    group_collapsed: BTreeSet<String>,
+    show_all_tasks: BTreeSet<String>,
+    inspecting_member: BTreeMap<String, String>,
+    watching_sessions: BTreeSet<String>,
+    activated_missions: BTreeSet<String>,
+    dismissed_missions: BTreeSet<String>,
+}
+
+impl WorkPanelSwarmState {
+    pub(super) fn tab_for(&self, mission_id: &str) -> WorkspaceSwarmPanelTab {
+        self.active_tab.get(mission_id).copied().unwrap_or_default()
+    }
+
+    pub(super) fn set_tab(&mut self, mission_id: &str, tab: WorkspaceSwarmPanelTab) {
+        self.active_tab.insert(mission_id.to_owned(), tab);
+    }
+
+    pub(super) fn inspecting_for(&self, mission_id: &str) -> Option<&str> {
+        self.inspecting_member.get(mission_id).map(String::as_str)
+    }
+
+    pub(super) fn set_inspecting(&mut self, mission_id: &str, member_id: String) {
+        self.inspecting_member
+            .insert(mission_id.to_owned(), member_id);
+        self.active_tab
+            .insert(mission_id.to_owned(), WorkspaceSwarmPanelTab::Members);
+    }
+
+    pub(super) fn clear_inspecting(&mut self, mission_id: &str) {
+        self.inspecting_member.remove(mission_id);
+    }
+}
 
 impl Shell {
+    /// Returns the visible [`SwarmTab`] entries for `workspace` from `StoreState.workspace_swarms`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by work_panel.rs strip wiring in Phase 2 integration"
+        )
+    )]
+    pub(super) fn workspace_swarm_tabs(
+        &self,
+        state: &StoreState,
+        workspace: &str,
+    ) -> Vec<SwarmTab> {
+        let active_session_id = self.model.snapshot().active_session.as_deref();
+        workspace_swarm_tabs(
+            state,
+            workspace,
+            active_session_id,
+            &self.work_panel_swarm.dismissed_missions,
+        )
+    }
+
+    /// Selects a Workspace Swarm tab in `workspace`'s Work panel strip.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by work_panel.rs WorkTabsAction::Select in Phase 2 integration"
+        )
+    )]
+    pub(super) fn select_workspace_swarm_tab(
+        &mut self,
+        workspace: &str,
+        mission_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.work_panel_swarm.dismissed_missions.remove(mission_id);
+        self.side_questions
+            .selection
+            .select_swarm(workspace, mission_id);
+        cx.notify();
+    }
+
+    /// Dismisses a Workspace Swarm tab from `workspace`'s Work panel strip without cancelling the mission.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by work_panel.rs WorkTabsAction::Close in Phase 2 integration"
+        )
+    )]
+    pub(super) fn close_workspace_swarm_tab(
+        &mut self,
+        _workspace: &str,
+        mission_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.work_panel_swarm
+            .dismissed_missions
+            .insert(mission_id.to_owned());
+        self.side_questions.selection.forget_swarm(mission_id);
+        self.stop_swarm_inspect_watches();
+        cx.notify();
+    }
+
+    /// Auto-opens `Region::WorkPanel` and activates the `Swarm` tab once when a new active
+    /// Workspace Swarm mission appears for the open session or current workspace.
+    pub(super) fn sync_workspace_swarms(&mut self, cx: &mut Context<Self>) {
+        let state = self.store.read(cx).state();
+        let active_mission_ids: BTreeSet<String> = state
+            .workspace_swarms
+            .values()
+            .map(|snap| snap.mission.id.clone())
+            .collect();
+        self.work_panel_swarm
+            .activated_missions
+            .retain(|id| active_mission_ids.contains(id));
+        self.work_panel_swarm
+            .dismissed_missions
+            .retain(|id| active_mission_ids.contains(id));
+
+        let active_session = self.model.snapshot().active_session.as_deref();
+        let current_workspace = self.model.current_workspace();
+        let target = state
+            .workspace_swarms
+            .values()
+            .find(|snap| {
+                snap.mission.status == WorkspaceSwarmMissionStatus::Active
+                    && !self
+                        .work_panel_swarm
+                        .activated_missions
+                        .contains(&snap.mission.id)
+                    && !self
+                        .work_panel_swarm
+                        .dismissed_missions
+                        .contains(&snap.mission.id)
+                    && (active_session
+                        .is_some_and(|sid| sid == snap.mission.coordinator_session_id)
+                        || current_workspace.is_some_and(|ws| ws == snap.mission.workspace_id))
+            })
+            .map(|snap| (snap.mission.workspace_id.clone(), snap.mission.id.clone()));
+
+        if let Some((workspace_id, mission_id)) = target {
+            self.work_panel_swarm
+                .activated_missions
+                .insert(mission_id.clone());
+            self.side_questions
+                .selection
+                .select_swarm(&workspace_id, &mission_id);
+            self.model.show_region(Region::WorkPanel);
+        }
+    }
+
+    fn inspect_swarm_member(
+        &mut self,
+        mission_id: &str,
+        member_id: String,
+        session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.work_panel_swarm.set_inspecting(mission_id, member_id);
+        if let Some(sid) = session_id
+            && let Some(service) = &self.service
+            && self.work_panel_swarm.watching_sessions.insert(sid.clone())
+        {
+            service.watch_chat(&sid);
+        }
+        cx.notify();
+    }
+
+    fn close_swarm_inspect(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        self.work_panel_swarm.clear_inspecting(mission_id);
+        self.stop_swarm_inspect_watches();
+        cx.notify();
+    }
+
+    fn stop_swarm_inspect_watches(&mut self) {
+        if let Some(service) = &self.service {
+            let main_watched = self.chat_watched.as_deref();
+            for sid in std::mem::take(&mut self.work_panel_swarm.watching_sessions) {
+                if main_watched != Some(sid.as_str()) {
+                    service.unwatch_chat(&sid);
+                }
+            }
+        } else {
+            self.work_panel_swarm.watching_sessions.clear();
+        }
+    }
+
+    /// Renders the Workspace Swarm panel (`Overview | Board | Members`) inside the Work panel.
     pub(super) fn render_workspace_swarm_panel(
         &mut self,
-        _mission_id: &str,
-        _coordinator_session_id: &str,
-        _cx: &mut Context<Self>,
+        mission_id: &str,
+        coordinator_session_id: &str,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = &self.work_panel_swarm;
-        div().into_any_element()
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let snapshot = {
+            let state = self.store.read(cx).state();
+            state
+                .workspace_swarms
+                .get(coordinator_session_id)
+                .filter(|snap| mission_id.is_empty() || snap.mission.id == mission_id)
+                .or_else(|| {
+                    state
+                        .workspace_swarms
+                        .values()
+                        .find(|snap| snap.mission.id == mission_id)
+                })
+                .cloned()
+        };
+
+        let Some(snapshot) = snapshot else {
+            return div()
+                .debug_selector(|| "workspace-swarm-panel-empty".to_owned())
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(px(SPACE_4))
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child("No active Swarm mission"),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("Run /massorca:swarm in this workspace to coordinate workers."),
+                )
+                .into_any_element();
+        };
+
+        let active_tab = self.work_panel_swarm.tab_for(&snapshot.mission.id);
+        let segments: Vec<Segment> = WorkspaceSwarmPanelTab::ALL
+            .into_iter()
+            .map(|tab| Segment::text(tab.label()))
+            .collect();
+        let mission_key = snapshot.mission.id.clone();
+        let shell_tab = cx.entity().downgrade();
+        let tabs = SegmentedControl::new(
+            format!("workspace-swarm-tabs-{}", snapshot.mission.id),
+            "Workspace swarm tabs",
+            segments,
+        )
+        .selected(active_tab.index())
+        .style(SegmentedStyle::Pill)
+        .size(SegmentedSize::Compact)
+        .on_change(move |index, _, cx| {
+            let next = WorkspaceSwarmPanelTab::from_index(index);
+            let _ = shell_tab.update(cx, |shell, cx| {
+                shell.work_panel_swarm.set_tab(&mission_key, next);
+                cx.notify();
+            });
+        });
+
+        let (status_label, status_tone) = mission_status_badge(snapshot.mission.status);
+        let header = div()
+            .debug_selector(|| "workspace-swarm-header".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(SPACE_2))
+            .border_b_1()
+            .border_color(p.border.subtle)
+            .child(div().flex_1().min_w_0().child(tabs))
+            .child(Badge::tag(status_label).tone(status_tone));
+
+        let inspecting_member = self
+            .work_panel_swarm
+            .inspecting_for(&snapshot.mission.id)
+            .and_then(|member_id| {
+                snapshot
+                    .members
+                    .iter()
+                    .find(|member| member.id == member_id)
+                    .cloned()
+            });
+
+        let body = if active_tab == WorkspaceSwarmPanelTab::Members
+            && let Some(member) = inspecting_member
+        {
+            self.render_member_inspect_drawer(&snapshot.mission.id, &member, &theme, cx)
+        } else {
+            let content = match active_tab {
+                WorkspaceSwarmPanelTab::Overview => self.render_overview_tab(&snapshot, &theme, cx),
+                WorkspaceSwarmPanelTab::Board => render_board_tab(&snapshot, &theme),
+                WorkspaceSwarmPanelTab::Members => self.render_members_tab(&snapshot, &theme, cx),
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    ScrollArea::new(format!("workspace-swarm-scroll-{}", snapshot.mission.id))
+                        .axis(ScrollAxis::Vertical)
+                        .child(div().p(px(SPACE_3)).child(content)),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .debug_selector(|| "workspace-swarm-panel".to_owned())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_overview_tab(
+        &self,
+        snapshot: &WorkspaceSwarmSnapshot,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let mission = &snapshot.mission;
+        let tasks = worker_tasks(&snapshot.members);
+        let total = tasks.len();
+        let done = tasks
+            .iter()
+            .filter(|member| member.state == WorkspaceSwarmMemberState::Done)
+            .count();
+
+        let mut col = div()
+            .debug_selector(|| "workspace-swarm-overview".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_3));
+
+        // Mission goal header
+        let title_text = if mission.title.trim().is_empty() {
+            "Workspace Swarm".to_owned()
+        } else {
+            mission.title.clone()
+        };
+        let mut goal_card = div()
+            .debug_selector(|| "workspace-swarm-goal-header".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .p(px(SPACE_3))
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .child(
+                div()
+                    .text_style(TYPE_BODY_STRONG)
+                    .text_color(p.text.primary)
+                    .child(title_text),
+            );
+        if !mission.goal.trim().is_empty() {
+            goal_card = goal_card.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(mission.goal.clone()),
+            );
+        }
+        col = col.child(goal_card);
+
+        // Collapsible summary card "{done} of {total} tasks done"
+        col = col.child(self.render_overview_summary_card(mission, &tasks, done, total, theme, cx));
+
+        // Collapsible work group / thread card with progress bar + "{done}/{total}" + worker pills
+        col = col.child(
+            div()
+                .debug_selector(|| "workspace-swarm-threads-heading".to_owned())
+                .pt(px(SPACE_1))
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(p.text.primary)
+                .child("Work groups"),
+        );
+        col = col.child(self.render_overview_group_card(mission, &tasks, done, total, theme, cx));
+
+        col.into_any_element()
+    }
+
+    fn render_overview_summary_card(
+        &self,
+        mission: &WorkspaceSwarmMission,
+        tasks: &[&WorkspaceSwarmMember],
+        done: usize,
+        total: usize,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let collapsed = self
+            .work_panel_swarm
+            .summary_collapsed
+            .contains(&mission.id);
+        let show_all = self.work_panel_swarm.show_all_tasks.contains(&mission.id);
+        let has_killed = tasks
+            .iter()
+            .any(|m| m.state == WorkspaceSwarmMemberState::Killed);
+        let has_working = tasks
+            .iter()
+            .any(|m| m.state == WorkspaceSwarmMemberState::Working);
+
+        let (summary_icon, summary_icon_color) = if total > 0 && done == total {
+            (IconName::CircleCheck, p.status.success_fg)
+        } else if has_killed {
+            (IconName::CircleAlert, p.status.danger_fg)
+        } else if has_working {
+            (IconName::LoaderCircle, p.accent.fg)
+        } else {
+            (IconName::CircleDashed, p.text.tertiary)
+        };
+
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let shell_toggle = cx.entity().downgrade();
+        let toggle_mission = mission.id.clone();
+
+        let header = div()
+            .id(format!("workspace-swarm-summary-toggle-{}", mission.id))
+            .debug_selector(|| "workspace-swarm-summary-toggle".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    if !shell
+                        .work_panel_swarm
+                        .summary_collapsed
+                        .remove(&toggle_mission)
+                    {
+                        shell
+                            .work_panel_swarm
+                            .summary_collapsed
+                            .insert(toggle_mission.clone());
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                Icon::new(summary_icon)
+                    .size(IconSize::Small)
+                    .color(summary_icon_color),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(format!("{done} of {total}")),
+                    )
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child("tasks done"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
+
+        let mut card = div()
+            .debug_selector(|| "workspace-swarm-overview-summary".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
+
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        if tasks.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child("Waiting for Coordinator to assign workers."),
+            );
+            return card.into_any_element();
+        }
+
+        let visible_count = if show_all {
+            tasks.len()
+        } else {
+            tasks.len().min(OVERVIEW_COMPACT_LIMIT)
+        };
+        let shell_inspect = cx.entity().downgrade();
+
+        for member in &tasks[..visible_count] {
+            let task_label = member_task_label(member);
+            let meta = format_member_meta(
+                Some(member_role_label(member.role)),
+                member.kind.as_deref(),
+                member.model.as_deref(),
+                member.effort.as_deref(),
+            );
+            let pill = worker_pill(
+                format!("workspace-swarm-summary-pill-{}", member.id),
+                format!("workspace-swarm-summary-pill-{}", member.id),
+                member,
+                &mission.id,
+                &shell_inspect,
+                theme,
+            );
+            let member_id = member.id.clone();
+            card = card.child(
+                div()
+                    .debug_selector(move || format!("workspace-swarm-summary-row-{member_id}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .child(member_state_icon(member.state, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_style(TYPE_BODY_SM)
+                                    .text_color(p.text.primary)
+                                    .child(task_label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_style(TYPE_CAPTION)
+                                    .text_color(p.text.tertiary)
+                                    .child(meta),
+                            ),
+                    )
+                    .child(pill),
+            );
+        }
+
+        if tasks.len() > OVERVIEW_COMPACT_LIMIT {
+            let toggle_more = cx.entity().downgrade();
+            let more_mission = mission.id.clone();
+            let toggle_label = if show_all {
+                "Show less".to_owned()
+            } else {
+                format!("+{} more", tasks.len() - OVERVIEW_COMPACT_LIMIT)
+            };
+            card = card.child(
+                div()
+                    .id(format!("workspace-swarm-show-more-{}", mission.id))
+                    .debug_selector(|| "workspace-swarm-show-more".to_owned())
+                    .flex()
+                    .items_center()
+                    .px(px(SPACE_3))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, _, cx| {
+                        let _ = toggle_more.update(cx, |shell, cx| {
+                            if !shell.work_panel_swarm.show_all_tasks.remove(&more_mission) {
+                                shell
+                                    .work_panel_swarm
+                                    .show_all_tasks
+                                    .insert(more_mission.clone());
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(toggle_label),
+                    ),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_overview_group_card(
+        &self,
+        mission: &WorkspaceSwarmMission,
+        tasks: &[&WorkspaceSwarmMember],
+        done: usize,
+        total: usize,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let collapsed = self.work_panel_swarm.group_collapsed.contains(&mission.id);
+        let (status_word, dot_color) = match mission.status {
+            WorkspaceSwarmMissionStatus::Active => ("Active", p.accent.r#default),
+            WorkspaceSwarmMissionStatus::Completed => ("Done", p.status.success_fg),
+            WorkspaceSwarmMissionStatus::Closed => ("Closed", p.text.tertiary),
+            WorkspaceSwarmMissionStatus::Unknown => ("Pending", p.text.tertiary),
+        };
+        let ratio = if total == 0 {
+            0.0
+        } else {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        };
+        let bar_color = if mission.status == WorkspaceSwarmMissionStatus::Completed
+            || (total > 0 && done == total)
+        {
+            p.status.success_fg
+        } else {
+            p.accent.r#default
+        };
+        let progress_bar = div()
+            .debug_selector(|| "workspace-swarm-group-progress".to_owned())
+            .w(px(PROGRESS_TRACK_WIDTH))
+            .h(px(4.0))
+            .rounded(px(RADIUS_FULL))
+            .bg(p.border.subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .w(px((PROGRESS_TRACK_WIDTH * ratio).round()))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(bar_color),
+            );
+
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let shell_toggle = cx.entity().downgrade();
+        let toggle_mission = mission.id.clone();
+        let group_title = if mission.title.trim().is_empty() {
+            "Swarm group".to_owned()
+        } else {
+            mission.title.clone()
+        };
+
+        let header = div()
+            .id(format!("workspace-swarm-group-toggle-{}", mission.id))
+            .debug_selector(|| "workspace-swarm-group-toggle".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    if !shell
+                        .work_panel_swarm
+                        .group_collapsed
+                        .remove(&toggle_mission)
+                    {
+                        shell
+                            .work_panel_swarm
+                            .group_collapsed
+                            .insert(toggle_mission.clone());
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(8.0))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(dot_color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(group_title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(status_word),
+                    ),
+            )
+            .child(progress_bar)
+            .child(
+                div()
+                    .flex_none()
+                    .tabular_figures()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.secondary)
+                    .child(format!("{done}/{total}")),
+            )
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
+
+        let mut card = div()
+            .debug_selector(|| "workspace-swarm-group".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
+
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let shell_inspect = cx.entity().downgrade();
+        for member in tasks {
+            let row_label = member_task_label(member);
+            let pill = worker_pill(
+                format!("workspace-swarm-group-pill-{}", member.id),
+                format!("workspace-swarm-group-pill-{}", member.id),
+                member,
+                &mission.id,
+                &shell_inspect,
+                theme,
+            );
+            let row_id = member.id.clone();
+            let mut row = div()
+                .id(format!("workspace-swarm-group-task-{}", member.id))
+                .debug_selector(move || format!("workspace-swarm-group-task-{row_id}"))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(7.0))
+                .border_t_1()
+                .border_color(p.border.subtle)
+                .child(member_state_icon(member.state, theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.secondary)
+                        .child(row_label),
+                );
+            if let Some(sid) = member.session_id.clone() {
+                let shell = shell_inspect.clone();
+                let mission_id = mission.id.clone();
+                let member_id = member.id.clone();
+                row = row
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, _, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.inspect_swarm_member(
+                                &mission_id,
+                                member_id.clone(),
+                                Some(sid.clone()),
+                                cx,
+                            );
+                        });
+                    });
+            }
+            card = card.child(row.child(pill));
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_members_tab(
+        &self,
+        snapshot: &WorkspaceSwarmSnapshot,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut col = div()
+            .debug_selector(|| "workspace-swarm-members".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2));
+
+        let ordered = ordered_members(snapshot);
+        let shell_inspect = cx.entity().downgrade();
+        for member in ordered {
+            col = col.child(render_member_card(
+                &snapshot.mission.id,
+                &member,
+                &shell_inspect,
+                theme,
+            ));
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_member_inspect_drawer(
+        &self,
+        mission_id: &str,
+        member: &WorkspaceSwarmMember,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let shell_back = cx.entity().downgrade();
+        let back_mission = mission_id.to_owned();
+        let (state_label, state_tone) = member_state_badge(member.state);
+        let (role_label, role_tone) = member_role_badge(member.role);
+        let meta = format_member_meta(
+            None,
+            member.kind.as_deref(),
+            member.model.as_deref(),
+            member.effort.as_deref(),
+        );
+
+        let top_bar = div()
+            .debug_selector(|| "workspace-swarm-inspect-header".to_owned())
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .p(px(SPACE_3))
+            .border_b_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(
+                        Button::new("workspace-swarm-inspect-back", "Back")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .leading_icon(IconName::ArrowLeft)
+                            .on_click(move |_, cx| {
+                                let _ = shell_back.update(cx, |shell, cx| {
+                                    shell.close_swarm_inspect(&back_mission, cx);
+                                });
+                            }),
+                    )
+                    .child(member_avatar(member, AgentIconSize::Small, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(member.name.clone()),
+                    )
+                    .child(Badge::tag(role_label).tone(role_tone))
+                    .child(Badge::tag(state_label).tone(state_tone)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.tertiary)
+                    .child(meta)
+                    .when_some(
+                        member
+                            .task_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        |row, title| row.child(format!("· {title}")),
+                    ),
+            );
+
+        let transcript_body = match member.session_id.as_deref() {
+            None => empty_inspect_body(
+                "No session transcript yet",
+                "This member does not have an attached agent session.",
+                theme,
+            ),
+            Some(sid) => {
+                let state = self.store.read(cx).state();
+                let transcript = self
+                    .chat_transcripts
+                    .get(sid)
+                    .or_else(|| state.chat.get(sid));
+                let is_working = member.state == WorkspaceSwarmMemberState::Working;
+                match transcript {
+                    Some(transcript) if !transcript.items().is_empty() => {
+                        let rows = transcript_rows_for_activity(transcript, &[], is_working);
+                        let assistant_name = member
+                            .kind
+                            .as_deref()
+                            .map(|k| ui_agent_kind(Some(k)).label().to_owned())
+                            .unwrap_or_else(|| member.name.clone());
+                        let older = cx.entity().downgrade();
+                        let sid_owned = sid.to_owned();
+                        let view = TranscriptView::new(
+                            format!("workspace-swarm-member-transcript-{sid}"),
+                            rows,
+                        )
+                        .assistant_name(assistant_name)
+                        .on_reach_top(move |_, cx| {
+                            let _ =
+                                older.update(cx, |shell, cx| shell.load_older_chat(&sid_owned, cx));
+                        });
+                        div().flex_1().min_h_0().child(view).into_any_element()
+                    }
+                    Some(_) | None => empty_inspect_body(
+                        if is_working {
+                            "Waiting for transcript items…"
+                        } else {
+                            "No transcript items recorded"
+                        },
+                        "Transcript updates stream here live in read-only mode.",
+                        theme,
+                    ),
+                }
+            }
+        };
+
+        div()
+            .debug_selector(|| "workspace-swarm-inspect-drawer".to_owned())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(transcript_body)
+            .into_any_element()
+    }
+}
+
+fn empty_inspect_body(title: &'static str, detail: &'static str, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    div()
+        .debug_selector(|| "workspace-swarm-inspect-empty".to_owned())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .p(px(SPACE_4))
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(p.text.primary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child(detail),
+        )
+        .into_any_element()
+}
+
+fn render_board_tab(snapshot: &WorkspaceSwarmSnapshot, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    if snapshot.messages.is_empty() {
+        return div()
+            .debug_selector(|| "workspace-swarm-board-empty".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .p(px(SPACE_3))
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .child(
+                div()
+                    .text_style(TYPE_BODY_STRONG)
+                    .text_color(p.text.primary)
+                    .child("No Swarm Board messages yet"),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child("Coordinator prompts, worker handoffs, @mentions, and Monitor alerts appear here."),
+            )
+            .into_any_element();
+    }
+
+    let mut col = div()
+        .debug_selector(|| "workspace-swarm-board".to_owned())
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2));
+
+    for msg in &snapshot.messages {
+        col = col.child(render_board_message_card(snapshot, msg, theme));
+    }
+
+    col.into_any_element()
+}
+
+fn render_board_message_card(
+    snapshot: &WorkspaceSwarmSnapshot,
+    msg: &WorkspaceSwarmMessage,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let sender_member = snapshot
+        .members
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(&msg.sender));
+    let sender_tone = sender_badge_tone(&msg.sender, sender_member.map(|m| m.role));
+    let badges = board_signal_badges(msg.signal.as_deref(), &msg.text);
+    let time_label = format_board_time(msg.created_at_ms);
+
+    let highlight_style = HighlightStyle {
+        color: Some(p.accent.fg.into()),
+        background_color: Some(p.accent.subtle_raised.into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..HighlightStyle::default()
+    };
+    let runs: Vec<(Range<usize>, HighlightStyle)> = mention_ranges(&msg.text, &msg.mentions)
+        .into_iter()
+        .map(|range| (range, highlight_style))
+        .collect();
+
+    let seq = msg.seq;
+    let mut header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_MONO_SM)
+                .text_color(p.text.tertiary)
+                .child(format!("#{seq}")),
+        );
+
+    if let Some(member) = sender_member {
+        header = header.child(member_avatar(member, AgentIconSize::XSmall, theme));
+    }
+    header = header
+        .child(Badge::tag(msg.sender.clone()).tone(sender_tone))
+        .children(
+            badges
+                .into_iter()
+                .map(|(label, tone)| Badge::tag(label).tone(tone)),
+        )
+        .child(div().flex_1())
+        .when(!time_label.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.tertiary)
+                    .child(time_label),
+            )
+        });
+
+    div()
+        .debug_selector(move || format!("workspace-swarm-board-msg-{seq}"))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .p(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .child(header)
+        .child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary)
+                .child(StyledText::new(msg.text.clone()).with_highlights(runs)),
+        )
+        .into_any_element()
+}
+
+fn render_member_card(
+    mission_id: &str,
+    member: &WorkspaceSwarmMember,
+    shell: &gpui::WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let (role_label, role_tone) = member_role_badge(member.role);
+    let (state_label, state_tone) = member_state_badge(member.state);
+    let meta = format_member_meta(
+        None,
+        member.kind.as_deref(),
+        member.model.as_deref(),
+        member.effort.as_deref(),
+    );
+    let task_title = member
+        .task_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let inspect_btn = member.session_id.clone().map(|sid| {
+        let shell = shell.clone();
+        let mission_id = mission_id.to_owned();
+        let member_id = member.id.clone();
+        Button::new(format!("workspace-swarm-inspect-{}", member.id), "Inspect")
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Compact)
+            .on_click(move |_, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.inspect_swarm_member(
+                        &mission_id,
+                        member_id.clone(),
+                        Some(sid.clone()),
+                        cx,
+                    );
+                });
+            })
+    });
+    let selector_key = member_selector_key(member);
+
+    div()
+        .debug_selector(move || format!("workspace-swarm-member-{selector_key}"))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .p(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(member_avatar(member, AgentIconSize::Medium, theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    div()
+                                        .text_style(TYPE_BODY_STRONG)
+                                        .text_color(p.text.primary)
+                                        .child(member.name.clone()),
+                                )
+                                .child(Badge::tag(role_label).tone(role_tone))
+                                .child(Badge::tag(state_label).tone(state_tone)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(meta),
+                        ),
+                ),
+        )
+        .when_some(task_title, |card, title| {
+            card.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(title),
+            )
+        })
+        .when_some(inspect_btn, |card, btn| {
+            card.child(div().flex().justify_end().child(btn))
+        })
+        .into_any_element()
+}
+
+fn worker_pill(
+    pill_id: String,
+    selector: String,
+    member: &WorkspaceSwarmMember,
+    mission_id: &str,
+    shell: &gpui::WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let mut pill = div()
+        .id(pill_id)
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(22.0))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_FULL))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.raised)
+        .child(member_avatar(member, AgentIconSize::XSmall, theme))
+        .child(
+            div()
+                .max_w(px(92.0))
+                .truncate()
+                .text_style(TYPE_CAPTION)
+                .text_color(p.text.primary)
+                .child(member.name.clone()),
+        );
+    if let Some(sid) = member.session_id.clone() {
+        let shell = shell.clone();
+        let mission_id = mission_id.to_owned();
+        let member_id = member.id.clone();
+        pill = pill
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.inspect_swarm_member(
+                        &mission_id,
+                        member_id.clone(),
+                        Some(sid.clone()),
+                        cx,
+                    );
+                });
+            });
+    }
+    pill.into_any_element()
+}
+
+fn member_avatar(member: &WorkspaceSwarmMember, size: AgentIconSize, theme: &Theme) -> AnyElement {
+    if member.role == WorkspaceSwarmMemberRole::Monitor && member.kind.is_none() {
+        let icon_size = match size {
+            AgentIconSize::XSmall | AgentIconSize::Name => IconSize::XSmall,
+            AgentIconSize::Small | AgentIconSize::Medium => IconSize::Small,
+            AgentIconSize::Large => IconSize::Medium,
+        };
+        let color = if member.state == WorkspaceSwarmMemberState::Awake {
+            theme.palette.status.info_fg
+        } else {
+            theme.palette.text.tertiary
+        };
+        return Icon::new(IconName::Eye)
+            .size(icon_size)
+            .color(color)
+            .into_any_element();
+    }
+    AgentIcon::new(ui_agent_kind(member.kind.as_deref()))
+        .size(size)
+        .into_any_element()
+}
+
+pub(super) fn ui_agent_kind(kind: Option<&str>) -> UiAgentKind {
+    let normalized = kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match normalized.as_deref() {
+        Some(k) => agent_kind(agent_of_kind(k)),
+        None => UiAgentKind::Unknown,
+    }
+}
+
+fn ordered_members(snapshot: &WorkspaceSwarmSnapshot) -> Vec<WorkspaceSwarmMember> {
+    let mut result = Vec::new();
+    let has_coordinator = snapshot
+        .members
+        .iter()
+        .any(|m| m.role == WorkspaceSwarmMemberRole::Coordinator);
+    let has_monitor = snapshot
+        .members
+        .iter()
+        .any(|m| m.role == WorkspaceSwarmMemberRole::Monitor);
+
+    if let Some(coord) = snapshot
+        .members
+        .iter()
+        .find(|m| m.role == WorkspaceSwarmMemberRole::Coordinator)
+    {
+        result.push(coord.clone());
+    } else if !has_coordinator {
+        result.push(WorkspaceSwarmMember {
+            id: format!("{}:coordinator", snapshot.mission.id),
+            mission_id: snapshot.mission.id.clone(),
+            name: "Coordinator".to_owned(),
+            role: WorkspaceSwarmMemberRole::Coordinator,
+            session_id: Some(snapshot.mission.coordinator_session_id.clone()),
+            kind: None,
+            model: None,
+            effort: None,
+            task_title: (!snapshot.mission.title.trim().is_empty())
+                .then(|| snapshot.mission.title.clone()),
+            state: if snapshot.mission.status == WorkspaceSwarmMissionStatus::Active {
+                WorkspaceSwarmMemberState::Working
+            } else {
+                WorkspaceSwarmMemberState::Done
+            },
+            created_at_ms: snapshot.mission.created_at_ms,
+            updated_at_ms: snapshot.mission.updated_at_ms,
+        });
+    }
+
+    if let Some(monitor) = snapshot
+        .members
+        .iter()
+        .find(|m| m.role == WorkspaceSwarmMemberRole::Monitor)
+    {
+        result.push(monitor.clone());
+    } else if !has_monitor {
+        let active = snapshot.mission.status == WorkspaceSwarmMissionStatus::Active;
+        result.push(WorkspaceSwarmMember {
+            id: format!("{}:monitor", snapshot.mission.id),
+            mission_id: snapshot.mission.id.clone(),
+            name: "Monitor".to_owned(),
+            role: WorkspaceSwarmMemberRole::Monitor,
+            session_id: None,
+            kind: None,
+            model: None,
+            effort: None,
+            task_title: Some(if active {
+                "Watching active swarm workers".to_owned()
+            } else {
+                "Sleeping until swarm resumes".to_owned()
+            }),
+            state: if active {
+                WorkspaceSwarmMemberState::Awake
+            } else {
+                WorkspaceSwarmMemberState::Sleeping
+            },
+            created_at_ms: snapshot.mission.created_at_ms,
+            updated_at_ms: snapshot.mission.updated_at_ms,
+        });
+    }
+
+    let mut workers: Vec<WorkspaceSwarmMember> = snapshot
+        .members
+        .iter()
+        .filter(|m| {
+            !matches!(
+                m.role,
+                WorkspaceSwarmMemberRole::Coordinator | WorkspaceSwarmMemberRole::Monitor
+            )
+        })
+        .cloned()
+        .collect();
+    workers.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    result.extend(workers);
+    result
+}
+
+fn worker_tasks(members: &[WorkspaceSwarmMember]) -> Vec<&WorkspaceSwarmMember> {
+    let mut tasks: Vec<&WorkspaceSwarmMember> = members
+        .iter()
+        .filter(|m| {
+            !matches!(
+                m.role,
+                WorkspaceSwarmMemberRole::Coordinator | WorkspaceSwarmMemberRole::Monitor
+            )
+        })
+        .collect();
+    tasks.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    tasks
+}
+
+fn member_selector_key(member: &WorkspaceSwarmMember) -> String {
+    match member.role {
+        WorkspaceSwarmMemberRole::Coordinator => "coordinator".to_owned(),
+        WorkspaceSwarmMemberRole::Monitor => "monitor".to_owned(),
+        _ => member.id.clone(),
+    }
+}
+
+fn member_task_label(member: &WorkspaceSwarmMember) -> String {
+    member
+        .task_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| member.name.clone())
+}
+
+fn member_state_icon(state: WorkspaceSwarmMemberState, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    let (icon, color) = match state {
+        WorkspaceSwarmMemberState::Done => (IconName::CircleCheck, p.status.success_fg),
+        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake => {
+            (IconName::CircleDot, p.accent.fg)
+        }
+        WorkspaceSwarmMemberState::Waiting => (IconName::Clock, p.status.warning_fg),
+        WorkspaceSwarmMemberState::Killed => (IconName::CircleAlert, p.status.danger_fg),
+        WorkspaceSwarmMemberState::Stopped
+        | WorkspaceSwarmMemberState::Sleeping
+        | WorkspaceSwarmMemberState::Unknown => (IconName::Circle, p.text.tertiary),
+    };
+    Icon::new(icon)
+        .size(IconSize::Small)
+        .color(color)
+        .into_any_element()
+}
+
+fn mission_status_badge(status: WorkspaceSwarmMissionStatus) -> (&'static str, BadgeTone) {
+    match status {
+        WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
+        WorkspaceSwarmMissionStatus::Completed => ("Done", BadgeTone::Success),
+        WorkspaceSwarmMissionStatus::Closed => ("Closed", BadgeTone::Neutral),
+        WorkspaceSwarmMissionStatus::Unknown => ("Pending", BadgeTone::Neutral),
+    }
+}
+
+fn member_role_label(role: WorkspaceSwarmMemberRole) -> &'static str {
+    match role {
+        WorkspaceSwarmMemberRole::Coordinator => "Coordinator",
+        WorkspaceSwarmMemberRole::Monitor => "Monitor",
+        WorkspaceSwarmMemberRole::Worker => "Worker",
+        WorkspaceSwarmMemberRole::Verifier => "Verifier",
+        WorkspaceSwarmMemberRole::Unknown => "Member",
+    }
+}
+
+fn member_role_badge(role: WorkspaceSwarmMemberRole) -> (&'static str, BadgeTone) {
+    match role {
+        WorkspaceSwarmMemberRole::Coordinator => ("Coordinator", BadgeTone::Accent),
+        WorkspaceSwarmMemberRole::Monitor => ("System", BadgeTone::Neutral),
+        WorkspaceSwarmMemberRole::Worker => ("Worker", BadgeTone::Neutral),
+        WorkspaceSwarmMemberRole::Verifier => ("Verifier", BadgeTone::Info),
+        WorkspaceSwarmMemberRole::Unknown => ("Member", BadgeTone::Neutral),
+    }
+}
+
+pub(super) fn member_state_badge(state: WorkspaceSwarmMemberState) -> (&'static str, BadgeTone) {
+    match state {
+        WorkspaceSwarmMemberState::Working => ("Working", BadgeTone::Accent),
+        WorkspaceSwarmMemberState::Waiting => ("Waiting", BadgeTone::Warning),
+        WorkspaceSwarmMemberState::Done => ("Done", BadgeTone::Success),
+        WorkspaceSwarmMemberState::Stopped => ("Stopped", BadgeTone::Neutral),
+        WorkspaceSwarmMemberState::Killed => ("Killed", BadgeTone::Danger),
+        WorkspaceSwarmMemberState::Awake => ("Awake", BadgeTone::Info),
+        WorkspaceSwarmMemberState::Sleeping => ("Sleeping", BadgeTone::Neutral),
+        WorkspaceSwarmMemberState::Unknown => ("Unknown", BadgeTone::Neutral),
+    }
+}
+
+pub(super) fn format_member_meta(
+    prefix: Option<&str>,
+    kind: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(prefix) = prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(prefix.to_owned());
+    }
+    if let Some(kind) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(kind.to_owned());
+    }
+    if let Some(model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(model.to_owned());
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(effort.to_owned());
+    }
+    if parts.is_empty() {
+        "default".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn sender_badge_tone(sender: &str, role: Option<WorkspaceSwarmMemberRole>) -> BadgeTone {
+    match role {
+        Some(WorkspaceSwarmMemberRole::Coordinator) => BadgeTone::Accent,
+        Some(WorkspaceSwarmMemberRole::Monitor) => BadgeTone::Info,
+        Some(WorkspaceSwarmMemberRole::Verifier) => BadgeTone::Warning,
+        Some(WorkspaceSwarmMemberRole::Worker | WorkspaceSwarmMemberRole::Unknown) => {
+            BadgeTone::Neutral
+        }
+        None => {
+            let lower = sender.trim().to_ascii_lowercase();
+            if lower == "coordinator" {
+                BadgeTone::Accent
+            } else if lower == "monitor" {
+                BadgeTone::Info
+            } else if lower.contains("verifier") {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
+            }
+        }
+    }
+}
+
+/// Extracts deduplicated signal badges (`[ready-for-review]`, `[done]`, `[blocked]`, `[stall]`)
+/// from the structured `signal` field and message `text`.
+pub(super) fn board_signal_badges(
+    signal: Option<&str>,
+    text: &str,
+) -> Vec<(&'static str, BadgeTone)> {
+    let signal_lower = signal.map(str::to_ascii_lowercase).unwrap_or_default();
+    let text_lower = text.to_ascii_lowercase();
+    let matches = |needle: &str, bracketed: &str| {
+        signal_lower.contains(needle) || text_lower.contains(bracketed)
+    };
+
+    let mut badges = Vec::new();
+    if matches("ready-for-review", "[ready-for-review]") {
+        badges.push(("Review", BadgeTone::Info));
+    }
+    if matches("done", "[done]") {
+        badges.push(("Done", BadgeTone::Success));
+    }
+    if matches("blocked", "[blocked]") {
+        badges.push(("Blocked", BadgeTone::Danger));
+    }
+    if matches("stall", "[stall]") {
+        badges.push(("Stall", BadgeTone::Warning));
+    }
+    badges
+}
+
+/// Finds byte ranges of `@mention` tokens in `text` for highlight rendering.
+pub(super) fn mention_ranges(text: &str, _known_mentions: &[String]) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let boundary_ok = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\n' | b'\r' | b'\t' | b'(' | b'[' | b':' | b','
+                );
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if boundary_ok && end > i + 1 {
+                ranges.push(i..end);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
+fn format_board_time(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let Ok(ts) = Timestamp::from_millisecond(ms) else {
+        return String::new();
+    };
+    let zone = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+    let dt = zone.to_datetime(ts);
+    format!("{:02}:{:02}", dt.hour(), dt.minute())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::StoreUpdate;
+    use crate::service::fixtures::agent;
+    use crate::shell::service_tests::{click, draw, rig};
+    use gpui::TestAppContext;
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState, RunType,
+    };
+    use massorca_protocol::methods::workspace_swarm::{
+        WorkspaceSwarmMember, WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState,
+        WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmMissionStatus,
+        WorkspaceSwarmSnapshot,
+    };
+
+    fn sample_snapshot(member_count: usize) -> WorkspaceSwarmSnapshot {
+        let mut members = vec![
+            WorkspaceSwarmMember {
+                id: "mem-coord".to_owned(),
+                mission_id: "m1".to_owned(),
+                name: "Coordinator".to_owned(),
+                role: WorkspaceSwarmMemberRole::Coordinator,
+                session_id: Some("s-coord".to_owned()),
+                kind: Some("claude".to_owned()),
+                model: Some("claude-opus-4-6".to_owned()),
+                effort: Some("high".to_owned()),
+                task_title: Some("Coordinate auth refactor".to_owned()),
+                state: WorkspaceSwarmMemberState::Working,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            },
+            WorkspaceSwarmMember {
+                id: "mem-mon".to_owned(),
+                mission_id: "m1".to_owned(),
+                name: "Monitor".to_owned(),
+                role: WorkspaceSwarmMemberRole::Monitor,
+                session_id: None,
+                kind: None,
+                model: None,
+                effort: None,
+                task_title: Some("Watching active workers".to_owned()),
+                state: WorkspaceSwarmMemberState::Awake,
+                created_at_ms: 2,
+                updated_at_ms: 2,
+            },
+        ];
+        for idx in 1..=member_count {
+            let (kind, role, state) = match idx % 3 {
+                1 => (
+                    "claude",
+                    WorkspaceSwarmMemberRole::Worker,
+                    WorkspaceSwarmMemberState::Done,
+                ),
+                2 => (
+                    "codex",
+                    WorkspaceSwarmMemberRole::Worker,
+                    WorkspaceSwarmMemberState::Working,
+                ),
+                _ => (
+                    "antigravity",
+                    WorkspaceSwarmMemberRole::Verifier,
+                    WorkspaceSwarmMemberState::Waiting,
+                ),
+            };
+            members.push(WorkspaceSwarmMember {
+                id: format!("mem-w{idx}"),
+                mission_id: "m1".to_owned(),
+                name: format!("worker-{idx}"),
+                role,
+                session_id: Some(format!("s-w{idx}")),
+                kind: Some(kind.to_owned()),
+                model: Some(format!("model-{idx}")),
+                effort: Some("high".to_owned()),
+                task_title: Some(format!("Implement slice {idx}")),
+                state,
+                created_at_ms: 10 + idx as i64,
+                updated_at_ms: 20 + idx as i64,
+            });
+        }
+        WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: "m1".to_owned(),
+                workspace_id: "w1".to_owned(),
+                coordinator_session_id: "s-coord".to_owned(),
+                title: "Auth refactor".to_owned(),
+                goal: "Split token verification and add tests".to_owned(),
+                status: WorkspaceSwarmMissionStatus::Active,
+                created_at_ms: 1,
+                updated_at_ms: 30,
+                closed_at_ms: None,
+            },
+            members,
+            messages: vec![
+                WorkspaceSwarmMessage {
+                    seq: 1,
+                    mission_id: "m1".to_owned(),
+                    sender: "Coordinator".to_owned(),
+                    text: "@worker-1 own token parser".to_owned(),
+                    signal: None,
+                    mentions: vec!["worker-1".to_owned()],
+                    created_at_ms: 1_700_000_000_000,
+                },
+                WorkspaceSwarmMessage {
+                    seq: 2,
+                    mission_id: "m1".to_owned(),
+                    sender: "worker-1".to_owned(),
+                    text: "@Coordinator [ready-for-review] parser done".to_owned(),
+                    signal: Some("ready-for-review".to_owned()),
+                    mentions: vec!["Coordinator".to_owned()],
+                    created_at_ms: 1_700_000_060_000,
+                },
+                WorkspaceSwarmMessage {
+                    seq: 3,
+                    mission_id: "m1".to_owned(),
+                    sender: "Monitor".to_owned(),
+                    text: "@worker-2 [stall] waiting for output".to_owned(),
+                    signal: Some("stall".to_owned()),
+                    mentions: vec!["worker-2".to_owned()],
+                    created_at_ms: 1_700_000_120_000,
+                },
+            ],
+            head_seq: 3,
+        }
+    }
+
+    #[test]
+    fn board_signal_badges_and_mention_ranges_extract_expected_tokens() {
+        let badges = board_signal_badges(
+            Some("ready-for-review"),
+            "@Coordinator [ready-for-review] [done] handoff",
+        );
+        assert_eq!(
+            badges,
+            vec![("Review", BadgeTone::Info), ("Done", BadgeTone::Success)]
+        );
+
+        let text = "Hello @worker-1, please check (@verifier_2) and email@example.com";
+        let ranges = mention_ranges(text, &[]);
+        let tokens: Vec<&str> = ranges.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(tokens, vec!["@worker-1", "@verifier_2"]);
+    }
+
+    #[test]
+    fn member_state_badge_maps_all_protocol_states_and_labs() {
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Working),
+            ("Working", BadgeTone::Accent)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Waiting),
+            ("Waiting", BadgeTone::Warning)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Done),
+            ("Done", BadgeTone::Success)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Stopped),
+            ("Stopped", BadgeTone::Neutral)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Killed),
+            ("Killed", BadgeTone::Danger)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Awake),
+            ("Awake", BadgeTone::Info)
+        );
+        assert_eq!(
+            member_state_badge(WorkspaceSwarmMemberState::Sleeping),
+            ("Sleeping", BadgeTone::Neutral)
+        );
+
+        assert_eq!(ui_agent_kind(Some("claude")), UiAgentKind::Claude);
+        assert_eq!(ui_agent_kind(Some("codex")), UiAgentKind::Codex);
+        assert_eq!(ui_agent_kind(Some("antigravity")), UiAgentKind::Antigravity);
+        assert_eq!(ui_agent_kind(None), UiAgentKind::Unknown);
+    }
+
+    #[gpui::test]
+    fn workspace_swarm_panel_renders_overview_board_members_and_inspect_drawer(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        let mut worker = agent("s-w1", "w1", 2);
+        worker.run = RunType::Chat;
+        worker.unlisted = true;
+
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord, worker]))
+            .expect("agents");
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmOffered(true))
+            .expect("offered");
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(sample_snapshot(3)),
+            })
+            .expect("swarm");
+        rig.updates
+            .send(StoreUpdate::Chat {
+                session: "s-w1".to_owned(),
+                event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                    items: vec![ChatItem {
+                        id: "item-1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        turn: None,
+                        parent: None,
+                        at_ms: 100,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "Token parser implemented.".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                    }],
+                    has_older: false,
+                    cursor: ChatCursor {
+                        epoch: "e1".to_owned(),
+                        seq: 1,
+                    },
+                    latest_turn: None,
+                    activity: None,
+                })),
+            })
+            .expect("worker chat");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+        });
+        cx.run_until_parked();
+
+        // Store observer auto-opened Region::WorkPanel and selected Swarm tab m1.
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(shell.model().region_visible(Region::WorkPanel));
+            assert_eq!(
+                shell.side_questions.selection.selected_swarm("w1"),
+                Some("m1")
+            );
+        });
+
+        struct SwarmPanelProbe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for SwarmPanelProbe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let panel = self
+                    .shell
+                    .update(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| SwarmPanelProbe { shell: shell_weak });
+        draw(probe_cx);
+
+        // Default tab is Overview: goal header, summary card, work group, and task rows render.
+        assert!(probe_cx.debug_bounds("workspace-swarm-panel").is_some());
+        assert!(probe_cx.debug_bounds("workspace-swarm-overview").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-goal-header")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-overview-summary")
+                .is_some()
+        );
+        assert!(probe_cx.debug_bounds("workspace-swarm-group").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w1")
+                .is_some()
+        );
+
+        // Collapse and re-expand the summary card.
+        click(probe_cx, "workspace-swarm-summary-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w1")
+                .is_none()
+        );
+        click(probe_cx, "workspace-swarm-summary-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w1")
+                .is_some()
+        );
+
+        // Switch to Board tab -> verify messages #1, #2, #3.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_swarm
+                .set_tab("m1", WorkspaceSwarmPanelTab::Board);
+            cx.notify();
+        });
+        probe_cx.run_until_parked();
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("workspace-swarm-board").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-2")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-3")
+                .is_some()
+        );
+
+        // Switch to Members tab -> verify Coordinator, Monitor, and workers, then inspect worker-1.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_swarm
+                .set_tab("m1", WorkspaceSwarmPanelTab::Members);
+            cx.notify();
+        });
+        probe_cx.run_until_parked();
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("workspace-swarm-members").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-member-coordinator")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-member-monitor")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-member-mem-w1")
+                .is_some()
+        );
+
+        click(probe_cx, "button:workspace-swarm-inspect-mem-w1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-inspect-drawer")
+                .is_some()
+        );
+        // Main session stays on s-coord without leaving the main session view.
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert_eq!(
+                shell.model().snapshot().active_session.as_deref(),
+                Some("s-coord")
+            );
+        });
+
+        // Back button returns to Members list.
+        click(probe_cx, "button:workspace-swarm-inspect-back");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-inspect-drawer")
+                .is_none()
+        );
+        assert!(probe_cx.debug_bounds("workspace-swarm-members").is_some());
+    }
+
+    #[gpui::test]
+    fn workspace_swarm_panel_switches_pill_tabs_paginates_and_handles_strip_close_reselect(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord]))
+            .expect("agents");
+        let mut snap = sample_snapshot(8);
+        snap.messages.clear();
+        snap.head_seq = 0;
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(snap),
+            })
+            .expect("swarm");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+        });
+        cx.run_until_parked();
+
+        struct Probe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let panel = self
+                    .shell
+                    .update(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| Probe { shell: shell_weak });
+        draw(probe_cx);
+
+        // Overview pagination shows 6 summary rows and "+2 more" toggle.
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w6")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w7")
+                .is_none()
+        );
+        click(probe_cx, "workspace-swarm-show-more");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w8")
+                .is_some()
+        );
+        click(probe_cx, "workspace-swarm-show-more");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w7")
+                .is_none()
+        );
+
+        // Collapse and re-expand work group card.
+        click(probe_cx, "workspace-swarm-group-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-group-task-mem-w1")
+                .is_none()
+        );
+        click(probe_cx, "workspace-swarm-group-toggle");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-group-task-mem-w1")
+                .is_some()
+        );
+
+        // Click SegmentedControl segments in order: Board (index 1) -> empty board, Members (index 2) -> members, Overview (index 0).
+        click(probe_cx, "segment-label-1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-empty")
+                .is_some()
+        );
+
+        click(probe_cx, "segment-label-2");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("workspace-swarm-members").is_some());
+
+        click(probe_cx, "segment-label-0");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("workspace-swarm-overview").is_some());
+
+        // Closing the Swarm tab in the strip hides it without removing store snapshot; re-selecting restores it.
+        rig.shell.update(probe_cx, |shell, cx| {
+            let state = shell.store.read(cx).state();
+            assert_eq!(shell.workspace_swarm_tabs(state, "w1").len(), 1);
+            shell.close_workspace_swarm_tab("w1", "m1", cx);
+        });
+        probe_cx.run_until_parked();
+        rig.shell.read_with(probe_cx, |shell, cx| {
+            let state = shell.store.read(cx).state();
+            assert!(shell.workspace_swarm_tabs(state, "w1").is_empty());
+            assert_eq!(shell.side_questions.selection.selected_swarm("w1"), None);
+        });
+
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell.select_workspace_swarm_tab("w1", "m1", cx);
+        });
+        probe_cx.run_until_parked();
+        rig.shell.read_with(probe_cx, |shell, cx| {
+            let state = shell.store.read(cx).state();
+            assert_eq!(shell.workspace_swarm_tabs(state, "w1").len(), 1);
+            assert_eq!(
+                shell.side_questions.selection.selected_swarm("w1"),
+                Some("m1")
+            );
+        });
     }
 }

@@ -32,7 +32,7 @@ use massorca_protocol::methods::events::{
     TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
     TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
     TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
-    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
+    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_SWARM_CHANGED, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -87,6 +87,7 @@ use super::team_swarm::{self, SwarmCommand};
 use super::teams::{self, Sequence, TeamCommand};
 use super::terminals::{self, TerminalCommand};
 use super::update::StoreUpdate;
+use super::workspace_swarm::{self, WorkspaceSwarmCommand};
 
 pub(super) const BRIDGE_STOPPED: &str = "The link to the service has stopped.";
 /// The fast speed of `agent.start`, which no service ships yet; it must match the service's name when one does.
@@ -194,6 +195,8 @@ pub(crate) enum Command {
     Routine(RoutineCommand),
     /// A Bot Teams Swarm Mode call (`team-swarm/1`).
     Swarm(SwarmCommand),
+    /// A Workspace `/massorca:swarm` call (`workspace-swarm/1`).
+    WorkspaceSwarm(WorkspaceSwarmCommand),
     /// A Marketplace extension call, answered on its oneshot.
     Extension(ExtensionCommand),
     /// A scheduled automation call (decision 0123), answered on its oneshot.
@@ -1266,8 +1269,15 @@ impl Link {
         self.emit(StoreUpdate::TerminalsResync(terminals));
         let sessions = agents::list_sessions(client).await?;
         let queues = agent_queue::read_all(client, &sessions).await?;
+        let workspace_swarm_offered =
+            client.has_capability(massorca_protocol::capabilities::WORKSPACE_SWARM);
+        let workspace_swarms = workspace_swarm::read_all(client, &sessions).await?;
         self.emit(StoreUpdate::AgentsResync(sessions));
         self.emit(StoreUpdate::AgentQueuesResync(queues));
+        self.emit(StoreUpdate::WorkspaceSwarmOffered(workspace_swarm_offered));
+        for update in workspace_swarms {
+            self.emit(update);
+        }
         self.emit(StoreUpdate::AgentSeenOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_SEEN),
         ));
@@ -1473,6 +1483,9 @@ impl Link {
                                     &self.team_reads,
                                 );
                             }
+                            Some(Command::WorkspaceSwarm(command)) => {
+                                workspace_swarm::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::Extension(command)) => {
                                 extensions::spawn_call(
                                     client,
@@ -1643,6 +1656,12 @@ impl Link {
                 }
                 Err(error) => Err(error),
             },
+            TOPIC_WORKSPACE_SWARM_CHANGED => {
+                if !client.has_capability(massorca_protocol::capabilities::WORKSPACE_SWARM) {
+                    return Outcome::Continue;
+                }
+                workspace_swarm::read_for_session(client, &id).await
+            }
             // The events carry only the package id, so both lists are read again (decision 0062). A package can
             // carry an agent kind, and there is no kind event, so the kinds are read again too.
             TOPIC_EXTENSION_INSTALLED
@@ -2100,6 +2119,7 @@ fn spawn_call(
         | Command::Team(_)
         | Command::Routine(_)
         | Command::Swarm(_)
+        | Command::WorkspaceSwarm(_)
         | Command::Automation(_)
         | Command::Calendar(_)
         | Command::History(_)
@@ -2178,6 +2198,7 @@ fn refuse_while_down(command: Command) {
         Command::Room(command) => team_room::refuse(command, refusal),
         Command::Routine(command) => team_routines::refuse(command, refusal),
         Command::Swarm(command) => team_swarm::refuse(command, refusal),
+        Command::WorkspaceSwarm(command) => workspace_swarm::refuse(command, refusal),
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),

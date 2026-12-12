@@ -36,6 +36,7 @@ mod teams;
 mod terminals;
 mod update;
 mod workspace_create;
+mod workspace_swarm;
 
 #[cfg(test)]
 mod chat_calls_tests;
@@ -105,6 +106,9 @@ pub use update::{
     WorkspaceGit,
 };
 pub use workspace_create::create_for_start;
+pub use workspace_swarm::NO_WORKSPACE_SWARM;
+#[cfg(test)]
+pub(crate) use workspace_swarm::WorkspaceSwarmCommand;
 
 #[cfg(test)]
 pub(crate) use update::fixtures;
