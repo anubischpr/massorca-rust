@@ -188,10 +188,7 @@ enum WorkBody {
     /// An ephemeral read-only side-question chat session opened from a main transcript selection.
     SideQuestion(Box<SideQuestionFrame>),
     /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
-    Swarm {
-        mission_id: String,
-        coordinator_session_id: String,
-    },
+    Swarm(AnyElement),
 }
 
 struct SideQuestionFrame {
@@ -369,10 +366,14 @@ impl Shell {
                         None => WorkBody::Empty,
                     }
                 }
-                (Some(_), Some(WorkStripTab::Swarm(tab))) => WorkBody::Swarm {
-                    mission_id: tab.mission_id.clone(),
-                    coordinator_session_id: tab.coordinator_session_id.clone(),
-                },
+                (Some(_), Some(WorkStripTab::Swarm(tab))) => {
+                    WorkBody::Swarm(self.render_workspace_swarm_panel(
+                        &tab.mission_id,
+                        &tab.coordinator_session_id,
+                        shell.clone(),
+                        cx,
+                    ))
+                }
                 _ => WorkBody::Empty,
             }
         };
@@ -1502,19 +1503,14 @@ pub(super) fn work_panel(frame: WorkFrame, cx: &mut App) -> AnyElement {
         column.child(div().flex_1().min_h_0().child(strip))
     };
     if has_tabs || measuring {
-        column = column.child(body_element(body, &shell, &theme, cx));
+        column = column.child(body_element(body, &shell, &theme));
     }
     column.into_any_element()
 }
 
 /// The selected tab's body. A terminal with a view shows its pane; one without shows the note
 /// that it runs on, with "Show terminal" to attach it.
-fn body_element(
-    body: WorkBody,
-    shell: &WeakEntity<Shell>,
-    theme: &Theme,
-    cx: &mut App,
-) -> AnyElement {
+fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> AnyElement {
     let pane = div().flex_1().min_h_0().min_w_0().flex().flex_col();
     match body {
         WorkBody::Empty => pane.into_any_element(),
@@ -1598,14 +1594,7 @@ fn body_element(
             }
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
-        WorkBody::Swarm {
-            mission_id,
-            coordinator_session_id,
-        } => shell
-            .update(cx, |shell, cx| {
-                shell.render_workspace_swarm_panel(&mission_id, &coordinator_session_id, cx)
-            })
-            .unwrap_or_else(|_| pane.into_any_element()),
+        WorkBody::Swarm(panel) => panel,
     }
 }
 

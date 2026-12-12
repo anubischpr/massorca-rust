@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled, StyledText, div, prelude::*, px,
+    AnyElement, App, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Styled, StyledText, WeakEntity, div, prelude::*, px,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -247,10 +247,11 @@ impl Shell {
 
     /// Renders the Workspace Swarm panel (`Overview | Board | Members`) inside the Work panel.
     pub(super) fn render_workspace_swarm_panel(
-        &mut self,
+        &self,
         mission_id: &str,
         coordinator_session_id: &str,
-        cx: &mut Context<Self>,
+        shell: WeakEntity<Shell>,
+        cx: &App,
     ) -> AnyElement {
         let theme = *cx.theme();
         let p = theme.palette;
@@ -301,7 +302,7 @@ impl Shell {
             .map(|tab| Segment::text(tab.label()))
             .collect();
         let mission_key = snapshot.mission.id.clone();
-        let shell_tab = cx.entity().downgrade();
+        let shell_tab = shell.clone();
         let tabs = SegmentedControl::new(
             format!("workspace-swarm-tabs-{}", snapshot.mission.id),
             "Workspace swarm tabs",
@@ -347,12 +348,16 @@ impl Shell {
         let body = if active_tab == WorkspaceSwarmPanelTab::Members
             && let Some(member) = inspecting_member
         {
-            self.render_member_inspect_drawer(&snapshot.mission.id, &member, &theme, cx)
+            self.render_member_inspect_drawer(&snapshot.mission.id, &member, &shell, &theme, cx)
         } else {
             let content = match active_tab {
-                WorkspaceSwarmPanelTab::Overview => self.render_overview_tab(&snapshot, &theme, cx),
+                WorkspaceSwarmPanelTab::Overview => {
+                    self.render_overview_tab(&snapshot, &shell, &theme)
+                }
                 WorkspaceSwarmPanelTab::Board => render_board_tab(&snapshot, &theme),
-                WorkspaceSwarmPanelTab::Members => self.render_members_tab(&snapshot, &theme, cx),
+                WorkspaceSwarmPanelTab::Members => {
+                    self.render_members_tab(&snapshot, &shell, &theme)
+                }
             };
             div()
                 .flex_1()
@@ -381,8 +386,8 @@ impl Shell {
     fn render_overview_tab(
         &self,
         snapshot: &WorkspaceSwarmSnapshot,
+        shell: &WeakEntity<Shell>,
         theme: &Theme,
-        cx: &Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
         let mission = &snapshot.mission;
@@ -432,7 +437,8 @@ impl Shell {
         col = col.child(goal_card);
 
         // Collapsible summary card "{done} of {total} tasks done"
-        col = col.child(self.render_overview_summary_card(mission, &tasks, done, total, theme, cx));
+        col = col
+            .child(self.render_overview_summary_card(mission, &tasks, done, total, shell, theme));
 
         // Collapsible work group / thread card with progress bar + "{done}/{total}" + worker pills
         col = col.child(
@@ -443,7 +449,8 @@ impl Shell {
                 .text_color(p.text.primary)
                 .child("Work groups"),
         );
-        col = col.child(self.render_overview_group_card(mission, &tasks, done, total, theme, cx));
+        col =
+            col.child(self.render_overview_group_card(mission, &tasks, done, total, shell, theme));
 
         col.into_any_element()
     }
@@ -454,8 +461,8 @@ impl Shell {
         tasks: &[&WorkspaceSwarmMember],
         done: usize,
         total: usize,
+        shell: &WeakEntity<Shell>,
         theme: &Theme,
-        cx: &Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
         let collapsed = self
@@ -485,7 +492,7 @@ impl Shell {
         } else {
             IconName::ChevronUp
         };
-        let shell_toggle = cx.entity().downgrade();
+        let shell_toggle = shell.clone();
         let toggle_mission = mission.id.clone();
 
         let header = div()
@@ -577,7 +584,7 @@ impl Shell {
         } else {
             tasks.len().min(OVERVIEW_COMPACT_LIMIT)
         };
-        let shell_inspect = cx.entity().downgrade();
+        let shell_inspect = shell.clone();
 
         for member in &tasks[..visible_count] {
             let task_label = member_task_label(member);
@@ -634,7 +641,7 @@ impl Shell {
         }
 
         if tasks.len() > OVERVIEW_COMPACT_LIMIT {
-            let toggle_more = cx.entity().downgrade();
+            let toggle_more = shell.clone();
             let more_mission = mission.id.clone();
             let toggle_label = if show_all {
                 "Show less".to_owned()
@@ -682,8 +689,8 @@ impl Shell {
         tasks: &[&WorkspaceSwarmMember],
         done: usize,
         total: usize,
+        shell: &WeakEntity<Shell>,
         theme: &Theme,
-        cx: &Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
         let collapsed = self.work_panel_swarm.group_collapsed.contains(&mission.id);
@@ -725,7 +732,7 @@ impl Shell {
         } else {
             IconName::ChevronUp
         };
-        let shell_toggle = cx.entity().downgrade();
+        let shell_toggle = shell.clone();
         let toggle_mission = mission.id.clone();
         let group_title = if mission.title.trim().is_empty() {
             "Swarm group".to_owned()
@@ -817,7 +824,7 @@ impl Shell {
             return card.into_any_element();
         }
 
-        let shell_inspect = cx.entity().downgrade();
+        let shell_inspect = shell.clone();
         for member in tasks {
             let row_label = member_task_label(member);
             let pill = worker_pill(
@@ -876,8 +883,8 @@ impl Shell {
     fn render_members_tab(
         &self,
         snapshot: &WorkspaceSwarmSnapshot,
+        shell: &WeakEntity<Shell>,
         theme: &Theme,
-        cx: &Context<Self>,
     ) -> AnyElement {
         let mut col = div()
             .debug_selector(|| "workspace-swarm-members".to_owned())
@@ -886,7 +893,7 @@ impl Shell {
             .gap(px(SPACE_2));
 
         let ordered = ordered_members(snapshot);
-        let shell_inspect = cx.entity().downgrade();
+        let shell_inspect = shell.clone();
         for member in ordered {
             col = col.child(render_member_card(
                 &snapshot.mission.id,
@@ -903,11 +910,12 @@ impl Shell {
         &self,
         mission_id: &str,
         member: &WorkspaceSwarmMember,
+        shell: &WeakEntity<Shell>,
         theme: &Theme,
-        cx: &Context<Self>,
+        cx: &App,
     ) -> AnyElement {
         let p = theme.palette;
-        let shell_back = cx.entity().downgrade();
+        let shell_back = shell.clone();
         let back_mission = mission_id.to_owned();
         let (state_label, state_tone) = member_state_badge(member.state);
         let (role_label, role_tone) = member_role_badge(member.role);
@@ -997,7 +1005,7 @@ impl Shell {
                             .as_deref()
                             .map(|k| ui_agent_kind(Some(k)).label().to_owned())
                             .unwrap_or_else(|| member.name.clone());
-                        let older = cx.entity().downgrade();
+                        let older = shell.clone();
                         let sid_owned = sid.to_owned();
                         let view = TranscriptView::new(
                             format!("workspace-swarm-member-transcript-{sid}"),
@@ -1924,10 +1932,11 @@ mod tests {
         }
         impl gpui::Render for SwarmPanelProbe {
             fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
                 let panel = self
                     .shell
-                    .update(cx, |shell, cx| {
-                        shell.render_workspace_swarm_panel("m1", "s-coord", cx)
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", shell_weak, cx)
                     })
                     .unwrap_or_else(|_| div().into_any_element());
                 div().size_full().child(panel)
@@ -2083,10 +2092,11 @@ mod tests {
         }
         impl gpui::Render for Probe {
             fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
                 let panel = self
                     .shell
-                    .update(cx, |shell, cx| {
-                        shell.render_workspace_swarm_panel("m1", "s-coord", cx)
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", shell_weak, cx)
                     })
                     .unwrap_or_else(|_| div().into_any_element());
                 div().size_full().child(panel)

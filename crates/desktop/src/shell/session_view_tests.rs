@@ -1573,6 +1573,7 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
         .expect("Ctrl+C copies active transcript selection");
     assert!(copied.contains("First inspected line"));
 
+    while rig.script.next().is_some() {}
     let sq_btn = cx
         .debug_bounds("button:transcript-selection-side-question")
         .expect("floating Side question button");
@@ -1588,6 +1589,36 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
         cx.debug_bounds("work-side-question-sq-1").is_some(),
         "ephemeral side question tab opens in Work panel"
     );
+    assert!(
+        cx.debug_bounds("work-side-question-context").is_some(),
+        "side question preserves selected context before lazy start"
+    );
+    while let Some(cmd) = rig.script.next() {
+        assert!(
+            !matches!(
+                cmd,
+                Command::Chat(crate::service::ChatCommand::Start { .. })
+                    | Command::AgentPrompt { .. }
+            ),
+            "opening side question is lazy and must not start or prompt before the first message"
+        );
+    }
+
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("Why this line?", cx);
+        cx.emit(ComposerEvent::Send("Why this line?".to_owned()));
+    });
+    cx.run_until_parked();
+    draw(cx);
+
     let mut started_sq = None;
     let mut main_prompts = 0usize;
     while let Some(cmd) = rig.script.next() {
@@ -1602,18 +1633,19 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
         }
     }
     assert_eq!(main_prompts, 0, "main session must stay untouched");
-    let sq_params = started_sq.expect("side question calls agent.chat.start");
+    let sq_params = started_sq.expect("first side question prompt calls agent.chat.start");
     assert!(sq_params.read_only);
     assert!(sq_params.unlisted);
     assert_eq!(sq_params.side_question_of.as_deref(), Some("s1"));
     assert_eq!(sq_params.workspace.as_deref(), Some("w1"));
     assert_eq!(sq_params.kind, "claude");
+    assert_eq!(sq_params.prompt.as_deref(), Some("Why this line?"));
     assert!(
         sq_params
-            .prompt
+            .wire_prompt
             .as_deref()
-            .is_some_and(|p| p.contains("First inspected line")),
-        "seed prompt carries selected excerpt"
+            .is_some_and(|p| p.contains("First inspected line") && p.contains("Why this line?")),
+        "wire_prompt carries selected excerpt and user question"
     );
 
     // Floating Quote loads reply banner and sends clean text with `reply_to` metadata (no raw `> `).
