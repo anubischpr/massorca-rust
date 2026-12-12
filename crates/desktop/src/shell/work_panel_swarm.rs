@@ -118,13 +118,6 @@ impl WorkPanelSwarmState {
 
 impl Shell {
     /// Returns the visible [`SwarmTab`] entries for `workspace` from `StoreState.workspace_swarms`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by work_panel.rs strip wiring in Phase 2 integration"
-        )
-    )]
     pub(super) fn workspace_swarm_tabs(
         &self,
         state: &StoreState,
@@ -140,13 +133,6 @@ impl Shell {
     }
 
     /// Selects a Workspace Swarm tab in `workspace`'s Work panel strip.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by work_panel.rs WorkTabsAction::Select in Phase 2 integration"
-        )
-    )]
     pub(super) fn select_workspace_swarm_tab(
         &mut self,
         workspace: &str,
@@ -161,13 +147,6 @@ impl Shell {
     }
 
     /// Dismisses a Workspace Swarm tab from `workspace`'s Work panel strip without cancelling the mission.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by work_panel.rs WorkTabsAction::Close in Phase 2 integration"
-        )
-    )]
     pub(super) fn close_workspace_swarm_tab(
         &mut self,
         _workspace: &str,

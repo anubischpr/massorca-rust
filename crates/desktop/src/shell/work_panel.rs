@@ -56,7 +56,8 @@ use crate::model::terminals::{is_terminal_gone_code, new_terminal_params, shell_
 use crate::model::work_panel::{
     BROWSER_LATER, CloseStep, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS,
     SideQuestionTab, WorkPanelSelection, WorkStrip, WorkStripTab, close_step, detached_text,
-    new_terminal_grid, status_banner, terminal_strip_with_pinned, terminal_unavailable, work_strip,
+    new_terminal_grid, status_banner, terminal_strip_with_pinned, terminal_unavailable,
+    work_strip_with_swarm,
 };
 use crate::service::{
     AttachRole, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle, StoreState,
@@ -236,9 +237,11 @@ impl Shell {
         let terminals =
             terminal_strip_with_pinned(state, workspace, self.model.terminal_selection(), &pinned);
         let side_tabs = self.side_questions.tabs();
-        work_strip(
+        let swarm_tabs = self.workspace_swarm_tabs(state, workspace);
+        work_strip_with_swarm(
             &terminals,
             &side_tabs,
+            &swarm_tabs,
             workspace,
             &self.side_questions.selection,
         )
@@ -1058,7 +1061,11 @@ impl Shell {
                         composer.update(cx, |composer, cx| composer.focus(window, cx));
                     }
                 }
-                Some(WorkStripTab::Swarm(_)) | None => {}
+                Some(WorkStripTab::Swarm(tab)) => {
+                    let mission_id = tab.mission_id.clone();
+                    self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
+                }
+                None => {}
             },
             WorkTabsAction::Close(index) => match strip.tabs.get(index) {
                 Some(WorkStripTab::Terminal(tab)) => {
@@ -1080,7 +1087,11 @@ impl Shell {
                     let tab_id = tab.id.clone();
                     self.close_side_question(&tab_id, cx);
                 }
-                Some(WorkStripTab::Swarm(_)) | None => {}
+                Some(WorkStripTab::Swarm(tab)) => {
+                    let mission_id = tab.mission_id.clone();
+                    self.close_workspace_swarm_tab(&workspace, &mission_id, cx);
+                }
+                None => {}
             },
             WorkTabsAction::Add => {
                 self.open_work_add_menu(window, cx);

@@ -19,10 +19,8 @@ use crate::model::transcript_secret_cards::SecretCard;
 /// The rows of a transcript in timeline order, with the session's secret cards placed by their time: each comes before
 /// the first item made after it. The session's newest turn is added last when the page does not hold it and it still
 /// runs, so a long turn keeps its footer.
-pub(super) fn transcript_rows(
-    transcript: &ChatTranscript,
-    secrets: &[SecretCard],
-) -> Vec<TranscriptRow> {
+#[cfg(test)]
+fn transcript_rows(transcript: &ChatTranscript, secrets: &[SecretCard]) -> Vec<TranscriptRow> {
     transcript_rows_for_activity(transcript, secrets, true)
 }
 
