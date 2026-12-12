@@ -241,8 +241,9 @@ fn build_tree_row(
         } => {
             let (click_shell, click_id) = (shell.clone(), project_id.clone());
             let (key_shell, key_id) = (shell.clone(), project_id.clone());
+            let (menu_shell, menu_id) = (shell.clone(), project_id.clone());
             // A click on the row, or Left and Right on the keyboard, folds the project's rows (A10).
-            let row = project_row(id, name, icon)
+            let mut row = project_row(id, name, icon)
                 .expanded(*expanded)
                 .on_click(move |_, _, cx| {
                     let id = click_id.clone();
@@ -252,6 +253,14 @@ fn build_tree_row(
                     let id = key_id.clone();
                     change(&key_shell, cx, move |shell| shell.toggle_project(&id));
                 });
+            if name != NO_PROJECT_LABEL {
+                row = row.on_context_menu(move |window, cx| {
+                    let id = menu_id.clone();
+                    let _ = menu_shell.update(cx, |shell, cx| {
+                        shell.open_project_context_menu(id, window, cx);
+                    });
+                });
+            }
             let row = if *plain_folder {
                 row.trailing(no_git_marker(project_id))
             } else {

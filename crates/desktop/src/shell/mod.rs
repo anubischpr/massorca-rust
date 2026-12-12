@@ -28,6 +28,7 @@ mod palette;
 mod path_field;
 mod preflight_banner;
 mod project_base;
+mod project_edit;
 mod project_icon;
 mod project_mark;
 mod project_remove;
@@ -334,6 +335,8 @@ pub struct Shell {
     project_remove: Option<crate::model::project_remove::ProjectRemoveFlow>,
     /// The base-branch dialog, while it is open: its flow and the field the branch is typed into.
     project_base: Option<project_base::ProjectBase>,
+    /// The "Edit project" modal, while it is open.
+    project_edit: Option<project_edit::ProjectEditDialog>,
     /// The New team or Add bot dialog on screen, if any (screens 4.5, D-AG-33).
     team_dialog: Option<teams::TeamDialog>,
     /// The confirm before a project is deleted, if one is open.
@@ -843,6 +846,7 @@ impl Shell {
             source_control: SourceControl::new(commit_field, commit_changes),
             project_remove: None,
             project_base: None,
+            project_edit: None,
             team_dialog: None,
             team_confirm: None,
             team_menu: None,
@@ -1464,6 +1468,10 @@ impl Render for Shell {
             .project_base
             .as_ref()
             .map(|base| project_base::project_base_dialog(base, &shell, cx));
+        let edit_project = self
+            .project_edit
+            .as_ref()
+            .map(|dialog| project_edit::edit_project_dialog(dialog, &shell, cx));
         let remove_project = self
             .project_remove
             .as_ref()
@@ -1646,6 +1654,7 @@ impl Render for Shell {
             .when_some(discard, |el, dialog| el.child(dialog))
             .when_some(remove_project, |el, dialog| el.child(dialog))
             .when_some(base_dialog, |el, dialog| el.child(dialog))
+            .when_some(edit_project, |el, dialog| el.child(dialog))
             .when_some(menu, |el, menu| el.child(menu))
             .when_some(team_menu, |el, menu| el.child(menu))
             .when_some(team_switch, |el, menu| el.child(menu))

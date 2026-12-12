@@ -139,6 +139,49 @@ impl Store {
         Ok(updated > 0)
     }
 
+    /// Renames a project. A duplicate name is `StoreError::Conflict`. Returns whether a row was updated.
+    pub fn rename_project(&self, id: &str, name: &str) -> Result<bool, StoreError> {
+        let updated = self.lock().execute(
+            "UPDATE projects SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Atomically updates a project's name and/or icon in a single transaction.
+    pub fn update_project_fields(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        icon: Option<Option<&str>>,
+    ) -> Result<bool, StoreError> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let mut touched = false;
+        if let Some(name) = name {
+            let updated = tx.execute(
+                "UPDATE projects SET name = ?2 WHERE id = ?1",
+                params![id, name],
+            )?;
+            if updated == 0 {
+                return Ok(false);
+            }
+            touched = true;
+        }
+        if let Some(icon) = icon {
+            let updated = tx.execute(
+                "UPDATE projects SET icon = ?2 WHERE id = ?1",
+                params![id, icon],
+            )?;
+            if updated == 0 {
+                return Ok(false);
+            }
+            touched = true;
+        }
+        tx.commit()?;
+        Ok(touched)
+    }
+
     /// Turns the folder project `id` into a git project with `workspaces_root`. Returns whether a folder row was
     /// updated, so a project that is no longer a folder is left alone.
     pub fn set_project_git(&self, id: &str, workspaces_root: &str) -> Result<bool, StoreError> {

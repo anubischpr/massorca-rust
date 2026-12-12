@@ -128,6 +128,22 @@ pub(super) enum MenuTarget {
     },
     /// The "+" menu on the Work panel's tab strip.
     WorkAdd(Vec<massorca_ui::components::work_panel_tabs::WorkTabKind>),
+    /// A project row's context menu in the Sidebar.
+    ProjectContext {
+        id: String,
+        name: String,
+        path: String,
+        rows: Vec<Option<ProjectContextAction>>,
+    },
+}
+
+/// Actions in a project row's right-click menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProjectContextAction {
+    CopyName,
+    Edit,
+    ShowInExplorer,
+    Delete,
 }
 
 #[derive(Debug)]
@@ -829,6 +845,50 @@ impl Shell {
         );
     }
 
+    /// Opens the right-click context menu of a project row in the Sidebar.
+    pub(super) fn open_project_context_menu(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.store.read(cx).state().project(&project_id).cloned() else {
+            return;
+        };
+        let entries = vec![
+            MenuItem::new("Copy name").icon(IconName::Copy).into(),
+            MenuItem::new("Edit").icon(IconName::Pencil).into(),
+            MenuItem::new("Show in file explorer")
+                .icon(IconName::Folder)
+                .into(),
+            MenuEntry::Separator,
+            MenuItem::new("Delete project")
+                .icon(IconName::Trash2)
+                .destructive()
+                .into(),
+        ];
+        let rows = vec![
+            Some(ProjectContextAction::CopyName),
+            Some(ProjectContextAction::Edit),
+            Some(ProjectContextAction::ShowInExplorer),
+            None,
+            Some(ProjectContextAction::Delete),
+        ];
+        self.open_menu(
+            entries,
+            MenuTarget::ProjectContext {
+                id: project.id,
+                name: project.name,
+                path: project.path,
+                rows,
+            },
+            OverlayLayer::Page,
+            window.mouse_position(),
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn open_menu(
         &mut self,
         entries: Vec<MenuEntry>,
@@ -854,6 +914,17 @@ impl Shell {
             _subscription: subscription,
         });
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn menu_chosen_for_test(
+        &mut self,
+        target: MenuTarget,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_chosen(target, MenuChoice { row, child: None }, window, cx);
     }
 
     fn menu_chosen(
@@ -929,6 +1000,29 @@ impl Shell {
                         window,
                         cx,
                     );
+                }
+            }
+            MenuTarget::ProjectContext {
+                id,
+                name,
+                path,
+                rows,
+            } => {
+                if let Some(action) = rows.get(row).copied().flatten() {
+                    match action {
+                        ProjectContextAction::CopyName => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(name));
+                        }
+                        ProjectContextAction::Edit => {
+                            self.open_project_edit(&id, window, cx);
+                        }
+                        ProjectContextAction::ShowInExplorer => {
+                            cx.open_with_system(Path::new(&path));
+                        }
+                        ProjectContextAction::Delete => {
+                            self.open_project_remove(&id, cx);
+                        }
+                    }
                 }
             }
         }

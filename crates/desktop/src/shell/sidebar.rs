@@ -107,7 +107,7 @@ pub(super) fn sidebar(
             let content = nav_rows(content, &nav, "nav", &shell, window, cx);
             let archive = view.archive.map(|shown| archive_toggle(&shell, shown));
             content
-                .child(projects_header(&theme, archive))
+                .child(projects_header(&theme, &shell, archive))
                 .child(tree_list(
                     &collapse_projects(tree, view.collapsed),
                     model,
@@ -229,7 +229,12 @@ fn create_button(shell: &gpui::WeakEntity<Shell>) -> impl IntoElement {
         })
 }
 
-pub(super) fn projects_header(theme: &Theme, archive: Option<AnyElement>) -> impl IntoElement {
+pub(super) fn projects_header(
+    theme: &Theme,
+    shell: &gpui::WeakEntity<Shell>,
+    archive: Option<AnyElement>,
+) -> impl IntoElement {
+    let new_project_shell = shell.clone();
     div()
         .flex()
         .flex_row()
@@ -265,9 +270,13 @@ pub(super) fn projects_header(theme: &Theme, archive: Option<AnyElement>) -> imp
                     IconName::FolderPlus,
                     "Add folder",
                 ))
-                .child(header_button(
-                    "sidebar-new-project",
-                    IconName::Plus,
+                .child(with_tooltip(
+                    IconButton::new("sidebar-new-project", IconName::Plus, "New project")
+                        .size(ButtonSize::Compact)
+                        .on_click(move |window, cx| {
+                            let _ = new_project_shell
+                                .update(cx, |shell, cx| shell.open_add_project(window, cx));
+                        }),
                     "New project",
                 ))
                 .when_some(archive, |buttons, toggle| buttons.child(toggle)),

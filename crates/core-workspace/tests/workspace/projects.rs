@@ -3,7 +3,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::projects::ProjectKind;
+use massorca_protocol::methods::projects::{
+    ProjectComponentKind, ProjectComponentSetParams, ProjectFolderAddParams,
+    ProjectFolderRemoveParams, ProjectKind, ProjectUpdateParams,
+};
 
 use crate::fixture::{Fixture, branch_exists, canonical, expect_code, project_add, run_git, text};
 
@@ -531,4 +534,132 @@ fn a_new_projects_name_icon_and_workspaces_root_are_checked_before_any_folder_ex
         check("fresh", None, Some("relative/root")),
         codes::REQUEST_INVALID_PARAMS,
     );
+}
+
+#[test]
+fn updating_a_project_renames_validates_and_checks_uniqueness() {
+    let fx = Fixture::new();
+    let repo_project = fx.repo_project();
+    let other_dir = fx.path("other");
+    fs::create_dir_all(&other_dir).expect("create other");
+    let other = fx
+        .workspaces
+        .add_project(project_add(&other_dir))
+        .expect("add other");
+
+    // Rename to valid unique name succeeds.
+    let renamed = fx
+        .workspaces
+        .update_project(ProjectUpdateParams {
+            project: repo_project.id.clone(),
+            name: Some("renamed-repo".to_owned()),
+            icon: None,
+            refresh_icon: false,
+        })
+        .expect("rename succeeds");
+    assert_eq!(renamed.name, "renamed-repo");
+    assert_eq!(
+        fx.workspaces
+            .show_project("renamed-repo")
+            .expect("show by new name")
+            .id,
+        repo_project.id
+    );
+
+    // Same name is a no-op.
+    let same = fx
+        .workspaces
+        .update_project(ProjectUpdateParams {
+            project: repo_project.id.clone(),
+            name: Some("renamed-repo".to_owned()),
+            icon: None,
+            refresh_icon: false,
+        })
+        .expect("same name succeeds");
+    assert_eq!(same.name, "renamed-repo");
+
+    // Invalid name fails.
+    expect_code(
+        fx.workspaces.update_project(ProjectUpdateParams {
+            project: repo_project.id.clone(),
+            name: Some("bad/name".to_owned()),
+            icon: None,
+            refresh_icon: false,
+        }),
+        codes::REQUEST_INVALID_PARAMS,
+    );
+
+    // Duplicate name fails.
+    expect_code(
+        fx.workspaces.update_project(ProjectUpdateParams {
+            project: repo_project.id.clone(),
+            name: Some(other.name.clone()),
+            icon: None,
+            refresh_icon: false,
+        }),
+        codes::PROJECT_EXISTS,
+    );
+}
+
+#[test]
+fn project_folders_and_component_overrides_round_trip() {
+    let fx = Fixture::new();
+    let project = fx.repo_project();
+    let extra = fx.path("extra-folder");
+    fs::create_dir_all(&extra).expect("create extra");
+
+    let added_local = fx
+        .workspaces
+        .add_project_folder(ProjectFolderAddParams {
+            project: project.id.clone(),
+            path: extra.to_str().expect("utf-8").to_owned(),
+            host_id: None,
+            label: Some("Docs".to_owned()),
+        })
+        .expect("add local folder");
+    assert_eq!(added_local.label.as_deref(), Some("Docs"));
+    assert_eq!(added_local.host_id, None);
+
+    let added_remote = fx
+        .workspaces
+        .add_project_folder(ProjectFolderAddParams {
+            project: project.id.clone(),
+            path: "/srv/remote-repo".to_owned(),
+            host_id: Some("build-box".to_owned()),
+            label: None,
+        })
+        .expect("add remote folder");
+    assert_eq!(added_remote.host_id.as_deref(), Some("build-box"));
+
+    let listed = fx
+        .workspaces
+        .list_project_folders(&project.id)
+        .expect("list folders");
+    assert_eq!(listed.folders.len(), 2);
+
+    let after_remove = fx
+        .workspaces
+        .remove_project_folder(ProjectFolderRemoveParams {
+            project: project.id.clone(),
+            folder_id: added_local.id.clone(),
+        })
+        .expect("remove folder");
+    assert_eq!(after_remove.folders, vec![added_remote]);
+
+    let set_override = fx
+        .workspaces
+        .set_project_component(ProjectComponentSetParams {
+            project: project.id.clone(),
+            kind: ProjectComponentKind::Mcp,
+            component_id: "acme.demo/srv".to_owned(),
+            enabled: false,
+        })
+        .expect("set component override");
+    assert!(!set_override.enabled);
+
+    let overrides = fx
+        .workspaces
+        .list_project_components(&project.id)
+        .expect("list overrides");
+    assert_eq!(overrides.overrides, vec![set_override]);
 }

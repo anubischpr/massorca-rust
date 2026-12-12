@@ -41,7 +41,9 @@ use massorca_protocol::methods::git::remote::{
     GitFetchParams, GitFetched, GitPullParams, GitPulled, GitPushParams, GitPushed,
 };
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectInspectParams, ProjectInspection, ProjectRef,
+    self, Project, ProjectAddParams, ProjectComponentOverride, ProjectComponentOverrideList,
+    ProjectComponentSetParams, ProjectFolder, ProjectFolderAddParams, ProjectFolderList,
+    ProjectFolderRemoveParams, ProjectInspectParams, ProjectInspection, ProjectRef,
     ProjectRemoveParams, ProjectSetBaseParams,
 };
 use massorca_protocol::methods::tasks::Task;
@@ -182,6 +184,31 @@ pub(crate) enum Command {
     SetProjectBase {
         params: ProjectSetBaseParams,
         reply: oneshot::Sender<Result<Project, Refusal>>,
+    },
+    /// `project.folders.list`, answered with additional folders attached to the project.
+    ProjectFoldersList {
+        project: String,
+        reply: oneshot::Sender<Result<ProjectFolderList, Refusal>>,
+    },
+    /// `project.folders.add`, answered with the newly attached folder.
+    ProjectFoldersAdd {
+        params: ProjectFolderAddParams,
+        reply: oneshot::Sender<Result<ProjectFolder, Refusal>>,
+    },
+    /// `project.folders.remove`, answered with the remaining folders.
+    ProjectFoldersRemove {
+        params: ProjectFolderRemoveParams,
+        reply: oneshot::Sender<Result<ProjectFolderList, Refusal>>,
+    },
+    /// `project.components.list`, answered with per-project component overrides.
+    ProjectComponentsList {
+        project: String,
+        reply: oneshot::Sender<Result<ProjectComponentOverrideList, Refusal>>,
+    },
+    /// `project.components.set`, answered with the updated component override.
+    ProjectComponentsSet {
+        params: ProjectComponentSetParams,
+        reply: oneshot::Sender<Result<ProjectComponentOverride, Refusal>>,
     },
     ListConfig {
         reply: oneshot::Sender<Result<ConfigList, Refusal>>,
@@ -673,6 +700,51 @@ impl ServiceHandle {
             reply,
         })
         .await
+    }
+
+    /// `project.folders.list`: additional local or paired-host folders attached to a project.
+    pub async fn project_folders_list(
+        &self,
+        project: String,
+    ) -> Result<ProjectFolderList, Refusal> {
+        self.ask(|reply| Command::ProjectFoldersList { project, reply })
+            .await
+    }
+
+    /// `project.folders.add`: attaches an additional local or paired-host folder to a project.
+    pub async fn project_folders_add(
+        &self,
+        params: ProjectFolderAddParams,
+    ) -> Result<ProjectFolder, Refusal> {
+        self.ask(|reply| Command::ProjectFoldersAdd { params, reply })
+            .await
+    }
+
+    /// `project.folders.remove`: detaches an additional folder from a project.
+    pub async fn project_folders_remove(
+        &self,
+        params: ProjectFolderRemoveParams,
+    ) -> Result<ProjectFolderList, Refusal> {
+        self.ask(|reply| Command::ProjectFoldersRemove { params, reply })
+            .await
+    }
+
+    /// `project.components.list`: per-project Marketplace component overrides for a project.
+    pub async fn project_components_list(
+        &self,
+        project: String,
+    ) -> Result<ProjectComponentOverrideList, Refusal> {
+        self.ask(|reply| Command::ProjectComponentsList { project, reply })
+            .await
+    }
+
+    /// `project.components.set`: sets or updates a per-project Marketplace component override.
+    pub async fn project_components_set(
+        &self,
+        params: ProjectComponentSetParams,
+    ) -> Result<ProjectComponentOverride, Refusal> {
+        self.ask(|reply| Command::ProjectComponentsSet { params, reply })
+            .await
     }
 
     /// `team.create`. The teams change through the read that follows the answer, not from the answer.
@@ -1974,6 +2046,51 @@ fn spawn_call(
                 let _ = reply.send(result);
             });
         }
+        Command::ProjectFoldersList { project, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_folders_list(&ProjectRef { project })
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectFoldersAdd { params, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_folders_add(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectFoldersRemove { params, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_folders_remove(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectComponentsList { project, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_components_list(&ProjectRef { project })
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectComponentsSet { params, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_components_set(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
         Command::ListConfig { reply } => {
             tokio::spawn(async move {
                 let result = client
@@ -2186,6 +2303,21 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::SetProjectBase { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectFoldersList { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectFoldersAdd { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectFoldersRemove { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectComponentsList { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectComponentsSet { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::ListConfig { reply } => {

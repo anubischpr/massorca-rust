@@ -18,13 +18,14 @@ use base64::engine::general_purpose::STANDARD;
 use massorca_core_extensions::git_source::{
     self, DiscoveredGitSkill, GitInspectOutcome, GitStagingDir,
 };
-use massorca_core_extensions::item::Item;
+use massorca_core_extensions::item::{Item, ItemState};
 use massorca_core_extensions::package_settings::{
     clear_package_settings, get_package_settings, set_package_setting,
 };
 use massorca_core_extensions::skills as core_skills;
 use massorca_core_extensions::source::Source;
 use massorca_core_extensions::{Diagnosis, Error, Extensions};
+use massorca_core_store::ProjectComponentKind;
 use massorca_protocol::methods::events::{
     TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
     TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED,
@@ -56,8 +57,9 @@ use crate::features::skill_placement::{
 use crate::features::skills::discovery_request;
 use crate::features::workspace_domain::{blocking, publish, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, authorize};
+use crate::permission::{Permission, Principal, authorize};
 use crate::registry::RegistrationHandle;
+use crate::store_blocking;
 
 const GIT_STAGING_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_GIT_STAGINGS: usize = 16;
@@ -283,6 +285,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(ctx: RequestCtx, _params: NoParams) -> Result<ExtensionList, ErrorBody> {
     let mut items = on_extensions(&ctx, |extensions| extensions.list()).await?;
+    apply_project_plugin_overrides(&ctx, &mut items).await;
     hide_host_paths(&ctx, &mut items);
     Ok(ExtensionList {
         extensions: wire_all(&items)?,
@@ -291,6 +294,7 @@ async fn list(ctx: RequestCtx, _params: NoParams) -> Result<ExtensionList, Error
 
 async fn catalogue(ctx: RequestCtx, _params: NoParams) -> Result<ExtensionList, ErrorBody> {
     let mut items = on_extensions(&ctx, |extensions| extensions.catalogue()).await?;
+    apply_project_plugin_overrides(&ctx, &mut items).await;
     hide_host_paths(&ctx, &mut items);
     Ok(ExtensionList {
         extensions: wire_all(&items)?,
@@ -299,8 +303,32 @@ async fn catalogue(ctx: RequestCtx, _params: NoParams) -> Result<ExtensionList, 
 
 async fn get(ctx: RequestCtx, params: ExtensionRef) -> Result<ExtensionItem, ErrorBody> {
     let mut item = on_extensions(&ctx, move |extensions| extensions.get(&params.id)).await?;
+    apply_project_plugin_overrides(&ctx, std::slice::from_mut(&mut item)).await;
     hide_item_path(&ctx, &mut item);
     wire(&item)
+}
+
+async fn apply_project_plugin_overrides(ctx: &RequestCtx, items: &mut [Item]) {
+    let Principal::Run(run) = &ctx.principal else {
+        return;
+    };
+    let project_id = run.project.clone();
+    let Ok(overrides) = store_blocking::run(&ctx.state, move |store| {
+        store.list_project_component_overrides(&project_id)
+    })
+    .await
+    else {
+        return;
+    };
+    for item in items {
+        if item.state == ItemState::Enabled
+            && overrides.iter().any(|ov| {
+                ov.kind == ProjectComponentKind::Plugin && !ov.enabled && ov.component_id == item.id
+            })
+        {
+            item.state = ItemState::Disabled;
+        }
+    }
 }
 
 async fn inspect(

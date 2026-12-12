@@ -11,7 +11,9 @@ use massorca_protocol::methods::events::{
     TOPIC_WORKSPACE_REMOVED,
 };
 use massorca_protocol::methods::projects::{
-    self, IconColor, Project, ProjectAddParams, ProjectIcon, ProjectInspectParams,
+    self, IconColor, Project, ProjectAddParams, ProjectComponentKind, ProjectComponentOverride,
+    ProjectComponentOverrideList, ProjectComponentSetParams, ProjectFolder, ProjectFolderAddParams,
+    ProjectFolderList, ProjectFolderRemoveParams, ProjectIcon, ProjectInspectParams,
     ProjectInspection, ProjectKind, ProjectList, ProjectRef, ProjectRemoveParams,
     ProjectSetBaseParams, ProjectUpdateParams,
 };
@@ -862,5 +864,91 @@ async fn init_git_refuses_a_repository_a_git_project_and_an_unknown_project_with
         .await
         .expect_err("an unknown project");
     assert_eq!(remote_code(&unknown), codes::PROJECT_NOT_FOUND);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn update_rename_folders_and_component_overrides_persist_and_publish_events() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let extra = home.path().join("extra");
+    std::fs::create_dir_all(&extra).expect("create extra dir");
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let added: Project = client
+        .project_add(&add_params(&repo))
+        .await
+        .expect("add project");
+    let mut events = client.subscribe_events().await.expect("subscribe");
+
+    let renamed: Project = client
+        .project_update(&ProjectUpdateParams {
+            project: added.id.clone(),
+            name: Some("renamed-project".to_owned()),
+            icon: None,
+            refresh_icon: false,
+        })
+        .await
+        .expect("project.update rename");
+    assert_eq!(renamed.name, "renamed-project");
+    let event = timeout(super::common::REPLY_WAIT, events.next_as::<ChangeEvent>())
+        .await
+        .expect("event arrives")
+        .expect("stream open")
+        .expect("event decodes");
+    assert_eq!(
+        event,
+        ChangeEvent {
+            topic: TOPIC_PROJECT_CHANGED.to_owned(),
+            id: added.id.clone(),
+        }
+    );
+
+    let folder: ProjectFolder = client
+        .project_folders_add(&ProjectFolderAddParams {
+            project: added.id.clone(),
+            path: extra.to_str().expect("utf-8").to_owned(),
+            host_id: None,
+            label: Some("Extra".to_owned()),
+        })
+        .await
+        .expect("folders.add");
+    let folder_list: ProjectFolderList = client
+        .project_folders_list(&ProjectRef {
+            project: added.id.clone(),
+        })
+        .await
+        .expect("folders.list");
+    assert_eq!(folder_list.folders, vec![folder.clone()]);
+
+    let remaining: ProjectFolderList = client
+        .project_folders_remove(&ProjectFolderRemoveParams {
+            project: added.id.clone(),
+            folder_id: folder.id.clone(),
+        })
+        .await
+        .expect("folders.remove");
+    assert!(remaining.folders.is_empty());
+
+    let set_ov: ProjectComponentOverride = client
+        .project_components_set(&ProjectComponentSetParams {
+            project: added.id.clone(),
+            kind: ProjectComponentKind::Plugin,
+            component_id: "acme.demo".to_owned(),
+            enabled: false,
+        })
+        .await
+        .expect("components.set");
+    assert!(!set_ov.enabled);
+
+    let list_ov: ProjectComponentOverrideList = client
+        .project_components_list(&ProjectRef {
+            project: added.id.clone(),
+        })
+        .await
+        .expect("components.list");
+    assert_eq!(list_ov.overrides, vec![set_ov]);
+
     stop(running).await;
 }

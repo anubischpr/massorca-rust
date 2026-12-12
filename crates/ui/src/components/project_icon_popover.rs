@@ -10,7 +10,7 @@ use gpui::{
     RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
 };
 
-use crate::components::popover::{Popover, PopoverVariant, PopoverWidth};
+use crate::components::popover::{OverlayLayer, Popover, PopoverVariant, PopoverWidth};
 use crate::components::project_mark::lucide_icon;
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
@@ -60,6 +60,7 @@ pub struct ProjectIconControl {
     id: ElementId,
     mark: AnyElement,
     open: bool,
+    layer: OverlayLayer,
     current: Option<String>,
     refusal: Option<SharedString>,
     reset: SharedString,
@@ -88,6 +89,7 @@ impl ProjectIconControl {
             id: id.into(),
             mark: mark.into_any_element(),
             open,
+            layer: OverlayLayer::default(),
             current: None,
             refusal: None,
             reset: SharedString::from("Reset to folder"),
@@ -111,6 +113,12 @@ impl ProjectIconControl {
     /// The words of the reset row, which say what Reset does for this owner; "Reset to folder" by default.
     pub fn reset_label(mut self, label: impl Into<SharedString>) -> Self {
         self.reset = label.into();
+        self
+    }
+
+    /// The overlay layer the popover paints on. Pass [`OverlayLayer::Dialog`] when inside a dialog.
+    pub fn layer(mut self, layer: OverlayLayer) -> Self {
+        self.layer = layer;
         self
     }
 }
@@ -145,6 +153,7 @@ impl RenderOnce for ProjectIconControl {
             .child(reset_row(self.on_choose, self.reset, &theme));
         Popover::new(self.id, trigger)
             .open(open)
+            .layer(self.layer)
             .variant(PopoverVariant::Form)
             .width(PopoverWidth::Project)
             .title("Project icon")
@@ -413,5 +422,16 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("project-icon-refusal").is_some());
         assert!(cx.debug_bounds("project-icon-cell-star").is_some());
+    }
+
+    #[test]
+    fn layer_defaults_to_page_and_accepts_dialog() {
+        let default_ctrl =
+            ProjectIconControl::new("project-icon", div(), false, |_, _, _| {}, |_, _, _| {});
+        assert_eq!(default_ctrl.layer, OverlayLayer::Page);
+        let dialog_ctrl =
+            ProjectIconControl::new("project-icon", div(), false, |_, _, _| {}, |_, _, _| {})
+                .layer(OverlayLayer::Dialog);
+        assert_eq!(dialog_ctrl.layer, OverlayLayer::Dialog);
     }
 }

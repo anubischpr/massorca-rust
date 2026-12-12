@@ -27,6 +27,7 @@ mod marketplace_audit_calls;
 #[cfg(feature = "local")]
 mod options;
 mod orchestration_calls;
+mod project_calls;
 mod pump;
 mod reconnect;
 mod remote;

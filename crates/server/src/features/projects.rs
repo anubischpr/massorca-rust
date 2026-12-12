@@ -12,7 +12,9 @@ use massorca_protocol::methods::events::{
     TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectCloneParams, ProjectInspectParams, ProjectInspection,
+    self, Project, ProjectAddParams, ProjectCloneParams, ProjectComponentOverride,
+    ProjectComponentOverrideList, ProjectComponentSetParams, ProjectFolder, ProjectFolderAddParams,
+    ProjectFolderList, ProjectFolderRemoveParams, ProjectInspectParams, ProjectInspection,
     ProjectKind, ProjectList, ProjectRef, ProjectRemoveParams, ProjectSetBaseParams,
     ProjectUpdateParams,
 };
@@ -115,6 +117,41 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::PROJECT_CLONE,
             Permission::Workspace,
             clone,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            projects::FOLDERS_LIST,
+            capabilities::PROJECTS,
+            Permission::Read,
+            folders_list,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            projects::FOLDERS_ADD,
+            capabilities::PROJECTS,
+            Permission::Workspace,
+            folders_add,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            projects::FOLDERS_REMOVE,
+            capabilities::PROJECTS,
+            Permission::Workspace,
+            folders_remove,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            projects::COMPONENTS_LIST,
+            capabilities::PROJECTS,
+            Permission::Read,
+            components_list,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            projects::COMPONENTS_SET,
+            capabilities::PROJECTS,
+            Permission::Workspace,
+            components_set,
         )?,
     ])
 }
@@ -254,27 +291,73 @@ async fn set_base(ctx: RequestCtx, params: ProjectSetBaseParams) -> Result<Proje
 
 async fn update(ctx: RequestCtx, params: ProjectUpdateParams) -> Result<Project, ErrorBody> {
     let refresh = params.refresh_icon;
-    let selector = params.project.clone();
     let domain = Arc::new(for_mutation(&ctx).await?);
     let mut project = {
         let domain = Arc::clone(&domain);
         blocking(move || domain.update_project(params)).await?
     };
     if refresh {
+        let project_id = project.id.clone();
         let enabled = avatar_fetch_enabled(&ctx.state).await;
         let transport = Arc::clone(&ctx.state.avatar);
         project = blocking(move || {
             let fetch = |owner: &str| fetch_owner_avatar(transport.as_ref(), owner);
             if enabled {
-                domain.refresh_project_icon(&selector, Some(&fetch))
+                domain.refresh_project_icon(&project_id, Some(&fetch))
             } else {
-                domain.refresh_project_icon(&selector, None)
+                domain.refresh_project_icon(&project_id, None)
             }
         })
         .await?;
     }
     publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
     Ok(project)
+}
+
+async fn folders_list(ctx: RequestCtx, params: ProjectRef) -> Result<ProjectFolderList, ErrorBody> {
+    let domain = shared(&ctx);
+    blocking(move || domain.list_project_folders(&params.project)).await
+}
+
+async fn folders_add(
+    ctx: RequestCtx,
+    params: ProjectFolderAddParams,
+) -> Result<ProjectFolder, ErrorBody> {
+    let domain = for_mutation(&ctx).await?;
+    let folder = blocking(move || domain.add_project_folder(params)).await?;
+    ctx.state.skills.invalidate();
+    publish(&ctx, TOPIC_PROJECT_CHANGED, &folder.project_id);
+    Ok(folder)
+}
+
+async fn folders_remove(
+    ctx: RequestCtx,
+    params: ProjectFolderRemoveParams,
+) -> Result<ProjectFolderList, ErrorBody> {
+    let domain = for_mutation(&ctx).await?;
+    let list = blocking(move || domain.remove_project_folder(params)).await?;
+    ctx.state.skills.invalidate();
+    publish(&ctx, TOPIC_PROJECT_CHANGED, &list.project);
+    Ok(list)
+}
+
+async fn components_list(
+    ctx: RequestCtx,
+    params: ProjectRef,
+) -> Result<ProjectComponentOverrideList, ErrorBody> {
+    let domain = shared(&ctx);
+    blocking(move || domain.list_project_components(&params.project)).await
+}
+
+async fn components_set(
+    ctx: RequestCtx,
+    params: ProjectComponentSetParams,
+) -> Result<ProjectComponentOverride, ErrorBody> {
+    let domain = for_mutation(&ctx).await?;
+    let entry = blocking(move || domain.set_project_component(params)).await?;
+    ctx.state.skills.invalidate();
+    publish(&ctx, TOPIC_PROJECT_CHANGED, &entry.project_id);
+    Ok(entry)
 }
 
 async fn init_git(ctx: RequestCtx, params: ProjectRef) -> Result<Project, ErrorBody> {

@@ -3,11 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use massorca_core_git::{WORKTREES_FOLDER, discard_new_repository};
-use massorca_core_store::{ProjectKind as StoreKind, ProjectRow, StoreError, new_id, now_ms};
+use massorca_core_store::{
+    ProjectComponentKind as StoreComponentKind, ProjectComponentOverrideRow, ProjectFolderRow,
+    ProjectKind as StoreKind, ProjectRow, StoreError, new_id, now_ms,
+};
 use massorca_protocol::codes;
 use massorca_protocol::methods::projects::{
-    Project, ProjectAddParams, ProjectIcon, ProjectInspection, ProjectKind, ProjectSetBaseParams,
-    ProjectUpdateParams,
+    Project, ProjectAddParams, ProjectComponentKind, ProjectComponentOverride,
+    ProjectComponentOverrideList, ProjectComponentSetParams, ProjectFolder, ProjectFolderAddParams,
+    ProjectFolderList, ProjectFolderRemoveParams, ProjectIcon, ProjectInspection, ProjectKind,
+    ProjectSetBaseParams, ProjectUpdateParams,
 };
 
 use crate::error::DomainError;
@@ -329,24 +334,199 @@ impl Workspaces {
         Ok(())
     }
 
-    /// Sets (`Some`), clears (`Some(None)`) or keeps (`None`) a project's icon. An invalid icon keeps the stored one.
+    /// Sets or clears a project's icon and/or renames it. Both fields are validated before writing.
     pub fn update_project(&self, params: ProjectUpdateParams) -> Result<Project, DomainError> {
         let _guard = self.lock_mutations();
         let row = self.resolve_project(&params.project)?;
-        let Some(icon) = params.icon else {
-            return Ok(self.project_view(&row));
+
+        let next_name = match params.name {
+            Some(name) => {
+                names::project_name(&name)?;
+                if name != row.name
+                    && let Some(other) = self.store.find_project_by_name(&name)?
+                    && other.id != row.id
+                {
+                    return Err(DomainError::new(
+                        codes::PROJECT_EXISTS,
+                        format!("a project named {name:?} already exists"),
+                    ));
+                }
+                Some(name)
+            }
+            None => None,
         };
-        let icon = icon
-            .map(|icon| icon.normalized().map_err(invalid_icon))
-            .transpose()?;
-        let stored = stored_icon(icon.as_ref())?;
-        if !self.store.set_project_icon(&row.id, stored.as_deref())? {
+
+        let next_icon = match params.icon {
+            Some(icon) => {
+                let icon = icon
+                    .map(|icon| icon.normalized().map_err(invalid_icon))
+                    .transpose()?;
+                Some(stored_icon(icon.as_ref())?)
+            }
+            None => None,
+        };
+
+        if next_name.is_none() && next_icon.is_none() {
+            return Ok(self.project_view(&row));
+        }
+
+        let updated = self
+            .store
+            .update_project_fields(
+                &row.id,
+                next_name.as_deref(),
+                next_icon.as_ref().map(|icon| icon.as_deref()),
+            )
+            .map_err(|error| match error {
+                StoreError::Conflict { .. } => DomainError::new(
+                    codes::PROJECT_EXISTS,
+                    "a project with that name already exists",
+                ),
+                other => other.into(),
+            })?;
+        if !updated {
             return Err(not_found(&row.name));
         }
         Ok(self.project_view(&ProjectRow {
-            icon: stored,
+            name: next_name.unwrap_or(row.name),
+            icon: next_icon.unwrap_or(row.icon),
             ..row
         }))
+    }
+
+    /// Lists additional local or paired-host folders attached to a project.
+    pub fn list_project_folders(&self, selector: &str) -> Result<ProjectFolderList, DomainError> {
+        let row = self.resolve_project(selector)?;
+        let folders = self
+            .store
+            .list_project_folders(&row.id)?
+            .into_iter()
+            .map(folder_view)
+            .collect();
+        Ok(ProjectFolderList {
+            project: row.id,
+            folders,
+        })
+    }
+
+    /// Attaches an additional local or paired-host folder to a project.
+    pub fn add_project_folder(
+        &self,
+        params: ProjectFolderAddParams,
+    ) -> Result<ProjectFolder, DomainError> {
+        let _guard = self.lock_mutations();
+        let row = self.resolve_project(&params.project)?;
+        let host_id = params
+            .host_id
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty());
+        let label = params
+            .label
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty());
+        let path = if host_id.is_none() {
+            let dir = paths::existing_directory(&paths::absolute(&params.path)?)?;
+            paths::path_text(&dir)?
+        } else {
+            let trimmed = params.path.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(DomainError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    "folder path must not be empty",
+                ));
+            }
+            trimmed.to_owned()
+        };
+        let folder = ProjectFolderRow {
+            id: new_id(),
+            project_id: row.id,
+            path,
+            host_id,
+            label,
+            added_at: now_ms(),
+        };
+        self.store
+            .insert_project_folder(&folder)
+            .map_err(|error| match error {
+                StoreError::Conflict { .. } => DomainError::new(
+                    codes::PROJECT_EXISTS,
+                    "that folder is already attached to this project",
+                ),
+                other => other.into(),
+            })?;
+        Ok(folder_view(folder))
+    }
+
+    /// Detaches an additional folder from a project and returns the remaining folders.
+    pub fn remove_project_folder(
+        &self,
+        params: ProjectFolderRemoveParams,
+    ) -> Result<ProjectFolderList, DomainError> {
+        let _guard = self.lock_mutations();
+        let row = self.resolve_project(&params.project)?;
+        if !self
+            .store
+            .delete_project_folder(&row.id, &params.folder_id)?
+        {
+            return Err(DomainError::new(
+                codes::PATH_NOT_FOUND,
+                format!("no project folder with id {:?}", params.folder_id),
+            ));
+        }
+        let folders = self
+            .store
+            .list_project_folders(&row.id)?
+            .into_iter()
+            .map(folder_view)
+            .collect();
+        Ok(ProjectFolderList {
+            project: row.id,
+            folders,
+        })
+    }
+
+    /// Lists per-project Marketplace component overrides configured for a project.
+    pub fn list_project_components(
+        &self,
+        selector: &str,
+    ) -> Result<ProjectComponentOverrideList, DomainError> {
+        let row = self.resolve_project(selector)?;
+        let overrides = self
+            .store
+            .list_project_component_overrides(&row.id)?
+            .into_iter()
+            .map(component_override_view)
+            .collect();
+        Ok(ProjectComponentOverrideList {
+            project: row.id,
+            overrides,
+        })
+    }
+
+    /// Sets or updates a per-project Marketplace component override.
+    pub fn set_project_component(
+        &self,
+        params: ProjectComponentSetParams,
+    ) -> Result<ProjectComponentOverride, DomainError> {
+        let _guard = self.lock_mutations();
+        let row = self.resolve_project(&params.project)?;
+        let kind = store_component_kind(params.kind)?;
+        let component_id = params.component_id.trim().to_owned();
+        if component_id.is_empty() {
+            return Err(DomainError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                "component_id must not be empty",
+            ));
+        }
+        let record = ProjectComponentOverrideRow {
+            project_id: row.id,
+            kind,
+            component_id,
+            enabled: params.enabled,
+            updated_at: now_ms(),
+        };
+        self.store.set_project_component_override(&record)?;
+        Ok(component_override_view(record))
     }
 
     /// Turns a folder project into a git project (decision 0115): `git init` and an empty first commit in its folder,
@@ -438,6 +618,49 @@ pub(crate) fn not_found(name: &str) -> DomainError {
         codes::PROJECT_NOT_FOUND,
         format!("no project named {name:?}"),
     )
+}
+
+fn folder_view(row: ProjectFolderRow) -> ProjectFolder {
+    ProjectFolder {
+        id: row.id,
+        project_id: row.project_id,
+        path: row.path,
+        host_id: row.host_id,
+        label: row.label,
+        added_at_ms: row.added_at,
+    }
+}
+
+fn store_component_kind(kind: ProjectComponentKind) -> Result<StoreComponentKind, DomainError> {
+    match kind {
+        ProjectComponentKind::Plugin => Ok(StoreComponentKind::Plugin),
+        ProjectComponentKind::Mcp => Ok(StoreComponentKind::Mcp),
+        ProjectComponentKind::Skill => Ok(StoreComponentKind::Skill),
+        ProjectComponentKind::Agent => Ok(StoreComponentKind::Agent),
+        ProjectComponentKind::Unknown => Err(DomainError::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "unknown project component kind",
+        )),
+    }
+}
+
+fn wire_component_kind(kind: StoreComponentKind) -> ProjectComponentKind {
+    match kind {
+        StoreComponentKind::Plugin => ProjectComponentKind::Plugin,
+        StoreComponentKind::Mcp => ProjectComponentKind::Mcp,
+        StoreComponentKind::Skill => ProjectComponentKind::Skill,
+        StoreComponentKind::Agent => ProjectComponentKind::Agent,
+    }
+}
+
+fn component_override_view(row: ProjectComponentOverrideRow) -> ProjectComponentOverride {
+    ProjectComponentOverride {
+        project_id: row.project_id,
+        kind: wire_component_kind(row.kind),
+        component_id: row.component_id,
+        enabled: row.enabled,
+        updated_at_ms: row.updated_at,
+    }
 }
 
 fn has_workspaces(name: &str) -> DomainError {

@@ -21,7 +21,7 @@ use massorca_core_agents::{AgentError, SecretGrant};
 use massorca_core_extensions::Extensions;
 use massorca_core_extensions::contributions::SecretAccess;
 use massorca_core_extensions::package_settings::{PackageSettings, get_package_settings};
-use massorca_core_store::Store;
+use massorca_core_store::{ProjectComponentKind, ProjectComponentOverrideRow, Store};
 use massorca_core_vault::{SecretValue, Vault, is_dangerous_env_name};
 use zeroize::Zeroizing;
 
@@ -108,12 +108,72 @@ impl ServerExtensionRuntime {
     }
 }
 
+struct ProjectOverrides {
+    rows: Vec<ProjectComponentOverrideRow>,
+}
+
+impl ProjectOverrides {
+    fn load(store: &Store, project_id: &str) -> Self {
+        let rows = match store.list_project_component_overrides(project_id) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    project_id = %project_id,
+                    %error,
+                    "failed to load project component overrides; using global defaults"
+                );
+                Vec::new()
+            }
+        };
+        Self { rows }
+    }
+
+    fn get(&self, kind: ProjectComponentKind, id: &str) -> Option<bool> {
+        self.rows
+            .iter()
+            .find(|row| row.kind == kind && row.component_id == id)
+            .map(|row| row.enabled)
+    }
+
+    fn plugin_disabled(&self, package_id: &str) -> bool {
+        self.get(ProjectComponentKind::Plugin, package_id) == Some(false)
+    }
+
+    fn mcp_enabled(&self, key: &str, pkg: &PackageSettings) -> bool {
+        if self.plugin_disabled(&pkg.id) {
+            return false;
+        }
+        if let Some(enabled) = self
+            .get(ProjectComponentKind::Mcp, key)
+            .or_else(|| self.get(ProjectComponentKind::Mcp, short_id(key)))
+        {
+            return enabled;
+        }
+        mcp::mcp_server_enabled(key, pkg)
+    }
+
+    fn subagent_enabled(&self, key: &str, point: &SubagentPoint, pkg: &PackageSettings) -> bool {
+        if self.plugin_disabled(&pkg.id) {
+            return false;
+        }
+        if let Some(enabled) = self
+            .get(ProjectComponentKind::Agent, key)
+            .or_else(|| self.get(ProjectComponentKind::Agent, short_id(key)))
+            .or_else(|| self.get(ProjectComponentKind::Agent, &point.name))
+        {
+            return enabled;
+        }
+        subagent_enabled(key, pkg)
+    }
+}
+
 impl ExtensionRuntime for ServerExtensionRuntime {
     fn launch_extensions(
         &self,
         project_id: &str,
         grant: SecretGrant,
     ) -> Result<AgentLaunchExtensions, AgentError> {
+        let overrides = ProjectOverrides::load(&self.store, project_id);
         let mut settings_cache = HashMap::new();
         let mut out = AgentLaunchExtensions::default();
 
@@ -121,7 +181,8 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
-            if instruction_enabled(&entry.key, pkg)
+            if !overrides.plugin_disabled(&pkg.id)
+                && instruction_enabled(&entry.key, pkg)
                 && let Some(content) = read_bounded_document(&entry.value.document)
             {
                 out.instructions.push(ExtensionInstruction {
@@ -137,7 +198,8 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
-            if output_style_enabled(&entry.key, &entry.value, pkg)
+            if !overrides.plugin_disabled(&pkg.id)
+                && output_style_enabled(&entry.key, &entry.value, pkg)
                 && let Some(content) = read_bounded_document(&entry.value.document)
             {
                 out.output_styles.push(ExtensionOutputStyle {
@@ -154,7 +216,7 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
-            if subagent_enabled(&entry.key, pkg)
+            if overrides.subagent_enabled(&entry.key, &entry.value, pkg)
                 && let Some(item) = load_subagent(&entry.key, &entry.value, &pkg.id)
             {
                 out.subagents.push(item);
@@ -166,7 +228,7 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
-            if !mcp::mcp_server_enabled(&entry.key, pkg) {
+            if !overrides.mcp_enabled(&entry.key, pkg) {
                 continue;
             }
             let Some(server) = mcp::build_mcp_server(&entry.key, &entry.value, pkg) else {
@@ -183,7 +245,7 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
-            if hook_enabled(&entry.key, &entry.value, pkg) {
+            if !overrides.plugin_disabled(&pkg.id) && hook_enabled(&entry.key, &entry.value, pkg) {
                 out.hook_events.insert(event);
             }
         }
@@ -222,6 +284,12 @@ impl ExtensionRuntime for ServerExtensionRuntime {
         let target = context.tool_name.as_deref().or(target_owned.as_deref());
         let timeout = self.hook_timeout();
 
+        let overrides = self
+            .store
+            .get_workspace(&context.workspace_id)
+            .ok()
+            .flatten()
+            .map(|ws| ProjectOverrides::load(&self.store, &ws.project_id));
         let mut settings_cache = HashMap::new();
         let mut vault_cache: Option<Vec<(String, SecretValue)>> = None;
 
@@ -235,6 +303,12 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             let Some(pkg_settings) = self.settings_for(&mut settings_cache, &entry.owner) else {
                 continue;
             };
+            if overrides
+                .as_ref()
+                .is_some_and(|ov| ov.plugin_disabled(&pkg_settings.id))
+            {
+                continue;
+            }
             if !hook_enabled(&entry.key, &entry.value, pkg_settings)
                 || !matches_hook_pattern(entry.value.matcher.as_deref(), target)
             {
@@ -531,4 +605,157 @@ fn build_hook_env(
         env.push((name.clone(), (**value).clone()));
     }
     env
+}
+
+#[cfg(test)]
+mod project_override_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use massorca_core_agents::SecretGrant;
+    use massorca_core_agents::extensions::{ExtensionHookEvent, ExtensionRuntime};
+    use massorca_core_extensions::Extensions;
+    use massorca_core_extensions::source::Source;
+    use massorca_core_store::{
+        ProjectComponentKind, ProjectComponentOverrideRow, ProjectKind, ProjectRow, Store,
+    };
+    use massorca_core_vault::Vault;
+    use massorca_profile::Profile;
+
+    use super::ServerExtensionRuntime;
+    use crate::extension_points::ExtensionPoints;
+    use crate::features::extension_process::HostPrograms;
+
+    fn setup_runtime_with_project(dir: &Path, project_id: &str) -> (ServerExtensionRuntime, Store) {
+        let home = dir.join("home");
+        massorca_profile::create_home(&home).unwrap();
+        let profile =
+            Profile::resolve_with(Some(home), Some("default".to_owned()), |_| None).unwrap();
+
+        let src = dir.join("pkg-src");
+        fs::create_dir_all(src.join("docs")).unwrap();
+        fs::create_dir_all(src.join("agents")).unwrap();
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(
+            src.join("extension.json"),
+            r#"{
+                "id": "acme.demo",
+                "name": "Demo",
+                "version": "1.0.0",
+                "publisher": "acme",
+                "description": "Demo runtime package.",
+                "api": "1.0",
+                "requires": { "massorca": ">=0.1.0" },
+                "surfaces": ["desktop"],
+                "modes": ["workspaces"],
+                "permissions": [
+                    { "kind": "process", "scope": { "programs": ["bin/server"] }, "reason": "Runs MCP server." }
+                ],
+                "contributes": {
+                    "instructions": [{"id": "inst-a", "title": "Guide", "path": "docs/guide.md"}],
+                    "subagents": [{"id": "auditor", "name": "Auditor", "description": "Audits code", "path": "agents/auditor.md"}],
+                    "mcpServers": [{"id": "srv", "command": ["bin/server", "--stdio"]}],
+                    "agentHooks": [{"id": "h1", "event": "prompt_submit", "command": "echo"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(src.join("docs/guide.md"), "Follow rules.").unwrap();
+        fs::write(src.join("agents/auditor.md"), "Audit code.").unwrap();
+        fs::write(src.join("bin/server"), "placeholder").unwrap();
+
+        let store = Store::open(dir.join("store.db")).unwrap();
+        store
+            .insert_project(&ProjectRow {
+                id: project_id.to_owned(),
+                kind: ProjectKind::Folder,
+                path: dir.to_string_lossy().into_owned(),
+                path_key: dir.to_string_lossy().into_owned(),
+                name: project_id.to_owned(),
+                workspaces_root: dir.join("wt").to_string_lossy().into_owned(),
+                added_at: 1,
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+
+        let vault = Arc::new(Vault::new(store.clone(), dir.join("vault"), true));
+        let host = Arc::new(HostPrograms::default());
+        let extensions = Arc::new(Extensions::new(&profile, host.clone(), host.clone()));
+        let review = extensions.inspect(&Source::Dir(src.clone())).unwrap();
+        extensions
+            .install(&Source::Dir(src), Some(&review.consent), false, None)
+            .unwrap();
+        let points = Arc::new(ExtensionPoints::default());
+        let enabled = extensions.enabled_packages().unwrap();
+        points.sync(&enabled);
+
+        let runtime = ServerExtensionRuntime::new(extensions, store.clone(), points, vault, host);
+        (runtime, store)
+    }
+
+    #[test]
+    fn per_project_overrides_disable_mcp_subagent_and_plugin_contributions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, store) = setup_runtime_with_project(dir.path(), "proj-1");
+
+        let baseline = runtime
+            .launch_extensions("proj-1", SecretGrant::Withhold("test"))
+            .expect("baseline launch");
+        assert_eq!(baseline.instructions.len(), 1);
+        assert_eq!(baseline.subagents.len(), 1);
+        assert_eq!(baseline.mcp_servers.len(), 1);
+        assert!(
+            baseline
+                .hook_events
+                .contains(&ExtensionHookEvent::PromptSubmit)
+        );
+
+        // Disable MCP and subagent individually for proj-1.
+        store
+            .set_project_component_override(&ProjectComponentOverrideRow {
+                project_id: "proj-1".to_owned(),
+                kind: ProjectComponentKind::Mcp,
+                component_id: "acme.demo/srv".to_owned(),
+                enabled: false,
+                updated_at: 10,
+            })
+            .unwrap();
+        store
+            .set_project_component_override(&ProjectComponentOverrideRow {
+                project_id: "proj-1".to_owned(),
+                kind: ProjectComponentKind::Agent,
+                component_id: "acme.demo/auditor".to_owned(),
+                enabled: false,
+                updated_at: 11,
+            })
+            .unwrap();
+
+        let scoped = runtime
+            .launch_extensions("proj-1", SecretGrant::Withhold("test"))
+            .expect("scoped launch");
+        assert_eq!(scoped.instructions.len(), 1);
+        assert!(scoped.subagents.is_empty());
+        assert!(scoped.mcp_servers.is_empty());
+
+        // Disable the whole plugin for proj-1.
+        store
+            .set_project_component_override(&ProjectComponentOverrideRow {
+                project_id: "proj-1".to_owned(),
+                kind: ProjectComponentKind::Plugin,
+                component_id: "acme.demo".to_owned(),
+                enabled: false,
+                updated_at: 12,
+            })
+            .unwrap();
+
+        let disabled = runtime
+            .launch_extensions("proj-1", SecretGrant::Withhold("test"))
+            .expect("disabled plugin launch");
+        assert!(disabled.instructions.is_empty());
+        assert!(disabled.subagents.is_empty());
+        assert!(disabled.mcp_servers.is_empty());
+        assert!(disabled.hook_events.is_empty());
+    }
 }

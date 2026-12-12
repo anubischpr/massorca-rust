@@ -247,12 +247,7 @@ impl Git {
             global = untrusted::global_args(hooks, &driver_keys)?;
             untrusted::command_args(&mut args);
         }
-        let mut command = self.command(read_only);
-        command.args(&global).args(&args);
-        command.envs(env.iter().copied());
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
+        let mut command = self.prepare_command(cwd, read_only, &global, &args, env);
         match run_bounded(&mut command, timeout, max_stdout) {
             Ok(Bounded::Finished(output)) => Ok(Captured {
                 args: shown,
@@ -335,6 +330,82 @@ impl Git {
         }
         command
     }
+
+    fn prepare_command(
+        &self,
+        cwd: Option<&Path>,
+        read_only: bool,
+        global: &[OsString],
+        args: &[OsString],
+        env: &[(&str, &str)],
+    ) -> std::process::Command {
+        let mut command = self.command(read_only);
+        if self.untrusted.is_none()
+            && let Some(dir) = cwd
+        {
+            for safe_dir in trusted_safe_directories(dir) {
+                command.arg("-c").arg(format!("safe.directory={safe_dir}"));
+            }
+        }
+        command.args(global).args(args);
+        command.envs(env.iter().copied());
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        command
+    }
+}
+
+/// Canonical forward-slash paths for `cwd` and its enclosing repository root so trusted Windows runs do not fail on
+/// git's dubious-ownership check when user or filesystem metadata differs.
+fn trusted_safe_directories(dir: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let canonical =
+        dunce::canonicalize(dir).unwrap_or_else(|_| dunce::simplified(dir).to_path_buf());
+    push_slash_dir(&mut dirs, &canonical);
+    let simplified = dunce::simplified(dir);
+    if simplified != canonical.as_path() {
+        push_slash_dir(&mut dirs, simplified);
+    }
+    for ancestor in canonical.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.exists() {
+            push_slash_dir(&mut dirs, ancestor);
+            if dot_git.is_file()
+                && let Some(main_root) = linked_worktree_main_root(ancestor, &dot_git)
+            {
+                push_slash_dir(&mut dirs, &main_root);
+            }
+            break;
+        }
+    }
+    dirs
+}
+
+fn push_slash_dir(dirs: &mut Vec<String>, path: &Path) {
+    let slash = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+    if !slash.is_empty() && !dirs.iter().any(|existing| existing == &slash) {
+        dirs.push(slash);
+    }
+}
+
+fn linked_worktree_main_root(worktree_dir: &Path, dot_git: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(dot_git).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    let first_line = text.lines().next()?.trim();
+    let gitdir_raw = first_line.strip_prefix("gitdir:")?.trim();
+    let gitdir = worktree_dir.join(gitdir_raw);
+    let canonical_gitdir = dunce::canonicalize(&gitdir).unwrap_or(gitdir);
+    // Linked worktree gitdirs live under `<main>/.git/worktrees/<name>`.
+    for ancestor in canonical_gitdir.ancestors() {
+        if ancestor.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            return ancestor.parent().map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 /// The most configuration output an untrusted run reads before it refuses.
@@ -485,5 +556,87 @@ mod tests {
         let error = discover_with(Some(OsString::from("massorca-no-such-git-binary")))
             .expect_err("no such binary");
         assert!(matches!(error, GitError::NotFound), "{error:?}");
+    }
+
+    #[test]
+    fn trusted_commands_add_canonical_slash_safe_directory_for_cwd_and_repo_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("nested").join("dir");
+        std::fs::create_dir_all(repo.join(".git")).expect("create .git");
+        std::fs::create_dir_all(&sub).expect("create subdir");
+
+        let git = super::Git::with_binary("git");
+        let args = [OsString::from("status")];
+        let cmd = git.prepare_command(Some(&sub), true, &[], &args, &[]);
+        let cmd_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let expected_sub = dunce::canonicalize(&sub)
+            .expect("canonical sub")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let expected_repo = dunce::canonicalize(&repo)
+            .expect("canonical repo")
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        assert!(
+            cmd_args.contains(&format!("safe.directory={expected_sub}")),
+            "expected safe.directory for cwd in {cmd_args:?}"
+        );
+        assert!(
+            cmd_args.contains(&format!("safe.directory={expected_repo}")),
+            "expected safe.directory for repo root in {cmd_args:?}"
+        );
+        assert!(
+            cmd_args
+                .iter()
+                .filter(|arg| arg.starts_with("safe.directory="))
+                .all(|arg| !arg.contains('\\')),
+            "safe.directory values must use forward slashes: {cmd_args:?}"
+        );
+    }
+
+    #[test]
+    fn trusted_commands_without_cwd_do_not_add_safe_directory() {
+        let git = super::Git::with_binary("git");
+        let args = [OsString::from("--version")];
+        let cmd = git.prepare_command(None, true, &[], &args, &[]);
+        let cmd_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !cmd_args
+                .iter()
+                .any(|arg| arg.starts_with("safe.directory=")),
+            "did not expect safe.directory without cwd: {cmd_args:?}"
+        );
+    }
+
+    #[test]
+    fn untrusted_commands_never_add_safe_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let hooks = dir.path().join("empty-hooks");
+        std::fs::create_dir_all(repo.join(".git")).expect("create .git");
+        std::fs::create_dir_all(&hooks).expect("create hooks");
+
+        let git = super::Git::with_binary("git").for_untrusted_caller(&hooks);
+        let args = [OsString::from("status")];
+        let cmd = git.prepare_command(Some(&repo), true, &[], &args, &[]);
+        let cmd_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !cmd_args
+                .iter()
+                .any(|arg| arg.starts_with("safe.directory=")),
+            "untrusted callers must never pass safe.directory: {cmd_args:?}"
+        );
     }
 }

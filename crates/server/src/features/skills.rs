@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use massorca_core_extensions::skills::{self as core, DiscoveryRequest};
+use massorca_core_store::{ProjectComponentKind, ProjectComponentOverrideRow};
 use massorca_protocol::methods::skills::{self as wire, SkillsDiscoverParams};
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -19,7 +20,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{blocking, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, authorize};
+use crate::permission::{Permission, Principal, authorize};
 use crate::registry::RegistrationHandle;
 use crate::service::DiscoveryOptions;
 
@@ -191,25 +192,93 @@ async fn discover(
         .map(core_kind)
         .collect::<Result<Vec<_>, _>>()?;
     let request = discovery_request(&ctx, source_kinds).await?;
-    let scan = ctx.state.skills.scan(request, params.refresh).await?;
+    let mut scan = ctx.state.skills.scan(request, params.refresh).await?;
+    if let Principal::Run(run) = &ctx.principal {
+        let project_id = run.project.clone();
+        let overrides = crate::store_blocking::run(&ctx.state, move |store| {
+            store.list_project_component_overrides(&project_id)
+        })
+        .await
+        .unwrap_or_default();
+        if !overrides.is_empty() {
+            scan.skills
+                .retain(|skill| skill_allowed_in_project(skill, &overrides));
+        }
+    }
     let show_paths = authorize(&ctx.principal, Permission::HostAdmin).is_ok();
     Ok(to_wire(&scan, show_paths))
 }
 
-/// What one scan reads on this host: the home folder, the environment overrides and every registered project.
+fn skill_allowed_in_project(
+    skill: &core::DiscoveredSkill,
+    overrides: &[ProjectComponentOverrideRow],
+) -> bool {
+    if skill.source_kind == core::SkillSourceKind::Plugin
+        && overrides.iter().any(|ov| {
+            ov.kind == ProjectComponentKind::Plugin
+                && !ov.enabled
+                && ov.component_id == skill.source_label
+        })
+    {
+        return false;
+    }
+    if let Some(ov) = overrides
+        .iter()
+        .find(|ov| ov.kind == ProjectComponentKind::Skill && ov.component_id == skill.id)
+        .or_else(|| {
+            overrides
+                .iter()
+                .find(|ov| ov.kind == ProjectComponentKind::Skill && ov.component_id == skill.name)
+        })
+    {
+        return ov.enabled;
+    }
+    true
+}
+
+/// What one scan reads on this host: the home folder, the environment overrides and every registered project
+/// plus attached local project folders.
 pub(crate) async fn discovery_request(
     ctx: &RequestCtx,
     source_kinds: Vec<core::SkillSourceKind>,
 ) -> Result<DiscoveryRequest, ErrorBody> {
     let domain = shared(ctx);
     let projects = blocking(move || domain.list_projects()).await?;
+    let run_project = match &ctx.principal {
+        Principal::Run(run) => Some(run.project.clone()),
+        _ => None,
+    };
+    let extra_folders =
+        crate::store_blocking::run(&ctx.state, move |store| match run_project.as_deref() {
+            Some(project_id) => store.list_project_folders(project_id),
+            None => store.list_all_local_project_folders(),
+        })
+        .await?;
+    let mut folders = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for project in &projects {
+        if let Principal::Run(run) = &ctx.principal
+            && project.id != run.project
+        {
+            continue;
+        }
+        let path = PathBuf::from(&project.path);
+        if seen.insert(path.clone()) {
+            folders.push(path);
+        }
+    }
+    for folder in extra_folders {
+        if folder.host_id.is_none() {
+            let path = PathBuf::from(&folder.path);
+            if seen.insert(path.clone()) {
+                folders.push(path);
+            }
+        }
+    }
     let scans = &ctx.state.skills;
     Ok(DiscoveryRequest {
         home: scans.home()?,
-        folders: projects
-            .iter()
-            .map(|project| PathBuf::from(&project.path))
-            .collect(),
+        folders,
         env: scans.options.env.clone(),
         source_kinds,
     })

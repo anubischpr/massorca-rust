@@ -86,13 +86,14 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "project.update",
-            "Change a project's icon",
+            "Rename a project or change its icon",
             "project.update",
             json!({
                 "type": "object",
                 "required": ["project"],
                 "properties": {
                     "project": { "type": "string" },
+                    "name": { "type": "string" },
                     "icon": {
                         "type": ["object", "null"],
                         "description": "A Lucide icon, an emoji or an image; null clears the icon and an absent field keeps it"
@@ -101,6 +102,61 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                         "type": "boolean",
                         "description": "Detects the icon again from the repository's files, then its GitHub owner's avatar; an icon the owner set is kept"
                     }
+                }
+            }),
+        ),
+        command(
+            "project.folders.list",
+            "List additional folders attached to a project",
+            "project.folders.list",
+            selector("project"),
+        ),
+        command(
+            "project.folders.add",
+            "Attach an additional local or paired-host folder to a project",
+            "project.folders.add",
+            json!({
+                "type": "object",
+                "required": ["project", "path"],
+                "properties": {
+                    "project": { "type": "string" },
+                    "path": { "type": "string" },
+                    "host_id": { "type": "string" },
+                    "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "project.folders.remove",
+            "Detach an additional folder from a project",
+            "project.folders.remove",
+            json!({
+                "type": "object",
+                "required": ["project", "folder_id"],
+                "properties": {
+                    "project": { "type": "string" },
+                    "folder_id": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "project.components.list",
+            "List per-project Marketplace component overrides",
+            "project.components.list",
+            selector("project"),
+        ),
+        command(
+            "project.components.set",
+            "Enable or disable a Marketplace component for a project",
+            "project.components.set",
+            json!({
+                "type": "object",
+                "required": ["project", "kind", "component_id", "enabled"],
+                "properties": {
+                    "project": { "type": "string" },
+                    "kind": { "enum": ["plugin", "mcp", "skill", "agent"] },
+                    "component_id": { "type": "string" },
+                    "enabled": { "type": "boolean" }
                 }
             }),
         ),

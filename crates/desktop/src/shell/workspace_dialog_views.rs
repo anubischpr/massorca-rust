@@ -14,6 +14,7 @@ use massorca_ui::ActiveTheme;
 use massorca_ui::components::button::Button;
 use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::project_icon_popover::ProjectIconControl;
 use massorca_ui::tokens::SPACE_3;
 
@@ -80,6 +81,7 @@ fn add_project_icon_row(form: &AddProjectForm, shell: &WeakEntity<Shell>) -> imp
     .current(current.as_deref())
     .refusal(form.icon_refusal.clone().map(SharedString::from))
     .reset_label("Detect from files")
+    .layer(OverlayLayer::Dialog)
 }
 
 /// The warning for a folder that is not a Git repository: what it loses, then Continue without Git or Cancel back

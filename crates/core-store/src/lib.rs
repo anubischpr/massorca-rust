@@ -19,6 +19,8 @@ mod migration_files;
 mod migration_folder;
 mod migrations;
 mod orchestration;
+mod project_components;
+mod project_folders;
 mod projects;
 mod script_trust;
 mod secret_key_check;
@@ -63,6 +65,8 @@ pub use orchestration::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
     OrchestrationRunRow, OrchestrationTaskRow,
 };
+pub use project_components::{ProjectComponentKind, ProjectComponentOverrideRow};
+pub use project_folders::ProjectFolderRow;
 pub use projects::{ProjectKind, ProjectRow};
 pub use secret_key_check::SecretKeyCheck;
 pub use secrets::{SecretLinkRow, SecretMeta, SecretRequestRow, SecretRow};
