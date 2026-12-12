@@ -86,7 +86,10 @@ fn rows_of(
     listed: Listed<'_>,
     keep: impl Fn(&str) -> bool,
 ) -> Vec<SessionRow> {
-    let mut ordered: Vec<&AgentSession> = sessions.iter().collect();
+    let mut ordered: Vec<&AgentSession> = sessions
+        .iter()
+        .filter(|session| !session.unlisted)
+        .collect();
     ordered.sort_by_key(|session| session.created_at_ms);
     let known: HashSet<&str> = ordered.iter().map(|s| s.id.as_str()).collect();
     let mut children: HashMap<&str, Vec<&AgentSession>> = HashMap::new();
@@ -774,5 +777,44 @@ mod tests {
             by_workspace["w1"][0].children[0].place.as_deref(),
             Some("Own worktree")
         );
+    }
+
+    #[test]
+    fn unlisted_sessions_and_unlisted_children_are_excluded_from_sidebar_rows() {
+        let listed_parent = agent("p1", "w1", 10);
+        let mut unlisted_top = agent("sq-top", "w1", 15);
+        unlisted_top.unlisted = true;
+        unlisted_top.side_question_of = Some("p1".into());
+        let listed_child = child_of("p1", "c1", "w1", 20);
+        let mut unlisted_child = child_of("p1", "sq-child", "w1", 25);
+        unlisted_child.unlisted = true;
+        unlisted_child.side_question_of = Some("p1".into());
+
+        let state = store_with(vec![
+            listed_parent.clone(),
+            unlisted_top.clone(),
+            listed_child.clone(),
+            unlisted_child.clone(),
+        ]);
+        let by_workspace = sessions_by_workspace(&state);
+        let top = &by_workspace["w1"];
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].id, "p1");
+        let child_ids: Vec<&str> = top[0]
+            .children
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect();
+        assert_eq!(child_ids, vec!["c1"]);
+
+        // Paired-host session rows exclude unlisted sessions as well.
+        let remote_rows = host_session_rows(
+            &[listed_parent, unlisted_top, listed_child, unlisted_child],
+            &state.workspaces,
+        );
+        assert_eq!(remote_rows.len(), 1);
+        assert_eq!(remote_rows[0].id, "p1");
+        assert_eq!(remote_rows[0].children.len(), 1);
+        assert_eq!(remote_rows[0].children[0].id, "c1");
     }
 }

@@ -430,6 +430,9 @@ impl ShellModel {
             self.snapshot.session_title = Some(title);
             self.snapshot.active_session = Some(id);
             self.pending_session = None;
+            if self.session_summary_offered {
+                self.regions.ensure_open(Region::SessionSummary);
+            }
         }
     }
 
@@ -1249,6 +1252,67 @@ mod tests {
         model.open_started_session("s1a".to_owned());
         assert_eq!(model.snapshot().active_session.as_deref(), Some("s1a"));
         assert!(matches!(model.canvas(), Canvas::Session(_)));
+        assert!(model.regions().is_open(Region::SessionSummary));
+        assert!(model.region_visible(Region::SessionSummary));
+        assert_eq!(model.overlay(), None);
+    }
+
+    #[test]
+    fn starting_a_session_on_a_narrow_window_marks_summary_open_without_overlay() {
+        let mut model = shell(1200.0);
+        model.close_session();
+        assert!(!model.regions().is_open(Region::SessionSummary));
+
+        model.open_started_session("s1a".to_owned());
+        assert_eq!(model.snapshot().active_session.as_deref(), Some("s1a"));
+        assert!(
+            model.regions().is_open(Region::SessionSummary),
+            "summary stays marked open for when the window widens"
+        );
+        assert_eq!(
+            model.placement(Region::SessionSummary),
+            Placement::Collapsed
+        );
+        assert_eq!(
+            model.overlay(),
+            None,
+            "narrow window must not force an overlay over the chat"
+        );
+        assert!(!model.region_visible(Region::SessionSummary));
+
+        model.set_window_width(1440.0);
+        assert_eq!(model.placement(Region::SessionSummary), Placement::Inline);
+        assert!(model.region_visible(Region::SessionSummary));
+    }
+
+    #[test]
+    fn starting_a_session_respects_session_summary_offered_setting() {
+        let mut model = shell(1440.0);
+        model.set_session_summary_offered(false);
+        model.close_session();
+
+        model.open_started_session("s1a".to_owned());
+        assert!(!model.regions().is_open(Region::SessionSummary));
+        assert!(!model.region_visible(Region::SessionSummary));
+    }
+
+    #[test]
+    fn opening_an_existing_session_does_not_reopen_a_manually_closed_summary() {
+        let mut model = shell(1440.0);
+        model.close_session();
+        model.open_started_session("s1a".to_owned());
+        assert!(model.region_visible(Region::SessionSummary));
+
+        // User manually closes Session summary.
+        model.toggle_region(Region::SessionSummary);
+        assert!(!model.regions().is_open(Region::SessionSummary));
+        assert!(!model.region_visible(Region::SessionSummary));
+
+        // Clicking an existing session must keep Session summary closed.
+        model.open_session("s1");
+        assert_eq!(model.snapshot().active_session.as_deref(), Some("s1"));
+        assert!(!model.regions().is_open(Region::SessionSummary));
+        assert!(!model.region_visible(Region::SessionSummary));
     }
 
     #[test]

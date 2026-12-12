@@ -142,7 +142,7 @@ fn build_local_summary(
     let plan = latest_plan(items);
     let checklist = resolve_checklist(items);
     let subagents = collect_subagents(items);
-    let results = collect_results(items, captured_prototypes);
+    let results = collect_results(items, captured_prototypes, false);
     let child_sessions = build_child_sessions(
         &state.agents,
         &state.workspaces,
@@ -428,8 +428,9 @@ fn strip_explicit_id(text: &str) -> String {
 fn collect_results(
     items: &[wire::ChatItem],
     captured_prototypes: &[CapturedPrototypeArtifact],
+    is_remote_host: bool,
 ) -> Vec<ResultItem> {
-    extract_session_results_with_prototypes(items, captured_prototypes)
+    extract_session_results_with_prototypes(items, captured_prototypes, is_remote_host)
         .into_iter()
         .map(|entry| match entry {
             ExtractedResult::Url { url, remote } => ResultItem::Url {
@@ -448,6 +449,7 @@ fn collect_results(
 fn extract_session_results_with_prototypes(
     items: &[wire::ChatItem],
     captured_prototypes: &[CapturedPrototypeArtifact],
+    is_remote_host: bool,
 ) -> Vec<ExtractedResult> {
     let mut results = Vec::new();
     let mut seen_urls = HashSet::new();
@@ -471,21 +473,23 @@ fn extract_session_results_with_prototypes(
                 }
                 if let Some(proto_kind) = prototype_kind_from_path(&normalized) {
                     push_artifact(&mut results, &mut seen_artifacts, normalized, proto_kind);
-                } else {
+                } else if is_result_deliverable_file(&normalized) {
                     push_file(&mut results, &mut seen_files, path.clone());
                 }
             }
             wire::ChatItemBody::ToolUse(tool) => {
-                if let Some(output) = tool.output_summary.as_deref() {
-                    for url in extract_urls(output) {
-                        let remote = !is_local_url(&url);
+                if !is_web_research_tool(&tool.name)
+                    && let Some(output) = tool.output_summary.as_deref()
+                {
+                    for url in extract_deployed_urls(output) {
+                        let remote = is_remote_host && is_local_url(&url);
                         push_url(&mut results, &mut seen_urls, url, remote);
                     }
                 }
             }
             wire::ChatItemBody::AssistantMessage { text, .. } => {
-                for url in extract_urls(text) {
-                    let remote = !is_local_url(&url);
+                for url in extract_deployed_urls(text) {
+                    let remote = is_remote_host && is_local_url(&url);
                     push_url(&mut results, &mut seen_urls, url, remote);
                 }
             }
@@ -925,33 +929,282 @@ fn push_file(results: &mut Vec<ExtractedResult>, seen_files: &mut HashSet<String
     }
 }
 
-fn extract_urls(text: &str) -> Vec<String> {
+fn is_result_deliverable_file(normalized: &str) -> bool {
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if file_name.is_empty() || file_name.starts_with('.') {
+        return false;
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    if is_config_or_lock_json(&lower_name) {
+        return false;
+    }
+    let Some((_, ext)) = lower_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "pdf"
+            | "md"
+            | "markdown"
+            | "html"
+            | "htm"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "ndjson"
+            | "xlsx"
+            | "xls"
+            | "docx"
+            | "doc"
+            | "pptx"
+            | "ppt"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "avif"
+            | "txt"
+            | "rtf"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+            | "mp4"
+            | "webm"
+            | "mp3"
+            | "wav"
+            | "zip"
+    )
+}
+
+fn is_config_or_lock_json(lower_name: &str) -> bool {
+    if !lower_name.ends_with(".json") {
+        return false;
+    }
+    matches!(
+        lower_name,
+        "package.json"
+            | "package-lock.json"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "composer.json"
+            | "deno.json"
+            | "bun.json"
+            | "biome.json"
+            | "turbo.json"
+            | "nx.json"
+            | "vercel.json"
+            | "netlify.json"
+            | "tauri.conf.json"
+            | "devcontainer.json"
+            | "settings.json"
+            | "launch.json"
+            | "tasks.json"
+            | "extensions.json"
+    ) || lower_name.starts_with("tsconfig.")
+}
+
+fn is_web_research_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "webfetch"
+            | "web_fetch"
+            | "websearch"
+            | "web_search"
+            | "search_web"
+            | "fetch_url"
+            | "read_url_content"
+    )
+}
+
+fn extract_deployed_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    for token in text.split_whitespace() {
-        let trimmed = token.trim_start_matches(['(', '[', '<', '"', '\'']);
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            continue;
-        }
-        let cleaned = trimmed.trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'']);
-        if cleaned.len() > "https://".len() {
-            urls.push(cleaned.to_owned());
+    for line in text.lines() {
+        let mut segment_start = 0;
+        for (start, end, url) in extract_urls_with_spans(line) {
+            let prefix = &line[segment_start..start];
+            if is_preview_or_local_url(&url) || segment_has_deployment_marker(prefix) {
+                urls.push(url);
+            }
+            segment_start = end;
         }
     }
     urls
 }
 
-fn is_local_url(url: &str) -> bool {
+fn extract_urls_with_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    while cursor < line.len() {
+        let rest = &line[cursor..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel_start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let start = cursor + rel_start;
+        let valid_boundary = start == 0
+            || line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        let after = &line[start..];
+        let end_rel = after
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ')'))
+            .unwrap_or(after.len());
+        let end = start + end_rel;
+        let cleaned = after[..end_rel]
+            .trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'', '`', '!']);
+        if valid_boundary && parse_url_host_port(cleaned).is_some() {
+            found.push((start, end, cleaned.to_owned()));
+        }
+        cursor = start + end_rel.max(1);
+    }
+    found
+}
+
+fn parse_url_host_port(url: &str) -> Option<(String, Option<u16>)> {
     let rest = url
         .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or(host_port)
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            Some(port_str.parse::<u16>().ok()?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        return Some((host.to_ascii_lowercase(), port));
+    }
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_ascii_lowercase(), Some(port)))
     } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
+        Some((host_port.to_ascii_lowercase(), None))
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+fn is_local_url(url: &str) -> bool {
+    parse_url_host_port(url).is_some_and(|(host, _)| is_local_host(&host))
+}
+
+fn is_preview_or_local_url(url: &str) -> bool {
+    let Some((host, port)) = parse_url_host_port(url) else {
+        return false;
+    };
+    if is_local_host(&host) {
+        return port.is_some();
+    }
+    is_preview_host(&host)
+}
+
+fn is_preview_host(host: &str) -> bool {
+    const PREVIEW_SUFFIXES: [&str; 6] = [
+        "vercel.app",
+        "netlify.app",
+        "pages.dev",
+        "fly.dev",
+        "onrender.com",
+        "trycloudflare.com",
+    ];
+    PREVIEW_SUFFIXES
+        .iter()
+        .any(|suffix| has_subdomain(host, suffix))
+        || is_ngrok_tunnel_host(host)
+}
+
+fn has_subdomain(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+}
+
+fn is_ngrok_tunnel_host(host: &str) -> bool {
+    if host == "ngrok.com" || has_subdomain(host, "ngrok.com") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 3 || labels.iter().any(|label| label.is_empty()) {
+        return false;
+    }
+    labels[1..labels.len() - 1]
+        .iter()
+        .any(|label| label.starts_with("ngrok"))
+}
+
+fn segment_has_deployment_marker(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("curl ")
+        || trimmed.contains("wget ")
+        || trimmed.contains("git clone")
+        || trimmed.contains("fetch ")
+    {
+        return false;
+    }
+    const MARKERS: [&str; 24] = [
+        "deployed to",
+        "deployed at",
+        "deployment url",
+        "deployment:",
+        "deployment ready",
+        "deploy url",
+        "preview url",
+        "preview:",
+        "preview at",
+        "preview ready",
+        "preview available",
+        "live url",
+        "live at",
+        "live preview",
+        "production url",
+        "production:",
+        "staging url",
+        "staging:",
+        "app url",
+        "running at",
+        "listening on",
+        "listening at",
+        "serving at",
+        "serving on",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric())
+        .trim_start();
+    stripped.starts_with("local:") || stripped.starts_with("network:")
 }
 
 fn build_child_sessions(
@@ -983,7 +1236,11 @@ fn collect_child_nodes(
 ) -> Vec<DelegationNode> {
     let mut direct: Vec<&AgentSession> = sessions
         .iter()
-        .filter(|session| session.parent_id.as_deref() == Some(parent_id))
+        .filter(|session| {
+            session.parent_id.as_deref() == Some(parent_id)
+                && !session.archived
+                && !session.unlisted
+        })
         .collect();
     direct.sort_by_key(|session| session.created_at_ms);
 
@@ -1286,7 +1543,7 @@ mod tests {
                     },
                 ),
                 chat_item(
-                    "diff-1",
+                    "diff-code",
                     4,
                     ChatItemBody::Diff {
                         path: "crates/desktop/src/shell/canvas.rs".into(),
@@ -1297,10 +1554,21 @@ mod tests {
                     },
                 ),
                 chat_item(
-                    "diff-dup",
+                    "diff-1",
                     5,
                     ChatItemBody::Diff {
-                        path: "crates/desktop/src/shell/canvas.rs".into(),
+                        path: "reports/summary.md".into(),
+                        old_path: None,
+                        status: DiffStatus::Added,
+                        patch: String::new(),
+                        truncated: false,
+                    },
+                ),
+                chat_item(
+                    "diff-dup",
+                    6,
+                    ChatItemBody::Diff {
+                        path: "reports/summary.md".into(),
                         old_path: None,
                         status: DiffStatus::Modified,
                         patch: String::new(),
@@ -1352,7 +1620,7 @@ mod tests {
         assert_eq!(
             summary.results,
             vec![ResultItem::File {
-                path: "crates/desktop/src/shell/canvas.rs".into()
+                path: "reports/summary.md".into()
             }]
         );
     }
@@ -1549,5 +1817,256 @@ mod tests {
         rig.shell.read_with(cx, |shell, _| {
             assert_eq!(shell.model.snapshot().active_session.as_deref(), Some("s2"));
         });
+    }
+
+    #[test]
+    fn child_sessions_exclude_archived_and_unlisted_children() {
+        let mut state = connected_state();
+        let parent = agent("s1", "w1", 10);
+        let mut active_child = agent("c-active", "w1", 20);
+        active_child.parent_id = Some("s1".into());
+        active_child.kind = "codex".into();
+        active_child.title = Some("Visible child".into());
+
+        let mut archived_child = agent("c-archived", "w1", 25);
+        archived_child.parent_id = Some("s1".into());
+        archived_child.kind = "codex".into();
+        archived_child.archived = true;
+        archived_child.title = Some("Hidden archived child".into());
+
+        let mut unlisted_child = agent("c-unlisted", "w1", 30);
+        unlisted_child.parent_id = Some("s1".into());
+        unlisted_child.kind = "claude".into();
+        unlisted_child.unlisted = true;
+        unlisted_child.side_question_of = Some("s1".into());
+        unlisted_child.title = Some("Side question".into());
+
+        state.agents = vec![parent, active_child, archived_child, unlisted_child];
+
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s1"),
+            remote_session: None,
+            transcript: None,
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        let ids: Vec<&str> = summary
+            .child_sessions
+            .iter()
+            .map(|node| node.id.as_ref())
+            .collect();
+        assert_eq!(ids, vec!["c-active"]);
+    }
+
+    #[test]
+    fn results_file_filtering_excludes_code_config_lock_and_scripts_and_keeps_deliverables() {
+        let excluded = [
+            "src/lib.rs",
+            "web/app.ts",
+            "web/App.tsx",
+            "web/index.js",
+            "web/View.jsx",
+            "scripts/build.mjs",
+            "scripts/check.cjs",
+            "tools/run.py",
+            "cmd/main.go",
+            "src/App.java",
+            "src/Main.kt",
+            "src/Program.cs",
+            "native/core.cpp",
+            "native/core.c",
+            "native/core.h",
+            "styles/main.css",
+            "styles/theme.scss",
+            "Cargo.toml",
+            "config/app.yaml",
+            ".github/workflows/ci.yml",
+            "Cargo.lock",
+            "tmp/helper.sh",
+            "tmp/deploy.ps1",
+            "tmp/run.bat",
+            "package.json",
+            "package-lock.json",
+            "tsconfig.json",
+            "tsconfig.app.json",
+            ".gitignore",
+            "Makefile",
+        ];
+        let kept = [
+            "reports/q4.pdf",
+            "docs/release.md",
+            "dist/report.html",
+            "exports/metrics.csv",
+            "exports/data.json",
+            "reports/budget.xlsx",
+            "docs/proposal.docx",
+            "decks/pitch.pptx",
+            "assets/architecture.svg",
+            "screenshots/home.png",
+            "photos/hero.jpg",
+            "images/banner.webp",
+        ];
+
+        let mut items = Vec::new();
+        for (idx, path) in excluded.iter().chain(kept.iter()).enumerate() {
+            items.push(chat_item(
+                &format!("diff-{idx}"),
+                idx as u64 + 1,
+                ChatItemBody::Diff {
+                    path: (*path).into(),
+                    old_path: None,
+                    status: DiffStatus::Added,
+                    patch: String::new(),
+                    truncated: false,
+                },
+            ));
+        }
+
+        let results = collect_results(&items, &[], false);
+        let paths: Vec<&str> = results
+            .iter()
+            .filter_map(|item| match item {
+                ResultItem::File { path } => Some(path.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths, kept);
+    }
+
+    #[test]
+    fn results_url_filtering_keeps_only_deployed_and_preview_urls() {
+        let items = vec![
+            chat_item(
+                "msg-1",
+                1,
+                ChatItemBody::AssistantMessage {
+                    text: concat!(
+                        "I checked https://docs.rs/tokio and https://github.com/org/repo/pull/42.\n",
+                        "Also visited https://docs.ngrok.com and bare http://localhost.\n",
+                        "Dev server: http://localhost:3000/app and http://127.0.0.1:8080/health\n",
+                        "Preview links:\n",
+                        "- [Vercel](https://my-app.vercel.app)\n",
+                        "- https://site-preview.netlify.app\n",
+                        "- https://demo.pages.dev\n",
+                        "- https://api.fly.dev\n",
+                        "- https://svc.onrender.com\n",
+                        "- https://abc123.ngrok-free.app\n",
+                        "- https://tunnel.ngrok.io\n",
+                        "- https://quick-fox.trycloudflare.com\n",
+                        "Deployed to https://staging.example.com (based on https://example.com/spec)\n",
+                        "Preview URL: https://custom-preview.example.org/v2\n",
+                    )
+                    .into(),
+                    state: wire::MessageState::Completed,
+                },
+            ),
+            chat_item(
+                "tool-bash",
+                2,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t1".into(),
+                    name: "Bash".into(),
+                    input_summary: "curl https://api.github.com/zen".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some(concat!(
+                        "curl -s https://api.github.com/zen\n",
+                        "  ➜  Local:   http://localhost:5173/\n",
+                        "  ➜  Network: http://192.168.1.42:5173/\n",
+                    )
+                    .into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-fetch",
+                3,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t2".into(),
+                    name: "WebFetch".into(),
+                    input_summary: "https://example.com/tutorial".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some(
+                        "Tutorial mentions http://localhost:9999 and https://sample.vercel.app"
+                            .into(),
+                    ),
+                    truncated: false,
+                }),
+            ),
+        ];
+
+        let results = collect_results(&items, &[], false);
+        let urls: Vec<&str> = results
+            .iter()
+            .filter_map(|item| match item {
+                ResultItem::Url { url, .. } => Some(url.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://localhost:3000/app",
+                "http://127.0.0.1:8080/health",
+                "https://my-app.vercel.app",
+                "https://site-preview.netlify.app",
+                "https://demo.pages.dev",
+                "https://api.fly.dev",
+                "https://svc.onrender.com",
+                "https://abc123.ngrok-free.app",
+                "https://tunnel.ngrok.io",
+                "https://quick-fox.trycloudflare.com",
+                "https://staging.example.com",
+                "https://custom-preview.example.org/v2",
+                "http://localhost:5173/",
+                "http://192.168.1.42:5173/",
+            ]
+        );
+    }
+
+    #[test]
+    fn results_url_remote_flag_is_true_only_for_local_urls_on_remote_hosts() {
+        let items = vec![chat_item(
+            "msg-1",
+            1,
+            ChatItemBody::AssistantMessage {
+                text: "Local preview http://localhost:3000 and public https://my-app.vercel.app"
+                    .into(),
+                state: wire::MessageState::Completed,
+            },
+        )];
+
+        // On This PC (local host), neither local nor public URLs are flagged as remote-host-only.
+        let local_results = collect_results(&items, &[], false);
+        assert_eq!(
+            local_results,
+            vec![
+                ResultItem::Url {
+                    url: "http://localhost:3000".into(),
+                    remote: false,
+                },
+                ResultItem::Url {
+                    url: "https://my-app.vercel.app".into(),
+                    remote: false,
+                },
+            ]
+        );
+
+        // On a remote host, only loopback URLs are flagged `remote: true`.
+        let remote_results = collect_results(&items, &[], true);
+        assert_eq!(
+            remote_results,
+            vec![
+                ResultItem::Url {
+                    url: "http://localhost:3000".into(),
+                    remote: true,
+                },
+                ResultItem::Url {
+                    url: "https://my-app.vercel.app".into(),
+                    remote: false,
+                },
+            ]
+        );
     }
 }

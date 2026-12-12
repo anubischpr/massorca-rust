@@ -35,6 +35,11 @@ pub(super) fn title_bar(
     theme: &Theme,
 ) -> Div {
     let bar = title_bar_model(model);
+    let left_sidebar_width = bar
+        .full_page
+        .is_none()
+        .then(|| super::sidebar::inline_sidebar_width(model))
+        .flatten();
     let mut row = div()
         .flex()
         .flex_row()
@@ -45,12 +50,32 @@ pub(super) fn title_bar(
         .w_full()
         .pl(px(SPACE_1 + SPACE_HALF))
         .bg(theme.palette.surface.frame)
-        .focus_visible(|style| style.shadow(region_focus_ring(theme)))
-        .children(
-            bar.show_sidebar_toggle
-                .then(|| sidebar_toggle(&bar, shell.clone())),
-        )
-        .child(history(&bar, shell))
+        .focus_visible(|style| style.shadow(region_focus_ring(theme)));
+    if let Some(width) = left_sidebar_width {
+        row = row.child(
+            div()
+                .debug_selector(|| "title-sidebar-spacer".to_owned())
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(SPACE_1))
+                .w(px(width))
+                .children(
+                    bar.show_sidebar_toggle
+                        .then(|| sidebar_toggle(&bar, shell.clone())),
+                )
+                .child(history(&bar, shell)),
+        );
+    } else {
+        row = row
+            .children(
+                bar.show_sidebar_toggle
+                    .then(|| sidebar_toggle(&bar, shell.clone())),
+            )
+            .child(history(&bar, shell));
+    }
+    row = row
         .child(title(&bar, theme))
         .children(right_group(&bar, shell));
     if show_controls && !cfg!(target_os = "macos") {
@@ -380,5 +405,47 @@ mod tests {
     fn other_platforms_keep_the_controls_whatever_the_decorations() {
         assert!(draws_window_controls(Decorations::Server, false));
         assert!(draws_window_controls(app_drawn_frame(), false));
+    }
+
+    #[test]
+    fn inline_sidebar_width_matches_clamped_width_only_when_sidebar_is_inline() {
+        use crate::data::{DataSource, SampleDataSource};
+        use crate::model::navigation::Page;
+        use massorca_ui::tokens::{LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MIN};
+
+        let mut model = ShellModel::new(SampleDataSource.snapshot(), 1440.0);
+        assert_eq!(
+            super::super::sidebar::inline_sidebar_width(&model),
+            Some(LAYOUT_SIDEBAR_DEFAULT)
+        );
+
+        model.set_sidebar_width(320.0);
+        assert_eq!(
+            super::super::sidebar::inline_sidebar_width(&model),
+            Some(320.0)
+        );
+
+        // Opening inline right regions reduces available room beside the conversation.
+        model.toggle_region(Region::SessionSummary);
+        model.toggle_region(Region::WorkPanel);
+        model.toggle_region(Region::ProjectSidebar);
+        model.set_window_width(1420.0);
+        let clamped = super::super::sidebar::inline_sidebar_width(&model)
+            .expect("sidebar stays inline above 928px");
+        assert!((LAYOUT_SIDEBAR_MIN..=320.0).contains(&clamped));
+
+        // Full pages suppress the inline sidebar spacer.
+        model.open_page(Page::Settings);
+        assert_eq!(super::super::sidebar::inline_sidebar_width(&model), None);
+
+        // Narrow windows collapse the sidebar to an overlay, so no inline width.
+        model.go_back();
+        model.set_window_width(900.0);
+        assert_eq!(super::super::sidebar::inline_sidebar_width(&model), None);
+
+        // Hidden sidebar also returns None.
+        model.set_window_width(1440.0);
+        model.toggle_sidebar();
+        assert_eq!(super::super::sidebar::inline_sidebar_width(&model), None);
     }
 }

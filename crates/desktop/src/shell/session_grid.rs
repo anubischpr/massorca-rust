@@ -10,6 +10,8 @@ use massorca_ui::tokens::SPACE_2;
 use super::Shell;
 use super::session_view::SESSION_HEADER_HEIGHT;
 use crate::model::canvas::Canvas;
+use crate::model::navigation::Mode;
+use crate::model::regions::Region;
 
 /// The grid a terminal pane fits when it is `width` x `height` pixels: the terminal surface pads its grid by SPACE_2 on
 /// each side (`TerminalSurface::render`), so the pane's own size is not the grid's.
@@ -30,15 +32,35 @@ impl Shell {
         self.session_grid
     }
 
+    /// Whether starting a session from the current start page will auto-open `Session summary`
+    /// inline beside the Conversation (narrowing it by `Region::SessionSummary.default_width()`).
+    fn session_summary_will_auto_open_inline(&self) -> bool {
+        matches!(
+            self.model.canvas(),
+            Canvas::Home(Mode::Workspaces) | Canvas::Workspace(_)
+        ) && self.model.region_offered(Region::SessionSummary)
+            && !self.model.regions().is_open(Region::SessionSummary)
+            && self.model.window_width() >= Region::SessionSummary.threshold()
+    }
+
     /// The grid a session started now opens its terminal at (`model::start_page::start_grid`): the session view's grid,
     /// else the Conversation fitted to the cells below the session header. A new run opens with no ended bar, notice
-    /// or queue dock, so those bands are not subtracted. The Work panel's size is the last fallback.
+    /// or queue dock, so those bands are not subtracted. When starting from a start page that will auto-open
+    /// `Session summary` inline, its width is subtracted up front so the terminal starts at the exact size its view
+    /// will draw. The Work panel's size is the last fallback.
     pub(crate) fn start_grid(&self, cx: &App) -> (u16, u16) {
+        let auto_open_summary = self.session_summary_will_auto_open_inline();
         let fitted = self.conversation_size.get().and_then(|(width, height)| {
             let cell = grid_paint::cell_metrics(cx)?;
-            Some(session_pane_grid(width, height, cell))
+            let effective_width = if auto_open_summary {
+                (width - Region::SessionSummary.default_width()).max(0.0)
+            } else {
+                width
+            };
+            Some(session_pane_grid(effective_width, height, cell))
         });
-        crate::model::start_page::start_grid(self.session_grid(), fitted)
+        let shown = (!auto_open_summary).then(|| self.session_grid()).flatten();
+        crate::model::start_page::start_grid(shown, fitted)
     }
 
     /// Whether the service's record already holds `terminal` at this grid, so a pane fitting to it needs no resize request.

@@ -14,7 +14,7 @@ use crate::model::title_bar::title_bar;
 use crate::model::workspace_flow::ProjectChoice;
 use crate::service::fixtures;
 use crate::service::{Command, Refusal, Script, StoreUpdate, TerminalCommand};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use massorca_protocol::methods::agents::PackageState;
 use massorca_protocol::methods::chat::KindChat;
 use massorca_protocol::methods::terminals::{Terminal, TerminalCreateParams};
@@ -245,4 +245,85 @@ fn create_call(script: &mut Script) -> Option<(TerminalCreateParams, TerminalRep
         }
     }
     None
+}
+
+#[gpui::test]
+fn session_title_stays_aligned_with_canvas_edge_across_sidebar_resize_and_hide(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = shell(cx);
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    draw(cx);
+
+    let canvas_default = cx
+        .debug_bounds("canvas")
+        .expect("canvas bounds drawn at default width");
+    let title_default = cx
+        .debug_bounds("title-text")
+        .expect("title-text bounds drawn at default width");
+    let spacer_default = cx
+        .debug_bounds("title-sidebar-spacer")
+        .expect("inline sidebar wraps left controls in a spacer");
+    let offset_default = f32::from(title_default.origin.x) - f32::from(canvas_default.origin.x);
+    assert_eq!(
+        f32::from(spacer_default.right()),
+        f32::from(canvas_default.origin.x),
+        "spacer right edge aligns with the canvas left edge"
+    );
+    assert!(
+        offset_default >= 0.0,
+        "session title starts at or past the canvas left edge"
+    );
+
+    // Resizing the sidebar keeps the title aligned at the exact same offset from the canvas edge.
+    shell.update(cx, |shell, cx| {
+        shell.model.set_sidebar_width(320.0);
+        cx.notify();
+    });
+    draw(cx);
+    let canvas_grown = cx
+        .debug_bounds("canvas")
+        .expect("canvas bounds after resize");
+    let title_grown = cx
+        .debug_bounds("title-text")
+        .expect("title-text bounds after resize");
+    assert!(
+        f32::from(canvas_grown.origin.x) > f32::from(canvas_default.origin.x),
+        "canvas shifts right when sidebar widens"
+    );
+    let offset_grown = f32::from(title_grown.origin.x) - f32::from(canvas_grown.origin.x);
+    assert_eq!(
+        offset_grown, offset_default,
+        "session title tracks the canvas left edge across sidebar resize"
+    );
+
+    // Hiding the sidebar removes the spacer and shifts the title back left.
+    shell.update(cx, |shell, cx| {
+        shell.model.toggle_sidebar();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("title-sidebar-spacer").is_none(),
+        "no spacer when sidebar is hidden"
+    );
+    let title_hidden = cx
+        .debug_bounds("title-text")
+        .expect("title-text bounds when sidebar hidden");
+    assert!(
+        f32::from(title_hidden.origin.x) < f32::from(title_default.origin.x),
+        "title moves left when inline sidebar is hidden"
+    );
+
+    // Full pages never render the inline sidebar spacer.
+    shell.update(cx, |shell, cx| {
+        shell.model.toggle_sidebar();
+        shell.model.open_page(Page::Settings);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("title-sidebar-spacer").is_none(),
+        "full pages omit the sidebar spacer"
+    );
 }

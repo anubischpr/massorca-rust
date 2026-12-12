@@ -152,6 +152,15 @@ impl RegionState {
         }
     }
 
+    /// Marks a region open without forcing an overlay on narrow windows. If the window is already
+    /// wide enough the region shows inline immediately; otherwise it stays marked open and appears
+    /// inline once the window widens.
+    pub fn ensure_open(&mut self, region: Region) {
+        if !self.is_open(region) {
+            self.open.push(region);
+        }
+    }
+
     pub fn placement(&self, region: Region, window_width: f32) -> Placement {
         if !self.is_open(region) {
             Placement::Closed
@@ -298,5 +307,31 @@ mod tests {
         );
         s.close_overlay();
         assert_eq!(s.overlay(), None);
+    }
+
+    #[test]
+    fn ensure_open_marks_region_open_without_forcing_overlay_when_narrow() {
+        let mut s = RegionState::default();
+        s.ensure_open(Region::SessionSummary);
+        assert!(s.is_open(Region::SessionSummary));
+        assert_eq!(s.overlay(), None);
+        assert_eq!(
+            s.placement(Region::SessionSummary, 1200.0),
+            Placement::Collapsed
+        );
+        assert_eq!(
+            s.placement(Region::SessionSummary, 1440.0),
+            Placement::Inline
+        );
+
+        // Calling ensure_open again does not duplicate the entry.
+        s.ensure_open(Region::SessionSummary);
+        assert_eq!(
+            s.open()
+                .iter()
+                .filter(|r| **r == Region::SessionSummary)
+                .count(),
+            1
+        );
     }
 }

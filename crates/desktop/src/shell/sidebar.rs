@@ -41,6 +41,30 @@ pub(super) struct SidebarView<'a> {
     pub(super) archive: Option<bool>,
 }
 
+fn sidebar_limits(model: &ShellModel) -> SplitterLimits {
+    let other_regions: f32 = model
+        .inline_regions()
+        .into_iter()
+        .map(Region::default_width)
+        .sum();
+    SplitterLimits {
+        default: LAYOUT_SIDEBAR_DEFAULT,
+        min: LAYOUT_SIDEBAR_MIN,
+        max: LAYOUT_SIDEBAR_MAX,
+        room: room_beside_conversation(model.window_width() - RAIL_WIDTH, other_regions),
+    }
+}
+
+/// The rendered width of the inline left Sidebar, or `None` when the Sidebar is hidden,
+/// collapsed to an overlay, or suppressed by a full page.
+pub(super) fn inline_sidebar_width(model: &ShellModel) -> Option<f32> {
+    if !model.sidebar_inline() {
+        return None;
+    }
+    let limits = sidebar_limits(model);
+    Some(model.sidebar_width().clamp(limits.min, limits.ceiling()))
+}
+
 /// The Sidebar column. Inline it sits beside the Canvas; as the overlay it floats over the
 /// Canvas when the window is too narrow for it (X1). `switch` is the mode switch in progress,
 /// if any: its content fades in over it.
@@ -55,17 +79,7 @@ pub(super) fn sidebar(
 ) -> Div {
     let theme = *cx.theme();
     let shell = cx.entity().downgrade();
-    let other_regions: f32 = model
-        .inline_regions()
-        .into_iter()
-        .map(Region::default_width)
-        .sum();
-    let limits = SplitterLimits {
-        default: LAYOUT_SIDEBAR_DEFAULT,
-        min: LAYOUT_SIDEBAR_MIN,
-        max: LAYOUT_SIDEBAR_MAX,
-        room: room_beside_conversation(model.window_width() - RAIL_WIDTH, other_regions),
-    };
+    let limits = sidebar_limits(model);
     let width = if overlay {
         LAYOUT_SIDEBAR_DEFAULT
     } else {
