@@ -2226,7 +2226,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
 fn chat_start_call(script: &mut Script) -> Option<StartCall> {
     while let Some(command) = script.next() {
         if let Command::Chat(ChatCommand::Start { params, reply }) = command {
-            return Some((params, reply));
+            return Some((*params, reply));
         }
     }
     None

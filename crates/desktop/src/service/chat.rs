@@ -25,7 +25,7 @@ use crate::model::chat_transcript::{ChatTranscript, Next};
 #[derive(Debug)]
 pub(crate) enum ChatCommand {
     Start {
-        params: AgentStartParams,
+        params: Box<AgentStartParams>,
         reply: oneshot::Sender<Result<AgentSession, Refusal>>,
     },
     Answer {
@@ -102,8 +102,13 @@ impl ServiceHandle {
         &self,
         params: AgentStartParams,
     ) -> Result<AgentSession, Refusal> {
-        self.ask(|reply| Command::Chat(ChatCommand::Start { params, reply }))
-            .await
+        self.ask(|reply| {
+            Command::Chat(ChatCommand::Start {
+                params: Box::new(params),
+                reply,
+            })
+        })
+        .await
     }
 
     /// `agent.chat.approval.answer`: answers one permission request of a chat session. The answer is the approval item

@@ -112,7 +112,7 @@ fn next_call(script: &mut Script) -> Option<Call> {
             Command::Create { params, reply } => return Some(Call::Create((params, reply))),
             Command::AgentStart { params, reply } => return Some(Call::Start((params, reply))),
             Command::Chat(ChatCommand::Start { params, reply }) => {
-                return Some(Call::Start((params, reply)));
+                return Some(Call::Start((*params, reply)));
             }
             _ => {}
         }
