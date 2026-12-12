@@ -8,16 +8,19 @@ use std::ops::Range;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Font, Hsla, InteractiveElement, IntoElement, PaintQuad,
-    ParentElement, Pixels, Point, ShapedLine, SharedString, Size, Styled, TextAlign, TextRun,
-    UnderlineStyle, Window, WrappedLine, div, fill, point, px,
+    ParentElement, Pixels, Point, ShapedLine, SharedString, Size, StatefulInteractiveElement,
+    Styled, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, div, fill, point, px,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use crate::components::file_icon;
 use crate::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
+use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{RADIUS_FULL, SPACE_1, SPACE_HALF, TYPE_CAPTION, TYPE_LABEL};
+use crate::tokens::{
+    DURATION_TOOLTIP_DELAY, RADIUS_FULL, SPACE_1, SPACE_HALF, TYPE_CAPTION, TYPE_LABEL,
+};
 
 const INLINE_PILL_HEIGHT: f32 = 20.0;
 const INLINE_PILL_NAME_MAX: usize = 28;
@@ -61,6 +64,7 @@ pub struct InlinePillSpec {
     pub name: SharedString,
     pub kind: SharedString,
     pub tone: InlinePillTone,
+    pub description: Option<SharedString>,
     pub pill_selector: Option<SharedString>,
     pub icon_selector: Option<SharedString>,
     pub kind_selector: Option<SharedString>,
@@ -114,7 +118,18 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
         .child(icon_el);
 
     let name = truncate_inline_name(spec.name.as_ref(), INLINE_PILL_NAME_MAX);
+    let description = spec
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let accessible_label: SharedString = match description {
+        Some(desc) => format!("{} — {desc}", spec.name).into(),
+        None => format!("{} ({})", spec.name, spec.kind).into(),
+    };
+    let tooltip_text: Option<SharedString> = description.map(|_| accessible_label.clone());
     let pill = div()
+        .id(SharedString::from(format!("inline-pill-{}", spec.id)))
         .flex()
         .flex_none()
         .items_center()
@@ -125,6 +140,11 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
         .bg(bg)
         .border_1()
         .border_color(border)
+        .aria_label(accessible_label)
+        .when_some(tooltip_text, |el, tip| {
+            el.tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                .tooltip(tooltip_view(Tooltip::new(tip)))
+        })
         .when_some(spec.pill_selector.clone(), |el, selector| {
             el.debug_selector(move || selector.to_string())
         })

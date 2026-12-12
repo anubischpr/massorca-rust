@@ -283,10 +283,10 @@ fn earlier_blocks_do_not_change_as_more_text_streams_in() {
 }
 
 #[test]
-fn a_bold_span_is_a_semibold_run() {
+fn a_bold_span_is_a_bold_run() {
     let runs = runs_of("**Sentipensantes**");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].font.weight, FontWeight(600.0));
+    assert_eq!(runs[0].font.weight, FontWeight(700.0));
     assert_eq!(runs[0].font.style, FontStyle::Normal);
 }
 
@@ -297,12 +297,12 @@ fn an_italic_span_is_an_italic_run() {
 }
 
 #[test]
-fn inline_code_is_a_mono_run_on_the_sunken_fill() {
+fn inline_code_is_a_mono_run_on_the_selected_raised_fill() {
     let runs = runs_of("`code`");
     assert_eq!(runs[0].font.family, monospace_family());
     assert_eq!(
         runs[0].background_color,
-        Some(Hsla::from(palette().surface.sunken))
+        Some(Hsla::from(palette().fill.selected_raised))
     );
 }
 

@@ -659,6 +659,7 @@ pub(in crate::shell) fn room_inline_pill_specs_from(
                 name: mention.name.clone().into(),
                 kind: kind.into(),
                 tone,
+                description: None,
                 pill_selector,
                 icon_selector: icon_sel,
                 kind_selector,

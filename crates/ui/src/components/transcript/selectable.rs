@@ -44,6 +44,7 @@ pub enum MessageBubbleTone {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BubbleColors {
     pub text: Color,
+    pub bold_text: Color,
     pub muted: Color,
     pub link: Color,
     pub inline_code_bg: Color,
@@ -64,6 +65,7 @@ pub fn bubble_colors(tone: MessageBubbleTone, p: &Palette) -> BubbleColors {
             let on = p.accent.on;
             BubbleColors {
                 text: on,
+                bold_text: on,
                 muted: Color { a: 0.88, ..on },
                 link: on,
                 inline_code_bg: Color::rgba8(0, 0, 0, 0.22),
@@ -79,9 +81,14 @@ pub fn bubble_colors(tone: MessageBubbleTone, p: &Palette) -> BubbleColors {
         }
         MessageBubbleTone::Bot => BubbleColors {
             text: p.text.primary,
+            bold_text: if p.surface.canvas.luminance() < 0.5 {
+                Color::rgba8(255, 255, 255, 1.0)
+            } else {
+                Color::rgba8(10, 10, 14, 1.0)
+            },
             muted: p.text.secondary,
             link: p.accent.fg,
-            inline_code_bg: p.surface.sunken,
+            inline_code_bg: p.fill.selected_raised,
             code_block_bg: p.surface.sunken,
             code_block_border: p.border.subtle,
             table_header_bg: p.surface.sunken,
@@ -1989,6 +1996,11 @@ impl DocLayoutBuilder<'_> {
         } else {
             self.colors.text
         });
+        let bold_ink = Hsla::from(if muted {
+            self.colors.muted
+        } else {
+            self.colors.bold_text
+        });
         let link_ink = Hsla::from(self.colors.link);
         let code_bg = Hsla::from(self.colors.inline_code_bg);
 
@@ -2114,6 +2126,7 @@ impl DocLayoutBuilder<'_> {
                                 token,
                                 force_bold,
                                 default_ink,
+                                bold_ink,
                                 link_ink,
                                 code_bg,
                             );
@@ -2185,6 +2198,7 @@ impl DocLayoutBuilder<'_> {
                                         token,
                                         force_bold,
                                         default_ink,
+                                        bold_ink,
                                         link_ink,
                                         code_bg,
                                     );
@@ -2281,7 +2295,7 @@ fn font_for_style(bold: bool, italic: bool, code: bool, token: TextStyleToken) -
     let mono = code || token.family == FontFamily::Mono;
     Font {
         weight: if bold {
-            FontWeight(600.0)
+            FontWeight(700.0)
         } else {
             FontWeight(f32::from(token.weight))
         },
@@ -2298,12 +2312,17 @@ fn font_for_style(bold: bool, italic: bool, code: bool, token: TextStyleToken) -
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps inline text slices to GPUI TextRuns with bold, link, and inline-code colors"
+)]
 fn build_runs_for_slice(
     parts: &[InlinePart],
     slice_range: Range<usize>,
     token: TextStyleToken,
     force_bold: bool,
     default_ink: Hsla,
+    bold_ink: Hsla,
     link_ink: Hsla,
     code_bg: Hsla,
 ) -> (Vec<TextRun>, Vec<(Range<usize>, String)>) {
@@ -2322,10 +2341,17 @@ fn build_runs_for_slice(
         if let Some(url) = &style.link {
             links.push((from..to, url.clone()));
         }
+        let is_bold = style.bold || force_bold;
         runs.push(TextRun {
             len: to - from,
-            font: font_for_style(style.bold || force_bold, style.italic, style.code, token),
-            color: if is_link { link_ink } else { default_ink },
+            font: font_for_style(is_bold, style.italic, style.code, token),
+            color: if is_link {
+                link_ink
+            } else if is_bold {
+                bold_ink
+            } else {
+                default_ink
+            },
             background_color: style.code.then_some(code_bg),
             underline: is_link.then(|| UnderlineStyle {
                 thickness: px(1.0),

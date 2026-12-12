@@ -2,6 +2,7 @@
 //! turn footers. Each draws in the tokens of ConversationMessageList.md, AgentStatus.md and DiffView.md.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -70,7 +71,7 @@ pub fn parse_user_inline_tokens(text: &str) -> Vec<ParsedUserToken> {
             let after = &text[pos + 1..];
             let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
             let trimmed = strip_trailing_token_punct(&after[..raw_len]);
-            if let Some((display, kind)) = classify_at_token(trimmed) {
+            if let Some((display, kind, _)) = classify_at_token(trimmed) {
                 let end = pos + 1 + trimmed.len();
                 out.push(ParsedUserToken {
                     range: pos..end,
@@ -153,7 +154,56 @@ fn agent_kind_from_id(id: &str) -> AgentKind {
     }
 }
 
-fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind)> {
+fn canonical_agent_id(kind: AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::Claude => Some("claude"),
+        AgentKind::Codex => Some("codex"),
+        AgentKind::Antigravity => Some("antigravity"),
+        AgentKind::GentleShell => Some("gentle-shell"),
+        AgentKind::Gemini => Some("gemini"),
+        AgentKind::OpenCode => Some("opencode"),
+        AgentKind::Cursor => Some("cursor"),
+        AgentKind::Unknown => None,
+    }
+}
+
+/// Concise built-in fallback descriptions for well-known coding agents when no catalog summary is supplied.
+pub(crate) fn fallback_agent_description(kind: AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::Claude => Some("Anthropic's Claude Code agent, run in your workspaces."),
+        AgentKind::Codex => Some("OpenAI's Codex agent, run in your workspaces."),
+        AgentKind::Antigravity => Some("Google's Antigravity agent, run in your workspaces."),
+        AgentKind::GentleShell => Some("The Gentle Shell coding agent, run in your workspaces."),
+        AgentKind::Gemini => Some("Google's Gemini CLI coding agent."),
+        AgentKind::OpenCode => Some("OpenCode terminal coding agent."),
+        AgentKind::Cursor => Some("Cursor CLI coding agent."),
+        AgentKind::Unknown => None,
+    }
+}
+
+fn resolve_agent_description(
+    raw_id: Option<&str>,
+    kind: AgentKind,
+    descriptions: Option<&BTreeMap<String, SharedString>>,
+) -> Option<SharedString> {
+    if let Some(catalog) = descriptions {
+        if let Some(id) = raw_id
+            && let Some(desc) = catalog
+                .get(&id.to_ascii_lowercase())
+                .filter(|s| !s.trim().is_empty())
+        {
+            return Some(desc.clone());
+        }
+        if let Some(canonical) = canonical_agent_id(kind)
+            && let Some(desc) = catalog.get(canonical).filter(|s| !s.trim().is_empty())
+        {
+            return Some(desc.clone());
+        }
+    }
+    fallback_agent_description(kind).map(SharedString::from)
+}
+
+fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind, Option<String>)> {
     if let Some(id) = strip_prefix_ascii_ci(body, "agent:").filter(|v| !v.is_empty()) {
         let kind = agent_kind_from_id(id);
         let display = if kind == AgentKind::Unknown {
@@ -161,26 +211,268 @@ fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind)> {
         } else {
             kind.label().to_owned()
         };
-        return Some((display, UserInlineTokenKind::Agent(kind)));
+        return Some((
+            display,
+            UserInlineTokenKind::Agent(kind),
+            Some(id.to_owned()),
+        ));
     }
     if let Some(path) = strip_prefix_ascii_ci(body, "file:").filter(|v| !v.is_empty()) {
-        return Some((path.to_owned(), UserInlineTokenKind::File));
+        return Some((path.to_owned(), UserInlineTokenKind::File, None));
     }
     if let Some(id) = strip_prefix_ascii_ci(body, "session:").filter(|v| !v.is_empty()) {
-        return Some((id.to_owned(), UserInlineTokenKind::Session));
+        return Some((id.to_owned(), UserInlineTokenKind::Session, None));
     }
     if let Some(name) = strip_prefix_ascii_ci(body, "bot:").filter(|v| !v.is_empty()) {
-        return Some((name.to_owned(), UserInlineTokenKind::Bot));
+        return Some((name.to_owned(), UserInlineTokenKind::Bot, None));
     }
     if let Some(name) = strip_prefix_ascii_ci(body, "project:").filter(|v| !v.is_empty()) {
-        return Some((name.to_owned(), UserInlineTokenKind::Project));
+        return Some((name.to_owned(), UserInlineTokenKind::Project, None));
     }
     None
+}
+
+/// One parsed inline mention token inside assistant prose (`ProseMentionParser`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedProseMention {
+    pub range: Range<usize>,
+    pub display: String,
+    pub kind: UserInlineTokenKind,
+    pub raw_id: Option<String>,
+}
+
+fn bare_agent_kind(id: &str) -> Option<AgentKind> {
+    let kind = agent_kind_from_id(id);
+    (kind != AgentKind::Unknown).then_some(kind)
+}
+
+fn valid_bare_agent_tail(tail: &str) -> bool {
+    let Some(next) = tail.chars().next() else {
+        return true;
+    };
+    if next.is_whitespace()
+        || matches!(
+            next,
+            ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '!' | '?' | '*' | '~'
+        )
+    {
+        return true;
+    }
+    if next == ':' || next == '.' {
+        return tail[1..]
+            .chars()
+            .next()
+            .is_none_or(|after| !after.is_alphanumeric() && !matches!(after, '_' | '-' | '/'));
+    }
+    false
+}
+
+fn md_fence_open_line(line: &str) -> Option<char> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = trimmed.chars().take_while(|c| *c == marker).count();
+    (run >= 3).then_some(marker)
+}
+
+fn md_fence_close_line(line: &str, marker: char) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+}
+
+fn prose_closing_ticks(body: &str, ticks: usize) -> Option<usize> {
+    let mut idx = 0usize;
+    while let Some(c) = body[idx..].chars().next() {
+        if c == '`' {
+            let run = body[idx..].chars().take_while(|x| *x == '`').count();
+            if run == ticks {
+                return Some(idx);
+            }
+            idx += run;
+        } else {
+            idx += c.len_utf8();
+        }
+    }
+    None
+}
+
+/// Parses `@agent:`, `@file:`, `@session:`, `@bot:`, `@project:` and bare known `@<agent>`
+/// handles from Markdown prose while skipping fenced code blocks and inline backticks, and never
+/// turning `/path` tokens into command pills.
+pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < text.len() {
+        if pos == 0 || text.as_bytes().get(pos - 1) == Some(&b'\n') {
+            let line_end = text[pos..].find('\n').map_or(text.len(), |rel| pos + rel);
+            let line = &text[pos..line_end];
+            if let Some(marker) = md_fence_open_line(line) {
+                pos = (line_end + 1).min(text.len());
+                while pos < text.len() {
+                    let next_end = text[pos..].find('\n').map_or(text.len(), |rel| pos + rel);
+                    let fence_line = &text[pos..next_end];
+                    pos = (next_end + 1).min(text.len());
+                    if md_fence_close_line(fence_line, marker) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let rest = &text[pos..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch == '\\'
+            && let Some(escaped) = rest[1..].chars().next().filter(char::is_ascii_punctuation)
+        {
+            pos += 1 + escaped.len_utf8();
+            continue;
+        }
+
+        if ch == '`' {
+            let ticks = rest.chars().take_while(|c| *c == '`').count();
+            if let Some(close_rel) = prose_closing_ticks(&rest[ticks..], ticks) {
+                pos += ticks + close_rel + ticks;
+                continue;
+            }
+            pos += ticks;
+            continue;
+        }
+
+        if ch == '@' && valid_mention_lead(text, pos) {
+            let after = &text[pos + 1..];
+            let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
+            let trimmed = strip_trailing_token_punct(&after[..raw_len]);
+            if let Some((display, kind, raw_id)) = classify_at_token(trimmed) {
+                let end = pos + 1 + trimmed.len();
+                out.push(ParsedProseMention {
+                    range: pos..end,
+                    display,
+                    kind,
+                    raw_id,
+                });
+                pos = end;
+                continue;
+            }
+
+            let handle_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count();
+            if handle_len > 0 {
+                let handle = &after[..handle_len];
+                let tail = &after[handle_len..];
+                if let Some(agent_kind) = bare_agent_kind(handle)
+                    && valid_bare_agent_tail(tail)
+                {
+                    let end = pos + 1 + handle_len;
+                    out.push(ParsedProseMention {
+                        range: pos..end,
+                        display: agent_kind.label().to_owned(),
+                        kind: UserInlineTokenKind::Agent(agent_kind),
+                        raw_id: Some(handle.to_owned()),
+                    });
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+
+        pos += ch.len_utf8();
+    }
+
+    out
+}
+
+fn build_inline_token_pill(
+    msg_id: &str,
+    display: String,
+    kind: UserInlineTokenKind,
+    raw_id: Option<&str>,
+    range: Range<usize>,
+    pill_index: usize,
+    descriptions: Option<&BTreeMap<String, SharedString>>,
+) -> InlinePillSpec {
+    let pill_selector = Some(SharedString::from(format!(
+        "transcript-inline-pill-{msg_id}-{pill_index}"
+    )));
+    let kind_selector = Some(SharedString::from(format!(
+        "transcript-inline-pill-kind-{msg_id}-{pill_index}"
+    )));
+    let icon_selector = || {
+        Some(SharedString::from(format!(
+            "transcript-inline-pill-icon-{msg_id}-{pill_index}"
+        )))
+    };
+    let (icon, icon_sel, kind_label, tone, description) = match kind {
+        UserInlineTokenKind::Agent(agent) => (
+            InlinePillIcon::Agent(agent),
+            Some(SharedString::from(format!(
+                "transcript-inline-pill-agent-{msg_id}-{pill_index}"
+            ))),
+            "Agent",
+            InlinePillTone::Accent,
+            resolve_agent_description(raw_id, agent, descriptions),
+        ),
+        UserInlineTokenKind::File => (
+            InlinePillIcon::File(display.clone().into()),
+            Some(SharedString::from(format!(
+                "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
+            ))),
+            "File",
+            InlinePillTone::Neutral,
+            None,
+        ),
+        UserInlineTokenKind::Session => (
+            InlinePillIcon::Icon(IconName::MessageSquare),
+            icon_selector(),
+            "Session",
+            InlinePillTone::Info,
+            None,
+        ),
+        UserInlineTokenKind::Bot => (
+            InlinePillIcon::Icon(IconName::Bot),
+            icon_selector(),
+            "Bot",
+            InlinePillTone::Accent,
+            None,
+        ),
+        UserInlineTokenKind::Project => (
+            InlinePillIcon::Icon(IconName::Folder),
+            icon_selector(),
+            "Project",
+            InlinePillTone::Neutral,
+            None,
+        ),
+        UserInlineTokenKind::Command => (
+            InlinePillIcon::Icon(IconName::Command),
+            icon_selector(),
+            "Command",
+            InlinePillTone::Info,
+            None,
+        ),
+    };
+    InlinePillSpec {
+        range,
+        id: SharedString::from(format!("transcript-{msg_id}-{pill_index}")),
+        icon,
+        name: display.into(),
+        kind: kind_label.into(),
+        tone,
+        description,
+        pill_selector,
+        icon_selector: icon_sel,
+        kind_selector,
+    }
 }
 
 /// [`PillParser`] for Workspaces user messages (`@agent:`, `@file:`, `@session:`, `@bot:`, `@project:`, `/command`).
 pub(super) struct UserTokenParser<'a> {
     pub(super) msg_id: &'a str,
+    pub(super) descriptions: Option<&'a BTreeMap<String, SharedString>>,
 }
 
 impl PillParser for UserTokenParser<'_> {
@@ -199,71 +491,50 @@ impl PillParser for UserTokenParser<'_> {
         range: Range<usize>,
         pill_index: usize,
     ) -> InlinePillSpec {
-        let msg_id = self.msg_id;
-        let pill_selector = Some(SharedString::from(format!(
-            "transcript-inline-pill-{msg_id}-{pill_index}"
-        )));
-        let kind_selector = Some(SharedString::from(format!(
-            "transcript-inline-pill-kind-{msg_id}-{pill_index}"
-        )));
-        let icon_selector = || {
-            Some(SharedString::from(format!(
-                "transcript-inline-pill-icon-{msg_id}-{pill_index}"
-            )))
-        };
-        let (icon, icon_sel, kind, tone) = match item.kind {
-            UserInlineTokenKind::Agent(agent) => (
-                InlinePillIcon::Agent(agent),
-                Some(SharedString::from(format!(
-                    "transcript-inline-pill-agent-{msg_id}-{pill_index}"
-                ))),
-                "Agent",
-                InlinePillTone::Accent,
-            ),
-            UserInlineTokenKind::File => (
-                InlinePillIcon::File(item.display.clone().into()),
-                Some(SharedString::from(format!(
-                    "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
-                ))),
-                "File",
-                InlinePillTone::Neutral,
-            ),
-            UserInlineTokenKind::Session => (
-                InlinePillIcon::Icon(IconName::MessageSquare),
-                icon_selector(),
-                "Session",
-                InlinePillTone::Info,
-            ),
-            UserInlineTokenKind::Bot => (
-                InlinePillIcon::Icon(IconName::Bot),
-                icon_selector(),
-                "Bot",
-                InlinePillTone::Accent,
-            ),
-            UserInlineTokenKind::Project => (
-                InlinePillIcon::Icon(IconName::Folder),
-                icon_selector(),
-                "Project",
-                InlinePillTone::Neutral,
-            ),
-            UserInlineTokenKind::Command => (
-                InlinePillIcon::Icon(IconName::Command),
-                icon_selector(),
-                "Command",
-                InlinePillTone::Info,
-            ),
-        };
-        InlinePillSpec {
+        build_inline_token_pill(
+            self.msg_id,
+            item.display,
+            item.kind,
+            None,
             range,
-            id: SharedString::from(format!("transcript-{msg_id}-{pill_index}")),
-            icon,
-            name: item.display.into(),
-            kind: kind.into(),
-            tone,
-            pill_selector,
-            icon_selector: icon_sel,
-            kind_selector,
-        }
+            pill_index,
+            self.descriptions,
+        )
+    }
+}
+
+/// Markdown-safe [`PillParser`] for assistant prose (`@agent:`, `@file:`, `@session:`, `@bot:`,
+/// `@project:`, and bare known agent handles such as `@claude`, `@codex`, `@gentle-shell`).
+pub(super) struct ProseMentionParser<'a> {
+    pub(super) msg_id: &'a str,
+    pub(super) descriptions: Option<&'a BTreeMap<String, SharedString>>,
+}
+
+impl PillParser for ProseMentionParser<'_> {
+    type Item = ParsedProseMention;
+
+    fn find_pills(&self, text: &str) -> Vec<(Range<usize>, Self::Item)> {
+        parse_prose_inline_mentions(text)
+            .into_iter()
+            .map(|mention| (mention.range.clone(), mention))
+            .collect()
+    }
+
+    fn build_pill(
+        &self,
+        item: Self::Item,
+        range: Range<usize>,
+        pill_index: usize,
+    ) -> InlinePillSpec {
+        build_inline_token_pill(
+            self.msg_id,
+            item.display,
+            item.kind,
+            item.raw_id.as_deref(),
+            range,
+            pill_index,
+            self.descriptions,
+        )
     }
 }
 
@@ -616,7 +887,7 @@ fn step_status(state: StepState) -> (AgentState, &'static str) {
     }
 }
 
-/// A fold's header: "Thinking", a live glyph while a step runs, then the step count and the last step's name.
+/// A fold's header: "Thinking", a live or failed glyph when relevant, then the step count and the last step's name.
 pub(super) fn fold_header(
     id: &SharedString,
     fold: &Fold,
@@ -624,10 +895,26 @@ pub(super) fn fold_header(
     toggle: ThinkingToggle,
     p: Palette,
 ) -> AnyElement {
-    let summary = format!("{} · {}", fold.count_text(), fold.last_name());
+    let failed = fold.failed_count();
+    let summary = if failed > 0 {
+        format!(
+            "{} · {} ({failed} failed)",
+            fold.count_text(),
+            fold.last_name()
+        )
+    } else {
+        format!("{} · {}", fold.count_text(), fold.last_name())
+    };
+    let status = if fold.running() {
+        Some((AgentState::Running, false))
+    } else if failed > 0 {
+        Some((AgentState::Error, true))
+    } else {
+        None
+    };
     disclosure(
         id,
-        fold.running(),
+        status,
         SharedString::from("Thinking"),
         Some(SharedString::from(summary)),
         expanded,
@@ -689,10 +976,10 @@ pub fn step_body(id: &SharedString, step: &StepRow, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// A one-line disclosure: a live glyph, a title, a detail and a chevron. A click calls `toggle`.
+/// A one-line disclosure: an optional status glyph, a title, a detail and a chevron. A click calls `toggle`.
 fn disclosure(
     id: &SharedString,
-    live: bool,
+    status: Option<(AgentState, bool)>,
     title: SharedString,
     detail: Option<SharedString>,
     expanded: bool,
@@ -700,6 +987,7 @@ fn disclosure(
     p: Palette,
 ) -> AnyElement {
     let key = format!("{id}-toggle");
+    let fail_id = id.clone();
     div()
         .id(key.clone())
         .debug_selector(move || key)
@@ -707,8 +995,20 @@ fn disclosure(
         .items_center()
         .gap(px(SPACE_2))
         .cursor_pointer()
-        .when(live, |row| {
-            row.child(AgentStatus::new(AgentState::Running).size(AgentStatusSize::XSmall))
+        .when_some(status, |row, (state, is_failure)| {
+            let glyph = AgentStatus::new(state).size(AgentStatusSize::XSmall);
+            if is_failure {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .debug_selector(move || format!("{fail_id}-failed-indicator"))
+                        .child(glyph),
+                )
+            } else {
+                row.child(glyph)
+            }
         })
         .child(caption(title, p))
         .when_some(detail, |row, detail| {

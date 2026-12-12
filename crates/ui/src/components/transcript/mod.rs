@@ -2,7 +2,8 @@
 //! X-CH-05 (plan) and D-AG-03 (conversation). The owner maps the session's items to [`TranscriptRow`]s.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -16,13 +17,15 @@ use gpui::{
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
+use crate::components::tooltip::TooltipTrigger;
+use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::ActiveTheme;
 use crate::tokens::{
-    Color, LAYOUT_CONVERSATION_READING, Palette, RADIUS_LG, SPACE_1, SPACE_3, SPACE_4, SPACE_12,
-    TYPE_CHAT,
+    Color, LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG, SPACE_1, SPACE_3, SPACE_4,
+    SPACE_12, TYPE_CHAT,
 };
 
-use cards::{ThinkingToggle, UserTokenParser};
+use cards::{ProseMentionParser, ThinkingToggle, UserTokenParser};
 use fold::{Entry, Fold};
 
 pub mod approval;
@@ -248,6 +251,9 @@ pub type ReachTopHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Rows drawn beyond the viewport, so a short scroll does not wait for them.
 const OVERDRAW: f32 = SPACE_12;
 
+/// Distance in pixels from the bottom beyond which the floating scroll-to-latest pill appears.
+const SCROLL_TO_LATEST_THRESHOLD_PX: f32 = 80.0;
+
 /// Duration the jumped-to target row stays at full highlight before fading out.
 const JUMP_HIGHLIGHT_HOLD: Duration = Duration::from_millis(500);
 /// Ease-out fade duration for the jumped-to target row highlight.
@@ -397,16 +403,39 @@ struct TranscriptUi {
     entries: Rc<Vec<Entry>>,
     host_unreachable: Option<SharedString>,
     assistant_name: SharedString,
+    agent_descriptions: Rc<BTreeMap<String, SharedString>>,
     on_action: Option<TranscriptActionHandler>,
+    on_reach_top: Option<ReachTopHandler>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     active_selection_actions_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     highlighted: Option<HighlightedRow>,
     highlight_gen: u64,
     highlight_clear_task: Option<Task<()>>,
     last_external_jump_gen: u64,
+    scrolled_up: bool,
 }
 
 impl TranscriptUi {
+    fn is_scrolled_up(&self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let viewport_h = f32::from(self.list.viewport_bounds().size.height);
+        if viewport_h <= 0.0 || self.list.is_scrolled_to_end() == Some(true) {
+            return false;
+        }
+        let max_y = f32::from(self.list.max_offset_for_scrollbar().y);
+        let cur_y = f32::from(self.list.scroll_px_offset_for_scrollbar().y);
+        (max_y + cur_y) > SCROLL_TO_LATEST_THRESHOLD_PX
+    }
+
+    fn scroll_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+        self.scrolled_up = false;
+        cx.notify();
+    }
+
     fn find_entry_index(&self, item_id: &str) -> Option<usize> {
         self.entries.iter().position(|entry| match entry {
             Entry::Row(row) => row.id().as_ref() == item_id,
@@ -456,13 +485,17 @@ impl Render for TranscriptUi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p: Palette = cx.theme().palette;
         let ui = cx.entity();
+        let ui_for_pill = ui.clone();
         let entries = self.entries.clone();
         let host = self.host_unreachable.clone();
         let assistant_name = self.assistant_name.clone();
+        let agent_descriptions = self.agent_descriptions.clone();
         let on_action = self.on_action.clone();
         let highlighted = self.highlighted.clone();
         let view_key = self.view_key.clone();
         let list_state = self.list.clone();
+        let show_scroll_to_latest = self.is_scrolled_up();
+        self.scrolled_up = show_scroll_to_latest;
 
         let quote_action = self.on_action.clone();
         let sq_action = self.on_action.clone();
@@ -503,7 +536,9 @@ impl Render for TranscriptUi {
         let active_for_outside = self.active_selection.clone();
         let active_for_escape = self.active_selection.clone();
 
+        let scroll_pill_view_key = view_key.clone();
         div()
+            .relative()
             .size_full()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 if let Some(msg) = active_for_outside
@@ -563,6 +598,7 @@ impl Render for TranscriptUi {
                             &ui,
                             host.as_ref(),
                             &assistant_name,
+                            &agent_descriptions,
                             on_action.clone(),
                             row_highlight,
                             p,
@@ -598,8 +634,61 @@ impl Render for TranscriptUi {
                 })
                 .size_full(),
             )
+            .when(show_scroll_to_latest, |root| {
+                root.child(scroll_to_latest_pill(
+                    &scroll_pill_view_key,
+                    &ui_for_pill,
+                    p,
+                ))
+            })
             .when_some(pill, |root, pill| root.child(pill))
     }
+}
+
+fn scroll_to_latest_pill(
+    view_key: &SharedString,
+    ui: &Entity<TranscriptUi>,
+    p: Palette,
+) -> AnyElement {
+    let scroll_ui = ui.downgrade();
+    let inner = div()
+        .id(SharedString::from(format!("{view_key}-scroll-to-latest")))
+        .debug_selector(|| "transcript-scroll-to-latest".to_owned())
+        .occlude()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(30.0))
+        .px(px(SPACE_3))
+        .rounded(px(RADIUS_FULL))
+        .bg(p.surface.raised)
+        .border_1()
+        .border_color(p.border.default)
+        .hover(move |style| style.bg(p.fill.hover_raised))
+        .active(move |style| style.bg(p.fill.pressed_raised))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            let _ = scroll_ui.update(cx, |ui, cx| ui.scroll_to_latest(cx));
+        })
+        .child(
+            Icon::new(IconName::ArrowDown)
+                .size(IconSize::Small)
+                .color(p.text.primary),
+        );
+    div()
+        .absolute()
+        .bottom(px(SPACE_3))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(TooltipTrigger::new(
+            SharedString::from(format!("{view_key}-scroll-latest-tip")),
+            "Scroll to latest",
+            inner,
+        ))
+        .into_any_element()
 }
 
 /// Draws a chat session's transcript. Rows are bottom-aligned and the list follows the newest one while the agent
@@ -610,6 +699,7 @@ pub struct TranscriptView {
     rows: Rc<Vec<TranscriptRow>>,
     host_unreachable: Option<SharedString>,
     assistant_name: SharedString,
+    agent_descriptions: Rc<BTreeMap<String, SharedString>>,
     jump_to: Option<(u64, SharedString)>,
     on_action: Option<TranscriptActionHandler>,
     on_reach_top: Option<ReachTopHandler>,
@@ -631,10 +721,26 @@ impl TranscriptView {
             rows: rows.into(),
             host_unreachable: None,
             assistant_name: "Assistant".into(),
+            agent_descriptions: Rc::new(BTreeMap::new()),
             jump_to: None,
             on_action: None,
             on_reach_top: None,
         }
+    }
+
+    /// Supplies per-agent descriptions (keyed by agent id, case-insensitive) for inline pill tooltips.
+    pub fn agent_descriptions<I, K, V>(mut self, descriptions: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<SharedString>,
+    {
+        let map: BTreeMap<String, SharedString> = descriptions
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_ascii_lowercase(), v.into()))
+            .collect();
+        self.agent_descriptions = Rc::new(map);
+        self
     }
 
     /// The host the session runs on cannot be reached: the answers are disabled, since they would not reach the agent.
@@ -674,9 +780,30 @@ impl TranscriptView {
 impl RenderOnce for TranscriptView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let view_key: SharedString = format!("{:?}", self.id).into();
-        let ui = window.use_keyed_state(self.id.clone(), cx, |_, _| {
+        let ui = window.use_keyed_state(self.id.clone(), cx, |_, cx| {
             let list = ListState::new(0, ListAlignment::Bottom, px(OVERDRAW));
             list.set_follow_mode(FollowMode::Tail);
+            let ui_weak = cx.weak_entity();
+            list.set_scroll_handler(move |event, window, cx| {
+                let reach_top = ui_weak
+                    .update(cx, |ui: &mut TranscriptUi, cx| {
+                        // Never borrow `ui.list` inside GPUI's scroll_handler callback because
+                        // `ListState` holds a mutable RefCell borrow while invoking it.
+                        if !event.is_following_tail || ui.scrolled_up {
+                            cx.notify();
+                        }
+                        if event.visible_range.start == 0 {
+                            ui.on_reach_top.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(reach_top) = reach_top {
+                    reach_top(window, cx);
+                }
+            });
             TranscriptUi {
                 view_key: view_key.clone(),
                 list,
@@ -685,13 +812,16 @@ impl RenderOnce for TranscriptView {
                 entries: Rc::new(Vec::new()),
                 host_unreachable: None,
                 assistant_name: "Assistant".into(),
+                agent_descriptions: Rc::new(BTreeMap::new()),
                 on_action: None,
+                on_reach_top: None,
                 active_selection: Rc::new(RefCell::new(None)),
                 active_selection_actions_bounds: Rc::new(RefCell::new(None)),
                 highlighted: None,
                 highlight_gen: 0,
                 highlight_clear_task: None,
                 last_external_jump_gen: 0,
+                scrolled_up: false,
             }
         });
         let list_state = ui.read(cx).list.clone();
@@ -716,7 +846,9 @@ impl RenderOnce for TranscriptView {
         }
         let host = self.host_unreachable;
         let assistant_name = self.assistant_name;
+        let agent_descriptions = self.agent_descriptions;
         let on_action = self.on_action;
+        let on_reach_top = self.on_reach_top;
         let jump_to = self.jump_to;
         ui.update(cx, |ui, cx| {
             ui.view_key = view_key;
@@ -724,7 +856,9 @@ impl RenderOnce for TranscriptView {
             ui.entries = entries;
             ui.host_unreachable = host;
             ui.assistant_name = assistant_name;
+            ui.agent_descriptions = agent_descriptions;
             ui.on_action = on_action;
+            ui.on_reach_top = on_reach_top;
             if let Some((gen_id, target_id)) = jump_to
                 && gen_id != ui.last_external_jump_gen
             {
@@ -732,13 +866,6 @@ impl RenderOnce for TranscriptView {
                 ui.scroll_to_row(target_id.as_ref(), cx);
             }
         });
-        if let Some(reach_top) = self.on_reach_top.clone() {
-            list_state.set_scroll_handler(move |event, window, cx| {
-                if event.visible_range.start == 0 {
-                    reach_top(window, cx);
-                }
-            });
-        }
         div()
             .debug_selector(|| "transcript-list".to_owned())
             .size_full()
@@ -812,18 +939,22 @@ fn render_fold_step(
                 open.then(|| cards::diff(id, diff, *truncated, p)),
             )
         }
-        other => render_row(
-            other,
-            ix,
-            window,
-            cx,
-            ui,
-            None,
-            assistant_name,
-            None,
-            None,
-            p,
-        ),
+        other => {
+            let empty_descriptions = Rc::new(BTreeMap::new());
+            render_row(
+                other,
+                ix,
+                window,
+                cx,
+                ui,
+                None,
+                assistant_name,
+                &empty_descriptions,
+                None,
+                None,
+                p,
+            )
+        }
     }
 }
 
@@ -853,6 +984,19 @@ fn toggle_at(ui: &Entity<TranscriptUi>, id: SharedString, ix: usize) -> Thinking
     toggle
 }
 
+fn descriptions_fingerprint(descriptions: &BTreeMap<String, SharedString>) -> u64 {
+    if descriptions.is_empty() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    descriptions.len().hash(&mut hasher);
+    for (k, v) in descriptions {
+        k.hash(&mut hasher);
+        v.as_ref().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "maps one TranscriptRow to its rendered element using TranscriptUi state"
@@ -865,6 +1009,7 @@ fn render_row(
     ui: &Entity<TranscriptUi>,
     host: Option<&SharedString>,
     assistant_name: &SharedString,
+    agent_descriptions: &Rc<BTreeMap<String, SharedString>>,
     on_action: Option<TranscriptActionHandler>,
     highlight: Option<AnyElement>,
     p: Palette,
@@ -881,8 +1026,10 @@ fn render_row(
                 )
             };
             let selectable = (!text.is_empty()).then(|| {
+                let desc_fp = descriptions_fingerprint(agent_descriptions);
                 let parser = UserTokenParser {
                     msg_id: id.as_ref(),
+                    descriptions: Some(agent_descriptions.as_ref()),
                 };
                 let state_id =
                     ElementId::Name(SharedString::from(format!("{view_key}-user-msg:{ix}:{id}")));
@@ -898,7 +1045,7 @@ fn render_row(
                             selector,
                             message_id: id.to_string(),
                             speaker_name: "You".to_owned(),
-                            content_fingerprint: 0,
+                            content_fingerprint: desc_fp,
                             tone: MessageBubbleTone::Bot,
                             body_token: TYPE_CHAT,
                             fill_width: false,
@@ -919,7 +1066,7 @@ fn render_row(
                         text.as_ref(),
                         id.as_ref(),
                         "You",
-                        0,
+                        desc_fp,
                         MessageBubbleTone::Bot,
                         ParseMode::PlainWithPills,
                         &parser,
@@ -970,6 +1117,11 @@ fn render_row(
                 )
             };
             let selectable = (!text.is_empty()).then(|| {
+                let desc_fp = descriptions_fingerprint(agent_descriptions);
+                let parser = ProseMentionParser {
+                    msg_id: id.as_ref(),
+                    descriptions: Some(agent_descriptions.as_ref()),
+                };
                 let state_id = ElementId::Name(SharedString::from(format!(
                     "{view_key}-prose-msg:{ix}:{id}"
                 )));
@@ -989,7 +1141,7 @@ fn render_row(
                             selector,
                             message_id: id.to_string(),
                             speaker_name: assistant_name.to_string(),
-                            content_fingerprint: 0,
+                            content_fingerprint: desc_fp,
                             tone: MessageBubbleTone::Bot,
                             body_token: TYPE_CHAT,
                             fill_width: true,
@@ -1000,7 +1152,7 @@ fn render_row(
                         },
                         text.as_ref(),
                         ParseMode::Markdown,
-                        &NoPills,
+                        &parser,
                         on_parse,
                         cx,
                     )
@@ -1010,10 +1162,10 @@ fn render_row(
                         text.as_ref(),
                         id.as_ref(),
                         assistant_name.as_ref(),
-                        0,
+                        desc_fp,
                         MessageBubbleTone::Bot,
                         ParseMode::Markdown,
-                        &NoPills,
+                        &parser,
                         on_parse,
                         cx,
                     );

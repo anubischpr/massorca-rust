@@ -7,7 +7,7 @@ use crate::text_preferences::{interface_family, monospace_family};
 use crate::tokens::{FontFamily, Palette, TextStyleToken};
 
 /// The text of `spans` joined, with one run per span. A run's family follows its style and the token, its weight is
-/// semibold when bold, and a link takes the accent colour and an underline.
+/// bold when bold, and a link takes the accent colour and an underline.
 pub(super) fn text_runs(
     spans: &[Span],
     token: TextStyleToken,
@@ -23,7 +23,7 @@ pub(super) fn text_runs(
             len: span.text.len(),
             font: run_font(span.style, token),
             color: if span.style.link { accent } else { ink },
-            background_color: span.style.code.then(|| Hsla::from(p.surface.sunken)),
+            background_color: span.style.code.then(|| Hsla::from(p.fill.selected_raised)),
             underline: span.style.link.then(|| UnderlineStyle {
                 thickness: px(1.0),
                 color: Some(accent),
@@ -39,7 +39,7 @@ fn run_font(style: Style, token: TextStyleToken) -> Font {
     let mono = style.code || token.family == FontFamily::Mono;
     Font {
         weight: if style.bold {
-            FontWeight(600.0)
+            FontWeight(700.0)
         } else {
             FontWeight(f32::from(token.weight))
         },

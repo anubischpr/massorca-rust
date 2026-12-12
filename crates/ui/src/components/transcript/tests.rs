@@ -5,8 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    Context, Entity, Modifiers, MouseButton, SharedString, TestAppContext, VisualTestContext,
-    Window, point, px,
+    Context, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, SharedString,
+    TestAppContext, VisualTestContext, Window, point, px,
 };
 
 use super::*;
@@ -14,12 +14,15 @@ use crate::components::agent_icon::AgentKind;
 use crate::components::diff_view::{DiffModel, FileDiff, FileStatus};
 use crate::components::plan_view::{Plan, PlanStep, StepStatus};
 use crate::components::secret_request_card::{SecretAction, SecretState};
+use crate::theme::Theme;
+use crate::tokens::Appearance;
 
 /// Draws one transcript and records what it asks for.
 struct Host {
     rows: Rc<Vec<TranscriptRow>>,
     host: Option<SharedString>,
     jump_to: Option<(u64, SharedString)>,
+    agent_descriptions: Vec<(String, String)>,
     asked: Rc<RefCell<Vec<TranscriptAction>>>,
     /// How many times the list said its first row is in view.
     reached: Rc<Cell<u32>>,
@@ -31,6 +34,7 @@ impl Render for Host {
         let reached = self.reached.clone();
         TranscriptView::new("transcript", self.rows.clone())
             .host_unreachable(self.host.clone())
+            .agent_descriptions(self.agent_descriptions.clone())
             .jump_to(self.jump_to.clone())
             .on_action(move |action, _, _| asked.borrow_mut().push(action))
             .on_reach_top(move |_, _| reached.set(reached.get() + 1))
@@ -56,6 +60,7 @@ fn open(
         rows: Rc::new(rows),
         host,
         jump_to: None,
+        agent_descriptions: Vec::new(),
         asked: sink,
         reached: Rc::default(),
     });
@@ -490,16 +495,27 @@ fn a_fold_of_steps_is_collapsed_until_it_is_opened(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_failed_step_and_a_permission_request_show_without_opening_a_fold(cx: &mut TestAppContext) {
+fn failed_and_interrupted_steps_collapse_into_fold_while_approval_stays_outside(
+    cx: &mut TestAppContext,
+) {
     let rows = vec![
         step_row("read", "Read", StepState::Done),
         step_row("bash", "Bash", StepState::Failed),
+        step_row("lint", "Lint", StepState::Interrupted),
         approval("ask", ApprovalState::Pending, false),
     ];
     let (_view, _asked, cx) = open(cx, rows, None);
-    assert!(cx.debug_bounds("transcript-row-bash").is_some());
+    assert!(cx.debug_bounds("transcript-row-read-fold").is_some());
+    assert!(cx.debug_bounds("read-fold-failed-indicator").is_some());
+    assert!(cx.debug_bounds("transcript-row-bash").is_none());
+    assert!(cx.debug_bounds("transcript-row-lint").is_none());
     assert!(cx.debug_bounds("transcript-row-ask").is_some());
     assert!(cx.debug_bounds("read-toggle").is_none());
+
+    click(cx, "read-fold-toggle");
+    assert!(cx.debug_bounds("read-toggle").is_some());
+    assert!(cx.debug_bounds("bash-toggle").is_some());
+    assert!(cx.debug_bounds("lint-toggle").is_some());
 }
 
 #[gpui::test]
@@ -801,4 +817,202 @@ fn referential_quote_card_clicks_and_external_jump_highlight_target_row(cx: &mut
         cx.debug_bounds("transcript-row-highlighted-u2").is_some(),
         "external jump_to highlights target row"
     );
+}
+
+#[test]
+fn prose_mention_parser_parses_prefixed_and_bare_agents_and_skips_code_and_paths() {
+    let sample = concat!(
+        "1. **@gentle-shell** runs `@claude` and ``@agent:codex``.\n",
+        "2. Ask @CODEX, (@Claude), @antigravity:, @Gemini., @opencode!, and @cursor?\n",
+        "3. Also @agent:claude @file:src/main.rs @session:s-42 @bot:Mara @project:alpha.\n",
+        "4. Ignore /usr/bin/bash /boost foo@claude.com @claude.dev @claude-extra.\n",
+        "```bash\n/usr/bin/bash\n@claude @gentle-shell\n```\n",
+        "~~~\n@codex\n~~~"
+    );
+    let parsed = cards::parse_prose_inline_mentions(sample);
+    let summary: Vec<(cards::UserInlineTokenKind, &str, &str)> = parsed
+        .iter()
+        .map(|m| (m.kind.clone(), m.display.as_str(), &sample[m.range.clone()]))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::GentleShell),
+                "Gentle Shell",
+                "@gentle-shell"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Codex),
+                "Codex",
+                "@CODEX"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Claude),
+                "Claude",
+                "@Claude"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Antigravity),
+                "Antigravity",
+                "@antigravity"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Gemini),
+                "Gemini",
+                "@Gemini"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::OpenCode),
+                "OpenCode",
+                "@opencode"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Cursor),
+                "Cursor",
+                "@cursor"
+            ),
+            (
+                cards::UserInlineTokenKind::Agent(AgentKind::Claude),
+                "Claude",
+                "@agent:claude"
+            ),
+            (
+                cards::UserInlineTokenKind::File,
+                "src/main.rs",
+                "@file:src/main.rs"
+            ),
+            (cards::UserInlineTokenKind::Session, "s-42", "@session:s-42"),
+            (cards::UserInlineTokenKind::Bot, "Mara", "@bot:Mara"),
+            (
+                cards::UserInlineTokenKind::Project,
+                "alpha",
+                "@project:alpha"
+            ),
+        ]
+    );
+}
+
+#[gpui::test]
+fn prose_renders_agent_pills_with_icons_and_descriptions_while_preserving_inline_code(
+    cx: &mut TestAppContext,
+) {
+    let sample = "1. **@gentle-shell** and @codex ran `/usr/bin/bash` and `@claude`.";
+    let descriptions = std::collections::BTreeMap::from([(
+        "gentle-shell".to_owned(),
+        SharedString::from("Custom Gentle Shell catalog description."),
+    )]);
+    let parser = cards::ProseMentionParser {
+        msg_id: "p1",
+        descriptions: Some(&descriptions),
+    };
+    let parsed = parse_markdown(sample, &parser);
+    assert_eq!(parsed.pills.len(), 2);
+    assert_eq!(
+        parsed.pills[0].description.as_deref(),
+        Some("Custom Gentle Shell catalog description.")
+    );
+    assert_eq!(
+        parsed.pills[1].description.as_deref(),
+        cards::fallback_agent_description(AgentKind::Codex)
+    );
+    assert!(parsed.plain_text.contains("/usr/bin/bash"));
+    assert!(parsed.plain_text.contains("@claude"));
+
+    let asked: Asked = Rc::default();
+    let (_view, cx) = cx.add_window_view(|_, _| Host {
+        rows: Rc::new(vec![prose("p1", sample)]),
+        host: None,
+        jump_to: None,
+        agent_descriptions: vec![(
+            "gentle-shell".to_owned(),
+            "Custom Gentle Shell catalog description.".to_owned(),
+        )],
+        asked: asked.clone(),
+        reached: Rc::default(),
+    });
+    draw(cx);
+
+    assert!(cx.debug_bounds("transcript-inline-pill-p1-0").is_some());
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-agent-p1-0")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("transcript-inline-pill-p1-1").is_some());
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-agent-p1-1")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("transcript-inline-pill-p1-2").is_none());
+}
+
+#[gpui::test]
+fn transcript_scroll_to_latest_appears_centered_when_scrolled_up_and_resumes_tail(
+    cx: &mut TestAppContext,
+) {
+    let rows: Vec<TranscriptRow> = (0..50)
+        .map(|i| {
+            prose(
+                &format!("p{i}"),
+                &format!("Paragraph {i} with enough text."),
+            )
+        })
+        .collect();
+    let (view, _asked, cx) = open(cx, rows.clone(), None);
+    assert_newest_in_view(cx, "transcript-row-p49");
+    assert!(
+        cx.debug_bounds("transcript-scroll-to-latest").is_none(),
+        "hidden when at bottom"
+    );
+
+    let list_bounds = cx
+        .debug_bounds("transcript-list")
+        .expect("transcript-list bounds");
+    cx.simulate_event(ScrollEvent {
+        position: list_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(400.))),
+        ..Default::default()
+    });
+    draw(cx);
+
+    let pill_bounds = cx
+        .debug_bounds("transcript-scroll-to-latest")
+        .expect("scroll-to-latest pill visible when scrolled up > 80px");
+    let pill_center_x = f32::from(pill_bounds.center().x);
+    let list_center_x = f32::from(list_bounds.center().x);
+    assert!(
+        (pill_center_x - list_center_x).abs() <= 4.0,
+        "expected centered pill: pill_center_x={pill_center_x}, list_center_x={list_center_x}"
+    );
+
+    click(cx, "transcript-scroll-to-latest");
+    assert!(
+        cx.debug_bounds("transcript-scroll-to-latest").is_none(),
+        "hidden after scrolling back to latest"
+    );
+    assert_newest_in_view(cx, "transcript-row-p49");
+
+    // FollowMode::Tail stays re-engaged for newly arriving rows.
+    let mut with_new = rows;
+    with_new.push(prose("p50", "Paragraph 50."));
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(with_new);
+        cx.notify();
+    });
+    draw(cx);
+    assert_newest_in_view(cx, "transcript-row-p50");
+}
+
+#[test]
+fn bubble_colors_provides_high_contrast_bold_text_and_inline_code_bg_in_both_themes() {
+    for appearance in [Appearance::Dark, Appearance::Light] {
+        let p = Theme::new(appearance).palette;
+        let colors = bubble_colors(MessageBubbleTone::Bot, &p);
+        assert_eq!(colors.inline_code_bg, p.fill.selected_raised);
+        assert_ne!(colors.inline_code_bg, p.surface.canvas);
+        assert!(
+            colors.bold_text.contrast(p.surface.canvas) > colors.text.contrast(p.surface.canvas),
+            "{appearance:?}: bold_text contrast should exceed normal text contrast"
+        );
+    }
 }

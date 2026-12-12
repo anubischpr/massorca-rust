@@ -52,6 +52,19 @@ impl Fold {
             _ => false,
         })
     }
+
+    /// Number of failed tool/subagent steps collapsed inside this fold.
+    pub fn failed_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step,
+                    TranscriptRow::Step { step, .. } if step.state == StepState::Failed
+                )
+            })
+            .count()
+    }
 }
 
 /// Groups `rows` into entries. A step joins the fold of the stretch it sits in, and any other row ends that stretch and
@@ -127,13 +140,14 @@ fn close(steps: &mut Vec<TranscriptRow>, entries: &mut Vec<Entry>) {
     }));
 }
 
-/// Thinking with text, a step that runs or is done, and a file change. A failed or interrupted step stays visible.
+/// Thinking with text, a tool or subagent step (running, done, failed, or interrupted), and a file change.
 fn is_step(row: &TranscriptRow) -> bool {
     match row {
         TranscriptRow::Thinking { text, .. } => !text.is_empty(),
-        TranscriptRow::Step { step, .. } => {
-            matches!(step.state, StepState::Running | StepState::Done)
-        }
+        TranscriptRow::Step { step, .. } => matches!(
+            step.state,
+            StepState::Running | StepState::Done | StepState::Failed | StepState::Interrupted
+        ),
         TranscriptRow::Diff { .. } => true,
         _ => false,
     }
@@ -225,18 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_step_and_a_permission_request_stay_outside_the_fold() {
+    fn failed_and_interrupted_steps_fold_while_permission_requests_stay_outside() {
         let rows = [
             step("a", "Read", StepState::Done),
             step("b", "Bash", StepState::Failed),
-            step("c", "Edit", StepState::Done),
+            step("c", "Edit", StepState::Interrupted),
             approval("x"),
             step("d", "Read", StepState::Running),
         ];
-        assert_eq!(
-            shape(&entries(&rows)),
-            ["fold 1", "row b", "fold 1", "row x", "fold 1"]
-        );
+        let result = entries(&rows);
+        assert_eq!(shape(&result), ["fold 3", "row x", "fold 1"]);
+        let Entry::Fold(first_fold) = &result[0] else {
+            panic!("expected fold");
+        };
+        assert_eq!(first_fold.failed_count(), 1);
     }
 
     #[test]

@@ -2324,7 +2324,10 @@ fn scroll_to_latest_button(
     div()
         .absolute()
         .bottom(px(SPACE_3))
-        .right(px(SPACE_5))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
         .child(TooltipTrigger::new(
             "room-scroll-latest-tip",
             "Scroll to latest",

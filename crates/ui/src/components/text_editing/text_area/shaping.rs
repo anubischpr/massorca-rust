@@ -122,6 +122,7 @@ impl TextArea {
                     name: chip.label.clone(),
                     kind: chip.kind.label().into(),
                     tone,
+                    description: None,
                     pill_selector: Some(format!("composer-inline-mention-{id}").into()),
                     icon_selector,
                     kind_selector: Some(format!("composer-inline-mention-kind-{id}").into()),

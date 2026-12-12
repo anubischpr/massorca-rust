@@ -57,6 +57,7 @@ mod tests {
             "fonts/geist/Geist-Regular.ttf",
             "fonts/geist/Geist-Medium.ttf",
             "fonts/geist/Geist-SemiBold.ttf",
+            "fonts/geist/Geist-Bold.ttf",
             "fonts/jetbrains-mono/JetBrainsMono-Regular.ttf",
             "fonts/jetbrains-mono/JetBrainsMono-Italic.ttf",
             "fonts/jetbrains-mono/JetBrainsMono-Bold.ttf",
