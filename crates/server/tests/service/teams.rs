@@ -77,7 +77,7 @@ async fn a_team_is_created_with_its_defaults_and_listed_shown_updated_and_remove
         .expect("team.create");
     assert_eq!(created.name, "alpha");
     assert_eq!(created.purpose, "");
-    assert_eq!(created.character, TeamCharacter::Triangle);
+    assert_eq!(created.character, TeamCharacter::Hexagon);
     assert_eq!(created.access, TeamAccess::Full);
     assert!(!created.workspaces);
 
