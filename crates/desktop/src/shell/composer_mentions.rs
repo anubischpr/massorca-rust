@@ -72,6 +72,22 @@ const WORKSPACE_SLASH_COMMANDS: &[WorkspaceSlashCommand] = &[
             "design",
         ],
     },
+    WorkspaceSlashCommand {
+        id: "massorca:grill-me",
+        command: "/massorca:grill-me",
+        description: "Strictly read-only design interview: walk every branch, one question per turn with a recommendation",
+        keywords: &[
+            "grill",
+            "grill-me",
+            "massorca",
+            "design",
+            "interview",
+            "questions",
+            "spec",
+            "architecture",
+            "readonly",
+        ],
+    },
 ];
 
 /// Whether a file search started for `asked` is still the newest open query id.
@@ -315,7 +331,7 @@ enum FileFetch {
     Search(String),
 }
 
-/// Builds `/` workspace command suggestions (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`)
+/// Builds `/` workspace command suggestions (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, `/massorca:grill-me`)
 /// filtered by `query` (the text typed after `/`).
 pub(super) fn build_slash_command_suggestions(query: &str) -> Vec<MentionItem> {
     let needle = query.trim().to_ascii_lowercase();
@@ -533,7 +549,12 @@ mod tests {
         let labels: Vec<&str> = all.iter().map(|item| item.label.as_ref()).collect();
         assert_eq!(
             labels,
-            vec!["/massorca:swarm", "/massorca:boost", "/massorca:plan"]
+            vec![
+                "/massorca:swarm",
+                "/massorca:boost",
+                "/massorca:plan",
+                "/massorca:grill-me",
+            ]
         );
         for item in &all {
             assert_eq!(item.kind, MentionKind::Command);
@@ -547,7 +568,7 @@ mod tests {
         }
 
         let by_prefix = build_slash_command_suggestions("massorca:");
-        assert_eq!(by_prefix.len(), 3);
+        assert_eq!(by_prefix.len(), 4);
 
         let swarm = build_slash_command_suggestions("sw");
         assert_eq!(swarm.len(), 1);
@@ -560,6 +581,28 @@ mod tests {
         let plan = build_slash_command_suggestions("plan");
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].insert, "/massorca:plan");
+
+        for keyword in ["grill", "grill-me", "massorca:gr", "interview", "spec"] {
+            let matches = build_slash_command_suggestions(keyword);
+            assert_eq!(matches.len(), 1, "expected unique match for `{keyword}`");
+            assert_eq!(matches[0].id, "massorca:grill-me");
+            assert_eq!(matches[0].kind, MentionKind::Command);
+            assert_eq!(matches[0].label, "/massorca:grill-me");
+            assert_eq!(matches[0].insert, "/massorca:grill-me");
+        }
+
+        let design = build_slash_command_suggestions("design");
+        assert!(
+            design
+                .iter()
+                .any(|item| item.insert == "/massorca:grill-me")
+        );
+        let questions = build_slash_command_suggestions("questions");
+        assert!(
+            questions
+                .iter()
+                .any(|item| item.insert == "/massorca:grill-me")
+        );
 
         assert!(build_slash_command_suggestions("nonexistent").is_empty());
     }

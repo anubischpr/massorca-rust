@@ -2280,4 +2280,58 @@ mod tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn grill_me_slash_command_filters_and_inserts_inline_command_pill(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("/gr");
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::MentionQuery(Some("/gr".to_owned()))),
+            "{:?}",
+            events.borrow()
+        );
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(
+                vec![
+                    MentionItem::new(
+                        "massorca:grill-me",
+                        MentionKind::Command,
+                        "/massorca:grill-me",
+                        "/massorca:grill-me",
+                    )
+                    .detail("Strictly read-only design interview"),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-mention-menu").is_some());
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(!composer.read_with(cx, |c, _| c.mention_menu_open()));
+        assert_eq!(draft_of(&composer, cx), "/massorca:grill-me ");
+        assert!(cx.debug_bounds("composer-inline-mention-1").is_some());
+
+        cx.simulate_input("review auth architecture");
+        cx.run_until_parked();
+        composer.read_with(cx, |c, cx| {
+            let chips = c.mention_chips();
+            assert_eq!(chips.len(), 1);
+            assert_eq!(chips[0].kind, MentionKind::Command);
+            assert_eq!(chips[0].insert, "/massorca:grill-me");
+            assert_eq!(
+                c.composed_draft(cx),
+                "/massorca:grill-me review auth architecture"
+            );
+        });
+    }
 }

@@ -1,4 +1,4 @@
-//! Workspace slash commands (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`):
+//! Workspace slash commands (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, `/massorca:grill-me`):
 //! - Parses leading `/massorca:*` commands from Workspace prompts (`start`, `chat_start`, `prompt`, `queue`).
 //! - Augments each command with its structured execution protocol while keeping the original command header intact
 //!   so transcript inline command pills continue to render cleanly (without parenthesized `(/massorca:...)`
@@ -19,6 +19,7 @@ use crate::context::AppState;
 pub(crate) const CMD_SWARM: &str = "/massorca:swarm";
 pub(crate) const CMD_BOOST: &str = "/massorca:boost";
 pub(crate) const CMD_PLAN: &str = "/massorca:plan";
+pub const CMD_GRILL_ME: &str = "/massorca:grill-me";
 
 /// Default maximum number of concurrent child worker sessions recommended to a Workspace Swarm Coordinator.
 const SWARM_MAX_CONCURRENT_WORKERS: usize = 4;
@@ -31,6 +32,7 @@ pub(crate) enum WorkspaceCommandKind {
     Swarm,
     Boost,
     Plan,
+    GrillMe,
 }
 
 /// Parsed command token and raw objective extracted from a user prompt.
@@ -48,7 +50,7 @@ pub(crate) struct InterceptedWorkspaceCommand {
     pub(crate) prompt: String,
 }
 
-/// Parses a leading `/massorca:swarm`, `/massorca:boost`, or `/massorca:plan` command from `text`.
+/// Parses a leading `/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, or `/massorca:grill-me` command from `text`.
 ///
 /// Only matches when the command is the first whitespace-delimited token (case-insensitive) so prose mentioning
 /// `/massorca:swarm` in the middle of a sentence is never accidentally intercepted.
@@ -65,6 +67,8 @@ pub(crate) fn parse_workspace_command(text: &str) -> Option<ParsedWorkspaceComma
         WorkspaceCommandKind::Boost
     } else if head.eq_ignore_ascii_case(CMD_PLAN) {
         WorkspaceCommandKind::Plan
+    } else if head.eq_ignore_ascii_case(CMD_GRILL_ME) {
+        WorkspaceCommandKind::GrillMe
     } else {
         return None;
     };
@@ -146,6 +150,21 @@ Operating rules:\n\
    - `## Open decisions`: remaining questions or explicit defaults awaiting user sign-off.\n\
 4. Iterative review & confirmation gate: double-check the plan against codebase invariants (optionally using a `--read-only --same-workspace --unlisted` reviewer if complex) and end by asking for explicit user confirmation before performing any edits."
         ),
+        WorkspaceCommandKind::GrillMe => format!(
+            "[MassOrca Read-Only Design Interview Mode]\n\
+MassOrca activated Grill Me Mode natively for this session. Do not look for or report an uninstalled slash command; conduct this design interview directly.\n\
+You are in strictly read-only design-interview mode. Relentlessly interview the user about every branch of their design, architecture, or plan, resolving upstream dependencies before downstream ones until a complete shared understanding is reached.\n\
+\n\
+Objective:\n\
+{objective_line}\n\
+\n\
+Operating rules:\n\
+1. Inspect existing codebase first: before asking the user anything, inspect the relevant repository files, schemas, and tests so you answer every question that can already be verified directly from source.\n\
+2. Walk the decision tree: systematically traverse every branch of the design/architecture decision tree (scope, contracts, data flow, edge cases, failure modes, and tradeoffs), resolving dependencies one by one.\n\
+3. Exactly ONE focused question per turn: ask exactly ONE focused question per turn, provide your concrete recommended answer with clear technical rationale (why it fits the codebase and what tradeoffs it makes), then STOP and wait for the user's answer before moving on. Never batch multiple questions or jump ahead.\n\
+4. Strictly read-only: NEVER create, edit, or delete repository files, NEVER create commits, and NEVER implement code or run mutating commands during the interview. Reply in the user's language while keeping technical identifiers, file paths, and symbol names intact.\n\
+5. Crisp final summary: once every branch of the decision tree is resolved, conclude with a crisp summary of all agreed design decisions, accepted tradeoffs, and explicit confirmation readiness before any implementation."
+        ),
     }
 }
 
@@ -202,7 +221,7 @@ pub(crate) fn register_monitored_command(
             state.swarm_wakeup.notify_one();
             trigger_bounded_usage_refresh(state);
         }
-        WorkspaceCommandKind::Plan => {}
+        WorkspaceCommandKind::Plan | WorkspaceCommandKind::GrillMe => {}
     }
 }
 
@@ -316,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_three_workspace_commands_case_insensitively_and_ignores_non_commands() {
+    fn parses_all_four_workspace_commands_case_insensitively_and_ignores_non_commands() {
         let swarm = parse_workspace_command("  /massorca:swarm  Ship wave 10 lanes ").unwrap();
         assert_eq!(swarm.kind, WorkspaceCommandKind::Swarm);
         assert_eq!(swarm.objective, "Ship wave 10 lanes");
@@ -329,8 +348,19 @@ mod tests {
         assert_eq!(plan.kind, WorkspaceCommandKind::Plan);
         assert_eq!(plan.objective, "");
 
+        let grill =
+            parse_workspace_command("  /MASSORCA:GRILL-ME  design plugin sandboxing ").unwrap();
+        assert_eq!(grill.kind, WorkspaceCommandKind::GrillMe);
+        assert_eq!(grill.objective, "design plugin sandboxing");
+
+        let grill_empty = parse_workspace_command(CMD_GRILL_ME).unwrap();
+        assert_eq!(grill_empty.kind, WorkspaceCommandKind::GrillMe);
+        assert_eq!(grill_empty.objective, "");
+
         assert!(parse_workspace_command("explain /massorca:swarm please").is_none());
+        assert!(parse_workspace_command("please /massorca:grill-me later").is_none());
         assert!(parse_workspace_command("/massorca:swarming extra").is_none());
+        assert!(parse_workspace_command("/massorca:grill-me-harder").is_none());
         assert!(parse_workspace_command("/other:cmd hi").is_none());
         assert!(parse_workspace_command("normal prompt").is_none());
     }
@@ -396,6 +426,49 @@ mod tests {
         assert!(intercepted.prompt.contains("## Verification criteria"));
         assert!(intercepted.prompt.contains("## Open decisions"));
         assert!(intercepted.prompt.contains("explicit user confirmation"));
+    }
+
+    #[test]
+    fn rewrites_grill_me_prompt_with_read_only_single_question_interview_protocol() {
+        let intercepted =
+            intercept_prompt("/massorca:grill-me design multi-tenant billing").unwrap();
+        assert_eq!(intercepted.kind, WorkspaceCommandKind::GrillMe);
+        assert_eq!(intercepted.objective, "design multi-tenant billing");
+        assert!(!intercepted.prompt.starts_with('/'));
+        assert!(
+            intercepted
+                .prompt
+                .contains("activated Grill Me Mode natively")
+        );
+        assert!(intercepted.prompt.contains("design multi-tenant billing"));
+        assert!(!intercepted.prompt.contains("(/massorca:"));
+        assert!(
+            intercepted
+                .prompt
+                .contains("Inspect existing codebase first")
+        );
+        assert!(intercepted.prompt.contains("decision tree"));
+        assert!(
+            intercepted
+                .prompt
+                .contains("exactly ONE focused question per turn")
+        );
+        assert!(intercepted.prompt.contains("recommended answer"));
+        assert!(intercepted.prompt.contains("STOP and wait"));
+        assert!(intercepted.prompt.contains("Strictly read-only"));
+        assert!(intercepted.prompt.contains("NEVER create, edit, or delete"));
+        assert!(intercepted.prompt.contains("NEVER create commits"));
+        assert!(intercepted.prompt.contains("user's language"));
+        assert!(intercepted.prompt.contains("crisp summary"));
+
+        let without_objective = intercept_prompt(CMD_GRILL_ME).unwrap();
+        assert_eq!(without_objective.kind, WorkspaceCommandKind::GrillMe);
+        assert!(without_objective.objective.is_empty());
+        assert!(
+            without_objective
+                .prompt
+                .contains("No explicit objective was supplied")
+        );
     }
 
     #[test]
