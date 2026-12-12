@@ -43,7 +43,10 @@ use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
 use crate::model::marketplace::ItemKind;
 use crate::model::navigation::MarketplacePage;
-use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
+use crate::model::permission_modes::{
+    DEFAULT_ACCESS_LEVEL_KEY, DEFAULT_TAG, DefaultAccessLevel, ModeChoice, remembered_mode,
+    resolve_default_access_mode, select_resolved_mode, start_choices,
+};
 use crate::model::start_page::{
     CHOOSE_AN_AGENT, ChatAvailability, NO_AGENTS_INSTALLED, StartMode, StartOptions,
     StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason, send_reason,
@@ -99,8 +102,14 @@ pub(super) fn profile_banner() -> impl IntoElement {
 pub(super) struct StartComposer {
     pub entity: Entity<Composer>,
     pub mode: StartMode,
-    /// The (kind, mode) the person last picked on the chip; the only mode a start can send.
+    /// The (kind, mode) the person last picked on the chip or applied from the default access setting.
     pub picked: Option<(String, String)>,
+    /// Last `sessions.default_access_level` applied to this composer.
+    pub applied_access_level: Option<DefaultAccessLevel>,
+    /// Last agent kind id applied to this composer's access chip.
+    pub applied_kind: Option<String>,
+    /// Whether the user manually picked a chip entry for the current agent and setting.
+    pub manual_access_override: bool,
     /// Whether Chat is available for the picked agent, as the page's last frame read it (decision 0101, D11).
     pub chat: ChatAvailability,
     _events: Subscription,
@@ -802,7 +811,8 @@ impl Shell {
                                 shell.open_agent_listing(*agent, cx);
                             }
                             ComposerEvent::ModelChanged(_) => {
-                                // Chat follows the picked agent: the page refreshes it, the composer redraws.
+                                // Refresh the access chip and chat support immediately for the newly picked agent.
+                                shell.refresh_start_composer(&composer, &workspace, cx);
                                 composer.update(cx, |_, cx| cx.notify());
                                 cx.notify();
                             }
@@ -828,6 +838,9 @@ impl Shell {
                         entity,
                         mode: StartMode::default(),
                         picked: None,
+                        applied_access_level: None,
+                        applied_kind: None,
+                        manual_access_override: false,
                         // Set by `refresh_start_composer`, which runs right after this composer is created.
                         chat: ChatAvailability::Available,
                         _events: events,
@@ -869,6 +882,19 @@ impl Shell {
             composer.entity.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
+    }
+
+    /// Refreshes every cached start composer (workspace start pages and `+ Create`) when store
+    /// settings such as `sessions.default_access_level` change.
+    pub(super) fn refresh_all_start_composers(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(String, Entity<Composer>)> = self
+            .start_composers
+            .iter()
+            .map(|(workspace, start)| (workspace.clone(), start.entity.clone()))
+            .collect();
+        for (workspace, composer) in targets {
+            self.refresh_start_composer(&composer, &workspace, cx);
+        }
     }
 
     /// Keeps a start composer in step with the store: the kinds it offers, and why Send is off.
@@ -922,42 +948,66 @@ impl Shell {
             .choice()
             .model
             .clone();
-        // The mode chip follows the chosen kind; a pick stays while the kind does.
+        // The mode chip follows the chosen kind and `sessions.default_access_level`; a manual pick
+        // persists across refreshes until the setting, selected agent, or mode list changes.
+        let default_level = DefaultAccessLevel::from_setting(
+            self.store
+                .read(cx)
+                .state()
+                .config_value(DEFAULT_ACCESS_LEVEL_KEY),
+        );
         let chosen_kind = choice_kind(&kinds, chosen.as_ref());
-        let (modes, details, tags, remembered) =
+        let chosen_kind_id = chosen_kind.map(|kind| kind.id.clone());
+        let (prev_level, prev_kind) = self
+            .start_composers
+            .get(workspace_id)
+            .map(|start| (start.applied_access_level, start.applied_kind.clone()))
+            .unwrap_or((None, None));
+        let level_changed = prev_level != Some(default_level);
+        let kind_changed = prev_kind != chosen_kind_id;
+        let (modes, details, tags, resolved_selection) =
             chosen_kind.map_or_else(Default::default, |kind| {
                 let choices = start_choices(kind);
-                // The person's last explicit pick for this kind comes back, while the kind still offers it.
-                let saved = crate::ui_state::saved_start_mode(cx, &kind.id);
-                // A bypass mode is never restored from memory: it is sent only when picked on this composer.
-                let remembered = remembered_mode(kind, saved.as_deref()).and_then(|id| {
-                    let index = choices
-                        .iter()
-                        .position(|choice| choice.id.as_deref() == Some(id) && !choice.bypass)?;
-                    Some((index, (kind.id.clone(), id.to_owned())))
-                });
+                let resolved = if default_level == DefaultAccessLevel::AgentDefault {
+                    // Under AgentDefault, restore the last non-bypass pick for this kind if any.
+                    let saved = crate::ui_state::saved_start_mode(cx, &kind.id);
+                    let remembered = remembered_mode(kind, saved.as_deref()).map(str::to_owned);
+                    select_resolved_mode(kind, &choices, remembered.as_deref(), false)
+                } else {
+                    let target = resolve_default_access_mode(kind, default_level);
+                    select_resolved_mode(
+                        kind,
+                        &choices,
+                        target.as_deref(),
+                        default_level == DefaultAccessLevel::Max,
+                    )
+                };
                 (
                     access_modes(&choices),
                     access_details(&choices),
                     access_tags(&choices),
-                    remembered,
+                    resolved,
                 )
             });
-        let changed = composer.update(cx, |composer, cx| {
-            let changed = composer.access_modes() != modes.as_slice();
-            let keep = if changed {
-                remembered.as_ref().map_or(0, |(index, _)| *index)
+        let modes_changed = composer.read(cx).access_modes() != modes.as_slice();
+        let should_apply = modes_changed || level_changed || kind_changed;
+        composer.update(cx, |composer, cx| {
+            let keep = if should_apply {
+                resolved_selection.0
             } else {
                 composer.access_index()
             };
             composer.set_access_modes(modes, keep, cx);
             composer.set_access_details(details, cx);
             composer.set_access_tags(tags, cx);
-            changed
         });
-        // A restored chip is the person's pick, so the chip and the start agree; a reset chip sends no mode.
-        if changed && let Some(start) = self.start_composers.get_mut(workspace_id) {
-            start.picked = remembered.map(|(_, picked)| picked);
+        if let Some(start) = self.start_composers.get_mut(workspace_id) {
+            start.applied_access_level = Some(default_level);
+            start.applied_kind = chosen_kind_id;
+            if should_apply {
+                start.manual_access_override = false;
+                start.picked = resolved_selection.1;
+            }
         }
         // Chat follows the picked agent: its chat support, or no agent picked yet.
         let chat = {
@@ -1137,6 +1187,7 @@ impl Shell {
             });
         if let Some(start) = self.start_composers.get_mut(workspace) {
             start.picked = picked;
+            start.manual_access_override = true;
         }
     }
 
@@ -1224,4 +1275,208 @@ pub(super) fn refuse_send(
         composer.set_error(Some(refusal.into()), cx);
     });
     cx.notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use massorca_protocol::methods::agents::{AgentKind, PackageState, PermissionMode};
+    use massorca_protocol::methods::config::ConfigValue;
+    use massorca_ui::components::composer::ComposerEvent;
+    use serde_json::json;
+
+    use crate::model::home_start::HOME_START;
+    use crate::model::marketplace::UnavailableMarketplace;
+    use crate::model::permission_modes::DEFAULT_ACCESS_LEVEL_KEY;
+    use crate::model::teams::{TeamsSource, UnavailableTeams};
+    use crate::service::fixtures::{agent_kind, project, workspace};
+    use crate::service::{ConnectionState, Script, StoreUpdate};
+    use crate::shell::{Shell, bind_keys};
+    use crate::store::ServiceStore;
+    use gpui::AppContext;
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+    fn mode(id: &str, label: &str, bypass: bool) -> PermissionMode {
+        PermissionMode {
+            id: id.into(),
+            label: label.into(),
+            description: Some(format!("{label} description")),
+            bypass,
+            ..crate::service::fixtures::base_permission_mode()
+        }
+    }
+
+    fn claude() -> AgentKind {
+        let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
+        kind.permission_modes = vec![
+            mode("default", "Manual", false),
+            mode("acceptEdits", "Edit automatically", false),
+            mode("plan", "Plan", false),
+            mode("auto", "Auto", false),
+            mode("bypassPermissions", "Bypass permissions", true),
+        ];
+        kind.default_permission_mode = Some("auto".into());
+        kind
+    }
+
+    fn codex() -> AgentKind {
+        let mut kind = agent_kind("codex", "Codex", PackageState::Enabled);
+        kind.permission_modes = vec![
+            mode("auto", "Auto", false),
+            mode("read-only", "Safe read-only browsing", false),
+            mode("full-access", "Dangerous full access", true),
+        ];
+        kind.default_permission_mode = Some("auto".into());
+        kind
+    }
+
+    fn setup_shell(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<Shell>,
+        UnboundedSender<StoreUpdate>,
+        Script,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            massorca_ui::Theme::set(massorca_ui::Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (updates, rx) = unbounded_channel();
+        let (handle, script) = crate::service::ServiceHandle::scripted();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let store = cx.new(|cx| ServiceStore::following(rx, cx));
+            Shell::with_store(
+                store,
+                Some(handle),
+                None,
+                UnavailableTeams.teams(),
+                Box::new(UnavailableMarketplace),
+                window,
+                cx,
+            )
+        });
+        updates
+            .send(StoreUpdate::Connection(ConnectionState::Connected {
+                server: "massorca".into(),
+                version: "0.1.0".into(),
+            }))
+            .expect("store listens");
+        updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha")],
+                workspaces: vec![workspace("w1", "p1", "fix-login", 1)],
+            })
+            .expect("store listens");
+        updates
+            .send(StoreUpdate::AgentKindsResync(vec![claude(), codex()]))
+            .expect("store listens");
+        cx.run_until_parked();
+        (shell, updates, script, cx)
+    }
+
+    fn set_access_level(
+        updates: &UnboundedSender<StoreUpdate>,
+        cx: &mut VisualTestContext,
+        level: &str,
+    ) {
+        updates
+            .send(StoreUpdate::ConfigChanged(ConfigValue {
+                owner: "core".into(),
+                key: DEFAULT_ACCESS_LEVEL_KEY.into(),
+                value: json!(level),
+                default: json!("agent_default"),
+                is_default: level == "agent_default",
+                ..Default::default()
+            }))
+            .expect("store listens");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn reactive_default_access_level_updates_chip_for_setting_and_agent_changes_while_respecting_manual_override(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, updates, mut script, cx) = setup_shell(cx);
+        shell.update(cx, |shell, _| shell.model.open_workspace("w1"));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let composer = shell.update(cx, |shell, cx| shell.start_composer("w1", cx));
+        assert_eq!(
+            composer.read_with(cx, |c, _| c.access_index()),
+            0,
+            "starts at Claude default Auto"
+        );
+
+        // Changing setting to Max immediately selects Claude's bypass mode and sends it.
+        set_access_level(&updates, cx, "max");
+        let (idx, bypass) = composer.read_with(cx, |c, _| {
+            let i = c.access_index();
+            (i, c.access_modes()[i].bypass)
+        });
+        assert_eq!(idx, 4);
+        assert!(bypass);
+
+        let (kind, mode_id) =
+            shell.read_with(cx, |shell, cx| shell.chosen_start(&composer, cx).unwrap());
+        assert_eq!(kind.id, "claude");
+        assert_eq!(mode_id.as_deref(), Some("bypassPermissions"));
+
+        // Manually overriding the chip sticks across unrelated store updates.
+        composer.update(cx, |c, cx| {
+            c.set_access(3, cx);
+            cx.emit(ComposerEvent::AccessChanged(3));
+        });
+        cx.run_until_parked();
+        updates
+            .send(StoreUpdate::AgentOptionsOffered(true))
+            .expect("store listens");
+        cx.run_until_parked();
+        assert_eq!(composer.read_with(cx, |c, _| c.access_index()), 3);
+        assert!(shell.read_with(cx, |shell, _| {
+            shell.start_composers["w1"].manual_access_override
+        }));
+
+        // Changing agent to Codex immediately updates chip to Codex's Max mode (full-access).
+        composer.update(cx, |c, cx| {
+            c.picker().update(cx, |picker, cx| {
+                picker.set_choice(
+                    massorca_ui::components::model_picker::Choice {
+                        model: "codex".into(),
+                        effort: None,
+                        fast: false,
+                    },
+                    cx,
+                );
+            });
+            cx.emit(ComposerEvent::ModelChanged(
+                massorca_ui::components::model_picker::Choice {
+                    model: "codex".into(),
+                    effort: None,
+                    fast: false,
+                },
+            ));
+        });
+        cx.run_until_parked();
+        let (kind, mode_id) =
+            shell.read_with(cx, |shell, cx| shell.chosen_start(&composer, cx).unwrap());
+        assert_eq!(kind.id, "codex");
+        assert_eq!(mode_id.as_deref(), Some("full-access"));
+
+        // Changing setting to ReadOnly updates Codex chip immediately to read-only.
+        set_access_level(&updates, cx, "read_only");
+        let (_, mode_id) =
+            shell.read_with(cx, |shell, cx| shell.chosen_start(&composer, cx).unwrap());
+        assert_eq!(mode_id.as_deref(), Some("read-only"));
+
+        // Verify Home Start (`+ Create`) also receives reactive default access level updates.
+        let home_composer = shell.update(cx, |shell, cx| shell.start_composer(HOME_START, cx));
+        set_access_level(&updates, cx, "max");
+        let (home_kind, home_mode) = shell.read_with(cx, |shell, cx| {
+            shell.chosen_start(&home_composer, cx).unwrap()
+        });
+        assert_eq!(home_kind.id, "claude");
+        assert_eq!(home_mode.as_deref(), Some("bypassPermissions"));
+        assert!(script.next().is_none());
+    }
 }

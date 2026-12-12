@@ -14,6 +14,43 @@ pub struct CloseRisk {
     pub running_sessions: usize,
 }
 
+/// Why a window close was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTrigger {
+    /// Title-bar close button or OS window close (`Alt+F4` / `WM_CLOSE`).
+    WindowClose,
+    /// Explicit quit (`Quit MassOrca` tray action or `Mod+Q`).
+    ForceQuit,
+}
+
+/// What the shell should do in response to a close request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseDecision {
+    /// Hide the native window to the system tray and keep the app running.
+    HideToTray,
+    /// Ask before closing because running or waiting sessions are at stake.
+    Confirm(CloseRisk),
+    /// Close the window and exit cleanly.
+    CloseNow,
+}
+
+/// Evaluates the close transition for `close_to_tray`, `tray_available`, `trigger`, and active
+/// `sessions`.
+pub fn plan_close(
+    close_to_tray: bool,
+    tray_available: bool,
+    trigger: CloseTrigger,
+    sessions: &[AgentSession],
+) -> CloseDecision {
+    if close_to_tray && tray_available && trigger == CloseTrigger::WindowClose {
+        return CloseDecision::HideToTray;
+    }
+    match close_check(sessions) {
+        Some(risk) => CloseDecision::Confirm(risk),
+        None => CloseDecision::CloseNow,
+    }
+}
+
 /// What closing now would put at stake, or None when no session is running or waiting and the window closes at once.
 pub fn close_check(sessions: &[AgentSession]) -> Option<CloseRisk> {
     let running_sessions = sessions
@@ -33,7 +70,7 @@ mod tests {
     use massorca_protocol::methods::agents::{Activity, ActivityState, AgentSession, Outcome};
     use massorca_protocol::methods::terminals::TerminalState;
 
-    use super::{CloseRisk, close_check};
+    use super::{CloseDecision, CloseRisk, CloseTrigger, close_check, plan_close};
     use crate::service::fixtures::agent;
 
     /// A live session whose agent reports `state`, with `outcome` once it is done.
@@ -79,6 +116,48 @@ mod tests {
             close_check(&sessions),
             Some(CloseRisk {
                 running_sessions: 3
+            })
+        );
+    }
+
+    #[test]
+    fn plan_close_hides_to_tray_only_on_window_close_when_enabled_and_tray_available() {
+        let running = [reporting("a", ActivityState::Working, None)];
+        assert_eq!(
+            plan_close(true, true, CloseTrigger::WindowClose, &running),
+            CloseDecision::HideToTray
+        );
+        assert_eq!(
+            plan_close(true, true, CloseTrigger::WindowClose, &[]),
+            CloseDecision::HideToTray
+        );
+        assert_eq!(
+            plan_close(true, false, CloseTrigger::WindowClose, &[]),
+            CloseDecision::CloseNow
+        );
+        assert_eq!(
+            plan_close(false, true, CloseTrigger::WindowClose, &[]),
+            CloseDecision::CloseNow
+        );
+        assert_eq!(
+            plan_close(false, true, CloseTrigger::WindowClose, &running),
+            CloseDecision::Confirm(CloseRisk {
+                running_sessions: 1
+            })
+        );
+    }
+
+    #[test]
+    fn plan_close_on_force_quit_bypasses_tray_and_checks_running_sessions() {
+        let running = [reporting("a", ActivityState::Working, None)];
+        assert_eq!(
+            plan_close(true, true, CloseTrigger::ForceQuit, &[]),
+            CloseDecision::CloseNow
+        );
+        assert_eq!(
+            plan_close(true, true, CloseTrigger::ForceQuit, &running),
+            CloseDecision::Confirm(CloseRisk {
+                running_sessions: 1
             })
         );
     }

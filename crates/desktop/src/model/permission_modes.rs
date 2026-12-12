@@ -4,9 +4,43 @@
 //! a window.
 
 use massorca_protocol::methods::agents::{AgentKind, AgentSession, ModeSource, PermissionMode};
+use massorca_protocol::methods::config::ConfigValue;
 use massorca_ui::IconName;
 
 use super::mode_presentation::{mode_name, presentation};
+
+/// The core setting key for the default session access level.
+pub const DEFAULT_ACCESS_LEVEL_KEY: &str = "sessions.default_access_level";
+
+/// Global default access level configured in General Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultAccessLevel {
+    #[default]
+    AgentDefault,
+    Balanced,
+    ReadOnly,
+    Max,
+}
+
+impl DefaultAccessLevel {
+    /// Parses a stored setting word; unknown values fall back to `AgentDefault`.
+    pub fn from_word(word: &str) -> Self {
+        match word {
+            "balanced" => Self::Balanced,
+            "read_only" => Self::ReadOnly,
+            "max" => Self::Max,
+            _ => Self::AgentDefault,
+        }
+    }
+
+    /// Reads the level from a `ConfigValue`, defaulting to `AgentDefault`.
+    pub fn from_setting(value: Option<&ConfigValue>) -> Self {
+        value
+            .and_then(|entry| entry.value.as_str())
+            .map(Self::from_word)
+            .unwrap_or_default()
+    }
+}
 
 /// The entry for no chosen mode: no flag is passed and the vendor CLI starts in its own default.
 pub const CLI_DEFAULT: &str = "The CLI's default";
@@ -120,6 +154,95 @@ pub fn start_choices(kind: &AgentKind) -> Vec<ModeChoice> {
 /// is ignored.
 pub fn remembered_mode<'a>(kind: &AgentKind, remembered: Option<&'a str>) -> Option<&'a str> {
     remembered.filter(|id| kind.permission_modes.iter().any(|mode| mode.id == *id))
+}
+
+/// Resolves the permission mode id to select for `kind` under `level`, or `None` to use the
+/// agent's own default.
+pub fn resolve_default_access_mode(kind: &AgentKind, level: DefaultAccessLevel) -> Option<String> {
+    if level == DefaultAccessLevel::AgentDefault || kind.permission_modes.is_empty() {
+        return None;
+    }
+    let selectable: Vec<&PermissionMode> = kind
+        .permission_modes
+        .iter()
+        .filter(|mode| presentation(mode).selectable)
+        .collect();
+    if selectable.is_empty() {
+        return None;
+    }
+    let find_by_id = |candidates: &[&str]| -> Option<String> {
+        candidates
+            .iter()
+            .find_map(|id| selectable.iter().find(|mode| mode.id == *id))
+            .map(|mode| mode.id.clone())
+    };
+    match level {
+        DefaultAccessLevel::AgentDefault => None,
+        DefaultAccessLevel::Max => find_by_id(&[
+            "bypassPermissions",
+            "full-access",
+            "always-proceed",
+            "super-yolo",
+        ])
+        .or_else(|| {
+            selectable
+                .iter()
+                .find(|mode| mode.bypass)
+                .map(|mode| mode.id.clone())
+        })
+        .or_else(|| {
+            find_by_id(&[
+                "yolo",
+                "acceptEdits",
+                "accept-edits",
+                "auto-review",
+                "auto",
+                "normal",
+                "default",
+            ])
+        })
+        .or_else(|| selectable.last().map(|mode| mode.id.clone())),
+        DefaultAccessLevel::ReadOnly => find_by_id(&["read-only", "plan", "read-only-never"])
+            .or_else(|| {
+                selectable
+                    .iter()
+                    .find(|mode| {
+                        let lower = mode.id.to_ascii_lowercase();
+                        lower.contains("read-only") || lower.contains("plan")
+                    })
+                    .map(|mode| mode.id.clone())
+            }),
+        DefaultAccessLevel::Balanced => {
+            find_by_id(&["auto", "auto-review", "balanced", "normal", "default"])
+        }
+    }
+}
+
+/// Matches a resolved mode id against `choices` (from `start_choices(kind)`), returning the
+/// chip index and the `(kind.id, mode_id)` pick to send on start (`None` when the chip lands on the
+/// declared default row, which sends no flag).
+pub fn select_resolved_mode(
+    kind: &AgentKind,
+    choices: &[ModeChoice],
+    resolved_id: Option<&str>,
+    allow_bypass: bool,
+) -> (usize, Option<(String, String)>) {
+    let Some(id) = resolved_id else {
+        return (0, None);
+    };
+    if let Some(index) = choices
+        .iter()
+        .position(|choice| choice.id.as_deref() == Some(id) && (allow_bypass || !choice.bypass))
+    {
+        return (index, Some((kind.id.clone(), id.to_owned())));
+    }
+    if kind.default_permission_mode.as_deref() == Some(id)
+        && let Some(first) = choices.first().filter(|choice| choice.default)
+        && (allow_bypass || !first.bypass)
+    {
+        return (0, None);
+    }
+    (0, None)
 }
 
 /// A session's chip, or `None` when its kind declares no modes. A session in the vendor's default selects the CLI's
@@ -404,5 +527,169 @@ mod tests {
         let modes = session_modes(&claude(), &session).expect("claude declares modes");
         assert_eq!(modes.selected, 0);
         assert_eq!(modes.choices[0].name, "retired");
+    }
+
+    fn codex() -> AgentKind {
+        let mut kind = agent_kind("codex", "Codex", PackageState::Enabled);
+        kind.permission_modes = vec![
+            mode("auto", "Auto", false),
+            mode("read-only", "Safe read-only browsing", false),
+            mode("read-only-never", "Read-only non-interactive", false),
+            mode("auto-review", "Auto-review mode", false),
+            mode("full-access", "Dangerous full access", true),
+        ];
+        kind.default_permission_mode = Some("auto".into());
+        kind
+    }
+
+    fn antigravity() -> AgentKind {
+        let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+        kind.permission_modes = vec![
+            mode("auto", "auto", false),
+            mode("accept-edits", "accept-edits", false),
+            mode("plan", "plan", false),
+            mode("always-proceed", "always-proceed", true),
+        ];
+        kind.default_permission_mode = Some("auto".into());
+        kind
+    }
+
+    fn gentle_shell() -> AgentKind {
+        let mut kind = agent_kind("gentle-shell", "Gentle Shell", PackageState::Enabled);
+        kind.permission_modes = vec![
+            mode("normal", "Normal", false),
+            mode("auto", "Auto", false),
+            mode("yolo", "YOLO", false),
+            mode("super-yolo", "Super Yolo", true),
+        ];
+        kind.default_permission_mode = Some("normal".into());
+        kind
+    }
+
+    #[test]
+    fn resolve_default_access_mode_maps_all_levels_across_agents() {
+        let cases = [
+            (
+                claude(),
+                None,
+                Some("auto"),
+                Some("plan"),
+                Some("bypassPermissions"),
+            ),
+            (
+                codex(),
+                None,
+                Some("auto"),
+                Some("read-only"),
+                Some("full-access"),
+            ),
+            (
+                antigravity(),
+                None,
+                Some("auto"),
+                Some("plan"),
+                Some("always-proceed"),
+            ),
+            (gentle_shell(), None, Some("auto"), None, Some("super-yolo")),
+        ];
+        for (kind, default_expected, balanced_expected, read_only_expected, max_expected) in cases {
+            assert_eq!(
+                resolve_default_access_mode(&kind, DefaultAccessLevel::AgentDefault).as_deref(),
+                default_expected,
+                "{}",
+                kind.id
+            );
+            assert_eq!(
+                resolve_default_access_mode(&kind, DefaultAccessLevel::Balanced).as_deref(),
+                balanced_expected,
+                "{}",
+                kind.id
+            );
+            assert_eq!(
+                resolve_default_access_mode(&kind, DefaultAccessLevel::ReadOnly).as_deref(),
+                read_only_expected,
+                "{}",
+                kind.id
+            );
+            assert_eq!(
+                resolve_default_access_mode(&kind, DefaultAccessLevel::Max).as_deref(),
+                max_expected,
+                "{}",
+                kind.id
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_default_access_mode_falls_back_to_most_permissive_selectable_when_no_bypass() {
+        let mut custom = agent_kind("custom", "Custom", PackageState::Enabled);
+        custom.permission_modes = vec![
+            mode("plan", "Plan", false),
+            mode("auto", "Auto", false),
+            mode("yolo", "Yolo", false),
+        ];
+        assert_eq!(
+            resolve_default_access_mode(&custom, DefaultAccessLevel::Max).as_deref(),
+            Some("yolo")
+        );
+
+        let mut arbitrary = agent_kind("arbitrary", "Arbitrary", PackageState::Enabled);
+        arbitrary.permission_modes =
+            vec![mode("strict", "Strict", false), mode("open", "Open", false)];
+        assert_eq!(
+            resolve_default_access_mode(&arbitrary, DefaultAccessLevel::Max).as_deref(),
+            Some("open")
+        );
+    }
+
+    #[test]
+    fn select_resolved_mode_handles_declared_default_and_bypass_permission() {
+        let kind = claude();
+        let choices = start_choices(&kind);
+        // Balanced resolves to "auto", which is Claude's declared default row at index 0.
+        assert_eq!(
+            select_resolved_mode(&kind, &choices, Some("auto"), false),
+            (0, None)
+        );
+        // Max resolves to "bypassPermissions" (index 4), allowed only when allow_bypass is true.
+        assert_eq!(
+            select_resolved_mode(&kind, &choices, Some("bypassPermissions"), false),
+            (0, None)
+        );
+        assert_eq!(
+            select_resolved_mode(&kind, &choices, Some("bypassPermissions"), true),
+            (
+                4,
+                Some(("claude".to_owned(), "bypassPermissions".to_owned()))
+            )
+        );
+    }
+
+    #[test]
+    fn default_access_level_parses_words_and_defaults_safely() {
+        assert_eq!(
+            DefaultAccessLevel::from_word("agent_default"),
+            DefaultAccessLevel::AgentDefault
+        );
+        assert_eq!(
+            DefaultAccessLevel::from_word("balanced"),
+            DefaultAccessLevel::Balanced
+        );
+        assert_eq!(
+            DefaultAccessLevel::from_word("read_only"),
+            DefaultAccessLevel::ReadOnly
+        );
+        assert_eq!(
+            DefaultAccessLevel::from_word("max"),
+            DefaultAccessLevel::Max
+        );
+        assert_eq!(
+            DefaultAccessLevel::from_word("unknown"),
+            DefaultAccessLevel::AgentDefault
+        );
+        assert_eq!(
+            DefaultAccessLevel::from_setting(None),
+            DefaultAccessLevel::AgentDefault
+        );
     }
 }

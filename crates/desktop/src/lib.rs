@@ -10,5 +10,6 @@ pub mod shell;
 pub mod single_instance;
 pub mod startup_diagnostics;
 pub mod store;
+pub mod tray;
 pub mod ui_state;
 pub mod window_identity;

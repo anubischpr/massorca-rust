@@ -183,6 +183,25 @@ const GENERAL: &[RowSpec] = &[
         }),
     },
     RowSpec {
+        label: "Default access level",
+        helper: "Default permission mode for new agent sessions. Max enables each agent's bypass mode with no prompts.",
+        body: RowBody::Setting(Live::Choice {
+            key: "sessions.default_access_level",
+            options: &[
+                ("agent_default", "Agent default"),
+                ("balanced", "Balanced"),
+                ("read_only", "Read-only"),
+                ("max", "Max"),
+            ],
+            action: None,
+        }),
+    },
+    RowSpec {
+        label: "Close to tray",
+        helper: "Hide the window to the system tray instead of exiting when closing.",
+        body: RowBody::Setting(Live::Switch("window.close_to_tray")),
+    },
+    RowSpec {
         label: "Editor defaults",
         helper: "The editor that opens a workspace, and its defaults.",
         body: RowBody::Planned(Planned::Action("Choose")),
@@ -800,6 +819,8 @@ mod tests {
             "privacy.telemetry",
             "advanced.enabled",
             "workspaces.layout",
+            "sessions.default_access_level",
+            "window.close_to_tray",
         ] {
             assert_eq!(keys.iter().filter(|held| **held == key).count(), 1, "{key}");
         }
@@ -892,5 +913,33 @@ mod tests {
                 .is_some_and(|note| note.contains("grant"))
         );
         assert_eq!(SettingsSection::General.note(), None);
+    }
+
+    #[test]
+    fn general_includes_default_access_level_and_close_to_tray_rows() {
+        let access_options = rows(SettingsSection::General)
+            .iter()
+            .find_map(|row| match row.body {
+                RowBody::Setting(Live::Choice {
+                    key: "sessions.default_access_level",
+                    options,
+                    ..
+                }) => Some(options),
+                _ => None,
+            })
+            .expect("the default access level row");
+        assert_eq!(
+            access_options,
+            &[
+                ("agent_default", "Agent default"),
+                ("balanced", "Balanced"),
+                ("read_only", "Read-only"),
+                ("max", "Max"),
+            ]
+        );
+        assert!(
+            bodies(SettingsSection::General)
+                .contains(&RowBody::Setting(Live::Switch("window.close_to_tray")))
+        );
     }
 }

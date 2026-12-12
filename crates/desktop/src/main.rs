@@ -22,6 +22,7 @@ use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::single_instance::{self, LaunchPlan};
 use massorca_desktop::startup_diagnostics;
 use massorca_desktop::store::ClientDataSource;
+use massorca_desktop::tray;
 use massorca_desktop::ui_state;
 use massorca_desktop::window_identity;
 use massorca_profile::claim_desktop;
@@ -176,6 +177,9 @@ fn main() {
                         "cannot answer later launches: {error}"
                     ))
                 });
+            }
+            if interactive && let Ok(window) = opened.as_ref() {
+                tray::install(*window, cx);
             }
             match opened {
                 // GPUI applies the requested size only when it activates a window; a hidden one never is.

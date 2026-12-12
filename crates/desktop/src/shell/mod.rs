@@ -460,6 +460,8 @@ pub struct Shell {
     bring_back: Option<bring_back::BringBackConfirm>,
     /// The confirm before the window closes, with the sessions it names, if one is on screen (PLAT-10).
     close_confirm: Option<CloseRisk>,
+    /// Set during explicit `Quit MassOrca` / `Mod+Q` so close-to-tray does not intercept quit.
+    force_quit_requested: bool,
     /// The delegate form under the open session, if any (X-CH-06).
     delegate: Option<delegate::DelegateForm>,
     /// The last refused theme write, as the service's sentence, above the Canvas until dismissed.
@@ -568,7 +570,14 @@ impl Shell {
                     .map(|config| &config.value)
             });
             shell.follow_display_settings(settings, cx);
+            let close_to_tray = store
+                .read(cx)
+                .state()
+                .config_value(settings::CLOSE_TO_TRAY_KEY)
+                .and_then(|value| value.value.as_bool());
             shell.follow_service_folder(store.read(cx).state());
+            shell.follow_close_to_tray(close_to_tray, cx);
+            shell.refresh_all_start_composers(cx);
             if connected {
                 shell.settings.folder.forget_read_failure();
             }
@@ -904,6 +913,7 @@ impl Shell {
             focus_started_chat: None,
             bring_back: None,
             close_confirm: None,
+            force_quit_requested: false,
             delegate: None,
             theme_notice: None,
             applied_status_items: crate::model::status_items::StatusItem::ALL.to_vec(),
@@ -1549,8 +1559,17 @@ impl Render for Shell {
             .track_focus(&self.focus)
             // Tab moves focus after the focused widget had the key, so a dialog, sheet, menu or
             // terminal that handles Tab keeps it. A key binding would run before them.
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
+                if modifiers.secondary(cx)
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && event.keystroke.key == "q"
+                {
+                    cx.stop_propagation();
+                    shell.force_quit(window, cx);
+                    return;
+                }
                 if event.keystroke.key != "tab"
                     || modifiers.control
                     || modifiers.alt
@@ -1564,7 +1583,7 @@ impl Render for Shell {
                 } else {
                     window.focus_next(cx);
                 }
-            })
+            }))
             // Escape closes the palette first, then an overlay region. The palette's own
             // Escape binding loses to this one, so the palette is handled here. With nothing
             // of the shell open it propagates, so a focused Search field clears.

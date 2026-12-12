@@ -81,6 +81,18 @@ pub(crate) fn core_settings(conversations_root: String) -> Vec<SettingDecl> {
             "Index sessions so they can be searched.",
         ),
         (
+            "sessions.default_access_level",
+            Choice(&["agent_default", "balanced", "read_only", "max"]),
+            json!("agent_default"),
+            "Default permission mode for new agent sessions.",
+        ),
+        (
+            "window.close_to_tray",
+            Bool,
+            json!(true),
+            "Hide the window to the system tray instead of exiting when closing.",
+        ),
+        (
             "appearance.theme",
             Choice(&["system", "dark", "light"]),
             json!("system"),
@@ -262,7 +274,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let settings = core_settings(root);
-        assert_eq!(settings.len(), 34);
+        assert_eq!(settings.len(), 36);
         let mut keys = HashSet::new();
         for decl in &settings {
             assert!(
@@ -291,5 +303,27 @@ mod tests {
             assert_eq!(theme.check(&json!(choice)), None, "{choice} is accepted");
         }
         assert!(theme.check(&json!("purple")).is_some());
+    }
+
+    #[test]
+    fn default_access_level_and_close_to_tray_have_expected_kinds_and_defaults() {
+        let settings = core_settings(String::new());
+        let access = settings
+            .iter()
+            .find(|decl| decl.key == "sessions.default_access_level")
+            .expect("sessions.default_access_level is declared");
+        assert_eq!(access.default, json!("agent_default"));
+        for choice in ["agent_default", "balanced", "read_only", "max"] {
+            assert_eq!(access.check(&json!(choice)), None, "{choice} is accepted");
+        }
+        assert!(access.check(&json!("yolo")).is_some());
+
+        let tray = settings
+            .iter()
+            .find(|decl| decl.key == "window.close_to_tray")
+            .expect("window.close_to_tray is declared");
+        assert_eq!(tray.default, json!(true));
+        assert_eq!(tray.check(&json!(false)), None);
+        assert!(tray.check(&json!("yes")).is_some());
     }
 }

@@ -53,6 +53,8 @@ use settings_vault::vault_page;
 
 /// The setting that shows developer tools (D-ST-10).
 const ADVANCED_KEY: &str = "advanced.enabled";
+/// The setting that hides the window to the system tray on close instead of exiting.
+pub(super) const CLOSE_TO_TRAY_KEY: &str = "window.close_to_tray";
 
 /// The navigation column's width (`layout.settings.nav`, 232 px, owner 2026-11-13).
 const NAV_WIDTH: f32 = 232.0;
@@ -649,6 +651,13 @@ impl Shell {
     pub(super) fn follow_service_folder(&mut self, state: &StoreState) {
         if let Some(value) = state.config_value(WORKSPACE_FOLDER_KEY) {
             self.settings.folder.follow(FolderValue::from_config(value));
+        }
+    }
+
+    /// Syncs `window.close_to_tray` from the service store into persisted `ui_state`.
+    pub(super) fn follow_close_to_tray(&self, enabled: Option<bool>, cx: &mut App) {
+        if let Some(enabled) = enabled {
+            crate::ui_state::remember_close_to_tray(cx, enabled);
         }
     }
 

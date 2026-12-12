@@ -44,8 +44,8 @@ async fn the_list_describes_each_kind() {
     let list = client.config_list().await.expect("config.list answers");
     assert_eq!(
         list.values.len(),
-        39,
-        "34 core keys (0070, terminal.theme, the first-prompt rename and the owner avatar), the workspace root, the workspace layout, the two branch prefix keys and agents.trust_vendor_homes"
+        41,
+        "36 core keys (0070, terminal.theme, the first-prompt rename, the owner avatar, sessions.default_access_level, and window.close_to_tray), the workspace root, the workspace layout, the two branch prefix keys and agents.trust_vendor_homes"
     );
     let find = |name: &str| {
         list.values
@@ -99,6 +99,23 @@ async fn the_list_describes_each_kind() {
     let trust_vendor = find("agents.trust_vendor_homes");
     assert_eq!(trust_vendor.kind.as_deref(), Some("bool"));
     assert_eq!(trust_vendor.value, json!(true));
+    let access_level = find("sessions.default_access_level");
+    assert_eq!(access_level.kind.as_deref(), Some("choice"));
+    assert_eq!(
+        access_level.choices.as_deref(),
+        Some(
+            &[
+                "agent_default".to_owned(),
+                "balanced".to_owned(),
+                "read_only".to_owned(),
+                "max".to_owned(),
+            ][..]
+        )
+    );
+    assert_eq!(access_level.value, json!("agent_default"));
+    let close_to_tray = find("window.close_to_tray");
+    assert_eq!(close_to_tray.kind.as_deref(), Some("bool"));
+    assert_eq!(close_to_tray.value, json!(true));
     stop(running).await;
 }
 
@@ -116,6 +133,8 @@ async fn typed_values_are_checked() {
         ("appearance.accent", json!("#12345")),
         ("appearance.status_bar", json!(["memory", "memory"])),
         ("privacy.telemetry", json!("yes")),
+        ("sessions.default_access_level", json!("yolo")),
+        ("window.close_to_tray", json!("yes")),
     ] {
         let error = client
             .config_set(&set(name, bad.clone()))

@@ -22,8 +22,7 @@ pub fn raise_on_handoff(
     cx.spawn(async move |cx| {
         while received.recv().await.is_some() {
             cx.update(|cx| {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
-                cx.activate(true);
+                crate::tray::restore_window_from_tray(window, cx);
             });
         }
     })
