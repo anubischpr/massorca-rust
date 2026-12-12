@@ -1815,3 +1815,85 @@ fn sent_user_message_quote_card_jumps_and_highlights_referenced_row(cx: &mut Tes
         "clicking sent quote card highlights referenced bubble"
     );
 }
+
+#[gpui::test]
+fn chat_swarm_link_keeps_work_panel_closed_until_clicked_then_opens_swarm_tab(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::workspace_swarm::{
+        WorkspaceSwarmMember, WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState,
+        WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+    };
+
+    let (rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s1".to_owned(),
+            swarm: Some(WorkspaceSwarmSnapshot {
+                mission: WorkspaceSwarmMission {
+                    id: "m-chat".to_owned(),
+                    workspace_id: "w1".to_owned(),
+                    coordinator_session_id: "s1".to_owned(),
+                    title: "Inspect workspace files".to_owned(),
+                    goal: "Inspect workspace files".to_owned(),
+                    status: WorkspaceSwarmMissionStatus::Active,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    closed_at_ms: None,
+                },
+                members: vec![WorkspaceSwarmMember {
+                    id: "mem-w1".to_owned(),
+                    mission_id: "m-chat".to_owned(),
+                    name: "pdf-reader".to_owned(),
+                    role: WorkspaceSwarmMemberRole::Worker,
+                    session_id: Some("s-w1".to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: Some("Read PDFs".to_owned()),
+                    state: WorkspaceSwarmMemberState::Working,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                }],
+                messages: Vec::new(),
+                head_seq: 0,
+            }),
+        })
+        .expect("send swarm snapshot");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            !shell
+                .model()
+                .region_visible(crate::model::regions::Region::WorkPanel),
+            "WorkPanel must stay closed when Swarm starts"
+        );
+    });
+    assert!(
+        cx.debug_bounds("session-swarm-link").is_some(),
+        "clickable Swarm link with Swarm icon renders in chat"
+    );
+
+    click(cx, "session-swarm-link");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell
+                .model()
+                .region_visible(crate::model::regions::Region::WorkPanel),
+            "clicking Swarm link opens WorkPanel"
+        );
+        assert_eq!(
+            shell.side_questions.selection.selected_swarm("w1"),
+            Some("m-chat")
+        );
+    });
+    assert!(
+        cx.debug_bounds("workspace-swarm-panel").is_some(),
+        "clicking Swarm link renders the Workspace Swarm panel"
+    );
+}

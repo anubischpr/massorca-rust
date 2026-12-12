@@ -33,17 +33,6 @@ pub(crate) enum WorkspaceCommandKind {
     Plan,
 }
 
-impl WorkspaceCommandKind {
-    /// Canonical slash token for this command.
-    pub(crate) fn token(self) -> &'static str {
-        match self {
-            Self::Swarm => CMD_SWARM,
-            Self::Boost => CMD_BOOST,
-            Self::Plan => CMD_PLAN,
-        }
-    }
-}
-
 /// Parsed command token and raw objective extracted from a user prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedWorkspaceCommand {
@@ -96,11 +85,6 @@ pub(crate) fn intercept_prompt(text: &str) -> Option<InterceptedWorkspaceCommand
 }
 
 fn render_augmented_prompt(parsed: &ParsedWorkspaceCommand) -> String {
-    let header = if parsed.objective.is_empty() {
-        parsed.kind.token().to_owned()
-    } else {
-        format!("{} {}", parsed.kind.token(), parsed.objective)
-    };
     let objective_line = if parsed.objective.is_empty() {
         "No explicit objective was supplied after the command; inspect the active workspace context and ask one concise clarifying question if the goal is still ambiguous before acting."
     } else {
@@ -109,8 +93,8 @@ fn render_augmented_prompt(parsed: &ParsedWorkspaceCommand) -> String {
 
     match parsed.kind {
         WorkspaceCommandKind::Swarm => format!(
-            "{header}\n\n\
-[MassOrca Workspace Swarm Protocol]\n\
+            "[MassOrca Workspace Swarm Protocol]\n\
+MassOrca activated Swarm Mode natively for this session. Do not look for or report an uninstalled slash command; execute this protocol directly.\n\
 You are promoted to Coordinator for this Workspace Swarm mission (auto-initialized on the Swarm Board; verify or customize with `massorca swarm status` / `massorca swarm init`). Do not wait for pre-created bots; spawn and orchestrate unlisted ephemeral workers dynamically using the `massorca swarm` CLI.\n\
 \n\
 Objective:\n\
@@ -126,8 +110,8 @@ Operating rules:\n\
 7. Continuous Monitor: MassOrca's Monitor (`Awake`/`Sleeping`, 0 cost at rest) stays awake across waves until `massorca swarm close` or Coordinator exit, posting `[stall]` with `#seq` to the Swarm Board (never polluting main chat) and never editing code or killing processes."
         ),
         WorkspaceCommandKind::Boost => format!(
-            "{header}\n\n\
-[MassOrca Boost Pipeline]\n\
+            "[MassOrca Boost Pipeline]\n\
+MassOrca activated Boost Mode natively for this session. Do not look for or report an uninstalled slash command; execute this pipeline directly.\n\
 Run a rigorous, multi-agent iterative pipeline matching Antigravity Boost.\n\
 \n\
 Objective:\n\
@@ -143,8 +127,8 @@ Operating rules:\n\
 3. Progress visibility: include a concise ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
         ),
         WorkspaceCommandKind::Plan => format!(
-            "{header}\n\n\
-[MassOrca Read-Only Planning Mode]\n\
+            "[MassOrca Read-Only Planning Mode]\n\
+MassOrca activated Plan Mode natively for this session. Do not look for or report an uninstalled slash command; follow these planning rules directly.\n\
 You are in strictly read-only planning mode. Explore the codebase, resolve real ambiguities, design a complete execution plan, run a quick review pass, and STOP for explicit user confirmation before editing any files.\n\
 \n\
 Objective:\n\
@@ -352,15 +336,13 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_swarm_prompt_with_swarm_cli_verifier_and_no_parenthesized_pill_dupes() {
+    fn rewrites_swarm_prompt_with_swarm_cli_verifier_and_no_slash_prefix() {
         let intercepted = intercept_prompt("/massorca:swarm refactor billing").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Swarm);
         assert_eq!(intercepted.objective, "refactor billing");
-        assert!(
-            intercepted
-                .prompt
-                .starts_with("/massorca:swarm refactor billing\n")
-        );
+        assert!(!intercepted.prompt.starts_with('/'));
+        assert!(intercepted.prompt.contains("activated Swarm Mode natively"));
+        assert!(intercepted.prompt.contains("refactor billing"));
         assert!(!intercepted.prompt.contains("(/massorca:"));
         assert!(intercepted.prompt.contains("Coordinator"));
         assert!(intercepted.prompt.contains("massorca swarm add"));
@@ -378,11 +360,9 @@ mod tests {
         let intercepted = intercept_prompt("/massorca:boost fix websocket reconnect race").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Boost);
         assert_eq!(intercepted.objective, "fix websocket reconnect race");
-        assert!(
-            intercepted
-                .prompt
-                .starts_with("/massorca:boost fix websocket reconnect race\n")
-        );
+        assert!(!intercepted.prompt.starts_with('/'));
+        assert!(intercepted.prompt.contains("activated Boost Mode natively"));
+        assert!(intercepted.prompt.contains("fix websocket reconnect race"));
         assert!(!intercepted.prompt.contains("(/massorca:"));
         assert!(intercepted.prompt.contains("DeepCoder"));
         assert!(intercepted.prompt.contains("Challenger"));
@@ -403,11 +383,9 @@ mod tests {
         let intercepted = intercept_prompt("/massorca:plan add rate limiting").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Plan);
         assert_eq!(intercepted.objective, "add rate limiting");
-        assert!(
-            intercepted
-                .prompt
-                .starts_with("/massorca:plan add rate limiting\n")
-        );
+        assert!(!intercepted.prompt.starts_with('/'));
+        assert!(intercepted.prompt.contains("activated Plan Mode natively"));
+        assert!(intercepted.prompt.contains("add rate limiting"));
         assert!(!intercepted.prompt.contains("(/massorca:"));
         assert!(intercepted.prompt.contains("Strictly read-only"));
         assert!(intercepted.prompt.contains("clarifying questions"));

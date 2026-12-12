@@ -87,7 +87,6 @@ pub(super) struct WorkPanelSwarmState {
     show_all_tasks: BTreeSet<String>,
     inspecting_member: BTreeMap<String, String>,
     watching_sessions: BTreeSet<String>,
-    activated_missions: BTreeSet<String>,
     dismissed_missions: BTreeSet<String>,
 }
 
@@ -161,8 +160,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Auto-opens `Region::WorkPanel` and activates the `Swarm` tab once when a new active
-    /// Workspace Swarm mission appears for the open session or current workspace.
+    /// Prunes stale dismissed mission IDs when Workspace Swarm snapshots update, leaving `WorkPanel`
+    /// closed until the user clicks the Swarm link in the session view.
     pub(super) fn sync_workspace_swarms(&mut self, cx: &mut Context<Self>) {
         let state = self.store.read(cx).state();
         let active_mission_ids: BTreeSet<String> = state
@@ -171,42 +170,23 @@ impl Shell {
             .map(|snap| snap.mission.id.clone())
             .collect();
         self.work_panel_swarm
-            .activated_missions
-            .retain(|id| active_mission_ids.contains(id));
-        self.work_panel_swarm
             .dismissed_missions
             .retain(|id| active_mission_ids.contains(id));
+    }
 
-        let active_session = self.model.snapshot().active_session.as_deref();
-        let current_workspace = self.model.current_workspace();
-        let target = state
-            .workspace_swarms
-            .values()
-            .find(|snap| {
-                snap.mission.status == WorkspaceSwarmMissionStatus::Active
-                    && !self
-                        .work_panel_swarm
-                        .activated_missions
-                        .contains(&snap.mission.id)
-                    && !self
-                        .work_panel_swarm
-                        .dismissed_missions
-                        .contains(&snap.mission.id)
-                    && (active_session
-                        .is_some_and(|sid| sid == snap.mission.coordinator_session_id)
-                        || current_workspace.is_some_and(|ws| ws == snap.mission.workspace_id))
-            })
-            .map(|snap| (snap.mission.workspace_id.clone(), snap.mission.id.clone()));
-
-        if let Some((workspace_id, mission_id)) = target {
-            self.work_panel_swarm
-                .activated_missions
-                .insert(mission_id.clone());
-            self.side_questions
-                .selection
-                .select_swarm(&workspace_id, &mission_id);
-            self.model.show_region(Region::WorkPanel);
-        }
+    /// Opens `Region::WorkPanel` and selects `mission_id`'s `Swarm` tab for `workspace_id`.
+    pub(super) fn open_workspace_swarm_panel(
+        &mut self,
+        workspace_id: &str,
+        mission_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.work_panel_swarm.dismissed_missions.remove(mission_id);
+        self.side_questions
+            .selection
+            .select_swarm(workspace_id, mission_id);
+        self.model.show_region(Region::WorkPanel);
+        cx.notify();
     }
 
     fn inspect_swarm_member(
@@ -1918,7 +1898,14 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Store observer auto-opened Region::WorkPanel and selected Swarm tab m1.
+        // WorkPanel stays closed until the user clicks the chat's Swarm link / opens it explicitly.
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(!shell.model().region_visible(Region::WorkPanel));
+        });
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_workspace_swarm_panel("w1", "m1", cx);
+        });
+        cx.run_until_parked();
         rig.shell.read_with(cx, |shell, _| {
             assert!(shell.model().region_visible(Region::WorkPanel));
             assert_eq!(

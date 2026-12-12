@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, SharedString, Subscription, WeakEntity, Window,
-    div, px,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement, SharedString, Subscription,
+    WeakEntity, Window, div, px,
 };
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
@@ -21,9 +21,13 @@ use massorca_protocol::methods::chat::{
     ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::workspace_swarm::{
+    WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState, WorkspaceSwarmMissionStatus,
+};
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
+use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
 use massorca_ui::components::model_picker::frame_interval::{
@@ -37,11 +41,12 @@ use massorca_ui::components::transcript::{
     ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
     clamp_preview, quote_banner_view,
 };
+use massorca_ui::components::work_panel_tabs::WorkTabKind;
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_TITLE_SM,
+    LAYOUT_CONVERSATION_READING, RADIUS_MD, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
+    TYPE_CAPTION, TYPE_TITLE_SM,
 };
-use massorca_ui::{ActiveTheme, TextStyled};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled};
 
 use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
@@ -184,6 +189,16 @@ pub(super) struct EndedFrame {
     pub busy: bool,
 }
 
+/// A compact Swarm mission link shown in chat so clicking it opens the Swarm tab in the Work panel.
+pub(super) struct SessionSwarmLink {
+    pub workspace_id: String,
+    pub mission_id: String,
+    pub title: String,
+    pub status_label: &'static str,
+    pub status_tone: BadgeTone,
+    pub progress: Option<String>,
+}
+
 /// What the session view draws: the header's facts, the terminal's pane or the refusal of its attach, the refusal of
 /// the last stop or resume, and the composer.
 pub(super) struct SessionFrame {
@@ -222,6 +237,8 @@ pub(super) struct SessionFrame {
     pub host_label: String,
     /// A chat session's transcript rows; a session with rows shows them in place of the terminal.
     pub transcript: Option<Vec<TranscriptRow>>,
+    /// Active or recent Workspace Swarm mission link for this session.
+    pub swarm_link: Option<SessionSwarmLink>,
     /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
     pub chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
 }
@@ -492,6 +509,78 @@ impl RenderOnce for SessionPageView {
             .when_some(frame.child_wait, |page, wait| {
                 page.child(child_wait_strip(&wait, wait_shell, &theme))
             })
+            .when_some(frame.swarm_link, |page, link| {
+                let open_shell = context_shell.clone();
+                let workspace_id = link.workspace_id;
+                let mission_id = link.mission_id;
+                let title = if link.title.trim().is_empty() {
+                    "Swarm".to_owned()
+                } else {
+                    format!("Swarm · {}", link.title)
+                };
+                page.child(
+                    div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
+                        div()
+                            .w_full()
+                            .max_w(px(LAYOUT_CONVERSATION_READING))
+                            .mx_auto()
+                            .child(
+                                div()
+                                    .id("session-open-swarm")
+                                    .debug_selector(|| "session-swarm-link".to_owned())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_2))
+                                    .px(px(SPACE_3))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_MD))
+                                    .border_1()
+                                    .border_color(p.border.subtle)
+                                    .bg(p.surface.sunken)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.fill.hover_raised))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = open_shell.update(cx, |shell, cx| {
+                                            shell.open_workspace_swarm_panel(
+                                                &workspace_id,
+                                                &mission_id,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(WorkTabKind::Swarm.icon())
+                                            .size(IconSize::Small)
+                                            .color(p.accent.fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_style(TYPE_BODY_SM)
+                                            .text_color(p.text.primary)
+                                            .child(title),
+                                    )
+                                    .when_some(link.progress, |row, progress| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .text_style(TYPE_CAPTION)
+                                                .text_color(p.text.tertiary)
+                                                .child(progress),
+                                        )
+                                    })
+                                    .child(Badge::tag(link.status_label).tone(link.status_tone))
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .size(IconSize::Small)
+                                            .color(p.text.tertiary),
+                                    ),
+                            ),
+                    ),
+                )
+            })
             .when(!frame.terminal_arm, |page| {
                 let reply_banner = chat_context.reply.map(|reply| {
                     let entity = chat_context_entity.clone();
@@ -635,7 +724,7 @@ impl Shell {
             return None;
         }
         let id = self.model.snapshot().active_session.clone()?;
-        let (session, kinds, queue, waiting) = {
+        let (session, kinds, queue, waiting, swarm_link) = {
             let state = self.store.read(cx).state();
             let session = state
                 .agents
@@ -647,7 +736,48 @@ impl Shell {
                 .as_ref()
                 .and_then(|queues| queues.get(&id).cloned());
             let waiting = child_wait(&state.agents, &session);
-            (session, state.agent_kinds.clone(), queue, waiting)
+            let swarm_link = state.workspace_swarms.get(&id).map(|snap| {
+                let workers: Vec<_> = snap
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        !matches!(
+                            m.role,
+                            WorkspaceSwarmMemberRole::Coordinator
+                                | WorkspaceSwarmMemberRole::Monitor
+                        )
+                    })
+                    .collect();
+                let progress = (!workers.is_empty()).then(|| {
+                    let done = workers
+                        .iter()
+                        .filter(|m| m.state == WorkspaceSwarmMemberState::Done)
+                        .count();
+                    format!("{done}/{} done", workers.len())
+                });
+                let (status_label, status_tone) = match snap.mission.status {
+                    WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
+                    WorkspaceSwarmMissionStatus::Completed => ("Completed", BadgeTone::Success),
+                    WorkspaceSwarmMissionStatus::Closed | WorkspaceSwarmMissionStatus::Unknown => {
+                        ("Closed", BadgeTone::Neutral)
+                    }
+                };
+                SessionSwarmLink {
+                    workspace_id: snap.mission.workspace_id.clone(),
+                    mission_id: snap.mission.id.clone(),
+                    title: snap.mission.title.clone(),
+                    status_label,
+                    status_tone,
+                    progress,
+                }
+            });
+            (
+                session,
+                state.agent_kinds.clone(),
+                queue,
+                waiting,
+                swarm_link,
+            )
         };
         // A chat session draws its transcript from its first frame, empty until the stream's snapshot arrives; a
         // terminal session draws one only where a test holds a transcript for it. The secret requests the agent asked
@@ -802,6 +932,7 @@ impl Shell {
             host_unreachable: self.service.is_none(),
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
+            swarm_link,
             chat_context,
         })
     }
