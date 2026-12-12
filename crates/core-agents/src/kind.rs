@@ -4435,6 +4435,43 @@ mod tests {
             include_str!("../../../packages/agents/massorca.claude/agents/claude.json"),
         );
     }
+
+    #[test]
+    fn builtin_kind_manifests_match_bundled_agent_packages() {
+        let pairs = [
+            (
+                "antigravity",
+                include_str!("../kinds/antigravity.json"),
+                include_str!(
+                    "../../../packages/agents/massorca.antigravity/agents/antigravity.json"
+                ),
+            ),
+            (
+                "claude",
+                include_str!("../kinds/claude.json"),
+                include_str!("../../../packages/agents/massorca.claude/agents/claude.json"),
+            ),
+            (
+                "codex",
+                include_str!("../kinds/codex.json"),
+                include_str!("../../../packages/agents/massorca.codex/agents/codex.json"),
+            ),
+            (
+                "gentle-shell",
+                include_str!("../kinds/gentle-shell.json"),
+                include_str!(
+                    "../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json"
+                ),
+            ),
+        ];
+        for (id, kind_manifest, package_manifest) in pairs {
+            assert_eq!(
+                kind_manifest.replace("\r\n", "\n"),
+                package_manifest.replace("\r\n", "\n"),
+                "built-in kind manifest drifted from bundled package for {id}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
