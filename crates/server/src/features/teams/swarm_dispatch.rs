@@ -2586,6 +2586,7 @@ mod tests {
             id: id.to_owned(),
             name: id.to_owned(),
             icon: id.to_owned(),
+            description: None,
             owner: "core".to_owned(),
             installed,
             detected: installed,

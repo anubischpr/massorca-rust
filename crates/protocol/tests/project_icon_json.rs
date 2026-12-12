@@ -257,6 +257,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
     assert_wire(
         &ProjectUpdateParams {
             project: "app".to_owned(),
+            name: None,
             icon: None,
             refresh_icon: false,
         },
@@ -265,6 +266,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
     assert_wire(
         &ProjectUpdateParams {
             project: "app".to_owned(),
+            name: None,
             icon: Some(None),
             refresh_icon: false,
         },
@@ -273,6 +275,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
     assert_wire(
         &ProjectUpdateParams {
             project: "app".to_owned(),
+            name: None,
             icon: Some(Some(ProjectIcon::Emoji {
                 emoji: "🚀".to_owned(),
             })),
@@ -467,6 +470,7 @@ fn project_update_params_ask_for_a_refresh_only_when_they_say_so() {
     assert_wire(
         &ProjectUpdateParams {
             project: "app".to_owned(),
+            name: None,
             icon: None,
             refresh_icon: false,
         },
@@ -475,6 +479,7 @@ fn project_update_params_ask_for_a_refresh_only_when_they_say_so() {
     assert_wire(
         &ProjectUpdateParams {
             project: "app".to_owned(),
+            name: None,
             icon: None,
             refresh_icon: true,
         },

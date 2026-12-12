@@ -3213,6 +3213,7 @@ mod tests {
                     package_id: "ext.discover-only".to_owned(),
                     version: "1.0.0".to_owned(),
                     state: PackageState::Enabled,
+                    description: None,
                     decl: Ok(json!({
                         "id": "discover-only",
                         "name": "Discover Only",

@@ -6039,6 +6039,7 @@ mod not_enabled_tests {
         CatalogEntry {
             id: "antigravity".to_owned(),
             owner: "massorca".to_owned(),
+            description: None,
             decl: KindDecl::from_json(
                 r#"{"id":"antigravity","name":"Antigravity","program":["agy"]}"#,
             )

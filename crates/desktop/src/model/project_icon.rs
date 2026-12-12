@@ -86,6 +86,7 @@ fn image_glyph(src: &str, label: Option<&str>) -> Option<ProjectGlyph> {
 pub fn update_params(project: &str, icon: Option<ProjectIcon>) -> ProjectUpdateParams {
     ProjectUpdateParams {
         project: project.to_owned(),
+        name: None,
         icon: Some(icon),
         refresh_icon: false,
     }

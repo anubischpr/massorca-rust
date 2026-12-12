@@ -31,7 +31,7 @@ mod windows_sddl;
 #[cfg(windows)]
 mod windows_trust;
 
-pub use desktop_dir::{open_desktop_dir, open_desktop_state_dir};
+pub use desktop_dir::{ensure_desktop_browser_dir, open_desktop_dir, open_desktop_state_dir};
 pub use desktop_instance::{DesktopClaim, DesktopOwner, claim_desktop};
 pub use endpoint::local_socket_name;
 #[cfg(unix)]

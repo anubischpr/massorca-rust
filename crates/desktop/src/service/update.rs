@@ -1110,6 +1110,7 @@ pub(crate) mod fixtures {
             id: id.into(),
             name: name.into(),
             icon: id.into(),
+            description: None,
             owner: "core".into(),
             installed: true,
             detected: true,

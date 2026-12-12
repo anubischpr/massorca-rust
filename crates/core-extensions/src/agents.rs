@@ -24,6 +24,9 @@ pub struct InstalledAgentKind {
     pub package_id: String,
     pub package_version: String,
     pub kind_id: String,
+    /// Human-facing summary from the package manifest, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The absolute path of `agents/<kind_id>.json` inside the unpacked package; `None` when `error` is set.
     pub path: Option<PathBuf>,
     pub enabled: bool,
@@ -39,6 +42,7 @@ pub struct CatalogueAgentKind {
     pub package_id: String,
     pub package_version: String,
     pub kind_id: String,
+    pub description: Option<String>,
     pub declaration: Vec<u8>,
     pub cli: CliSpec,
 }
@@ -111,6 +115,7 @@ fn kinds_of(layout: &Layout, lockfile: &Lockfile) -> Vec<InstalledAgentKind> {
                     InstalledAgentKind {
                         package_id: entry.id.clone(),
                         package_version: entry.version.clone(),
+                        description: None,
                         cli_installed_by_package: entry
                             .cli
                             .iter()
@@ -130,6 +135,8 @@ fn kinds_of(layout: &Layout, lockfile: &Lockfile) -> Vec<InstalledAgentKind> {
                 package_id: entry.id.clone(),
                 package_version: entry.version.clone(),
                 kind_id: adapter.id.clone(),
+                description: (!manifest.description.trim().is_empty())
+                    .then(|| manifest.description.clone()),
                 path: Some(
                     adapter
                         .kind
@@ -179,6 +186,8 @@ pub fn catalogue_agent_kinds() -> Vec<CatalogueAgentKind> {
                 package_id: manifest.id.clone(),
                 package_version: manifest.version.to_string(),
                 kind_id: adapter.id.clone(),
+                description: (!manifest.description.trim().is_empty())
+                    .then(|| manifest.description.clone()),
                 declaration: declaration.to_vec(),
                 cli: CliSpec::of(cli),
             });
@@ -194,6 +203,7 @@ pub struct PackageAgentKind {
     pub package_id: String,
     pub version: String,
     pub state: ItemState,
+    pub description: Option<String>,
     /// The agent declaration as text, or why it cannot be used. The message names the package and never a path.
     pub decl: Result<String, String>,
 }
@@ -278,6 +288,7 @@ fn available(kind: &CatalogueAgentKind) -> PackageAgentKind {
         package_id: kind.package_id.clone(),
         version: kind.package_version.clone(),
         state: ItemState::Available,
+        description: kind.description.clone(),
         decl: std::str::from_utf8(&kind.declaration)
             .map(str::to_owned)
             .map_err(|_| format!("{}: its declaration is not text", kind.package_id)),
@@ -294,6 +305,7 @@ fn installed_kind(kind: &InstalledAgentKind) -> PackageAgentKind {
         } else {
             ItemState::Disabled
         },
+        description: kind.description.clone(),
         decl: installed_declaration(kind),
     }
 }
@@ -343,6 +355,7 @@ mod tests {
             package_id: "ext.fake".to_owned(),
             package_version: "1.0.0".to_owned(),
             kind_id: "fake".to_owned(),
+            description: None,
             path: None,
             enabled: true,
             cli_installed_by_package: false,

@@ -788,6 +788,7 @@ mod tests {
                 package_id: "massorca.fake".to_owned(),
                 version: "0.1.0".to_owned(),
                 state: PackageState::Enabled,
+                description: None,
                 decl: Ok(self.0.clone()),
             }]
         }
@@ -906,6 +907,7 @@ mod tests {
                 package_id: "massorca.codex-like".to_owned(),
                 version: "0.1.0".to_owned(),
                 state: PackageState::Enabled,
+                description: None,
                 decl: Ok(no_oneshot),
             },
             PackageKind {
@@ -913,6 +915,7 @@ mod tests {
                 package_id: "massorca.claude-like".to_owned(),
                 version: "0.1.0".to_owned(),
                 state: PackageState::Enabled,
+                description: None,
                 decl: Ok(with_oneshot),
             },
         ]);

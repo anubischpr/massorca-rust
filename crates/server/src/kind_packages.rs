@@ -35,6 +35,7 @@ impl KindPackages for ExtensionKindPackages {
                     package_id: kind.package_id,
                     version: kind.version,
                     state: package_state(kind.state),
+                    description: kind.description,
                     decl: kind.decl,
                 })
                 .collect(),
@@ -51,6 +52,7 @@ impl KindPackages for ExtensionKindPackages {
                     package_id: kind.package_id,
                     version: kind.package_version,
                     state: PackageState::Unknown,
+                    description: kind.description,
                 })
                 .collect(),
         }

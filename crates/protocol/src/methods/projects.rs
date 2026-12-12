@@ -26,6 +26,16 @@ pub const CLONE: &str = "project.clone";
 pub const SCRIPTS: &str = "project.scripts";
 /// Params: [`ProjectTrustScriptParams`]. Result: [`ProjectScript`]. Capability `script-trust/1` (decision 0095).
 pub const TRUST_SCRIPT: &str = "project.trust_script";
+/// Params: [`ProjectRef`]. Result: [`ProjectFolderList`].
+pub const FOLDERS_LIST: &str = "project.folders.list";
+/// Params: [`ProjectFolderAddParams`]. Result: [`ProjectFolder`].
+pub const FOLDERS_ADD: &str = "project.folders.add";
+/// Params: [`ProjectFolderRemoveParams`]. Result: [`ProjectFolderList`].
+pub const FOLDERS_REMOVE: &str = "project.folders.remove";
+/// Params: [`ProjectRef`]. Result: [`ProjectComponentOverrideList`].
+pub const COMPONENTS_LIST: &str = "project.components.list";
+/// Params: [`ProjectComponentSetParams`]. Result: [`ProjectComponentOverride`].
+pub const COMPONENTS_SET: &str = "project.components.set";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +97,8 @@ pub struct ProjectSetBaseParams {
 pub struct ProjectUpdateParams {
     /// Selected as `project.show` selects: id, then exact name, then path.
     pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -536,4 +548,109 @@ pub struct ProjectTrustScriptParams {
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+}
+
+/// An additional folder associated with a project, on this host or a paired host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolder {
+    pub id: String,
+    pub project_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub added_at_ms: i64,
+}
+
+/// Result of `project.folders.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolderList {
+    pub project: String,
+    #[serde(default)]
+    pub folders: Vec<ProjectFolder>,
+}
+
+/// Params of `project.folders.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolderAddParams {
+    pub project: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Params of `project.folders.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFolderRemoveParams {
+    pub project: String,
+    pub folder_id: String,
+}
+
+/// Kind of Marketplace component that a project override may toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectComponentKind {
+    Plugin,
+    Mcp,
+    Skill,
+    Agent,
+    /// A component kind from a newer peer that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProjectComponentKind {
+    /// Wire and storage token for this component kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plugin => "plugin",
+            Self::Mcp => "mcp",
+            Self::Skill => "skill",
+            Self::Agent => "agent",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a stored wire token into a known kind, ignoring unknowns.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "plugin" => Some(Self::Plugin),
+            "mcp" => Some(Self::Mcp),
+            "skill" => Some(Self::Skill),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// One per-project enable/disable override for a Marketplace component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectComponentOverride {
+    pub project_id: String,
+    pub kind: ProjectComponentKind,
+    pub component_id: String,
+    pub enabled: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Result of `project.components.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectComponentOverrideList {
+    pub project: String,
+    #[serde(default)]
+    pub overrides: Vec<ProjectComponentOverride>,
+}
+
+/// Params of `project.components.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectComponentSetParams {
+    pub project: String,
+    pub kind: ProjectComponentKind,
+    pub component_id: String,
+    pub enabled: bool,
 }

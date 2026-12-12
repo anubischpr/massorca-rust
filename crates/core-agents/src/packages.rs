@@ -42,8 +42,24 @@ pub struct PackageKind {
     /// The package's installed version, or the catalogue's for an available one.
     pub version: String,
     pub state: PackageState,
+    /// Human-facing summary from the package manifest, when present.
+    pub description: Option<String>,
     /// The declaration's JSON text; the error names the package and the cause, never a path.
     pub decl: Result<String, String>,
+}
+
+/// Concise built-in fallback descriptions for well-known coding agents.
+pub(crate) fn fallback_description(kind_id: &str) -> Option<&'static str> {
+    match kind_id {
+        "claude" => Some("Anthropic's Claude Code agent, run in your workspaces."),
+        "codex" => Some("OpenAI's Codex agent, run in your workspaces."),
+        "antigravity" => Some("Google's Antigravity agent, run in your workspaces."),
+        "gentle-shell" => Some("The Gentle Shell coding agent, run in your workspaces."),
+        "gemini" => Some("Google's Gemini CLI coding agent."),
+        "opencode" => Some("OpenCode terminal coding agent."),
+        "cursor" => Some("Cursor CLI coding agent."),
+        _ => None,
+    }
 }
 
 /// The four built-in declarations, in the order `agent.kinds` lists them.
@@ -67,6 +83,7 @@ impl KindPackages for BuiltInPackages {
                 package_id: format!("{FIRST_PARTY_PREFIX}{id}"),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 state: PackageState::Enabled,
+                description: fallback_description(id).map(str::to_owned),
                 decl: Ok((*text).to_owned()),
             })
             .collect()
@@ -174,6 +191,7 @@ mod tests {
             package_id: "ext.fake".to_owned(),
             version: "1.2.3".to_owned(),
             state,
+            description: None,
             decl: Ok(decl.to_string()),
         }
     }

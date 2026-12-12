@@ -281,6 +281,9 @@ pub struct AgentKind {
     pub id: String,
     pub name: String,
     pub icon: String,
+    /// Human-facing summary of this agent kind (from its package manifest or a built-in fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// `core` for first-party (`massorca.*`) packages, `user` for the profile's own files, `ext:<package id>` for other
     /// packages.
     pub owner: String,
@@ -483,6 +486,8 @@ struct AgentKindWire {
     id: String,
     name: String,
     icon: String,
+    #[serde(default)]
+    description: Option<String>,
     owner: String,
     installed: bool,
     #[serde(default)]
@@ -516,6 +521,7 @@ impl From<AgentKindWire> for AgentKind {
             id: wire.id,
             name: wire.name,
             icon: wire.icon,
+            description: wire.description,
             owner: wire.owner,
             installed: wire.installed,
             program_path: wire.program_path,

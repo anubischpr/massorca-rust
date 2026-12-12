@@ -299,6 +299,7 @@ mod tests {
                 package_id: "ext.fake".to_owned(),
                 version: "1.0.0".to_owned(),
                 state: PackageState::Enabled,
+                description: None,
                 decl: Ok(json!({
                     "id": "fake",
                     "name": "Fake",

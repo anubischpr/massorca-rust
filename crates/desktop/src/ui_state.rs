@@ -100,6 +100,10 @@ pub struct UiState {
     pub window: Option<WindowLayout>,
     /// The Calendar's Show done switch as the viewer last left it; off until it is switched on.
     pub calendar_show_done: bool,
+    /// The Work panel's remembered width in logical pixels; None until resized once.
+    pub work_panel_width: Option<i32>,
+    /// Whether closing the main window hides it to the system tray instead of exiting; None uses default `true`.
+    pub close_to_tray: Option<bool>,
 }
 
 impl Default for UiState {
@@ -113,6 +117,8 @@ impl Default for UiState {
             collapsed_projects: BTreeSet::new(),
             window: None,
             calendar_show_done: false,
+            work_panel_width: None,
+            close_to_tray: None,
         }
     }
 }
@@ -259,6 +265,46 @@ pub fn remember_calendar_show_done(cx: &mut App, show: bool) {
     remember(cx, move |state| state.calendar_show_done = show);
 }
 
+/// The Work panel's remembered width in logical pixels, when the user has resized it once.
+pub fn saved_work_panel_width(cx: &App) -> Option<f32> {
+    cx.has_global::<UiStateStore>()
+        .then(|| cx.global::<UiStateStore>().saved.work_panel_width)
+        .flatten()
+        .filter(|width| *width > 0)
+        .map(|width| width as f32)
+}
+
+/// Remembers `width` for the Work panel in rounded logical pixels. Does nothing when no profile is kept.
+pub fn remember_work_panel_width(cx: &mut App, width: f32) {
+    let rounded = width.round() as i32;
+    if rounded <= 0 {
+        return;
+    }
+    remember(cx, move |state| state.work_panel_width = Some(rounded));
+}
+
+/// Whether closing the main window hides it to the system tray instead of exiting (default `true`).
+pub fn saved_close_to_tray(cx: &App) -> bool {
+    cx.has_global::<UiStateStore>()
+        .then(|| cx.global::<UiStateStore>().saved.close_to_tray)
+        .flatten()
+        .unwrap_or(true)
+}
+
+/// Remembers whether closing the window hides it to the system tray. Does nothing when no profile is kept.
+pub fn remember_close_to_tray(cx: &mut App, enabled: bool) {
+    remember(cx, move |state| state.close_to_tray = Some(enabled));
+}
+
+/// The active profile's embedded-browser storage directory, or `None` when no profile is installed (`--sample` / tests).
+pub fn browser_data_dir(cx: &App) -> Option<std::path::PathBuf> {
+    cx.has_global::<UiStateStore>()
+        .then(|| {
+            massorca_profile::ensure_desktop_browser_dir(&cx.global::<UiStateStore>().profile).ok()
+        })
+        .flatten()
+}
+
 fn save(profile: &Profile, state: &UiState) -> io::Result<()> {
     let folder = open_desktop_state_dir(profile).map_err(io::Error::other)?;
     folder.write_file(UI_STATE_FILE, encode(state).as_bytes())
@@ -324,6 +370,20 @@ struct Stored {
         skip_serializing_if = "Option::is_none"
     )]
     calendar_show_done: Option<bool>,
+    /// The Work panel's remembered width in logical pixels; absent until resized once.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    work_panel_width: Option<i32>,
+    /// Whether closing the main window hides it to the system tray; absent defaults to `true`.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    close_to_tray: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -385,6 +445,8 @@ fn encode(state: &UiState) -> String {
             maximized: layout.maximized,
         }),
         calendar_show_done: state.calendar_show_done.then_some(true),
+        work_panel_width: state.work_panel_width.filter(|width| *width > 0),
+        close_to_tray: state.close_to_tray,
     };
     let mut text = serde_json::to_string_pretty(&stored).unwrap_or_default();
     text.push('\n');
@@ -442,6 +504,8 @@ fn decode(text: &str) -> Option<UiState> {
             .collect(),
         window: stored.window.as_ref().and_then(StoredWindow::layout),
         calendar_show_done: stored.calendar_show_done.unwrap_or(false),
+        work_panel_width: stored.work_panel_width.filter(|width| *width > 0),
+        close_to_tray: stored.close_to_tray,
     })
 }
 

@@ -108,6 +108,11 @@ impl Profile {
         self.desktop_dir().join("state")
     }
 
+    /// The folder where the desktop's embedded browser stores cookies and site data for this profile (BRW-01).
+    pub fn desktop_browser_dir(&self) -> PathBuf {
+        self.desktop_dir().join("browser")
+    }
+
     /// The desktop's remembered UI state: the theme last applied and the regions left open (SET-02).
     pub fn ui_state_path(&self) -> PathBuf {
         self.desktop_state_dir().join(UI_STATE_FILE)

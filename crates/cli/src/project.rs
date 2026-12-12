@@ -136,6 +136,7 @@ pub async fn execute(
                     projects::UPDATE,
                     &ProjectUpdateParams {
                         project,
+                        name: None,
                         icon,
                         refresh_icon,
                     },

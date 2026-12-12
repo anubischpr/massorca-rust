@@ -144,6 +144,7 @@ async fn a_project_icon_set_through_the_bridge_reads_back_from_project_list() {
     handle
         .update_project(ProjectUpdateParams {
             project: project.clone(),
+            name: None,
             icon: Some(Some(star.clone())),
             refresh_icon: false,
         })
@@ -153,6 +154,7 @@ async fn a_project_icon_set_through_the_bridge_reads_back_from_project_list() {
     handle
         .update_project(ProjectUpdateParams {
             project: project.clone(),
+            name: None,
             icon: Some(None),
             refresh_icon: false,
         })

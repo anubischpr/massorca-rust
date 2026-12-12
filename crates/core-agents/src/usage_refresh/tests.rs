@@ -105,6 +105,7 @@ impl KindPackages for FakeKind {
             package_id: "massorca.fake".to_owned(),
             version: "0.1.0".to_owned(),
             state: PackageState::Enabled,
+            description: None,
             decl: Ok(self.0.clone()),
         }]
     }

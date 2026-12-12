@@ -13,7 +13,9 @@ use crate::credentials;
 use crate::kind::{
     EffortDecl, KindDecl, ListingFormat, ModelDecl, PermissionModeDecl, StatusMechanism,
 };
-use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind};
+use crate::packages::{
+    BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind, fallback_description,
+};
 use crate::paths;
 use crate::provided_env::run_env_problems;
 use crate::resolve::{SearchEnv, resolve_first};
@@ -42,6 +44,8 @@ pub fn built_ins() -> Vec<KindDecl> {
 pub struct CatalogEntry {
     pub id: String,
     pub owner: String,
+    /// Human-facing summary from its package manifest or built-in fallback.
+    pub description: Option<String>,
     /// `None` when the declaration did not parse.
     pub decl: Option<KindDecl>,
     /// The file it came from; `None` for a package's kind.
@@ -142,6 +146,10 @@ fn package_entry(kind: PackageKind, earlier: &[CatalogEntry]) -> CatalogEntry {
     let mut entry = CatalogEntry {
         id: kind.kind_id.clone(),
         owner: package_owner(&kind.package_id),
+        description: kind
+            .description
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| fallback_description(&kind.kind_id).map(str::to_owned)),
         decl: None,
         source: None,
         problems: Vec::new(),
@@ -211,6 +219,7 @@ fn load_file(file: &Path, earlier: &[CatalogEntry]) -> CatalogEntry {
             return CatalogEntry {
                 id: stem,
                 owner: OWNER_USER.to_owned(),
+                description: None,
                 decl: None,
                 source: Some(file.to_path_buf()),
                 problems: vec![problem],
@@ -234,6 +243,7 @@ fn load_file(file: &Path, earlier: &[CatalogEntry]) -> CatalogEntry {
     CatalogEntry {
         id: decl.id.clone(),
         owner: OWNER_USER.to_owned(),
+        description: fallback_description(&decl.id).map(str::to_owned),
         decl: Some(decl),
         source: Some(file.to_path_buf()),
         problems,
@@ -271,6 +281,7 @@ fn view(
             id: entry.id.clone(),
             name: entry.id.clone(),
             icon: "bot".to_owned(),
+            description: entry.description.clone(),
             owner: entry.owner.clone(),
             installed: false,
             detected: false,
@@ -316,6 +327,7 @@ fn view(
         id: entry.id.clone(),
         name: decl.name.clone(),
         icon: decl.icon.clone(),
+        description: entry.description.clone(),
         owner: entry.owner.clone(),
         installed: program_path.is_some(),
         detected: program_path.is_some(),

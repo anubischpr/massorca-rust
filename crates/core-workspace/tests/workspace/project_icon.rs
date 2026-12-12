@@ -39,6 +39,7 @@ fn an_invalid_icon_refuses_the_add_and_registers_nothing() {
 fn update(project: &str, icon: Option<Option<ProjectIcon>>) -> ProjectUpdateParams {
     ProjectUpdateParams {
         project: project.to_owned(),
+        name: None,
         icon,
         refresh_icon: false,
     }

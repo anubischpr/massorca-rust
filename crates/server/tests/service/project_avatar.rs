@@ -140,6 +140,7 @@ fn add_params(path: &Path) -> ProjectAddParams {
 fn update(project: &str, refresh_icon: bool) -> ProjectUpdateParams {
     ProjectUpdateParams {
         project: project.to_owned(),
+        name: None,
         icon: None,
         refresh_icon,
     }
