@@ -80,7 +80,10 @@ pub(super) fn canvas(
     cx: &mut Context<Shell>,
 ) -> Div {
     let theme = *cx.theme();
-    let overlay = model.overlay().filter(|region| *region != Region::Sidebar);
+    let inline_regions = model.inline_regions();
+    let overlay = model
+        .overlay()
+        .filter(|region| *region != Region::Sidebar && !inline_regions.contains(region));
     let shell = cx.entity().downgrade();
     let mut work = pages.work_panel.take();
     let mut project = pages.project.take();
@@ -107,7 +110,7 @@ pub(super) fn canvas(
             cx,
             &theme,
         ))
-        .children(model.inline_regions().into_iter().map(|region| {
+        .children(inline_regions.into_iter().map(|region| {
             let body = region_body(region, &mut work, &mut project, &mut session_summary, cx);
             region_column(
                 region,
@@ -116,14 +119,14 @@ pub(super) fn canvas(
                 body,
             )
         }));
-    surface.children(overlay.map(|region| {
-        let body = region_body(region, &mut work, &mut project, &mut session_summary, cx);
-        overlay_panel(
+    surface.children(overlay.and_then(|region| {
+        let body = region_body(region, &mut work, &mut project, &mut session_summary, cx)?;
+        Some(overlay_panel(
             region,
             zones.get(Zone::of_region(region)).clone(),
             &theme,
             body,
-        )
+        ))
     }))
 }
 
@@ -395,9 +398,11 @@ fn overlay_panel(
     region: Region,
     focus: FocusHandle,
     theme: &Theme,
-    body: Option<AnyElement>,
+    body: AnyElement,
 ) -> impl IntoElement {
+    let selector = format!("region-overlay-{}", region.name());
     div()
+        .debug_selector(move || selector.clone())
         .track_focus(&focus)
         .focus_visible(|style| {
             style.shadow([region_focus_ring(theme), box_shadows(theme.shadows.e2)].concat())
@@ -418,7 +423,7 @@ fn overlay_panel(
         .when(region != Region::SessionSummary, |el| {
             el.child(region_header(region, theme))
         })
-        .children(body)
+        .child(body)
 }
 
 fn region_header(region: Region, theme: &Theme) -> impl IntoElement {
@@ -524,5 +529,92 @@ mod tests {
             work_bounds.origin.x + px(1.),
             "Work panel preserves its 1px left border inset"
         );
+    }
+
+    #[gpui::test]
+    fn widening_clears_session_summary_overlay_without_ghost_panel_across_work_panel_close_and_session_switch(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        shell.update(cx, |shell, cx| {
+            shell.model.show_region(Region::WorkPanel);
+            shell.model.show_region(Region::SessionSummary);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("region-column-Work panel").is_some());
+        assert!(cx.debug_bounds("region-overlay-Session summary").is_some());
+        assert!(cx.debug_bounds("region-column-Session summary").is_none());
+
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(shell.read_with(cx, |shell, _| shell.model().overlay().is_none()));
+        assert!(cx.debug_bounds("region-overlay-Session summary").is_none());
+        assert!(cx.debug_bounds("region-column-Session summary").is_some());
+        assert!(cx.debug_bounds("region-column-Work panel").is_some());
+
+        shell.update(cx, |shell, cx| {
+            shell.model.toggle_region(Region::WorkPanel);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("region-column-Work panel").is_none());
+        assert!(cx.debug_bounds("region-overlay-Work panel").is_none());
+        assert!(cx.debug_bounds("region-overlay-Session summary").is_none());
+        assert!(cx.debug_bounds("region-column-Session summary").is_some());
+
+        shell.update(cx, |shell, cx| {
+            shell.model.open_session("s1a");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("region-overlay-Session summary").is_none());
+        assert!(cx.debug_bounds("region-column-Session summary").is_some());
+        assert!(cx.debug_bounds("session-summary-body").is_some());
+    }
+
+    #[gpui::test]
+    fn widening_clears_sidebar_overlay_and_renders_inline_only(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+
+        cx.simulate_resize(size(px(900.), px(600.)));
+        shell.update(cx, |shell, cx| {
+            shell.model.toggle_sidebar();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(shell.read_with(cx, |shell, _| shell.model().sidebar_overlay()));
+        assert!(cx.debug_bounds("region-overlay-Sidebar").is_some());
+        assert!(cx.debug_bounds("sidebar-panel").is_none());
+
+        cx.simulate_resize(size(px(1200.), px(600.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(shell.read_with(cx, |shell, _| {
+            !shell.model().sidebar_overlay()
+                && shell.model().sidebar_inline()
+                && !shell.model().has_overlay()
+        }));
+        assert!(cx.debug_bounds("region-overlay-Sidebar").is_none());
+        assert!(cx.debug_bounds("sidebar-panel").is_some());
     }
 }

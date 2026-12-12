@@ -134,6 +134,9 @@ impl RegionState {
         }
         if let Some(i) = self.open.iter().position(|r| *r == region) {
             self.open.remove(i);
+            if self.overlay == Some(region) {
+                self.overlay = None;
+            }
         } else {
             self.open.push(region);
             if narrow {
@@ -178,6 +181,15 @@ impl RegionState {
 
     pub fn close_overlay(&mut self) {
         self.overlay = None;
+    }
+
+    /// Clears the active overlay when `window_width` means that region is no longer collapsed.
+    pub fn reconcile_width(&mut self, window_width: f32) {
+        if let Some(region) = self.overlay
+            && self.placement(region, window_width) != Placement::Collapsed
+        {
+            self.overlay = None;
+        }
     }
 }
 
@@ -333,5 +345,38 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn reconcile_width_clears_overlay_when_region_becomes_inline_or_closed() {
+        let mut s = RegionState::default();
+        s.show(Region::SessionSummary, 1200.0);
+        assert_eq!(s.overlay(), Some(Region::SessionSummary));
+
+        s.reconcile_width(1200.0);
+        assert_eq!(s.overlay(), Some(Region::SessionSummary));
+
+        s.reconcile_width(1600.0);
+        assert_eq!(s.overlay(), None);
+        assert_eq!(
+            s.placement(Region::SessionSummary, 1600.0),
+            Placement::Inline
+        );
+
+        // Narrowing again does not revive the cleared overlay.
+        s.reconcile_width(1200.0);
+        assert_eq!(s.overlay(), None);
+    }
+
+    #[test]
+    fn toggle_removing_open_region_clears_stale_overlay() {
+        let mut s = RegionState::default();
+        s.show(Region::SessionSummary, 1200.0);
+        assert_eq!(s.overlay(), Some(Region::SessionSummary));
+
+        // Toggling at inline width closes the region and clears the overlay.
+        s.toggle(Region::SessionSummary, 1600.0);
+        assert!(!s.is_open(Region::SessionSummary));
+        assert_eq!(s.overlay(), None);
     }
 }

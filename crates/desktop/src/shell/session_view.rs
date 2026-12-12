@@ -47,7 +47,7 @@ use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::transcript_rows;
+use super::transcript_rows::transcript_rows_for_activity;
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
@@ -657,18 +657,23 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
+        let session_working = session_state(&session) == AgentState::Running;
         let held = {
             let state = self.store.read(cx).state();
             self.chat_transcripts
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
-                .map(|transcript| transcript_rows(transcript, &secrets))
+                .map(|transcript| {
+                    transcript_rows_for_activity(transcript, &secrets, session_working)
+                })
         };
         let transcript = match held {
             Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => {
-                Some(transcript_rows(&ChatTranscript::default(), &secrets))
-            }
+            None if !is_terminal_arm(&session) => Some(transcript_rows_for_activity(
+                &ChatTranscript::default(),
+                &secrets,
+                session_working,
+            )),
             None => None,
         };
         if let Some(terminal) = session.terminal_id.as_deref()

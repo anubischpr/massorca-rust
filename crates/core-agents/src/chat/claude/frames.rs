@@ -427,7 +427,10 @@ impl ClaudeAdapter {
                     _ => return Vec::new(),
                 };
                 match self.calls.get(id).map(|call| &call.what) {
-                    Some(CallKind::Subagent { .. }) => self.finish_call(id, "", failed, None),
+                    Some(CallKind::Subagent { .. } | CallKind::Tool(_) | CallKind::Edit { .. }) => {
+                        let output = text_of(&frame["summary"]).unwrap_or_default();
+                        self.finish_call(id, output, failed, None)
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -440,5 +443,107 @@ impl ClaudeAdapter {
                 ),
             )],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::chat::adapter::ChatAdapter;
+
+    #[test]
+    fn task_notification_finishes_tool_and_edit_calls() {
+        let mut adapter = ClaudeAdapter::new();
+        adapter.translate(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m1",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool_ps",
+                            "name": "PowerShell",
+                            "input": { "command": "Get-Process" }
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tool_edit",
+                            "name": "Edit",
+                            "input": { "file_path": "src/lib.rs", "old_string": "a", "new_string": "b" }
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "tool_edit_fail",
+                            "name": "Write",
+                            "input": { "file_path": "src/fail.rs", "content": "x" }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        );
+
+        let completed_tool = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "tool_use_id": "tool_ps",
+                "status": "completed",
+                "summary": "finished"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            completed_tool.as_slice(),
+            [JournalOp::Replace {
+                key,
+                body: ChatItemBody::ToolUse(tool),
+            }] if key == "tool:tool_ps"
+                && tool.status == ToolStatus::Completed
+                && tool.output_summary.as_deref() == Some("finished")
+        ));
+
+        let completed_edit = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "tool_use_id": "tool_edit",
+                "status": "completed"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            completed_edit.as_slice(),
+            [
+                JournalOp::Replace {
+                    key,
+                    body: ChatItemBody::ToolUse(tool),
+                },
+                JournalOp::Add {
+                    body: ChatItemBody::Diff { path, .. },
+                    ..
+                }
+            ] if key == "tool:tool_edit" && tool.status == ToolStatus::Completed && path == "src/lib.rs"
+        ));
+
+        let failed_edit = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "tool_use_id": "tool_edit_fail",
+                "status": "stopped"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            failed_edit.as_slice(),
+            [JournalOp::Replace {
+                key,
+                body: ChatItemBody::ToolUse(tool),
+            }] if key == "tool:tool_edit_fail" && tool.status == ToolStatus::Failed
+        ));
     }
 }

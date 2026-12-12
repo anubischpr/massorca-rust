@@ -341,48 +341,15 @@ impl<'a> JournalWriter<'a> {
             self.state.last_result = None;
         }
         for held in held {
+            self.finalize_open_calls(&held, state)?;
+            self.finalize_open_messages(&held, state)?;
             self.close_turn(&held, state, outcome)?;
         }
         let Some(turn_id) = self.state.open_turn.take() else {
             return Ok(());
         };
-        if state != TurnState::Completed {
-            self.interrupt_open_calls(&turn_id)?;
-        }
-        let mut last_assistant_text = None;
-        for item_type in ["assistant_message", "thinking"] {
-            for row in self
-                .store
-                .chat_turn_items(self.session, &turn_id, item_type)?
-            {
-                let item = item_of(row);
-                if item_type == "assistant_message"
-                    && state == TurnState::Completed
-                    && let ChatItemBody::AssistantMessage { text, .. } = &item.body
-                    && !text.trim().is_empty()
-                {
-                    last_assistant_text = Some(text.clone());
-                }
-                let completed = match item.body {
-                    ChatItemBody::AssistantMessage {
-                        text,
-                        state: MessageState::Running,
-                    } => ChatItemBody::AssistantMessage {
-                        text,
-                        state: MessageState::Completed,
-                    },
-                    ChatItemBody::Thinking {
-                        text,
-                        state: MessageState::Running,
-                    } => ChatItemBody::Thinking {
-                        text,
-                        state: MessageState::Completed,
-                    },
-                    _ => continue,
-                };
-                self.replace(&item.id, &completed)?;
-            }
-        }
+        self.finalize_open_calls(&turn_id, state)?;
+        let last_assistant_text = self.finalize_open_messages(&turn_id, state)?;
         if state == TurnState::Completed {
             self.state.last_result =
                 last_assistant_text.map(|text| crate::status::truncate(text, MAX_RESULT_BYTES));
@@ -454,16 +421,27 @@ impl<'a> JournalWriter<'a> {
         Ok(())
     }
 
-    /// The tool calls and sub-agents of `turn` still running end `interrupted` (decision 0101, D8).
-    fn interrupt_open_calls(&mut self, turn: &str) -> Result<(), StoreError> {
+    /// Finalizes running tool calls and sub-agents in `turn` when it ends: `Completed` if the turn completed,
+    /// `Interrupted` otherwise (decision 0101, D8).
+    fn finalize_open_calls(&mut self, turn: &str, state: TurnState) -> Result<(), StoreError> {
+        let tool_done = if state == TurnState::Completed {
+            ToolStatus::Completed
+        } else {
+            ToolStatus::Interrupted
+        };
+        let subagent_done = if state == TurnState::Completed {
+            SubagentStatus::Completed
+        } else {
+            SubagentStatus::Interrupted
+        };
         for item_type in ["tool_use", "subagent"] {
             for row in self.store.chat_turn_items(self.session, turn, item_type)? {
                 let item = item_of(row);
-                let interrupted = match item.body {
+                let finalized = match item.body {
                     ChatItemBody::ToolUse(mut tool)
                         if matches!(tool.status, ToolStatus::Started | ToolStatus::Updated) =>
                     {
-                        tool.status = ToolStatus::Interrupted;
+                        tool.status = tool_done;
                         ChatItemBody::ToolUse(tool)
                     }
                     ChatItemBody::Subagent {
@@ -475,14 +453,54 @@ impl<'a> JournalWriter<'a> {
                         tool_use_id,
                         description,
                         agent_type,
-                        status: SubagentStatus::Interrupted,
+                        status: subagent_done,
                     },
                     _ => continue,
                 };
-                self.replace(&item.id, &interrupted)?;
+                self.replace(&item.id, &finalized)?;
             }
         }
         Ok(())
+    }
+
+    /// Completes any running assistant or thinking items in `turn` and returns the last non-empty assistant text.
+    fn finalize_open_messages(
+        &mut self,
+        turn: &str,
+        state: TurnState,
+    ) -> Result<Option<String>, StoreError> {
+        let mut last_assistant_text = None;
+        for item_type in ["assistant_message", "thinking"] {
+            for row in self.store.chat_turn_items(self.session, turn, item_type)? {
+                let item = item_of(row);
+                if item_type == "assistant_message"
+                    && state == TurnState::Completed
+                    && let ChatItemBody::AssistantMessage { text, .. } = &item.body
+                    && !text.trim().is_empty()
+                {
+                    last_assistant_text = Some(text.clone());
+                }
+                let completed = match item.body {
+                    ChatItemBody::AssistantMessage {
+                        text,
+                        state: MessageState::Running,
+                    } => ChatItemBody::AssistantMessage {
+                        text,
+                        state: MessageState::Completed,
+                    },
+                    ChatItemBody::Thinking {
+                        text,
+                        state: MessageState::Running,
+                    } => ChatItemBody::Thinking {
+                        text,
+                        state: MessageState::Completed,
+                    },
+                    _ => continue,
+                };
+                self.replace(&item.id, &completed)?;
+            }
+        }
+        Ok(last_assistant_text)
     }
 
     /// Settles the pending approval `id` with the person's answer: `allowed` with `scope`, or `denied`. Returns the item
@@ -864,7 +882,7 @@ mod tests {
             if approval.state == ApprovalState::Cancelled)
         );
         assert!(!reopened.busy());
-        // A completed turn leaves its calls as they are.
+        // A completed turn also finalizes any still-open tool calls as completed.
         let mut writer = JournalWriter::new(&store, &session, &mut reopened);
         writer.start_turn("again").unwrap();
         writer.apply(tool("toolu_2")).unwrap();
@@ -877,8 +895,216 @@ mod tests {
         writer.finish();
         assert!(
             matches!(body_of(&store, &session, &reopened, "tool:toolu_2"),
-            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Started)
+            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Completed)
         );
+    }
+
+    #[test]
+    fn end_turn_finalizes_open_calls_and_messages_in_open_and_held_turns() {
+        let (store, session) = chat_session();
+        let mut state = JournalState::open(&store, &session).unwrap();
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+
+        writer.start_turn("first").unwrap();
+        writer.apply(tool("toolu_started")).unwrap();
+        writer
+            .apply(JournalOp::Add {
+                key: Some("tool:toolu_updated".to_owned()),
+                parent: None,
+                body: ChatItemBody::ToolUse(ToolUse {
+                    tool_use_id: "toolu_updated".to_owned(),
+                    name: "PowerShell".to_owned(),
+                    input_summary: "Get-ChildItem".to_owned(),
+                    status: ToolStatus::Updated,
+                    output_summary: None,
+                    truncated: false,
+                }),
+            })
+            .unwrap();
+        writer
+            .apply(JournalOp::Add {
+                key: Some("tool:sub_1".to_owned()),
+                parent: None,
+                body: ChatItemBody::Subagent {
+                    tool_use_id: "sub_1".to_owned(),
+                    description: "Explore".to_owned(),
+                    agent_type: Some("Explore".to_owned()),
+                    status: SubagentStatus::Running,
+                },
+            })
+            .unwrap();
+        // Open a held turn, and also attach open items directly to a second running turn via store reopen.
+        let held_turn = writer.hold_turn_with_reply("follow up", None).unwrap();
+        writer.finish();
+
+        // Simulate a held turn that also had running items persisted in SQLite.
+        store
+            .add_chat_item(
+                &session,
+                &NewChatItem {
+                    id: "held-tool",
+                    turn: Some(held_turn.as_str()),
+                    parent: None,
+                    at_ms: 10,
+                    item_type: "tool_use",
+                    body: &serde_json::to_string(&ChatItemBody::ToolUse(ToolUse {
+                        tool_use_id: "held_t".to_owned(),
+                        name: "PowerShell".to_owned(),
+                        input_summary: "pwd".to_owned(),
+                        status: ToolStatus::Updated,
+                        output_summary: None,
+                        truncated: false,
+                    }))
+                    .unwrap(),
+                    text: None,
+                },
+                100,
+            )
+            .unwrap();
+        store
+            .add_chat_item(
+                &session,
+                &NewChatItem {
+                    id: "held-sub",
+                    turn: Some(held_turn.as_str()),
+                    parent: None,
+                    at_ms: 11,
+                    item_type: "subagent",
+                    body: &serde_json::to_string(&ChatItemBody::Subagent {
+                        tool_use_id: "held_s".to_owned(),
+                        description: "Check".to_owned(),
+                        agent_type: None,
+                        status: SubagentStatus::Running,
+                    })
+                    .unwrap(),
+                    text: None,
+                },
+                100,
+            )
+            .unwrap();
+        store
+            .add_chat_item(
+                &session,
+                &NewChatItem {
+                    id: "held-think",
+                    turn: Some(held_turn.as_str()),
+                    parent: None,
+                    at_ms: 12,
+                    item_type: "thinking",
+                    body: &serde_json::to_string(&ChatItemBody::Thinking {
+                        text: "Thinking".to_owned(),
+                        state: MessageState::Running,
+                    })
+                    .unwrap(),
+                    text: Some("Thinking"),
+                },
+                100,
+            )
+            .unwrap();
+        store
+            .add_chat_item(
+                &session,
+                &NewChatItem {
+                    id: "held-msg",
+                    turn: Some(held_turn.as_str()),
+                    parent: None,
+                    at_ms: 13,
+                    item_type: "assistant_message",
+                    body: &serde_json::to_string(&ChatItemBody::AssistantMessage {
+                        text: "Partial".to_owned(),
+                        state: MessageState::Running,
+                    })
+                    .unwrap(),
+                    text: Some("Partial"),
+                },
+                100,
+            )
+            .unwrap();
+
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer
+            .end_turn(TurnState::Completed, Some(Outcome::Success))
+            .unwrap();
+        writer.finish();
+
+        let item_body = |id: &str| item_of(store.chat_item(&session, id).unwrap().unwrap()).body;
+        assert!(matches!(
+            body_of(&store, &session, &state, "tool:toolu_started"),
+            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Completed
+        ));
+        assert!(matches!(
+            body_of(&store, &session, &state, "tool:toolu_updated"),
+            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Completed
+        ));
+        assert!(matches!(
+            body_of(&store, &session, &state, "tool:sub_1"),
+            ChatItemBody::Subagent {
+                status: SubagentStatus::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            item_body("held-tool"),
+            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Completed
+        ));
+        assert!(matches!(
+            item_body("held-sub"),
+            ChatItemBody::Subagent {
+                status: SubagentStatus::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            item_body("held-think"),
+            ChatItemBody::Thinking {
+                state: MessageState::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            item_body("held-msg"),
+            ChatItemBody::AssistantMessage {
+                state: MessageState::Completed,
+                ..
+            }
+        ));
+
+        // Interrupting a reopened journal with held turns marks held calls Interrupted and messages Completed.
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("second").unwrap();
+        let held_two = writer.hold_turn_with_reply("queued", None).unwrap();
+        writer.finish();
+        store
+            .add_chat_item(
+                &session,
+                &NewChatItem {
+                    id: "held-two-tool",
+                    turn: Some(held_two.as_str()),
+                    parent: None,
+                    at_ms: 20,
+                    item_type: "tool_use",
+                    body: &serde_json::to_string(&ChatItemBody::ToolUse(ToolUse {
+                        tool_use_id: "held_t2".to_owned(),
+                        name: "PowerShell".to_owned(),
+                        input_summary: "ls".to_owned(),
+                        status: ToolStatus::Started,
+                        output_summary: None,
+                        truncated: false,
+                    }))
+                    .unwrap(),
+                    text: None,
+                },
+                100,
+            )
+            .unwrap();
+        let mut reopened = JournalState::open(&store, &session).unwrap();
+        let mut writer = JournalWriter::new(&store, &session, &mut reopened);
+        writer.end_turn(TurnState::Interrupted, None).unwrap();
+        writer.finish();
+        assert!(matches!(
+            item_body("held-two-tool"),
+            ChatItemBody::ToolUse(tool) if tool.status == ToolStatus::Interrupted
+        ));
     }
 
     #[test]

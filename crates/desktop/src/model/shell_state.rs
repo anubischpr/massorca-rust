@@ -221,6 +221,7 @@ impl ShellModel {
     /// Tracks the window width; regions collapse and reopen as it changes (X1).
     pub fn set_window_width(&mut self, width: f32) {
         self.window_width = width;
+        self.regions.reconcile_width(width);
     }
 
     /// The preferred inline left sidebar width in logical pixels.
@@ -271,6 +272,9 @@ impl ShellModel {
 
     pub fn set_session_summary_offered(&mut self, offered: bool) {
         self.session_summary_offered = offered;
+        if !offered && self.regions.overlay() == Some(Region::SessionSummary) {
+            self.regions.close_overlay();
+        }
     }
 
     pub fn toggle_region(&mut self, region: Region) {
@@ -287,16 +291,16 @@ impl ShellModel {
             .collect()
     }
 
-    /// The region open as an overlay, if one is open and on screen.
+    /// The region open as an overlay, if one is open, visible on screen, and collapsed.
     pub fn overlay(&self) -> Option<Region> {
-        self.regions
-            .overlay()
-            .filter(|region| self.region_visible(*region))
+        self.regions.overlay().filter(|region| {
+            self.region_visible(*region) && self.placement(*region) == Placement::Collapsed
+        })
     }
 
-    /// Whether a region is recorded as the open overlay, on screen or not.
+    /// Whether a visible overlay region is currently active on screen.
     pub fn has_overlay(&self) -> bool {
-        self.regions.overlay().is_some()
+        self.overlay().is_some()
     }
 
     pub fn close_overlay(&mut self) {
@@ -1975,5 +1979,74 @@ mod tests {
         );
         assert_eq!(model.session_team_character("s-manual-claude"), None);
         assert_eq!(model.session_team_character("s-manual-child"), None);
+    }
+
+    #[test]
+    fn resizing_from_narrow_to_wide_clears_overlay_across_work_panel_close_and_session_switch() {
+        let mut model = shell(1200.0);
+        model.show_region(Region::WorkPanel);
+        model.show_region(Region::SessionSummary);
+        assert_eq!(model.placement(Region::WorkPanel), Placement::Inline);
+        assert_eq!(model.overlay(), Some(Region::SessionSummary));
+        assert!(model.has_overlay());
+
+        model.set_window_width(1600.0);
+        assert_eq!(model.overlay(), None);
+        assert!(!model.has_overlay());
+        assert_eq!(model.placement(Region::SessionSummary), Placement::Inline);
+        assert!(model.region_visible(Region::SessionSummary));
+
+        model.toggle_region(Region::WorkPanel);
+        assert!(!model.region_visible(Region::WorkPanel));
+        assert_eq!(model.overlay(), None);
+
+        model.open_session("s1a");
+        assert_eq!(model.overlay(), None);
+        assert!(model.region_visible(Region::SessionSummary));
+        assert_eq!(model.inline_regions(), vec![Region::SessionSummary]);
+    }
+
+    #[test]
+    fn sidebar_overlay_clears_when_widening_past_threshold() {
+        let mut model = shell(900.0);
+        model.toggle_sidebar();
+        assert!(model.sidebar_overlay());
+        assert!(!model.sidebar_inline());
+        assert!(model.has_overlay());
+
+        model.set_window_width(1200.0);
+        assert!(!model.sidebar_overlay());
+        assert!(model.sidebar_inline());
+        assert_eq!(model.overlay(), None);
+        assert!(!model.has_overlay());
+    }
+
+    #[test]
+    fn hidden_or_disabled_overlays_do_not_report_has_overlay_for_escape() {
+        let mut model = shell(1200.0);
+        model.show_region(Region::SessionSummary);
+        assert!(model.has_overlay());
+
+        // Full pages hide all regions, so Escape must not be swallowed by an invisible overlay.
+        model.open_page(Page::Settings);
+        assert_eq!(model.overlay(), None);
+        assert!(!model.has_overlay());
+
+        model.go_back();
+        assert!(model.has_overlay());
+
+        // Bot Teams hides Workspaces-only regions.
+        model.press_mode_switch();
+        assert_eq!(model.overlay(), None);
+        assert!(!model.has_overlay());
+
+        model.press_mode_switch();
+        assert!(model.has_overlay());
+
+        // Disabling session summary clears the active SessionSummary overlay.
+        model.set_session_summary_offered(false);
+        assert_eq!(model.overlay(), None);
+        assert!(!model.has_overlay());
+        assert_eq!(model.regions().overlay(), None);
     }
 }

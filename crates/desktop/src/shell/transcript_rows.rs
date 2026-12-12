@@ -1,5 +1,6 @@
 //! The rows a chat session's transcript draws, mapped from the items the desktop holds (decision 0101, D3-D6).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::SharedString;
@@ -30,26 +31,66 @@ pub(super) fn transcript_rows(
 pub(super) fn transcript_rows_for_activity(
     transcript: &ChatTranscript,
     secrets: &[SecretCard],
-    _session_working: bool,
+    session_working: bool,
 ) -> Vec<TranscriptRow> {
+    let items = transcript.items();
+    let mut turn_states: HashMap<&str, wire::TurnState> = HashMap::new();
+    for item in items.iter().chain(transcript.latest_turn()) {
+        if let wire::ChatItemBody::Turn(turn) = &item.body {
+            turn_states.insert(item.id.as_str(), turn.state);
+        }
+    }
+    let latest_turn_ended = transcript.latest_turn().is_some_and(|item| {
+        matches!(
+            &item.body,
+            wire::ChatItemBody::Turn(turn) if turn.state != wire::TurnState::Running
+        )
+    });
+    let mut historical = vec![false; items.len()];
+    let mut later_prose_or_turn = false;
+    let mut later_turn = false;
+    for (index, item) in items.iter().enumerate().rev() {
+        let turn_ended = item
+            .turn
+            .as_deref()
+            .and_then(|turn_id| turn_states.get(turn_id))
+            .is_some_and(|state| *state != wire::TurnState::Running);
+        historical[index] = match &item.body {
+            wire::ChatItemBody::Turn(_) => later_turn,
+            _ => later_prose_or_turn || turn_ended || latest_turn_ended,
+        };
+        match &item.body {
+            wire::ChatItemBody::AssistantMessage { .. }
+            | wire::ChatItemBody::UserMessage { .. } => {
+                later_prose_or_turn = true;
+            }
+            wire::ChatItemBody::Turn(_) => {
+                later_prose_or_turn = true;
+                later_turn = true;
+            }
+            _ => {}
+        }
+    }
+
     let mut cards = secrets.iter().peekable();
     let mut rows: Vec<TranscriptRow> = Vec::new();
-    for item in transcript.items() {
+    for (index, item) in items.iter().enumerate() {
         while let Some(card) = cards.next_if(|card| card.at_ms < item.at_ms) {
             rows.push(card.row.clone());
         }
-        rows.extend(item_row(item));
+        let settle = !session_working || historical[index];
+        rows.extend(item_row(item, settle));
     }
     rows.extend(cards.map(|card| card.row.clone()));
     if let Some(turn) = transcript.latest_turn()
-        && !transcript.items().iter().any(|item| item.id == turn.id)
+        && !items.iter().any(|item| item.id == turn.id)
     {
-        rows.extend(item_row(turn));
+        rows.extend(item_row(turn, !session_working));
     }
     rows
 }
 
-fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
+fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
         wire::ChatItemBody::UserMessage { text, reply_to } => TranscriptRow::UserMessage {
@@ -69,14 +110,17 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
         wire::ChatItemBody::Thinking { text, state } => TranscriptRow::Thinking {
             id,
             text: text.clone().into(),
-            streaming: *state == wire::MessageState::Running,
+            streaming: !settle && *state == wire::MessageState::Running,
         },
         wire::ChatItemBody::ToolUse(tool) => TranscriptRow::Step {
             id,
             step: StepRow {
                 title: tool.name.clone().into(),
                 detail: tool.input_summary.clone().into(),
-                state: tool_state(tool.status),
+                state: match tool_state(tool.status) {
+                    StepState::Running if settle => StepState::Done,
+                    other => other,
+                },
                 output: tool.output_summary.clone().map(Into::into),
                 truncated: tool.truncated,
             },
@@ -94,7 +138,10 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
                     .unwrap_or_else(|| "Subagent".to_owned())
                     .into(),
                 detail: description.clone().into(),
-                state: subagent_state(*status),
+                state: match subagent_state(*status) {
+                    StepState::Running if settle => StepState::Done,
+                    other => other,
+                },
                 output: None,
                 truncated: false,
             },
@@ -142,8 +189,11 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
         },
         wire::ChatItemBody::Turn(turn) => {
             let usage = turn.usage.as_ref().map(|usage| usage_line(usage).into());
-            let state =
+            let mut state =
                 turn_state(turn.state).or(usage.is_some().then_some(TurnState::Completed))?;
+            if settle && state == TurnState::Running {
+                state = TurnState::Unverifiable;
+            }
             TranscriptRow::Turn { id, state, usage }
         }
         wire::ChatItemBody::Unknown => return None,
@@ -883,6 +933,169 @@ mod tests {
                 && reply.item_id == "a1"
                 && reply.preview == "selected excerpt"
                 && reply.is_excerpt
+        ));
+    }
+
+    #[test]
+    fn inactive_session_never_shows_running_or_streaming_steps() {
+        let transcript = transcript(
+            vec![
+                item(
+                    "think",
+                    1,
+                    wire::ChatItemBody::Thinking {
+                        text: "Checking".to_owned(),
+                        state: wire::MessageState::Running,
+                    },
+                ),
+                item(
+                    "ps",
+                    2,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        name: "PowerShell".to_owned(),
+                        status: wire::ToolStatus::Updated,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "sub",
+                    3,
+                    wire::ChatItemBody::Subagent {
+                        tool_use_id: "tu-sub".to_owned(),
+                        description: "Explore".to_owned(),
+                        agent_type: Some("Explore".to_owned()),
+                        status: wire::SubagentStatus::Running,
+                    },
+                ),
+            ],
+            Some(turn("t1", 4, wire::TurnState::Running)),
+        );
+
+        let rows = transcript_rows_for_activity(&transcript, &[], false);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Thinking {
+                streaming: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::Step { step, .. } if step.state == StepState::Done
+        ));
+        assert!(matches!(
+            &rows[2],
+            TranscriptRow::Step { step, .. } if step.state == StepState::Done
+        ));
+        assert!(matches!(
+            &rows[3],
+            TranscriptRow::Turn {
+                state: TurnState::Unverifiable,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn historical_steps_before_later_prose_or_turns_stop_spinning_even_when_working() {
+        let mut old_ps = item(
+            "ps-old",
+            3,
+            wire::ChatItemBody::ToolUse(wire::ToolUse {
+                name: "PowerShell".to_owned(),
+                status: wire::ToolStatus::Started,
+                ..crate::service::fixtures::base_tool_use()
+            }),
+        );
+        old_ps.turn = Some("t1".to_owned());
+
+        let mut live_ps = item(
+            "ps-live",
+            8,
+            wire::ChatItemBody::ToolUse(wire::ToolUse {
+                name: "PowerShell".to_owned(),
+                status: wire::ToolStatus::Started,
+                ..crate::service::fixtures::base_tool_use()
+            }),
+        );
+        live_ps.turn = Some("t2".to_owned());
+
+        let transcript = transcript(
+            vec![
+                turn("t1", 1, wire::TurnState::Completed),
+                item(
+                    "think-old",
+                    2,
+                    wire::ChatItemBody::Thinking {
+                        text: "Old thought".to_owned(),
+                        state: wire::MessageState::Running,
+                    },
+                ),
+                old_ps,
+                item(
+                    "prose-old",
+                    4,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Done with first turn.".to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                turn("t2", 5, wire::TurnState::Running),
+                item(
+                    "ask-2",
+                    6,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Now run again".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+                item(
+                    "think-live",
+                    7,
+                    wire::ChatItemBody::Thinking {
+                        text: "Live thought".to_owned(),
+                        state: wire::MessageState::Running,
+                    },
+                ),
+                live_ps,
+            ],
+            Some(turn("t2", 5, wire::TurnState::Running)),
+        );
+
+        let rows = transcript_rows_for_activity(&transcript, &[], true);
+        assert_eq!(
+            ids(&rows),
+            [
+                "think-old",
+                "ps-old",
+                "prose-old",
+                "t2",
+                "ask-2",
+                "think-live",
+                "ps-live"
+            ]
+        );
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Thinking {
+                streaming: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::Step { step, .. } if step.state == StepState::Done
+        ));
+        assert!(matches!(
+            &rows[5],
+            TranscriptRow::Thinking {
+                streaming: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[6],
+            TranscriptRow::Step { step, .. } if step.state == StepState::Running
         ));
     }
 }

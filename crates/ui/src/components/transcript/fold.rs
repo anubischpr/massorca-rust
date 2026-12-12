@@ -3,7 +3,7 @@
 
 use gpui::SharedString;
 
-use super::{StepState, TranscriptRow};
+use super::{StepState, TranscriptRow, TurnState};
 
 /// One row of the list: a transcript row as it is, or the fold of the steps between two visible rows.
 #[derive(Clone, Debug)]
@@ -71,7 +71,49 @@ pub(super) fn entries(rows: &[TranscriptRow]) -> Vec<Entry> {
         entries.push(Entry::Row(Box::new(row.clone())));
     }
     close(&mut steps, &mut entries);
+    settle_historical_folds(&mut entries);
     entries
+}
+
+/// Settles running steps and streaming thinking in any fold that precedes later prose, a user message,
+/// or a completed/later turn so historical folds never render live spinners.
+fn settle_historical_folds(entries: &mut [Entry]) {
+    let mut later_prose_or_turn = false;
+    let mut has_later_row = false;
+    for entry in entries.iter_mut().rev() {
+        match entry {
+            Entry::Row(row) => {
+                match row.as_ref() {
+                    TranscriptRow::Prose { .. } | TranscriptRow::UserMessage { .. } => {
+                        later_prose_or_turn = true;
+                    }
+                    TranscriptRow::Turn { state, .. }
+                        if *state != TurnState::Running || has_later_row =>
+                    {
+                        later_prose_or_turn = true;
+                    }
+                    _ => {}
+                }
+                has_later_row = true;
+            }
+            Entry::Fold(fold) => {
+                if later_prose_or_turn {
+                    for step in &mut fold.steps {
+                        match step {
+                            TranscriptRow::Thinking { streaming, .. } => *streaming = false,
+                            TranscriptRow::Step { step, .. }
+                                if step.state == StepState::Running =>
+                            {
+                                step.state = StepState::Done;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                has_later_row = true;
+            }
+        }
+    }
 }
 
 fn close(steps: &mut Vec<TranscriptRow>, entries: &mut Vec<Entry>) {
@@ -235,5 +277,62 @@ mod tests {
             panic!("the steps make one fold");
         };
         assert!(fold.running());
+    }
+
+    #[test]
+    fn historical_folds_before_prose_user_or_completed_turn_stop_running() {
+        let rows = [
+            TranscriptRow::Thinking {
+                id: "think-old".into(),
+                text: "planning".into(),
+                streaming: true,
+            },
+            step("ps-old", "PowerShell", StepState::Running),
+            prose("answer-1"),
+            step("ps-mid", "PowerShell", StepState::Running),
+            TranscriptRow::Turn {
+                id: "turn-done".into(),
+                state: TurnState::Completed,
+                usage: None,
+            },
+            step("ps-live", "PowerShell", StepState::Running),
+            TranscriptRow::Turn {
+                id: "turn-live".into(),
+                state: TurnState::Running,
+                usage: None,
+            },
+        ];
+
+        let entries = entries(&rows);
+        let Entry::Fold(first_fold) = &entries[0] else {
+            panic!("expected first fold, got {entries:?}");
+        };
+        assert!(!first_fold.running());
+        assert!(matches!(
+            &first_fold.steps[..],
+            [
+                TranscriptRow::Thinking {
+                    streaming: false,
+                    ..
+                },
+                TranscriptRow::Step {
+                    step: StepRow {
+                        state: StepState::Done,
+                        ..
+                    },
+                    ..
+                }
+            ]
+        ));
+
+        let Entry::Fold(mid_fold) = &entries[2] else {
+            panic!("expected mid fold, got {entries:?}");
+        };
+        assert!(!mid_fold.running());
+
+        let Entry::Fold(live_fold) = &entries[4] else {
+            panic!("expected live fold, got {entries:?}");
+        };
+        assert!(live_fold.running());
     }
 }

@@ -126,7 +126,11 @@ pub(super) fn sidebar(
         }
     };
     if overlay {
+        if model.sidebar_inline() || !model.sidebar_overlay() {
+            return div();
+        }
         return column
+            .debug_selector(|| "region-overlay-Sidebar".to_owned())
             .absolute()
             .top_0()
             .left_0()
