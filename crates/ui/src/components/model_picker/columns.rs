@@ -725,7 +725,7 @@ impl ModelPicker {
             )
     }
 
-    /// Standard or Fast, as a borderless sunken switch; Fast is off for models without it.
+    /// Standard or Fast, as a pill switch; Fast is off for models without it.
     pub(super) fn footer(&self, cx: &mut Context<Self>) -> Div {
         let p = cx.theme().palette;
         let fast = self.state.choice().fast;
@@ -761,7 +761,7 @@ impl ModelPicker {
                     "Speed",
                     vec![Segment::text("Standard"), fast_segment],
                 )
-                .style(SegmentedStyle::Sunken)
+                .style(SPEED_TOGGLE_STYLE)
                 .size(SegmentedSize::Default)
                 .selected(usize::from(fast))
                 .on_change(move |index, _, cx| {
@@ -771,12 +771,21 @@ impl ModelPicker {
     }
 }
 
+/// Visual style of the Standard / Fast toggle in the picker footer.
+const SPEED_TOGGLE_STYLE: SegmentedStyle = SegmentedStyle::Pill;
+
 #[cfg(test)]
 mod tests {
-    use super::unset_mark;
+    use super::{SPEED_TOGGLE_STYLE, unset_mark};
+    use crate::components::segmented_control::SegmentedStyle;
 
     #[test]
     fn the_unset_row_is_marked_with_the_wand_sparkles_icon() {
         assert!(format!("{:?}", unset_mark()).contains("WandSparkles"));
+    }
+
+    #[test]
+    fn the_speed_toggle_uses_the_pill_style() {
+        assert_eq!(SPEED_TOGGLE_STYLE, SegmentedStyle::Pill);
     }
 }

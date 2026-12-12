@@ -29,12 +29,19 @@ use std::rc::Rc;
 /// Rows a collapsed card shows at most.
 pub const COLLAPSED_ROWS: usize = 6;
 
+/// Maximum number of items previewed in a collapsed Results card.
+pub const COLLAPSED_RESULTS_LIMIT: usize = 3;
+
 /// The column's line while no card holds information (D-AG-27 States, empty).
 pub const EMPTY_TEXT: &str = "Nothing to summarise yet.";
 
 /// The subtitle of the expanded Results card.
 pub const RESULTS_SUBTITLE: &str =
     "URLs of the environment, file changes and visuals recorded in this chat.";
+
+/// The note shown for a remote URL when the Results card is expanded.
+const REMOTE_HOST_HINT: &str =
+    "This URL is on the remote host. Forward its port to open it on this PC.";
 
 /// The cards of the column, in the order it shows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -387,6 +394,28 @@ fn step_line(text: SharedString, status: StepStatus, color: Color) -> Div {
         .child(div().min_w_0().truncate().child(text))
 }
 
+/// Selects the items to preview when the Results card is collapsed: active deployed URLs when any
+/// exist, otherwise the top `COLLAPSED_RESULTS_LIMIT` generated items, plus the hidden remainder.
+fn collapsed_results_preview(results: &[ResultItem]) -> (Vec<(usize, &ResultItem)>, usize) {
+    let urls: Vec<(usize, &ResultItem)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item, ResultItem::Url { .. }))
+        .take(COLLAPSED_RESULTS_LIMIT)
+        .collect();
+    let preview = if !urls.is_empty() {
+        urls
+    } else {
+        results
+            .iter()
+            .enumerate()
+            .take(COLLAPSED_RESULTS_LIMIT)
+            .collect()
+    };
+    let hidden = results.len().saturating_sub(preview.len());
+    (preview, hidden)
+}
+
 /// The rows of one card: its collapsed rows, or every row once it is expanded.
 fn card_rows(
     kind: CardKind,
@@ -511,7 +540,7 @@ fn card_rows(
             }
         }
         CardKind::Results => {
-            if expanded {
+            let (visible_items, hidden): (Vec<(usize, &ResultItem)>, usize) = if expanded {
                 rows.push(
                     div()
                         .text_style(TYPE_BODY_SM)
@@ -519,8 +548,11 @@ fn card_rows(
                         .child(RESULTS_SUBTITLE)
                         .into_any_element(),
                 );
-            }
-            for (index, item) in summary.results.iter().enumerate() {
+                (summary.results.iter().enumerate().collect(), 0)
+            } else {
+                collapsed_results_preview(&summary.results)
+            };
+            for (index, item) in visible_items {
                 let element = match item {
                     ResultItem::Url { url, remote } => {
                         let (open, copy) = (
@@ -537,17 +569,19 @@ fn card_rows(
                                 .on_click(on(handler, SummaryAction::CopyUrl(url.clone()))),
                         );
                         let mut column = div()
+                            .debug_selector(move || format!("summary-result-{index}"))
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_1))
                             .child(data_row(Some(IconName::Globe), url.clone(), text, p))
                             .child(div().flex().gap(px(SPACE_2)).child(open).child(copy));
-                        if *remote {
+                        if expanded && *remote {
                             column = column.child(
                                 div()
+                                    .debug_selector(move || format!("summary-remote-hint-{index}"))
                                     .text_style(TYPE_CAPTION)
                                     .text_color(p.text.secondary)
-                                    .child("This URL is on the remote host. Forward its port to open it on this PC."),
+                                    .child(REMOTE_HOST_HINT),
                             );
                         }
                         column.into_any_element()
@@ -557,6 +591,7 @@ fn card_rows(
                         let path = path.clone();
                         div()
                             .id(("summary-file", index))
+                            .debug_selector(move || format!("summary-result-{index}"))
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
@@ -582,6 +617,7 @@ fn card_rows(
                         let name = name.clone();
                         div()
                             .id(("summary-artifact", index))
+                            .debug_selector(move || format!("summary-result-{index}"))
                             .cursor_pointer()
                             .child(data_row(Some(IconName::File), name.clone(), text, p))
                             .child(
@@ -602,6 +638,16 @@ fn card_rows(
                     }
                 };
                 rows.push(element);
+            }
+            if hidden > 0 {
+                rows.push(
+                    div()
+                        .debug_selector(|| "summary-results-more".to_owned())
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(format!("+{hidden} more"))
+                        .into_any_element(),
+                );
             }
         }
         CardKind::ChildSessions => {
@@ -1109,6 +1155,211 @@ mod tests {
         assert_eq!(
             CardKind::ALL.iter().filter(|kind| kind.host_fed()).count(),
             6
+        );
+    }
+
+    #[test]
+    fn collapsed_results_preview_caps_generated_items_and_counts_remainder() {
+        let items = vec![
+            ResultItem::File {
+                path: "a.rs".into(),
+            },
+            ResultItem::File {
+                path: "b.rs".into(),
+            },
+            ResultItem::Artifact {
+                name: "report".into(),
+                kind: "Markdown".into(),
+            },
+            ResultItem::File {
+                path: "c.rs".into(),
+            },
+            ResultItem::File {
+                path: "d.rs".into(),
+            },
+        ];
+        let (preview, hidden) = collapsed_results_preview(&items);
+        let indices: Vec<usize> = preview.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(hidden, 2);
+
+        let (small_preview, small_hidden) = collapsed_results_preview(&items[..2]);
+        assert_eq!(small_preview.len(), 2);
+        assert_eq!(small_hidden, 0);
+    }
+
+    #[test]
+    fn collapsed_results_preview_prioritizes_deployed_urls_and_caps_at_limit() {
+        let mixed = vec![
+            ResultItem::File {
+                path: "src/app.rs".into(),
+            },
+            ResultItem::Url {
+                url: "http://localhost:3000".into(),
+                remote: false,
+            },
+            ResultItem::Artifact {
+                name: "screenshot.png".into(),
+                kind: "Image".into(),
+            },
+            ResultItem::Url {
+                url: "https://staging.example.com".into(),
+                remote: true,
+            },
+        ];
+        let (preview, hidden) = collapsed_results_preview(&mixed);
+        let indices: Vec<usize> = preview.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, vec![1, 3]);
+        assert_eq!(hidden, 2);
+
+        let many_urls: Vec<ResultItem> = (0..5)
+            .map(|i| ResultItem::Url {
+                url: format!("http://localhost:300{i}").into(),
+                remote: false,
+            })
+            .collect();
+        let (url_preview, url_hidden) = collapsed_results_preview(&many_urls);
+        assert_eq!(url_preview.len(), COLLAPSED_RESULTS_LIMIT);
+        assert_eq!(url_hidden, 2);
+    }
+
+    struct ResultsHarness {
+        summary: Rc<SessionSummary>,
+        expanded: bool,
+    }
+
+    impl gpui::Render for ResultsHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().w(px(320.)).child(
+                SessionSummaryCard::new(CardKind::Results, self.summary.clone())
+                    .expanded(self.expanded),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn collapsed_results_caps_preview_and_shows_more_indicator(cx: &mut gpui::TestAppContext) {
+        let summary = Rc::new(SessionSummary {
+            results: (0..5)
+                .map(|i| ResultItem::File {
+                    path: format!("src/file_{i}.rs").into(),
+                })
+                .collect(),
+            ..SessionSummary::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, _| ResultsHarness {
+            summary: summary.clone(),
+            expanded: false,
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("summary-result-0").is_some());
+        assert!(cx.debug_bounds("summary-result-1").is_some());
+        assert!(cx.debug_bounds("summary-result-2").is_some());
+        assert!(cx.debug_bounds("summary-result-3").is_none());
+        assert!(cx.debug_bounds("summary-result-4").is_none());
+        assert!(
+            cx.debug_bounds("summary-results-more").is_some(),
+            "collapsed preview with hidden items must show +N more"
+        );
+
+        view.update(cx, |harness, cx| {
+            harness.expanded = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        for selector in [
+            "summary-result-0",
+            "summary-result-1",
+            "summary-result-2",
+            "summary-result-3",
+            "summary-result-4",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "expanded card must render {selector}"
+            );
+        }
+        assert!(
+            cx.debug_bounds("summary-results-more").is_none(),
+            "expanded card must not render +N more"
+        );
+    }
+
+    #[gpui::test]
+    fn collapsed_results_shows_deployed_url_and_more_indicator_over_files(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let summary = Rc::new(SessionSummary {
+            results: vec![
+                ResultItem::File {
+                    path: "src/a.rs".into(),
+                },
+                ResultItem::Url {
+                    url: "http://localhost:5173".into(),
+                    remote: false,
+                },
+                ResultItem::File {
+                    path: "src/b.rs".into(),
+                },
+            ],
+            ..SessionSummary::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ResultsHarness {
+            summary,
+            expanded: false,
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("summary-result-1").is_some());
+        assert!(cx.debug_bounds("summary-result-0").is_none());
+        assert!(cx.debug_bounds("summary-result-2").is_none());
+        assert!(cx.debug_bounds("summary-results-more").is_some());
+    }
+
+    #[gpui::test]
+    fn remote_host_hint_renders_only_when_expanded_and_remote(cx: &mut gpui::TestAppContext) {
+        let summary = Rc::new(SessionSummary {
+            results: vec![
+                ResultItem::Url {
+                    url: "http://127.0.0.1:8080".into(),
+                    remote: true,
+                },
+                ResultItem::Url {
+                    url: "http://localhost:3000".into(),
+                    remote: false,
+                },
+            ],
+            ..SessionSummary::default()
+        });
+        let (view, cx) = cx.add_window_view(|_, _| ResultsHarness {
+            summary,
+            expanded: false,
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("summary-result-0").is_some());
+        assert!(cx.debug_bounds("summary-result-1").is_some());
+        assert!(
+            cx.debug_bounds("summary-remote-hint-0").is_none(),
+            "remote host hint must stay hidden when collapsed"
+        );
+        assert!(cx.debug_bounds("summary-remote-hint-1").is_none());
+
+        view.update(cx, |harness, cx| {
+            harness.expanded = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("summary-remote-hint-0").is_some(),
+            "remote host hint must render when expanded and remote"
+        );
+        assert!(
+            cx.debug_bounds("summary-remote-hint-1").is_none(),
+            "local URL must not render remote host hint even when expanded"
         );
     }
 }

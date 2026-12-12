@@ -33,6 +33,9 @@ pub enum WorkTabKind {
 }
 
 impl WorkTabKind {
+    /// User-creatable tab kinds offered by the empty state and the "+" menu.
+    /// `WorkTabKind::SideQuestion` is intentionally excluded because side questions are opened
+    /// from chat context rather than the "+" menu.
     pub const ALL: [WorkTabKind; 4] = [
         WorkTabKind::Terminal,
         WorkTabKind::Browser,
@@ -540,6 +543,70 @@ mod tests {
             *seen.borrow(),
             vec![WorkTabsAction::New(WorkTabKind::Terminal)],
             "the disabled kind sends nothing; the enabled one still does"
+        );
+    }
+
+    #[test]
+    fn side_question_has_clean_metadata_and_is_excluded_from_all() {
+        assert!(
+            !WorkTabKind::ALL.contains(&WorkTabKind::SideQuestion),
+            "SideQuestion must not appear in WorkTabKind::ALL or the '+' menu"
+        );
+        assert_eq!(WorkTabKind::SideQuestion.label(), "Side question");
+        assert_eq!(WorkTabKind::SideQuestion.icon(), IconName::MessageSquare);
+    }
+
+    #[gpui::test]
+    fn side_question_is_omitted_from_empty_state_and_renders_as_a_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, empty_cx) = cx.add_window_view(|_, _| StripHarness {
+            seen: seen.clone(),
+            tabs: 0,
+            unavailable: Vec::new(),
+        });
+        empty_cx.run_until_parked();
+        assert!(
+            empty_cx.debug_bounds("Side question").is_none(),
+            "empty state must not list SideQuestion"
+        );
+
+        struct SideQuestionHarness {
+            seen: Rc<RefCell<Vec<WorkTabsAction>>>,
+        }
+
+        impl Render for SideQuestionHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div().child(
+                    WorkPanelTabs::new(
+                        "work-side-question",
+                        vec![WorkTab::new(WorkTabKind::SideQuestion, "Side question")],
+                    )
+                    .selected(0)
+                    .on_action(move |action, _, _| seen.borrow_mut().push(action)),
+                )
+            }
+        }
+
+        let (_, tab_cx) = cx.add_window_view(|_, _| SideQuestionHarness { seen: seen.clone() });
+        tab_cx.run_until_parked();
+
+        let tab = tab_cx
+            .debug_bounds("work-tab-0")
+            .expect("SideQuestion tab is drawn")
+            .center();
+        tab_cx.simulate_click(tab, gpui::Modifiers::none());
+        let close = tab_cx
+            .debug_bounds("close-0")
+            .expect("SideQuestion close button is drawn")
+            .center();
+        tab_cx.simulate_click(close, gpui::Modifiers::none());
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![WorkTabsAction::Select(0), WorkTabsAction::Close(0)]
         );
     }
 

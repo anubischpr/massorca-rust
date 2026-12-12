@@ -216,11 +216,17 @@ impl RenderOnce for ReasoningSlider {
             let paint = Rc::clone(&paint);
             move |bounds, _, window, _| track_paint::paint_track_base(bounds, &paint, window)
         })
+        .absolute()
+        .top_0()
+        .left_0()
         .size_full();
         let front = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| track_paint::paint_track_front(bounds, &paint, window),
         )
+        .absolute()
+        .top_0()
+        .left_0()
         .size_full();
         let top_layer = top.then(|| {
             effect_sprites::top_effects(self.track_span(), self.effects_fade, self.reduced)
@@ -339,5 +345,97 @@ impl RenderOnce for ReasoningSlider {
             .child(host)
             .child(label_lane)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::Color;
+    use gpui::{Context, Render};
+
+    struct SliderHarness {
+        selected: usize,
+        focus: FocusHandle,
+        track: TriggerBounds,
+    }
+
+    impl Render for SliderHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let brand = BrandColours {
+                first: Color::rgba8(181, 83, 47, 1.0),
+                second: Color::rgba8(244, 152, 108, 1.0),
+            };
+            div()
+                .flex()
+                .w(px(120.))
+                .h(px(220.))
+                .p(px(12.))
+                .child(ReasoningSlider {
+                    id: "test-reasoning-slider".into(),
+                    levels: vec!["Low".into(), "Medium".into(), "High".into(), "Max".into()],
+                    selected: self.selected,
+                    brand,
+                    label: "Reasoning effort".into(),
+                    focus: self.focus.clone(),
+                    track: self.track.clone(),
+                    on_change: Rc::new(|_, _, _| {}),
+                    elapsed: 0.0,
+                    reduced: true,
+                    moving_from: None,
+                    progress: 1.0,
+                    effects_fade: 1.0,
+                    halo_fade: 1.0,
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn the_thumb_center_stays_inside_track_bounds_for_low_and_max(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| SliderHarness {
+            selected: 0,
+            focus: cx.focus_handle(),
+            track: TriggerBounds::default(),
+        });
+        cx.run_until_parked();
+        cx.refresh().expect("window refreshes");
+
+        for (selected, name) in [(0usize, "Low"), (3usize, "Max")] {
+            view.update(cx, |harness, cx| {
+                harness.selected = selected;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.refresh().expect("window refreshes");
+
+            let track = cx
+                .debug_bounds("reasoning-slider")
+                .expect("the reasoning slider track is drawn");
+            let thumb = painted_thumb().expect("the reasoning slider thumb is painted");
+            let thumb_y = f32::from(thumb.center().y);
+            let track_top = f32::from(track.top());
+            let track_bottom = f32::from(track.bottom());
+
+            assert!(
+                thumb_y >= track_top && thumb_y <= track_bottom,
+                "for {name}, thumb center y ({thumb_y}) must stay inside track bounds [{track_top}, {track_bottom}]"
+            );
+
+            let expected_y = if selected == 0 {
+                track_bottom - STOP_INSET
+            } else {
+                track_top + STOP_INSET
+            };
+            assert!(
+                (thumb_y - expected_y).abs() <= 0.5,
+                "for {name}, thumb center y ({thumb_y}) should align with stop y ({expected_y})"
+            );
+
+            let x_offset = (f32::from(thumb.center().x) - f32::from(track.center().x)).abs();
+            assert!(
+                x_offset <= 0.5,
+                "for {name}, thumb center x must stay aligned with track center (offset {x_offset})"
+            );
+        }
     }
 }
