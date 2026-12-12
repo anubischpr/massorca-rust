@@ -1,11 +1,12 @@
 //! The Session summary region (D-AG-27): maps the open session's live state and transcript into
 //! [`SessionSummary`] and draws `SessionSummaryCard`s inside the scrollable right column.
 
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, SharedString, WeakEntity, div, prelude::*, px,
@@ -37,6 +38,22 @@ use crate::service::StoreState;
 const LOCAL_HOST_LABEL: &str = "This PC";
 const MAX_SCAN_SETS: usize = 128;
 const MAX_SCAN_JSON_BYTES: u64 = 1 << 20;
+const MAX_CACHED_SESSION_RESULTS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct CachedTranscriptFiles {
+    seq: u64,
+    epoch: String,
+    item_count: usize,
+    workspace_root: PathBuf,
+    created_at_ms: i64,
+    files: Vec<String>,
+}
+
+thread_local! {
+    static DELIVERABLE_FILES_CACHE: RefCell<HashMap<String, CachedTranscriptFiles>> =
+        RefCell::new(HashMap::new());
+}
 
 /// A captured prototype direction artifact discovered on disk for a chat session.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -142,7 +159,14 @@ fn build_local_summary(
     let plan = latest_plan(items);
     let checklist = resolve_checklist(items);
     let subagents = collect_subagents(items);
-    let results = collect_results(items, captured_prototypes, false);
+    let workspace_root = ws.map(|workspace| Path::new(workspace.path.as_str()));
+    let results = collect_results_for_session(
+        session,
+        workspace_root,
+        transcript,
+        captured_prototypes,
+        false,
+    );
     let child_sessions = build_child_sessions(
         &state.agents,
         &state.workspaces,
@@ -425,6 +449,54 @@ fn strip_explicit_id(text: &str) -> String {
     text.to_owned()
 }
 
+fn collect_results_for_session(
+    session: &AgentSession,
+    workspace_root: Option<&Path>,
+    transcript: Option<&ChatTranscript>,
+    captured_prototypes: &[CapturedPrototypeArtifact],
+    is_remote_host: bool,
+) -> Vec<ResultItem> {
+    let items = transcript.map(ChatTranscript::items).unwrap_or(&[]);
+    let workspace_files = workspace_root
+        .filter(|_| !items.is_empty())
+        .map(|root| {
+            let seq = transcript.and_then(|t| t.cursor()).map_or(0, |c| c.seq);
+            let epoch = transcript
+                .and_then(|t| t.cursor())
+                .map_or("", |c| c.epoch.as_str());
+            cached_workspace_deliverable_files(
+                &session.id,
+                seq,
+                epoch,
+                items,
+                root,
+                session.created_at_ms,
+            )
+        })
+        .unwrap_or_default();
+
+    extract_session_results_with_prototypes_and_files(
+        items,
+        &workspace_files,
+        captured_prototypes,
+        is_remote_host,
+    )
+    .into_iter()
+    .map(|entry| match entry {
+        ExtractedResult::Url { url, remote } => ResultItem::Url {
+            url: url.into(),
+            remote,
+        },
+        ExtractedResult::File { path } => ResultItem::File { path: path.into() },
+        ExtractedResult::Artifact { name, kind } => ResultItem::Artifact {
+            name: name.into(),
+            kind: kind.into(),
+        },
+    })
+    .collect()
+}
+
+#[cfg(test)]
 fn collect_results(
     items: &[wire::ChatItem],
     captured_prototypes: &[CapturedPrototypeArtifact],
@@ -446,8 +518,66 @@ fn collect_results(
         .collect()
 }
 
+fn cached_workspace_deliverable_files(
+    session_id: &str,
+    transcript_seq: u64,
+    epoch: &str,
+    items: &[wire::ChatItem],
+    workspace_root: &Path,
+    session_created_at_ms: i64,
+) -> Vec<String> {
+    if let Some(cached) = DELIVERABLE_FILES_CACHE.with(|cache| {
+        cache.borrow().get(session_id).and_then(|entry| {
+            (entry.seq == transcript_seq
+                && entry.epoch == epoch
+                && entry.item_count == items.len()
+                && entry.workspace_root == workspace_root
+                && entry.created_at_ms == session_created_at_ms)
+                .then(|| entry.files.clone())
+        })
+    }) {
+        return cached;
+    }
+
+    let computed =
+        extract_workspace_deliverable_files(items, workspace_root, session_created_at_ms);
+    DELIVERABLE_FILES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_SESSION_RESULTS && !cache.contains_key(session_id) {
+            cache.clear();
+        }
+        cache.insert(
+            session_id.to_owned(),
+            CachedTranscriptFiles {
+                seq: transcript_seq,
+                epoch: epoch.to_owned(),
+                item_count: items.len(),
+                workspace_root: workspace_root.to_path_buf(),
+                created_at_ms: session_created_at_ms,
+                files: computed.clone(),
+            },
+        );
+    });
+    computed
+}
+
+#[cfg(test)]
 fn extract_session_results_with_prototypes(
     items: &[wire::ChatItem],
+    captured_prototypes: &[CapturedPrototypeArtifact],
+    is_remote_host: bool,
+) -> Vec<ExtractedResult> {
+    extract_session_results_with_prototypes_and_files(
+        items,
+        &[],
+        captured_prototypes,
+        is_remote_host,
+    )
+}
+
+fn extract_session_results_with_prototypes_and_files(
+    items: &[wire::ChatItem],
+    workspace_files: &[String],
     captured_prototypes: &[CapturedPrototypeArtifact],
     is_remote_host: bool,
 ) -> Vec<ExtractedResult> {
@@ -478,7 +608,11 @@ fn extract_session_results_with_prototypes(
                 }
             }
             wire::ChatItemBody::ToolUse(tool) => {
-                if !is_web_research_tool(&tool.name)
+                if !matches!(
+                    tool.status,
+                    wire::ToolStatus::Failed | wire::ToolStatus::Interrupted
+                ) && is_execution_or_deploy_tool(&tool.name)
+                    && !is_inspection_or_audit_command(&tool.input_summary)
                     && let Some(output) = tool.output_summary.as_deref()
                 {
                     for url in extract_deployed_urls(output) {
@@ -494,6 +628,14 @@ fn extract_session_results_with_prototypes(
                 }
             }
             _ => {}
+        }
+    }
+
+    for path in workspace_files {
+        let normalized = normalize_rel_path(path);
+        if !captured_paths.contains(&normalized) && prototype_kind_from_path(&normalized).is_none()
+        {
+            push_file(&mut results, &mut seen_files, path.clone());
         }
     }
 
@@ -651,6 +793,16 @@ fn discover_session_prototype_artifacts(
 fn resolve_prototype_artifact_url(workspace_root: &Path, rel_path: &str) -> Option<String> {
     let normalized = normalize_rel_path(rel_path);
     prototype_kind_from_path(&normalized)?;
+    resolve_workspace_file_url(workspace_root, &normalized)
+}
+
+/// Resolves a workspace-relative file path to a safe `file://` URL if it points to an existing
+/// non-symlink file contained inside `workspace_root`, stripping the Windows `\\?\` prefix.
+fn resolve_workspace_file_url(workspace_root: &Path, path: &str) -> Option<String> {
+    let normalized = normalize_rel_path(path);
+    if !is_safe_rel_path(&normalized) {
+        return None;
+    }
     let root = fs::canonicalize(workspace_root).ok()?;
     let target = root.join(&normalized);
     if !is_safe_real_file(&root, &target) {
@@ -924,9 +1076,261 @@ fn push_url(
 
 fn push_file(results: &mut Vec<ExtractedResult>, seen_files: &mut HashSet<String>, path: String) {
     let trimmed = path.trim().to_owned();
-    if !trimmed.is_empty() && seen_files.insert(trimmed.clone()) {
+    let normalized = normalize_rel_path(&trimmed);
+    if !trimmed.is_empty() && seen_files.insert(normalized) {
         results.push(ExtractedResult::File { path: trimmed });
     }
+}
+
+fn extract_workspace_deliverable_files(
+    items: &[wire::ChatItem],
+    workspace_root: &Path,
+    session_created_at_ms: i64,
+) -> Vec<String> {
+    if !workspace_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = fs::canonicalize(workspace_root) else {
+        return Vec::new();
+    };
+    let mut validated = Vec::new();
+    let mut seen = HashSet::new();
+
+    for item in items {
+        let mut texts: Vec<&str> = Vec::new();
+        match &item.body {
+            wire::ChatItemBody::ToolUse(tool) => {
+                if tool.status != wire::ToolStatus::Completed
+                    || is_read_or_search_or_web_tool(&tool.name)
+                {
+                    continue;
+                }
+                if is_write_tool(&tool.name) && !tool.input_summary.is_empty() {
+                    texts.push(&tool.input_summary);
+                }
+                if let Some(output) = tool.output_summary.as_deref() {
+                    texts.push(output);
+                }
+            }
+            wire::ChatItemBody::AssistantMessage { text, .. } => {
+                texts.push(text);
+            }
+            _ => continue,
+        }
+
+        for text in texts {
+            for candidate in extract_deliverable_file_candidates(text) {
+                if let Some(rel) = validate_workspace_deliverable_path(
+                    &canonical_root,
+                    &candidate,
+                    session_created_at_ms,
+                ) && seen.insert(rel.clone())
+                {
+                    validated.push(rel);
+                }
+            }
+        }
+    }
+
+    validated
+}
+
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "write" | "edit" | "multiedit" | "notebookedit" | "apply_patch"
+    )
+}
+
+fn is_read_or_search_or_web_tool(name: &str) -> bool {
+    is_web_research_tool(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "read"
+                | "view"
+                | "view_file"
+                | "grep"
+                | "grep_search"
+                | "glob"
+                | "find_by_name"
+                | "ls"
+                | "list_dir"
+        )
+}
+
+fn extract_deliverable_file_candidates(text: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_candidate = |raw: &str| {
+        let cleaned = clean_candidate_token(raw);
+        if cleaned.is_empty() || is_url_like(cleaned) {
+            return;
+        }
+        let normalized = cleaned.replace('\\', "/");
+        if is_result_deliverable_file(&normalized) && seen.insert(cleaned.to_owned()) {
+            candidates.push(cleaned.to_owned());
+        }
+    };
+
+    for span in extract_delimited_spans(text) {
+        push_candidate(span);
+    }
+
+    for line in text.lines() {
+        for raw_token in line.split_whitespace() {
+            let cleaned = clean_candidate_token(raw_token);
+            if cleaned.is_empty() {
+                continue;
+            }
+            push_candidate(cleaned);
+            if let Some((lhs, rhs)) = cleaned.split_once('=')
+                && !lhs.contains(['/', '\\'])
+            {
+                push_candidate(rhs);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn extract_delimited_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    for quote in ['`', '"', '\''] {
+        let mut rest = text;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + quote.len_utf8()..];
+            let Some(end) = after.find(quote) else {
+                break;
+            };
+            let inner = &after[..end];
+            if !inner.contains(['\n', '\r']) {
+                spans.push(inner);
+            }
+            rest = &after[end + quote.len_utf8()..];
+        }
+    }
+
+    let mut rest = text;
+    while let Some(start) = rest.find("](") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let target = after[..end].trim();
+        let unwrapped = target
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(target);
+        if !unwrapped.contains(['\n', '\r']) {
+            spans.push(unwrapped);
+        }
+        rest = &after[end + 1..];
+    }
+
+    spans
+}
+
+fn clean_candidate_token(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches([
+            '(', '[', '<', '{', ',', ';', ':', '!', '?', '*', '\'', '"', '`',
+        ])
+        .trim_end_matches([
+            '.', ',', ';', ':', ')', ']', '>', '}', '!', '?', '*', '\'', '"', '`',
+        ])
+        .trim()
+}
+
+fn is_url_like(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("mailto:")
+}
+
+fn validate_workspace_deliverable_path(
+    canonical_root: &Path,
+    candidate: &str,
+    session_created_at_ms: i64,
+) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) || is_url_like(trimmed) {
+        return None;
+    }
+    let normalized_for_ext = trimmed.replace('\\', "/");
+    if !is_result_deliverable_file(&normalized_for_ext) {
+        return None;
+    }
+
+    let raw_path = Path::new(trimmed);
+    let target = if raw_path.is_absolute() || normalized_for_ext.starts_with('/') {
+        raw_path.to_path_buf()
+    } else {
+        let rel = normalize_rel_path(trimmed);
+        if !is_safe_rel_path(&rel) {
+            return None;
+        }
+        canonical_root.join(&rel)
+    };
+
+    if !is_safe_real_file(canonical_root, &target) {
+        return None;
+    }
+    let canonical = fs::canonicalize(&target).ok()?;
+    let rel_path = canonical.strip_prefix(canonical_root).ok()?;
+    let rel_str = relative_path_to_forward_slashes(rel_path)?;
+    if has_excluded_deliverable_dir(&rel_str) || prototype_kind_from_path(&rel_str).is_some() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if !file_modified_at_or_after(&meta, session_created_at_ms) {
+        return None;
+    }
+    Some(rel_str)
+}
+
+fn relative_path_to_forward_slashes(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn has_excluded_deliverable_dir(rel_forward_slashes: &str) -> bool {
+    let mut segments = rel_forward_slashes.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        if seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case("node_modules")
+            || seg.eq_ignore_ascii_case("target")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_modified_at_or_after(meta: &fs::Metadata, created_at_ms: i64) -> bool {
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let Ok(modified_ms) = i64::try_from(since_epoch.as_millis()) else {
+        return false;
+    };
+    modified_ms >= created_at_ms
 }
 
 fn is_result_deliverable_file(normalized: &str) -> bool {
@@ -958,11 +1362,19 @@ fn is_result_deliverable_file(normalized: &str) -> bool {
             | "jsonl"
             | "ndjson"
             | "xlsx"
+            | "xlsm"
+            | "xlsb"
             | "xls"
             | "docx"
+            | "docm"
             | "doc"
             | "pptx"
+            | "pptm"
             | "ppt"
+            | "parquet"
+            | "numbers"
+            | "pages"
+            | "key"
             | "svg"
             | "png"
             | "jpg"
@@ -1026,13 +1438,152 @@ fn is_web_research_tool(name: &str) -> bool {
     )
 }
 
+fn is_execution_or_deploy_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "bash"
+            | "powershell"
+            | "pwsh"
+            | "shell"
+            | "run_command"
+            | "command_execution"
+            | "commandexecution"
+            | "execute"
+            | "deploy"
+            | "deploy_preview"
+            | "deploy_site"
+    ) {
+        return true;
+    }
+
+    let is_mcp = lower.starts_with("mcp__") || lower.contains('/');
+    if !is_mcp {
+        return false;
+    }
+    let action = lower
+        .rsplit(['/', '_'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(lower.as_str());
+    let has_deploy_verb = lower.contains("deploy") || action == "publish";
+    let is_inspection_action = [
+        "get", "list", "read", "log", "logs", "status", "inspect", "describe", "ps", "search",
+        "fetch", "query", "view", "check",
+    ]
+    .iter()
+    .any(|verb| {
+        lower.contains(&format!("{verb}_"))
+            || lower.contains(&format!("{verb}-"))
+            || lower.contains(&format!("/{verb}"))
+            || action == *verb
+    });
+    has_deploy_verb && !is_inspection_action
+}
+
+fn is_inspection_or_audit_command(input: &str) -> bool {
+    const AUDIT_COMMANDS: [&str; 12] = [
+        "get-process",
+        "netstat",
+        "lsof",
+        "get-content",
+        "select-string",
+        "grep",
+        "rg",
+        "cat",
+        "curl",
+        "wget",
+        "lighthouse",
+        "ps",
+    ];
+    split_command_segments(input)
+        .into_iter()
+        .filter_map(primary_command_in_segment)
+        .any(|cmd| AUDIT_COMMANDS.contains(&cmd.as_str()))
+}
+
+fn split_command_segments(input: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let step = match bytes[i] {
+            b';' | b'|' | b'\n' | b'\r' => {
+                if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
+                    2
+                } else {
+                    1
+                }
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => 2,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        segments.push(&input[start..i]);
+        i += step;
+        start = i;
+    }
+    if start <= input.len() {
+        segments.push(&input[start..]);
+    }
+    segments
+}
+
+fn primary_command_in_segment(segment: &str) -> Option<String> {
+    const WRAPPERS: [&str; 14] = [
+        "sudo",
+        "env",
+        "nohup",
+        "time",
+        "command",
+        "npx",
+        "pnpx",
+        "bunx",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "bash",
+        "sh",
+        "zsh",
+    ];
+    let mut after_shell_wrapper = false;
+    for raw in segment.split_whitespace() {
+        let token = raw.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | '(' | ')'));
+        if token.is_empty() {
+            continue;
+        }
+        if token.starts_with('-') || token.eq_ignore_ascii_case("/c") {
+            continue;
+        }
+        if !after_shell_wrapper
+            && let Some((lhs, _)) = token.split_once('=')
+            && !lhs.is_empty()
+            && !lhs.contains(['/', '\\'])
+        {
+            continue;
+        }
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+        let lower = base.to_ascii_lowercase();
+        let normalized = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if WRAPPERS.contains(&normalized) {
+            after_shell_wrapper = true;
+            continue;
+        }
+        return Some(normalized.to_owned());
+    }
+    None
+}
+
 fn extract_deployed_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
         let mut segment_start = 0;
         for (start, end, url) in extract_urls_with_spans(line) {
             let prefix = &line[segment_start..start];
-            if is_preview_or_local_url(&url) || segment_has_deployment_marker(prefix) {
+            if has_valid_deployed_url_shape(&url) && segment_has_deployment_marker(prefix) {
                 urls.push(url);
             }
             segment_start = end;
@@ -1116,47 +1667,14 @@ fn is_local_url(url: &str) -> bool {
     parse_url_host_port(url).is_some_and(|(host, _)| is_local_host(&host))
 }
 
-fn is_preview_or_local_url(url: &str) -> bool {
+fn has_valid_deployed_url_shape(url: &str) -> bool {
     let Some((host, port)) = parse_url_host_port(url) else {
         return false;
     };
     if is_local_host(&host) {
         return port.is_some();
     }
-    is_preview_host(&host)
-}
-
-fn is_preview_host(host: &str) -> bool {
-    const PREVIEW_SUFFIXES: [&str; 6] = [
-        "vercel.app",
-        "netlify.app",
-        "pages.dev",
-        "fly.dev",
-        "onrender.com",
-        "trycloudflare.com",
-    ];
-    PREVIEW_SUFFIXES
-        .iter()
-        .any(|suffix| has_subdomain(host, suffix))
-        || is_ngrok_tunnel_host(host)
-}
-
-fn has_subdomain(host: &str, domain: &str) -> bool {
-    host.strip_suffix(domain)
-        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
-}
-
-fn is_ngrok_tunnel_host(host: &str) -> bool {
-    if host == "ngrok.com" || has_subdomain(host, "ngrok.com") {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 3 || labels.iter().any(|label| label.is_empty()) {
-        return false;
-    }
-    labels[1..labels.len() - 1]
-        .iter()
-        .any(|label| label.starts_with("ngrok"))
+    !host.eq_ignore_ascii_case("ngrok.com") && !host.to_ascii_lowercase().ends_with(".ngrok.com")
 }
 
 fn segment_has_deployment_marker(segment: &str) -> bool {
@@ -1169,10 +1687,13 @@ fn segment_has_deployment_marker(segment: &str) -> bool {
         || trimmed.contains("wget ")
         || trimmed.contains("git clone")
         || trimmed.contains("fetch ")
+        || trimmed.contains("eaddrinuse")
+        || trimmed.contains("address already in use")
+        || trimmed.contains("already running")
     {
         return false;
     }
-    const MARKERS: [&str; 24] = [
+    const MARKERS: [&str; 26] = [
         "deployed to",
         "deployed at",
         "deployment url",
@@ -1197,14 +1718,30 @@ fn segment_has_deployment_marker(segment: &str) -> bool {
         "listening at",
         "serving at",
         "serving on",
+        "ready in",
+        "started server",
     ];
     if MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;
     }
-    let stripped = trimmed
-        .trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric())
-        .trim_start();
-    stripped.starts_with("local:") || stripped.starts_with("network:")
+    has_label_marker(&lower, "local:") || has_label_marker(&lower, "network:")
+}
+
+fn has_label_marker(lower: &str, label: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(rel_idx) = lower[search_from..].find(label) {
+        let idx = search_from + rel_idx;
+        let boundary_ok = idx == 0
+            || lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+        if boundary_ok {
+            return true;
+        }
+        search_from = idx + label.len();
+    }
+    false
 }
 
 fn build_child_sessions(
@@ -1363,6 +1900,17 @@ pub(super) fn session_summary_body(
 }
 
 impl Shell {
+    fn active_session_workspace_path(&self, cx: &App) -> Option<String> {
+        let id = self.model.snapshot().active_session.as_deref()?;
+        let state = self.store.read(cx).state();
+        state
+            .agents
+            .iter()
+            .find(|record| record.id == id)
+            .and_then(|record| state.workspace(&record.workspace_id))
+            .map(|ws| ws.path.clone())
+    }
+
     pub(super) fn handle_session_summary_action(
         &mut self,
         action: SummaryAction,
@@ -1387,24 +1935,18 @@ impl Shell {
             }
             SummaryAction::OpenFile(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                if let Some(url) = self
+                    .active_session_workspace_path(cx)
+                    .as_deref()
+                    .and_then(|ws| resolve_workspace_file_url(Path::new(ws), &path))
+                {
+                    cx.open_url(&url);
+                }
             }
             SummaryAction::OpenArtifact(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
-                let ws_path = self
-                    .model
-                    .snapshot()
-                    .active_session
-                    .as_deref()
-                    .and_then(|id| {
-                        let state = self.store.read(cx).state();
-                        state
-                            .agents
-                            .iter()
-                            .find(|record| record.id == id)
-                            .and_then(|record| state.workspace(&record.workspace_id))
-                            .map(|ws| ws.path.clone())
-                    });
-                if let Some(url) = ws_path
+                if let Some(url) = self
+                    .active_session_workspace_path(cx)
                     .as_deref()
                     .and_then(|ws| resolve_prototype_artifact_url(Path::new(ws), &path))
                 {
@@ -1809,6 +2351,17 @@ mod tests {
 
         rig.shell.update(cx, |shell, cx| {
             shell.handle_session_summary_action(
+                SummaryAction::OpenFile("reports/q4.csv".into()),
+                cx,
+            );
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("reports/q4.csv".to_owned())
+        );
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.handle_session_summary_action(
                 SummaryAction::Tree(TreeAction::Select("s2".into())),
                 cx,
             );
@@ -1901,8 +2454,16 @@ mod tests {
             "exports/metrics.csv",
             "exports/data.json",
             "reports/budget.xlsx",
+            "reports/macros.xlsm",
+            "reports/binary.xlsb",
             "docs/proposal.docx",
+            "docs/macros.docm",
             "decks/pitch.pptx",
+            "decks/macros.pptm",
+            "warehouse/events.parquet",
+            "sheets/forecast.numbers",
+            "docs/memo.pages",
+            "decks/keynote.key",
             "assets/architecture.svg",
             "screenshots/home.png",
             "photos/hero.jpg",
@@ -1936,7 +2497,7 @@ mod tests {
     }
 
     #[test]
-    fn results_url_filtering_keeps_only_deployed_and_preview_urls() {
+    fn results_url_filtering_requires_positive_markers_and_execution_allowlist() {
         let items = vec![
             chat_item(
                 "msg-1",
@@ -1945,16 +2506,25 @@ mod tests {
                     text: concat!(
                         "I checked https://docs.rs/tokio and https://github.com/org/repo/pull/42.\n",
                         "Also visited https://docs.ngrok.com and bare http://localhost.\n",
-                        "Dev server: http://localhost:3000/app and http://127.0.0.1:8080/health\n",
-                        "Preview links:\n",
-                        "- [Vercel](https://my-app.vercel.app)\n",
-                        "- https://site-preview.netlify.app\n",
-                        "- https://demo.pages.dev\n",
-                        "- https://api.fly.dev\n",
-                        "- https://svc.onrender.com\n",
-                        "- https://abc123.ngrok-free.app\n",
-                        "- https://tunnel.ngrok.io\n",
-                        "- https://quick-fox.trycloudflare.com\n",
+                        "Unrelated running app: http://localhost:3000/app and http://127.0.0.1:8080/health\n",
+                        "Unmarked preview links:\n",
+                        "- [Vercel](https://leaked-other.vercel.app)\n",
+                        "- https://leaked-other.netlify.app\n",
+                        "- https://leaked-other.pages.dev\n",
+                        "- https://leaked-other.fly.dev\n",
+                        "- https://leaked-other.onrender.com\n",
+                        "- https://leaked-other.ngrok-free.app\n",
+                        "- https://leaked-other.trycloudflare.com\n",
+                        "Running at http://localhost:3000/app\n",
+                        "Serving at http://127.0.0.1:8080/health\n",
+                        "Deployed to https://my-app.vercel.app\n",
+                        "Deployed at https://site-preview.netlify.app\n",
+                        "Preview URL: https://demo.pages.dev\n",
+                        "App URL: https://api.fly.dev\n",
+                        "Live URL: https://svc.onrender.com\n",
+                        "Serving on https://abc123.ngrok-free.app\n",
+                        "Listening at https://tunnel.ngrok.io\n",
+                        "Started server at https://quick-fox.trycloudflare.com\n",
                         "Deployed to https://staging.example.com (based on https://example.com/spec)\n",
                         "Preview URL: https://custom-preview.example.org/v2\n",
                     )
@@ -1963,32 +2533,117 @@ mod tests {
                 },
             ),
             chat_item(
-                "tool-bash",
+                "tool-bash-dev",
                 2,
                 ChatItemBody::ToolUse(wire::ToolUse {
                     tool_use_id: "t1".into(),
                     name: "Bash".into(),
-                    input_summary: "curl https://api.github.com/zen".into(),
+                    input_summary: "npm run dev".into(),
                     status: wire::ToolStatus::Completed,
                     output_summary: Some(concat!(
-                        "curl -s https://api.github.com/zen\n",
+                        "  VITE v5.4.0  ready in 210 ms\n",
                         "  ➜  Local:   http://localhost:5173/\n",
                         "  ➜  Network: http://192.168.1.42:5173/\n",
+                        "Ready in 210ms http://127.0.0.1:5174/\n",
                     )
                     .into()),
                     truncated: false,
                 }),
             ),
             chat_item(
-                "tool-fetch",
+                "tool-shell-codex",
                 3,
                 ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t1b".into(),
+                    name: "shell".into(),
+                    input_summary: "cargo run --bin server".into(),
+                    status: wire::ToolStatus::Updated,
+                    output_summary: Some("Listening on http://127.0.0.1:9000".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-mcp-deploy",
+                4,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t1c".into(),
+                    name: "mcp__vercel__deploy".into(),
+                    input_summary: "{}".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Preview URL: https://mcp-deploy.vercel.app".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-read-ignored",
+                5,
+                ChatItemBody::ToolUse(wire::ToolUse {
                     tool_use_id: "t2".into(),
+                    name: "Read".into(),
+                    input_summary: "README.md".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Local: http://localhost:4444\nPreview URL: https://readme.vercel.app".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-grep-ignored",
+                6,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t3".into(),
+                    name: "Grep".into(),
+                    input_summary: "localhost".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Listening on http://localhost:4445".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-glob-ignored",
+                7,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t4".into(),
+                    name: "Glob".into(),
+                    input_summary: "*.log".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Local: http://localhost:4446".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-ls-ignored",
+                8,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t5".into(),
+                    name: "LS".into(),
+                    input_summary: ".".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Local: http://localhost:4447".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-mcp-get-ignored",
+                9,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t6".into(),
+                    name: "mcp__vercel__get_deployment_logs".into(),
+                    input_summary: "dep_123".into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: Some("Preview URL: https://other-deploy.vercel.app".into()),
+                    truncated: false,
+                }),
+            ),
+            chat_item(
+                "tool-fetch",
+                10,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "t7".into(),
                     name: "WebFetch".into(),
                     input_summary: "https://example.com/tutorial".into(),
                     status: wire::ToolStatus::Completed,
                     output_summary: Some(
-                        "Tutorial mentions http://localhost:9999 and https://sample.vercel.app"
+                        "Preview URL: https://sample.vercel.app and Local: http://localhost:9999"
                             .into(),
                     ),
                     truncated: false,
@@ -2021,7 +2676,56 @@ mod tests {
                 "https://custom-preview.example.org/v2",
                 "http://localhost:5173/",
                 "http://192.168.1.42:5173/",
+                "http://127.0.0.1:5174/",
+                "http://127.0.0.1:9000",
+                "https://mcp-deploy.vercel.app",
             ]
+        );
+    }
+
+    #[test]
+    fn results_url_ignores_inspection_and_auditing_commands() {
+        let audit_commands = [
+            ("PowerShell", "Get-Process | Select-String 3000"),
+            ("Bash", "netstat -ano | grep 3000"),
+            ("shell", "lsof -i :3000"),
+            ("PowerShell", "Get-Content server.log"),
+            ("PowerShell", "Select-String -Path dev.log -Pattern Local"),
+            ("Bash", "grep -rn Local: logs/"),
+            ("run_command", "rg http://localhost logs/"),
+            ("Bash", "cat .logs/vite.log"),
+            ("Bash", "curl -s http://localhost:5173/"),
+            ("Bash", "wget -qO- http://localhost:5173/"),
+            ("command_execution", "npx lighthouse http://localhost:3000"),
+            ("Bash", "ps aux | grep next"),
+        ];
+
+        let items: Vec<ChatItem> = audit_commands
+            .iter()
+            .enumerate()
+            .map(|(idx, (tool_name, cmd))| {
+                chat_item(
+                    &format!("audit-{idx}"),
+                    idx as u64 + 1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: format!("a-{idx}"),
+                        name: (*tool_name).into(),
+                        input_summary: (*cmd).into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some(
+                            "Local: http://localhost:5173/\nPreview URL: https://leaked.vercel.app"
+                                .into(),
+                        ),
+                        truncated: false,
+                    }),
+                )
+            })
+            .collect();
+
+        let results = collect_results(&items, &[], false);
+        assert!(
+            results.is_empty(),
+            "inspection/auditing commands must never leak URLs into Results: {results:?}"
         );
     }
 
@@ -2031,8 +2735,7 @@ mod tests {
             "msg-1",
             1,
             ChatItemBody::AssistantMessage {
-                text: "Local preview http://localhost:3000 and public https://my-app.vercel.app"
-                    .into(),
+                text: "Local: http://localhost:3000\nPreview URL: https://my-app.vercel.app".into(),
                 state: wire::MessageState::Completed,
             },
         )];
@@ -2068,5 +2771,276 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn workspace_deliverables_extract_office_csv_and_respect_exclusions_and_timestamps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("reports")).expect("create reports");
+        fs::create_dir_all(root.join("exports")).expect("create exports");
+        fs::create_dir_all(root.join(".git")).expect("create .git");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("create node_modules");
+        fs::create_dir_all(root.join("target/debug")).expect("create target");
+
+        let session_created_at_ms = 1_750_000_000_000i64;
+        let fresh_time =
+            UNIX_EPOCH + std::time::Duration::from_millis((session_created_at_ms + 5_000) as u64);
+        let stale_time =
+            UNIX_EPOCH + std::time::Duration::from_millis((session_created_at_ms - 5_000) as u64);
+
+        let write_with_time = |rel: &str, time: std::time::SystemTime| {
+            let path = root.join(rel);
+            let file = fs::File::create(&path).expect("create deliverable");
+            file.set_modified(time).expect("set mtime");
+        };
+
+        write_with_time("reports/q4.xlsm", fresh_time);
+        write_with_time("exports/metrics.csv", fresh_time);
+        write_with_time("exports/events.parquet", fresh_time);
+        write_with_time("reports/deck.key", fresh_time);
+        write_with_time("reports/target.pdf", fresh_time);
+        write_with_time("reports/stale.docx", stale_time);
+        write_with_time(".git/notes.md", fresh_time);
+        write_with_time("node_modules/pkg/readme.md", fresh_time);
+        write_with_time("target/debug/report.html", fresh_time);
+
+        let mut state = connected_state();
+        let mut ws = workspace("w1", "p1", "main-wt", 1);
+        ws.path = root.to_string_lossy().into_owned();
+        state.workspaces = vec![ws];
+        let session = agent("s-deliv", "w1", session_created_at_ms);
+        state.agents = vec![session];
+
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e1".into(),
+                seq: 1,
+            },
+            items: vec![
+                chat_item(
+                    "tool-py",
+                    1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "t1".into(),
+                        name: "Bash".into(),
+                        input_summary: "python export.py".into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some(
+                            "Generated `reports/q4.xlsm` and exports/metrics.csv\n\
+                             Ignored: .git/notes.md node_modules/pkg/readme.md target/debug/report.html\n\
+                             Missing: reports/does_not_exist.pdf\n\
+                             Stale: reports/stale.docx"
+                                .into(),
+                        ),
+                        truncated: false,
+                    }),
+                ),
+                chat_item(
+                    "tool-incomplete",
+                    2,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "t2".into(),
+                        name: "Bash".into(),
+                        input_summary: "python pending.py".into(),
+                        status: wire::ToolStatus::Started,
+                        output_summary: Some("reports/target.pdf".into()),
+                        truncated: false,
+                    }),
+                ),
+                chat_item(
+                    "msg-summary",
+                    3,
+                    ChatItemBody::AssistantMessage {
+                        text: "Created [Events](exports/events.parquet), \"reports/deck.key\", and reports/target.pdf.\n\
+                               Remote doc https://example.com/remote.pdf is external."
+                            .into(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+            ],
+            has_older: false,
+            latest_turn: None,
+            activity: None,
+        })));
+
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-deliv"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        let files: Vec<&str> = summary
+            .results
+            .iter()
+            .filter_map(|item| match item {
+                ResultItem::File { path } => Some(path.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "reports/q4.xlsm",
+                "exports/metrics.csv",
+                "reports/deck.key",
+                "exports/events.parquet",
+                "reports/target.pdf",
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_deliverables_cache_by_session_id_and_transcript_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("reports")).expect("create reports");
+        fs::write(root.join("reports/first.csv"), "a,b\n1,2\n").expect("write first.csv");
+        fs::write(root.join("reports/second.xlsx"), "bin").expect("write second.xlsx");
+
+        let mut state = connected_state();
+        let mut ws = workspace("w1", "p1", "main-wt", 1);
+        ws.path = root.to_string_lossy().into_owned();
+        state.workspaces = vec![ws];
+        state.agents = vec![agent("s-cache", "w1", 10)];
+
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e1".into(),
+                seq: 1,
+            },
+            items: vec![chat_item(
+                "msg-1",
+                1,
+                ChatItemBody::AssistantMessage {
+                    text: "Saved reports/first.csv".into(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            has_older: false,
+            latest_turn: None,
+            activity: None,
+        })));
+
+        let first = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-cache"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+        assert_eq!(
+            first.results,
+            vec![ResultItem::File {
+                path: "reports/first.csv".into(),
+            }]
+        );
+
+        // Delete the file on disk while keeping (session_id, transcript_seq) unchanged:
+        // cache hit must serve the cached entry without re-scanning disk.
+        fs::remove_file(root.join("reports/first.csv")).expect("remove first.csv");
+        let cached = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-cache"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+        assert_eq!(
+            cached.results,
+            vec![ResultItem::File {
+                path: "reports/first.csv".into(),
+            }]
+        );
+
+        // Advance transcript_seq: cache misses and reflects current disk state.
+        transcript.apply(ChatEvent::Batch(wire::ChatBatch {
+            cursor: ChatCursor {
+                epoch: "e1".into(),
+                seq: 2,
+            },
+            updates: vec![wire::ChatUpdate::Item {
+                item: chat_item(
+                    "msg-2",
+                    2,
+                    ChatItemBody::AssistantMessage {
+                        text: "Saved reports/second.xlsx".into(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+            }],
+            activity: None,
+        }));
+        let refreshed = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-cache"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+        assert_eq!(
+            refreshed.results,
+            vec![ResultItem::File {
+                path: "reports/second.xlsx".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_file_url_enforces_containment_and_strips_windows_verbatim_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("reports")).expect("create reports");
+        fs::create_dir_all(root.join(".git")).expect("create .git");
+        fs::write(root.join("reports/q4.xlsx"), "sheet").expect("write q4.xlsx");
+        fs::write(root.join(".git/config"), "git").expect("write .git/config");
+        fs::write(outside.path().join("secret.csv"), "secret").expect("write secret.csv");
+
+        let url = resolve_workspace_file_url(root, "./reports\\q4.xlsx")
+            .expect("valid workspace file resolves");
+        assert!(url.starts_with("file://"));
+        assert!(
+            !url.contains("//?/"),
+            "Windows verbatim prefix must be stripped: {url}"
+        );
+        assert!(url.ends_with("reports/q4.xlsx"), "{url}");
+
+        assert_eq!(resolve_workspace_file_url(root, "../secret.csv"), None);
+        assert_eq!(resolve_workspace_file_url(root, ".git/config"), None);
+        assert_eq!(resolve_workspace_file_url(root, "reports"), None);
+        assert_eq!(
+            resolve_workspace_file_url(root, "reports/missing.csv"),
+            None
+        );
+        assert_eq!(
+            resolve_workspace_file_url(root, &outside.path().join("secret.csv").to_string_lossy()),
+            None
+        );
+
+        #[cfg(windows)]
+        {
+            let link_path = root.join("reports/escape.csv");
+            if std::os::windows::fs::symlink_file(outside.path().join("secret.csv"), &link_path)
+                .is_ok()
+            {
+                assert_eq!(resolve_workspace_file_url(root, "reports/escape.csv"), None);
+            }
+        }
+        #[cfg(unix)]
+        {
+            let link_path = root.join("reports/escape.csv");
+            std::os::unix::fs::symlink(outside.path().join("secret.csv"), &link_path)
+                .expect("create symlink");
+            assert_eq!(resolve_workspace_file_url(root, "reports/escape.csv"), None);
+        }
     }
 }

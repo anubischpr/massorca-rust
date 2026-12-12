@@ -1547,11 +1547,14 @@ impl KindDecl {
     }
 
     /// Whether the kind still takes `model`, a model a session stored (decision 0168): its `model` flag accepts the value,
-    /// and, when the kind lists choices, one of them has that id. A resume or a fork passes it again only then.
+    /// and, when the kind lists choices, one of them has that id (or is a retired predecessor kept for resuming
+    /// existing sessions). A resume or a fork passes it again only then.
     pub(crate) fn takes_model(&self, model: &str) -> bool {
         self.option_args(Some(model), None).is_ok()
             && self.model.as_ref().is_some_and(|decl| {
-                decl.choices.is_empty() || decl.choices.iter().any(|choice| choice.id == model)
+                decl.choices.is_empty()
+                    || decl.choices.iter().any(|choice| choice.id == model)
+                    || (self.id == "codex" && model == "gpt-6.2-astra")
             })
     }
 
@@ -3853,12 +3856,63 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.1-terra",
                 "gpt-6-luna"
             ]
         );
+    }
+
+    #[test]
+    fn codex_astra_6_3_ranks_first_and_preserves_gpt_6_2_astra_resume_compat() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let model = codex.model.as_ref().expect("codex takes a model");
+
+        assert_eq!(model.choices[0].id, "gpt-6.3-astra");
+        assert_eq!(model.choices[0].label, "GPT-6.3 Astra");
+        assert_eq!(
+            codex
+                .option_args(Some("gpt-6.3-astra"), Some("ultra"))
+                .expect("astra 6.3 supports ultra"),
+            ["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=ultra"]
+        );
+
+        let listed = vec![crate::model_catalog::Listed {
+            id: "gpt-6.2-astra".to_owned(),
+            label: "GPT-6.2 Astra".to_owned(),
+            efforts: Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+                "ultra".to_owned(),
+            ]),
+            variants: Vec::new(),
+            default_effort: None,
+            resolved: None,
+            replaces_declared: false,
+        }];
+        let merged = crate::model_catalog::merge(&model.choices, &listed, None);
+        let featured_ids: Vec<&str> = merged
+            .iter()
+            .take(4)
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            featured_ids,
+            [
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna"
+            ]
+        );
+
+        assert!(codex.takes_model("gpt-6.3-astra"));
+        assert!(codex.takes_model("gpt-6.2-astra"));
+        assert!(!codex.takes_model("gpt-5.6-sol"));
     }
 
     #[test]
@@ -3913,7 +3967,7 @@ mod tests {
         assert_eq!(ceiling("gpt-6.2-sol").as_deref(), Some("ultra"));
         assert_eq!(ceiling("gpt-6.1-terra").as_deref(), Some("ultra"));
         assert_eq!(ceiling("gpt-6-luna").as_deref(), Some("max"));
-        assert_eq!(ceiling("gpt-6.2-astra").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6.3-astra").as_deref(), Some("ultra"));
         assert_eq!(
             codex
                 .effort
