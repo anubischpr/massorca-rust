@@ -47,6 +47,7 @@ pub mod service;
 pub mod skill_guide;
 pub mod skills;
 pub mod stream_reconnect;
+pub mod swarm;
 pub mod target;
 pub mod task;
 pub mod team;

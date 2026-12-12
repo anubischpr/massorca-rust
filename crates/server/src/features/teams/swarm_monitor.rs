@@ -7,11 +7,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use massorca_core_agents::Agents;
-use massorca_core_store::{Store, TeamMissionTaskRow, now_ms};
+use massorca_core_agents::{Agents, Change};
+use massorca_core_store::{
+    Store, TeamMissionTaskRow, WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow, now_ms,
+};
 use massorca_protocol::methods::agents::{ActivityState, AgentSession};
 use massorca_protocol::methods::events::{
-    ChangeEvent, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED,
+    ChangeEvent, TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_SWARM_CHANGED,
 };
 use massorca_protocol::methods::tasks::CardState;
 use massorca_protocol::methods::teams::SwarmSenderKind;
@@ -21,8 +23,10 @@ use tokio::time::MissedTickBehavior;
 
 use crate::context::AppState;
 use crate::features::workspace_commands::{
-    WorkspaceMonitorState, WorkspaceSwarmMission, WorkspaceSwarmRegistry, workspace_swarm_registry,
+    WorkspaceCommandKind, WorkspaceMonitorState, WorkspaceSwarmMission, WorkspaceSwarmRegistry,
+    workspace_swarm_registry,
 };
+use crate::features::workspace_swarm;
 use crate::shutdown::ShutdownSignal;
 
 use super::swarm::{ensure_defaults, insert_swarm_board_line};
@@ -60,22 +64,32 @@ pub(super) const DEFAULT_STALL_THRESHOLD_MS: i64 = 120_000;
 /// Minimum interval before Monitor posts another nudge for the same stalled task.
 const ALERT_COOLDOWN_MS: i64 = 300_000;
 
-/// Background Monitor task: sleeps at 0 cost when no active team or workspace swarm missions exist,
-/// wakes on `swarm_wakeup`, and sleeps again as soon as all mission tasks / children finish.
+/// Background Monitor task: sleeps at 0 cost when no active team or workspace swarm/boost missions exist,
+/// wakes on `swarm_wakeup`, and sleeps again only on mission close or Coordinator exit.
 pub(crate) async fn follow_swarm_monitor(state: Arc<AppState>, mut signal: ShutdownSignal) {
+    let mut agent_changes = state.agent_changes.subscribe();
     loop {
-        let has_active_team = blocking_state(&state, |store, _agents| {
-            store.has_active_team_missions().map_err(store_error)
+        let (has_active_team, has_active_ws_db) = blocking_state(&state, |store, _agents| {
+            let team = store.has_active_team_missions().map_err(store_error)?;
+            let ws = store
+                .has_active_workspace_swarm_missions()
+                .map_err(store_error)?;
+            Ok((team, ws))
         })
         .await
-        .unwrap_or(false);
-        let has_active = has_active_team || workspace_swarm_registry().has_active();
+        .unwrap_or((false, false));
+        let has_active =
+            has_active_team || has_active_ws_db || workspace_swarm_registry().has_active();
 
         if !has_active {
             tokio::select! {
                 biased;
                 () = signal.wait() => return,
                 () = state.swarm_wakeup.notified() => continue,
+                change = agent_changes.recv() => {
+                    handle_agent_change_for_workspace_swarm(&state, change);
+                    continue;
+                }
             }
         }
 
@@ -89,7 +103,26 @@ pub(crate) async fn follow_swarm_monitor(state: Arc<AppState>, mut signal: Shutd
             biased;
             () = signal.wait() => return,
             () = state.swarm_wakeup.notified() => {}
+            change = agent_changes.recv() => {
+                handle_agent_change_for_workspace_swarm(&state, change);
+            }
             _ = ticker.tick() => {}
+        }
+    }
+}
+
+fn handle_agent_change_for_workspace_swarm(
+    state: &Arc<AppState>,
+    change: Result<Change, tokio::sync::broadcast::error::RecvError>,
+) {
+    if let Ok(Change::Updated(session)) = change {
+        if let Some(coord_id) = workspace_swarm::sync_member_from_session(state, &session) {
+            workspace_swarm::publish_swarm_changed(state, &coord_id);
+        }
+        if session.execution.state == TerminalState::Exited
+            && workspace_swarm_registry().has_active()
+        {
+            state.swarm_wakeup.notify_one();
         }
     }
 }
@@ -98,17 +131,27 @@ async fn run_check(state: &Arc<AppState>) {
     let outcome = blocking_state(state, |store, agents| {
         let now = now_ms();
         let changed_teams = check_active_missions(store, agents, now, DEFAULT_STALL_THRESHOLD_MS)?;
-        let _ = check_workspace_swarms(
+        if let Ok(active_ws) = store.list_active_workspace_swarm_missions() {
+            for mission in active_ws {
+                workspace_swarm_registry().register(
+                    &mission.coordinator_session_id,
+                    WorkspaceCommandKind::Swarm,
+                    mission.created_at_ms,
+                );
+            }
+        }
+        let changed_ws = check_workspace_swarms(
+            store,
             workspace_swarm_registry(),
             agents,
             now,
             DEFAULT_STALL_THRESHOLD_MS,
-        );
-        Ok(changed_teams)
+        )?;
+        Ok((changed_teams, changed_ws))
     })
     .await;
     match outcome {
-        Ok(changed_teams) => {
+        Ok((changed_teams, changed_ws)) => {
             for team_id in changed_teams {
                 state.events.publish(ChangeEvent {
                     topic: TOPIC_TEAM_ROOM_CHANGED.to_owned(),
@@ -117,6 +160,12 @@ async fn run_check(state: &Arc<AppState>) {
                 state.events.publish(ChangeEvent {
                     topic: TOPIC_TEAM_SWARM_CHANGED.to_owned(),
                     id: team_id,
+                });
+            }
+            for coord_id in changed_ws {
+                state.events.publish(ChangeEvent {
+                    topic: TOPIC_WORKSPACE_SWARM_CHANGED.to_owned(),
+                    id: coord_id,
                 });
             }
         }
@@ -460,18 +509,19 @@ fn responsible_mention(
     "@Coordinator".to_owned()
 }
 
-/// Inspects active Workspace `/massorca:swarm` missions sharing the same 20s / 120s stall / 300s cooldown
-/// discipline as Bot Teams. Enqueues concise `[Monitor]` nudges into the Coordinator session's queue when a child
-/// session is blocked on pending approval or stalled, never edits code or kills processes, and puts the mission to
-/// sleep automatically once all children finish.
+/// Inspects active Workspace `/massorca:swarm` and `/massorca:boost` missions sharing the same
+/// 20s / 120s stall / 300s cooldown discipline as Bot Teams. Posts `[stall]` with `#seq` to the persisted
+/// Swarm Board and wakes the Coordinator via internal prompt (`internal = true`, never polluting main chat),
+/// staying awake across multi-wave gaps and sleeping only on mission close or Coordinator exit.
 pub(crate) fn check_workspace_swarms(
+    store: &Store,
     registry: &WorkspaceSwarmRegistry,
     agents: &Agents,
     now: i64,
     stall_threshold_ms: i64,
 ) -> Result<Vec<String>, ErrorBody> {
     let active = registry.list_active();
-    let mut nudged_coordinators = Vec::new();
+    let mut changed_coordinators = Vec::new();
 
     for mut mission in active {
         let coordinator = match agents.show(&mission.coordinator_session_id) {
@@ -489,6 +539,16 @@ pub(crate) fn check_workspace_swarms(
                 );
                 continue;
             }
+        };
+
+        let persisted = store
+            .get_workspace_swarm_mission_by_coordinator(&mission.coordinator_session_id)
+            .map_err(store_error)?;
+        let members = match persisted.as_ref() {
+            Some(row) => store
+                .list_workspace_swarm_members(&row.id)
+                .map_err(store_error)?,
+            None => Vec::new(),
         };
 
         let children: Vec<AgentSession> = match agents.tree(&mission.coordinator_session_id) {
@@ -514,27 +574,98 @@ pub(crate) fn check_workspace_swarms(
             &mut mission,
             &coordinator,
             &children,
+            persisted.as_ref(),
+            &members,
             agents,
             now,
             stall_threshold_ms,
         );
 
+        if mission.monitor_state == WorkspaceMonitorState::Sleeping {
+            if let Some(ref persisted) = persisted {
+                let _ = store.update_workspace_swarm_member_state(
+                    &persisted.id,
+                    "monitor",
+                    "sleeping",
+                    now,
+                );
+                if persisted.status == "active"
+                    && coordinator.execution.state == TerminalState::Exited
+                {
+                    let _ = store.update_workspace_swarm_mission_status(
+                        &persisted.id,
+                        "completed",
+                        None,
+                        now,
+                        Some(now),
+                    );
+                }
+                if !changed_coordinators.contains(&mission.coordinator_session_id) {
+                    changed_coordinators.push(mission.coordinator_session_id.clone());
+                }
+            }
+            registry.commit(mission);
+            continue;
+        }
+
+        if let Some(ref persisted) = persisted
+            && members
+                .iter()
+                .find(|m| m.role == "monitor")
+                .is_some_and(|m| m.state != "awake")
+        {
+            let _ =
+                store.update_workspace_swarm_member_state(&persisted.id, "monitor", "awake", now);
+            if !changed_coordinators.contains(&mission.coordinator_session_id) {
+                changed_coordinators.push(mission.coordinator_session_id.clone());
+            }
+        }
+
         if mission.monitor_state == WorkspaceMonitorState::Awake
             && coordinator.execution.state != TerminalState::Exited
         {
-            for (cooldown_key, nudge) in pending_nudges {
-                match agents.queue_add(&mission.coordinator_session_id, &nudge, None, true) {
+            for (cooldown_key, target_member, nudge) in pending_nudges {
+                let wakeup = if let Some(ref persisted) = persisted {
+                    let board_text = format!("@{target_member} [stall] {nudge}");
+                    let mentions_json = serde_json::to_string(&vec![target_member.clone()])
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    match store.insert_workspace_swarm_message(
+                        &persisted.id,
+                        "monitor",
+                        &board_text,
+                        Some("stall"),
+                        &mentions_json,
+                        now,
+                    ) {
+                        Ok(posted) => {
+                            format!("[Swarm Board #{}] {board_text}", posted.seq)
+                        }
+                        Err(_) => format!("[Monitor] {nudge}"),
+                    }
+                } else {
+                    format!("[Monitor] {nudge}")
+                };
+
+                let req_id = format!(
+                    "ws-monitor:{}:{}:{}",
+                    mission.coordinator_session_id, cooldown_key, now
+                );
+                match agents.queue_internal_prompt(
+                    &mission.coordinator_session_id,
+                    &wakeup,
+                    Some(&req_id),
+                ) {
                     Ok(_) => {
                         mission.last_nudge_by_key.insert(cooldown_key, now);
-                        if !nudged_coordinators.contains(&mission.coordinator_session_id) {
-                            nudged_coordinators.push(mission.coordinator_session_id.clone());
+                        if !changed_coordinators.contains(&mission.coordinator_session_id) {
+                            changed_coordinators.push(mission.coordinator_session_id.clone());
                         }
                     }
                     Err(error) => {
                         tracing::debug!(
                             session = %mission.coordinator_session_id,
                             code = %error.code,
-                            "workspace swarm monitor could not enqueue nudge: {}",
+                            "workspace swarm monitor could not enqueue internal nudge: {}",
                             error.message
                         );
                     }
@@ -545,7 +676,7 @@ pub(crate) fn check_workspace_swarms(
         registry.commit(mission);
     }
 
-    Ok(nudged_coordinators)
+    Ok(changed_coordinators)
 }
 
 fn is_workspace_session_finished(session: &AgentSession) -> bool {
@@ -567,17 +698,23 @@ fn workspace_session_label(session: &AgentSession) -> &str {
         .unwrap_or(&session.id)
 }
 
-/// Evaluates one Workspace swarm mission against its Coordinator and child sessions, updating its
-/// `saw_children`, `last_check_at_ms`, and `monitor_state` and returning `(cooldown_key, nudge_text)`
-/// pairs that are outside the 300s cooldown window.
+/// Evaluates one Workspace swarm/boost mission against its Coordinator, persisted mission state, and child
+/// sessions. Keeps Monitor awake across multi-wave gaps while the mission is active and Coordinator is live,
+/// sleeping only on mission close (`Completed`/`Closed`), Coordinator exit, or Boost turn completion with no active children.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates workspace mission lifecycle across registry state, coordinator, children, persisted rows, and agents"
+)]
 fn evaluate_workspace_mission(
     mission: &mut WorkspaceSwarmMission,
     coordinator: &AgentSession,
     children: &[AgentSession],
+    persisted: Option<&WorkspaceSwarmMissionRow>,
+    members: &[WorkspaceSwarmMemberRow],
     agents: &Agents,
     now: i64,
     stall_threshold_ms: i64,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, String)> {
     mission.last_check_at_ms = Some(now);
     if !children.is_empty() {
         mission.saw_children = true;
@@ -588,12 +725,19 @@ fn evaluate_workspace_mission(
         .filter(|child| !is_workspace_session_finished(child))
         .collect();
 
-    if mission.saw_children && active_children.is_empty() {
+    if coordinator.execution.state == TerminalState::Exited {
         mission.monitor_state = WorkspaceMonitorState::Sleeping;
         return Vec::new();
     }
 
-    if !mission.saw_children {
+    if let Some(row) = persisted {
+        if row.status != "active" {
+            mission.monitor_state = WorkspaceMonitorState::Sleeping;
+            return Vec::new();
+        }
+    } else if active_children.is_empty() {
+        // Without a persisted swarm mission (e.g. Boost), sleep once the Coordinator has finished
+        // its turn after command start with no active children or queued follow-ups.
         let coordinator_finished_after_start = matches!(
             coordinator.activity.as_ref().map(|a| a.state),
             Some(ActivityState::Done)
@@ -601,8 +745,10 @@ fn evaluate_workspace_mission(
             .activity
             .as_ref()
             .is_some_and(|a| a.at_ms > mission.started_at_ms);
-        if coordinator.execution.state == TerminalState::Exited || coordinator_finished_after_start
-        {
+        let has_queued = agents
+            .queue_list(&coordinator.id)
+            .is_ok_and(|q| !q.items.is_empty());
+        if coordinator_finished_after_start && !has_queued {
             mission.monitor_state = WorkspaceMonitorState::Sleeping;
             return Vec::new();
         }
@@ -613,6 +759,10 @@ fn evaluate_workspace_mission(
 
     for child in active_children {
         let label = workspace_session_label(child);
+        let target_member = members
+            .iter()
+            .find(|m| m.session_id.as_deref() == Some(child.id.as_str()))
+            .map_or_else(|| "coordinator".to_owned(), |m| m.name.clone());
 
         if let Some(approval) = task_state::pending_approval(agents, child) {
             let key = format!("approval:{}:{}", child.id, approval.request_id);
@@ -629,8 +779,9 @@ fn evaluate_workspace_mission(
                 };
                 nudges.push((
                     key,
+                    target_member,
                     format!(
-                        "[Monitor] Child session `{}` ({label}) is waiting on approval for {detail}. Inspect via `massorca agent status {} --json` or ask the user to approve; do not kill active work.",
+                        "Child session `{}` ({label}) is waiting on approval for {detail}. Inspect via `massorca agent status {} --json` or ask the user to approve; do not kill active work.",
                         child.id, child.id
                     ),
                 ));
@@ -668,8 +819,9 @@ fn evaluate_workspace_mission(
             if !in_cooldown {
                 nudges.push((
                     key,
+                    target_member,
                     format!(
-                        "[Monitor] Child session `{}` ({label}) {reason}. Inspect via `massorca agent status {} --json` and unblock if needed; never kill active work prematurely.",
+                        "Child session `{}` ({label}) {reason}. Inspect via `massorca agent status {} --json` and unblock if needed; never kill active work prematurely.",
                         child.id, child.id
                     ),
                 ));
@@ -1116,7 +1268,8 @@ mod tests {
     fn workspace_monitor_wakes_nudges_stalled_and_approval_respects_cooldown_and_sleeps() {
         use massorca_core_store::{
             AgentSessionRow, NewChatItem, ProjectKind, ProjectRow, RunMode, SessionOrigin,
-            WorkspaceKind, WorkspaceRow, WorkspaceState,
+            WorkspaceKind, WorkspaceRow, WorkspaceState, WorkspaceSwarmMemberRow,
+            WorkspaceSwarmMissionRow,
         };
         use massorca_protocol::methods::chat::{Approval, ApprovalState, ChatItemBody};
 
@@ -1184,7 +1337,7 @@ mod tests {
                         pending_permission_mode: None,
                         retained: false,
                         released_at: None,
-                        unlisted: false,
+                        unlisted: parent_id.is_some(),
                         side_question_of: None,
                     },
                     &SessionOrigin::default(),
@@ -1192,6 +1345,74 @@ mod tests {
                 )
                 .expect("insert session");
         }
+
+        // Seed persisted Workspace Swarm mission + members (Coordinator, Monitor, Lane A, Lane B).
+        let persisted = WorkspaceSwarmMissionRow {
+            id: "ws-swarm-1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            coordinator_session_id: "coord-1".to_owned(),
+            title: "Ship feature".to_owned(),
+            goal: "Ship feature".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        store
+            .init_workspace_swarm_mission(
+                &persisted,
+                &WorkspaceSwarmMemberRow {
+                    id: "m-coord".to_owned(),
+                    mission_id: persisted.id.clone(),
+                    name: "coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    session_id: Some("coord-1".to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "working".to_owned(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                },
+                &WorkspaceSwarmMemberRow {
+                    id: "m-mon".to_owned(),
+                    mission_id: persisted.id.clone(),
+                    name: "monitor".to_owned(),
+                    role: "monitor".to_owned(),
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "awake".to_owned(),
+                    created_at_ms: 1_001,
+                    updated_at_ms: 1_001,
+                },
+            )
+            .expect("init persisted swarm");
+        for (mid, name, sid) in [
+            ("m-a", "lane-a", "child-stall"),
+            ("m-b", "lane-b", "child-appr"),
+        ] {
+            store
+                .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                    id: mid.to_owned(),
+                    mission_id: persisted.id.clone(),
+                    name: name.to_owned(),
+                    role: "worker".to_owned(),
+                    session_id: Some(sid.to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: Some(name.to_owned()),
+                    state: "working".to_owned(),
+                    created_at_ms: 1_100,
+                    updated_at_ms: 1_100,
+                })
+                .expect("insert worker member");
+        }
+        let members = store.list_workspace_swarm_members(&persisted.id).unwrap();
 
         // Mark coord-1 and child-appr as chat sessions by opening their chat journals.
         store
@@ -1253,7 +1474,7 @@ mod tests {
         // 1. Registry starts idle (0 cost) and wakes when mission registers.
         let registry = WorkspaceSwarmRegistry::default();
         assert!(!registry.has_active());
-        registry.register("coord-1", 1_000);
+        registry.register("coord-1", WorkspaceCommandKind::Swarm, 1_000);
         assert!(registry.has_active());
 
         let mut mission = registry.get("coord-1").expect("registered mission");
@@ -1288,20 +1509,20 @@ mod tests {
             &mut mission,
             &coord,
             &[child_stall.clone(), child_appr.clone()],
+            Some(&persisted),
+            &members,
             &agents,
             early_now,
             DEFAULT_STALL_THRESHOLD_MS,
         );
         assert_eq!(early_nudges.len(), 1);
         assert!(early_nudges[0].0.starts_with("approval:child-appr:"));
-        assert!(early_nudges[0].1.contains("Bash"));
-        assert!(early_nudges[0].1.contains("cargo test"));
-        for (key, text) in early_nudges {
-            agents
-                .queue_add("coord-1", &text, None, true)
-                .expect("queue approval nudge");
-            mission.last_nudge_by_key.insert(key, early_now);
-        }
+        assert_eq!(early_nudges[0].1, "lane-b");
+        assert!(early_nudges[0].2.contains("Bash"));
+        assert!(early_nudges[0].2.contains("cargo test"));
+        mission
+            .last_nudge_by_key
+            .insert(early_nudges[0].0.clone(), early_now);
 
         // 3. Past 120s threshold: stalled child gets a concise nudge, while approval stays in 300s cooldown.
         let stall_now = 130_000;
@@ -1309,38 +1530,27 @@ mod tests {
             &mut mission,
             &coord,
             &[child_stall.clone(), child_appr.clone()],
+            Some(&persisted),
+            &members,
             &agents,
             stall_now,
             DEFAULT_STALL_THRESHOLD_MS,
         );
         assert_eq!(stall_nudges.len(), 1);
         assert_eq!(stall_nudges[0].0, "stall:child-stall");
-        assert!(stall_nudges[0].1.contains("waiting without progress"));
-        for (key, text) in stall_nudges {
-            agents
-                .queue_add("coord-1", &text, None, true)
-                .expect("queue stall nudge");
-            mission.last_nudge_by_key.insert(key, stall_now);
-        }
-
-        let queued = agents.queue_list("coord-1").expect("queue list");
-        assert_eq!(queued.items.len(), 2);
-        assert!(
-            queued.items[0]
-                .text
-                .starts_with("[Monitor] Child session `child-appr`")
-        );
-        assert!(
-            queued.items[1]
-                .text
-                .starts_with("[Monitor] Child session `child-stall`")
-        );
+        assert_eq!(stall_nudges[0].1, "lane-a");
+        assert!(stall_nudges[0].2.contains("waiting without progress"));
+        mission
+            .last_nudge_by_key
+            .insert(stall_nudges[0].0.clone(), stall_now);
 
         // 4. Inside 300s cooldown: no duplicate nudges.
         let cooldown_nudges = evaluate_workspace_mission(
             &mut mission,
             &coord,
             &[child_stall.clone(), child_appr.clone()],
+            Some(&persisted),
+            &members,
             &agents,
             stall_now + 60_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1352,13 +1562,16 @@ mod tests {
             &mut mission,
             &coord,
             &[child_stall, child_appr],
+            Some(&persisted),
+            &members,
             &agents,
             stall_now + ALERT_COOLDOWN_MS + 1_000,
             DEFAULT_STALL_THRESHOLD_MS,
         );
         assert_eq!(after_cooldown.len(), 2);
 
-        // 6. Once all children finish (Done or Exited), mission transitions to Sleeping and registry clears.
+        // 6. Multi-wave gap: when all wave-1 children finish (Done or Exited) while Coordinator is still Working
+        // and mission is active, Monitor MUST stay Awake (not sleep between waves!).
         let done_a = workspace_session_snapshot(
             "child-stall",
             Some("coord-1"),
@@ -1375,18 +1588,307 @@ mod tests {
             Some((ActivityState::Done, 500_000)),
             2_000,
         );
-        let final_nudges = evaluate_workspace_mission(
+        let wave_gap = evaluate_workspace_mission(
             &mut mission,
             &coord,
-            &[done_a, done_b],
+            &[done_a.clone(), done_b.clone()],
+            Some(&persisted),
+            &members,
             &agents,
             510_000,
             DEFAULT_STALL_THRESHOLD_MS,
         );
-        assert!(final_nudges.is_empty());
+        assert!(wave_gap.is_empty());
+        assert_eq!(mission.monitor_state, WorkspaceMonitorState::Awake);
+        registry.commit(mission.clone());
+        assert!(registry.has_active());
+
+        // 7. Monitor sleeps ONLY on mission close or Coordinator exit.
+        let mut closed = persisted.clone();
+        closed.status = "closed".to_owned();
+        let after_close = evaluate_workspace_mission(
+            &mut mission,
+            &coord,
+            &[done_a.clone(), done_b.clone()],
+            Some(&closed),
+            &members,
+            &agents,
+            520_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        );
+        assert!(after_close.is_empty());
+        assert_eq!(mission.monitor_state, WorkspaceMonitorState::Sleeping);
+
+        // Also test Coordinator exit puts active mission to sleep.
+        let mut coord_exited = coord.clone();
+        coord_exited.execution.state = TerminalState::Exited;
+        mission.monitor_state = WorkspaceMonitorState::Awake;
+        let _ = evaluate_workspace_mission(
+            &mut mission,
+            &coord_exited,
+            &[done_a, done_b],
+            Some(&persisted),
+            &members,
+            &agents,
+            530_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        );
         assert_eq!(mission.monitor_state, WorkspaceMonitorState::Sleeping);
         registry.commit(mission);
         assert!(!registry.has_active());
+    }
+
+    #[test]
+    fn check_workspace_swarms_posts_stall_with_seq_and_enqueues_internal_prompt() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::{
+            AgentSessionRow, ProjectKind, ProjectRow, RunMode, StoredActivity, WorkspaceKind,
+            WorkspaceRow, WorkspaceState, WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow,
+        };
+        use massorca_core_terminal::{
+            CreateSpec, ManagerConfig, ShellChoice, TerminalBackend, TerminalManager, pty::PtySize,
+            shell::EnvSnapshot,
+        };
+        use massorca_core_workspace::Workspaces;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let term_mgr = TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test"));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(term_mgr.clone()),
+            workspaces: Arc::new(Workspaces::new(
+                store.clone(),
+                Git::with_binary("git"),
+                dir.path().join("workspaces"),
+            )),
+            profile_dir: dir.path().join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: dir.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(KindSettingsStore::in_memory()),
+        });
+
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-live".to_owned(),
+                kind: ProjectKind::Folder,
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                name: "proj-live".to_owned(),
+                workspaces_root: dir.path().display().to_string(),
+                added_at: 1_000,
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "ws-live".to_owned(),
+                project_id: "proj-live".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "ws-live".to_owned(),
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: 1_000,
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe".to_owned(),
+            vec!["/C".to_owned(), "ping -n 30 127.0.0.1 > nul".to_owned()],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "sh".to_owned(),
+            vec!["-c".to_owned(), "sleep 30".to_owned()],
+        );
+        let spawn_live = |title: &str| {
+            term_mgr
+                .create(CreateSpec {
+                    workspace_id: "ws-live".to_owned(),
+                    cwd: dir.path().to_path_buf(),
+                    shell: Some(ShellChoice {
+                        program: program.clone(),
+                        args: args.clone(),
+                    }),
+                    env: BTreeMap::new(),
+                    size: PtySize { cols: 80, rows: 24 },
+                    title: Some(title.to_owned()),
+                    request_id: None,
+                    holds_secrets: false,
+                })
+                .expect("live terminal")
+        };
+        let coord_term = spawn_live("coord-live");
+        let child_term = spawn_live("child-live");
+
+        for (id, parent_id, title, term_id, activity) in [
+            (
+                "coord-1",
+                None,
+                Some("Coordinator"),
+                coord_term.id.clone(),
+                Some(StoredActivity {
+                    state: "working".to_owned(),
+                    outcome: None,
+                    source: "hook".to_owned(),
+                    at: 1_000,
+                    seen_at: None,
+                }),
+            ),
+            (
+                "child-stall",
+                Some("coord-1"),
+                Some("Lane A"),
+                child_term.id.clone(),
+                Some(StoredActivity {
+                    state: "waiting".to_owned(),
+                    outcome: None,
+                    source: "hook".to_owned(),
+                    at: 5_000,
+                    seen_at: None,
+                }),
+            ),
+        ] {
+            store
+                .insert_agent_session(&AgentSessionRow {
+                    id: id.to_owned(),
+                    kind: "claude".to_owned(),
+                    workspace_id: "ws-live".to_owned(),
+                    parent_id: parent_id.map(str::to_owned),
+                    title: title.map(str::to_owned),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: Some(term_id),
+                    request_id: None,
+                    created_at: 1_000,
+                    exit: None,
+                    activity,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: parent_id.is_some(),
+                    side_question_of: None,
+                })
+                .unwrap();
+        }
+
+        let persisted = WorkspaceSwarmMissionRow {
+            id: "ws-swarm-live".to_owned(),
+            workspace_id: "ws-live".to_owned(),
+            coordinator_session_id: "coord-1".to_owned(),
+            title: "Ship live".to_owned(),
+            goal: "Ship live".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        store
+            .init_workspace_swarm_mission(
+                &persisted,
+                &WorkspaceSwarmMemberRow {
+                    id: "m-coord".to_owned(),
+                    mission_id: persisted.id.clone(),
+                    name: "coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    session_id: Some("coord-1".to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "working".to_owned(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                },
+                &WorkspaceSwarmMemberRow {
+                    id: "m-mon".to_owned(),
+                    mission_id: persisted.id.clone(),
+                    name: "monitor".to_owned(),
+                    role: "monitor".to_owned(),
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "awake".to_owned(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                },
+            )
+            .unwrap();
+        store
+            .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                id: "m-lane-a".to_owned(),
+                mission_id: persisted.id.clone(),
+                name: "lane-a".to_owned(),
+                role: "worker".to_owned(),
+                session_id: Some("child-stall".to_owned()),
+                kind: Some("claude".to_owned()),
+                model: None,
+                effort: None,
+                task_title: Some("Lane A".to_owned()),
+                state: "waiting".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+
+        let registry = WorkspaceSwarmRegistry::default();
+        registry.register("coord-1", WorkspaceCommandKind::Swarm, 1_000);
+        let changed = check_workspace_swarms(
+            &store,
+            &registry,
+            &agents,
+            200_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        )
+        .expect("check workspace swarms");
+        assert_eq!(changed, vec!["coord-1".to_owned()]);
+
+        let board_msgs = store
+            .list_workspace_swarm_messages(&persisted.id, None, None)
+            .unwrap();
+        assert!(
+            board_msgs.iter().any(|m| m.sender == "monitor"
+                && m.signal.as_deref() == Some("stall")
+                && m.text.contains("@lane-a [stall]")),
+            "monitor must post [stall] to Swarm Board: {board_msgs:?}"
+        );
+        let queued = store.list_queued_prompts("coord-1").unwrap();
+        assert!(!queued.is_empty());
+        assert!(
+            queued
+                .iter()
+                .all(|q| q.internal && q.text.contains("[Swarm Board #")),
+            "monitor wakeups must be internal = true: {queued:?}"
+        );
+
+        let _ = term_mgr.close(&coord_term.id);
+        let _ = term_mgr.close(&child_term.id);
     }
 
     #[test]
@@ -1396,11 +1898,17 @@ mod tests {
         let agents = agents_over(&store, dir.path());
 
         let registry = WorkspaceSwarmRegistry::default();
-        registry.register("missing-coord", 1_000);
+        registry.register("missing-coord", WorkspaceCommandKind::Swarm, 1_000);
         assert!(registry.has_active());
 
-        let nudged = check_workspace_swarms(&registry, &agents, 25_000, DEFAULT_STALL_THRESHOLD_MS)
-            .expect("check workspace swarms");
+        let nudged = check_workspace_swarms(
+            &store,
+            &registry,
+            &agents,
+            25_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        )
+        .expect("check workspace swarms");
         assert!(nudged.is_empty());
         assert!(
             !registry.has_active(),

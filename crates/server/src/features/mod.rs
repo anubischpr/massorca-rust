@@ -51,6 +51,7 @@ pub(crate) mod workspace_commands;
 mod workspace_domain;
 mod workspace_setup;
 mod workspace_startup_agent;
+pub(crate) mod workspace_swarm;
 mod workspaces;
 
 pub(crate) use agent_restart::resume_after_restart;
@@ -138,6 +139,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (
         orchestration::register,
         orchestration::commands::descriptors,
+    ),
+    (
+        workspace_swarm::register,
+        workspace_swarm::commands::descriptors,
     ),
     (
         command_schema::register,

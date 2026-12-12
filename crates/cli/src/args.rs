@@ -179,6 +179,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: TeamCommand,
     },
+    /// Coordinates Workspace Swarm missions, persistent board posts, unlisted workers, and monitor lifecycle.
+    Swarm {
+        #[command(subcommand)]
+        command: crate::swarm::SwarmCommand,
+    },
     /// Creates, lists, shows, finishes and removes the tasks on a team's Board.
     Task {
         #[command(subcommand)]

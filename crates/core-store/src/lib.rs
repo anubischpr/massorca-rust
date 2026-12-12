@@ -36,6 +36,7 @@ mod team_routines;
 mod team_swarm;
 mod teams;
 mod terminal_refs;
+mod workspace_swarm;
 mod workspaces;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,6 +81,10 @@ pub use team_swarm::{
 };
 pub use teams::TeamRow;
 pub use terminal_refs::TerminalReferenceRow;
+pub use workspace_swarm::{
+    WorkspaceSwarmMemberRow, WorkspaceSwarmMessageRow, WorkspaceSwarmMissionRow,
+    WorkspaceSwarmSnapshotRow,
+};
 pub use workspaces::{
     TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceFlags, WorkspaceKind,
     WorkspaceParentLink, WorkspaceParentOrigin, WorkspaceRow, WorkspaceState,

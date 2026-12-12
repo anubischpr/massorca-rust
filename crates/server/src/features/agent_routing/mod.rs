@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use massorca_core_agents::{Agents, KindDecl};
 use massorca_core_store::{BotRow, Store};
@@ -323,12 +324,54 @@ impl TaskProfile {
     }
 }
 
-/// Complete smart-routing result for `agent.delegate`.
-#[derive(Debug, Clone)]
+/// In-flight per-kind reservations held between routing selection and session spawn so concurrent
+/// workers distribute across healthy labs instead of piling onto one kind.
+static ACTIVE_DELEGATE_RESERVATIONS: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// RAII reservation guard that releases a per-kind routing slot once the delegated spawn finishes or fails.
+#[derive(Debug)]
+pub(super) struct KindReservation {
+    kind: Option<String>,
+}
+
+impl KindReservation {
+    fn acquire(kind: &str) -> Self {
+        let mut guard = ACTIVE_DELEGATE_RESERVATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(kind.to_owned()).or_insert(0) += 1;
+        Self {
+            kind: Some(kind.to_owned()),
+        }
+    }
+}
+
+impl Drop for KindReservation {
+    fn drop(&mut self) {
+        let Some(kind) = self.kind.take() else {
+            return;
+        };
+        let mut guard = ACTIVE_DELEGATE_RESERVATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&kind) {
+            if *count <= 1 {
+                guard.remove(&kind);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Complete smart-routing result for `agent.delegate` and Workspace Swarm worker spawns.
+#[derive(Debug)]
 pub(super) struct DelegatedSelection {
     pub(super) decision: AutoRouteDecision,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
+    pub(super) _reservation: Option<KindReservation>,
 }
 
 /// Complete smart-routing result for an ephemeral Swarm worker.
@@ -410,8 +453,45 @@ pub(super) fn default_kind(store: &Store) -> Result<String, ErrorBody> {
     Ok(DEFAULT_KIND.to_owned())
 }
 
-/// Computes the smart routing decision (kind, model, effort) for `agent.delegate` using cached `UsageBook` snapshots
-/// and the prompt's [`TaskProfile`].
+/// Computes active per-kind load from real `Working` sessions, in-flight atomic routing reservations,
+/// and sibling `waiting` workers in the caller's active Workspace Swarm mission (never inflated by idle chats).
+pub(super) fn compute_active_loads(
+    agents: &Agents,
+    store: &Store,
+    parent_session_id: &str,
+) -> HashMap<String, usize> {
+    let mut loads = agents.active_working_kind_counts();
+    {
+        let reserved = ACTIVE_DELEGATE_RESERVATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (kind, count) in reserved.iter() {
+            *loads.entry(kind.clone()).or_insert(0) += *count;
+        }
+    }
+    if let Ok(Some(mission)) = store
+        .get_workspace_swarm_mission_by_coordinator(parent_session_id)
+        .or_else(|_| store.get_workspace_swarm_mission_by_member_session(parent_session_id))
+        && mission.status == "active"
+        && let Ok(members) = store.list_workspace_swarm_members(&mission.id)
+    {
+        for member in members {
+            if !matches!(member.role.as_str(), "worker" | "verifier") {
+                continue;
+            }
+            if member.state == "waiting"
+                && let Some(kind) = member.kind
+            {
+                // Waiting sibling slots not currently in `Working` still represent active sibling load.
+                *loads.entry(kind).or_insert(0) += 1;
+            }
+        }
+    }
+    loads
+}
+
+/// Computes the smart routing decision (kind, model, effort) for `agent.delegate` using cached `UsageBook` snapshots,
+/// real active `Working` + sibling reservations, and the prompt's [`TaskProfile`].
 pub(super) fn route_agent_delegate_smart(
     agents: &Agents,
     store: &Store,
@@ -419,26 +499,45 @@ pub(super) fn route_agent_delegate_smart(
     snapshots: &[AccountUsage],
     now_ms: i64,
 ) -> Result<DelegatedSelection, ErrorBody> {
+    route_agent_delegate_smart_with_role(agents, store, params, snapshots, now_ms, None, &[])
+}
+
+/// [`route_agent_delegate_smart`] with optional Swarm member `role` and excluded kinds for quota failover.
+pub(super) fn route_agent_delegate_smart_with_role(
+    agents: &Agents,
+    store: &Store,
+    params: &AgentDelegateParams,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    role: Option<&str>,
+    exclude_kinds: &[&str],
+) -> Result<DelegatedSelection, ErrorBody> {
     let pool = agents.delegable_kinds(params).map_err(ErrorBody::from)?;
     let default = default_kind(store)?;
     let candidates: Vec<KindCandidate> = pool
         .candidates
         .into_iter()
+        .filter(|entry| {
+            !exclude_kinds
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&entry.kind))
+        })
         .map(|entry| KindCandidate {
             kind: entry.kind,
             account: entry.account,
         })
         .collect();
-    let empty_loads = HashMap::new();
+    let loads = compute_active_loads(agents, store, &params.parent);
     let (_, mut decision) = decide_for_kinds_with_loads(
         &candidates,
         &pool.parent_kind,
         &default,
         snapshots,
         now_ms,
-        &empty_loads,
+        &loads,
     )?;
-    let profile = TaskProfile::assess(&params.prompt, None, params.read_only);
+    let reservation = KindReservation::acquire(&decision.chosen_kind);
+    let profile = TaskProfile::assess(&params.prompt, role, params.read_only);
     let (model, effort) = match agents.declared_kind(&decision.chosen_kind) {
         Ok(decl) => select_model_and_effort(
             &decl,
@@ -453,6 +552,7 @@ pub(super) fn route_agent_delegate_smart(
         decision,
         model,
         effort,
+        _reservation: Some(reservation),
     })
 }
 

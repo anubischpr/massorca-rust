@@ -574,6 +574,27 @@ async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageLis
     list(state, params).await
 }
 
+/// Refreshes accounts whose usage snapshot is missing or due, bounded by `timeout` so Swarm startup and
+/// smart routing get fresh telemetry without blocking indefinitely.
+pub(crate) async fn refresh_missing_or_stale(state: &Arc<AppState>, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, async {
+        let Ok(rows) = accounts(state).await else {
+            return;
+        };
+        let now = now_ms();
+        for row in &rows {
+            if signed_out(row) {
+                continue;
+            }
+            let key = (row.kind.clone(), row.id.clone());
+            if state.usage.due(&key, now) {
+                fetch_for(state, row, MIN_GAP_MS, false).await;
+            }
+        }
+    })
+    .await;
+}
+
 /// The accounts of kinds with a usage reader, filtered by `params`; an account asked for by id must exist.
 async fn selected(
     state: &AppState,

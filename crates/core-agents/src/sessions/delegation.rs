@@ -273,11 +273,7 @@ impl Agents {
                 Some(child),
             )
         };
-        let effective_is_bypass = effective_mode.as_deref().is_some_and(|mode| {
-            mode_tier(&child_decl.id, mode, Some(&child_decl)) == PermissionTier::Bypass
-        });
-        let child_prompt =
-            delegated_child_prompt(&params.prompt, params.read_only, effective_is_bypass);
+        let child_prompt = delegated_child_prompt(&params.prompt, params.read_only);
         let start_params = AgentStartParams {
             account: None,
             workspace: Some(workspace),
@@ -295,7 +291,7 @@ impl Agents {
             effort: params.effort,
             fast: params.fast,
             trust_vendor_home: None,
-            unlisted: false,
+            unlisted: params.unlisted,
             side_question_of: None,
             wire_prompt: None,
         };
@@ -418,6 +414,45 @@ impl Agents {
         for id in live_ids {
             if let Ok(Some(row)) = self.store().get_agent_session(&id) {
                 *counts.entry(row.kind).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Counts currently active (`Working`) sessions per kind without inflating with idle or done open chats.
+    pub fn active_working_kind_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut status_unsettled_ids: HashSet<String> = HashSet::new();
+        let mut typed_ids: HashSet<String> = HashSet::new();
+        for (id, run) in lock(&self.inner.status).iter() {
+            if run.typed_since_report {
+                typed_ids.insert(id.clone());
+            }
+            if !run.finished {
+                status_unsettled_ids.insert(id.clone());
+            }
+        }
+        let mut chat_working_ids: HashSet<String> = HashSet::new();
+        for (id, run) in lock(&self.inner.chat_runs).iter() {
+            if run.is_live() && !run.finished.load(std::sync::atomic::Ordering::SeqCst) {
+                chat_working_ids.insert(id.clone());
+            }
+        }
+        let mut counts = std::collections::HashMap::new();
+        if let Ok(rows) = self.store().list_agent_sessions(None) {
+            for row in rows {
+                if row.exit.is_some() {
+                    continue;
+                }
+                let is_working = match row.activity.as_ref().map(|act| act.state.as_str()) {
+                    Some("working") => true,
+                    Some(_) => typed_ids.contains(&row.id) || chat_working_ids.contains(&row.id),
+                    None => {
+                        status_unsettled_ids.contains(&row.id) || chat_working_ids.contains(&row.id)
+                    }
+                };
+                if is_working {
+                    *counts.entry(row.kind).or_insert(0) += 1;
+                }
             }
         }
         counts
@@ -562,6 +597,10 @@ impl Agents {
         if let Some(token) = &params.token {
             self.check_run_token(&parent_id, token)?;
         }
+        let parent_initiated = params
+            .token
+            .as_deref()
+            .is_some_and(|token| self.run_token_matches(&parent_id, token));
         let child = self.view(row)?;
         if child.brought_back_at_ms.is_some() {
             return Err(already_brought_back(&child.id));
@@ -581,7 +620,8 @@ impl Agents {
         let child_workspace = workspaces.show_workspace(&child.workspace_id)?;
         let mut merge_commit = None;
         if params.merge && child.workspace_id != parent.workspace_id {
-            merge_commit = Some(self.merge_child(&parent, &child_workspace, repo)?);
+            merge_commit =
+                Some(self.merge_child(&parent, &child_workspace, repo, parent_initiated)?);
         }
 
         // Merge, then mark: when the mark fails after a merge, the error carries the merge commit, so a refused retry
@@ -637,14 +677,16 @@ impl Agents {
         })
     }
 
-    /// Merges the child workspace's branch into the parent's worktree (0055, step 2). The parent must not be working,
-    /// no other session may write in its workspace, and its worktree must be clean with no rebase or merge stopped in it;
-    /// a conflict is aborted and reported with its paths. Returns the merge commit.
+    /// Merges the child workspace's branch into the parent's worktree (0055, step 2). The parent must not be working
+    /// unless the parent run itself initiated bring-back with its run token, no other session may write in its
+    /// workspace, and its worktree must be clean with no rebase or merge stopped in it; a conflict is aborted and
+    /// reported with its paths. Returns the merge commit.
     fn merge_child(
         &self,
         parent: &AgentSession,
         child_workspace: &Workspace,
         repo: &dyn RepoOps,
+        parent_initiated: bool,
     ) -> Result<String, AgentError> {
         let branch = child_workspace.branch.as_deref().ok_or_else(|| {
             AgentError::new(
@@ -670,7 +712,7 @@ impl Agents {
             ));
         }
         // Held until the merge ends: no prompt to the parent and no start in its workspace can land meanwhile.
-        let _claim = self.claim_for_merge(&parent.id, &parent_workspace.id)?;
+        let _claim = self.claim_for_merge(&parent.id, &parent_workspace.id, parent_initiated)?;
         let dir = Path::new(&parent_workspace.path);
         if let Some(operation) = repo.operation_in_progress(dir)? {
             return Err(AgentError::new(
@@ -708,12 +750,14 @@ impl Agents {
 
     /// Claims the parent's workspace for a merge (0055). Under the start gate, so no start slips in, it checks that no
     /// session other than the parent writes there (`agent.workspace_busy`). Under the status lock, so no prompt slips
-    /// in, it reads the parent's activity again (`agent.parent_busy` while it works or has a prompt it has not answered)
-    /// and lists the workspace as merging. The claim ends when it is dropped.
+    /// in, it reads the parent's activity again (`agent.parent_busy` while a third party calls during an active turn;
+    /// a parent-initiated call carrying the parent's authenticated run token is allowed while the parent waits on tool
+    /// execution) and lists the workspace as merging. The claim ends when it is dropped.
     fn claim_for_merge(
         &self,
         parent_id: &str,
         workspace_id: &str,
+        parent_initiated: bool,
     ) -> Result<MergeClaim<'_>, AgentError> {
         let _gate = lock(&self.inner.start_gate);
         for row in self.store().list_agent_sessions(Some(workspace_id))? {
@@ -735,20 +779,22 @@ impl Agents {
         }
         let mut live = lock(&self.inner.status);
         let parent = self.view_with(&mut live, self.reload(parent_id)?)?;
-        let working = parent
-            .activity
-            .as_ref()
-            .is_some_and(|activity| activity.state == ActivityState::Working)
-            || live
-                .get(parent_id)
-                .is_some_and(|run| run.typed_since_report);
-        if working {
-            return Err(AgentError::new(
-                codes::AGENT_PARENT_BUSY,
-                format!(
-                    "the parent session {parent_id} is working; bring the child back once it is not"
-                ),
-            ));
+        if !parent_initiated {
+            let working = parent
+                .activity
+                .as_ref()
+                .is_some_and(|activity| activity.state == ActivityState::Working)
+                || live
+                    .get(parent_id)
+                    .is_some_and(|run| run.typed_since_report);
+            if working {
+                return Err(AgentError::new(
+                    codes::AGENT_PARENT_BUSY,
+                    format!(
+                        "the parent session {parent_id} is working; bring the child back once it is not"
+                    ),
+                ));
+            }
         }
         if !lock(&self.inner.merging).insert(workspace_id.to_owned()) {
             return Err(merging_busy(workspace_id));
@@ -1093,6 +1139,23 @@ fn pick_first_mode(decl: &KindDecl, candidates: &[&str]) -> Option<String> {
         .map(|&id| id.to_owned())
 }
 
+fn read_only_mode_for_child(parent_mode: Option<&str>, child_decl: &KindDecl) -> Option<String> {
+    let candidates: &[&str] = if parent_mode == Some("read-only-never") {
+        &["read-only-never", "read-only", "plan"]
+    } else {
+        &["plan", "read-only", "read-only-never"]
+    };
+    pick_first_mode(child_decl, candidates).or_else(|| {
+        child_decl
+            .permission_modes
+            .iter()
+            .find(|m| {
+                mode_tier(&child_decl.id, &m.id, Some(child_decl)) == PermissionTier::ReadOnly
+            })
+            .map(|m| m.id.clone())
+    })
+}
+
 fn map_cross_kind_mode(
     parent_kind: &str,
     parent_mode: &str,
@@ -1103,7 +1166,14 @@ fn map_cross_kind_mode(
     if child_decl.permission_modes.is_empty() {
         return None;
     }
-    match mode_tier(parent_kind, parent_mode, parent_decl) {
+    let tier = mode_tier(parent_kind, parent_mode, parent_decl);
+    if read_only
+        && tier != PermissionTier::Bypass
+        && let Some(ro_mode) = read_only_mode_for_child(Some(parent_mode), child_decl)
+    {
+        return Some(ro_mode);
+    }
+    match tier {
         PermissionTier::Bypass => child_decl
             .permission_modes
             .iter()
@@ -1153,6 +1223,14 @@ fn resolve_delegate_permission_mode(
 ) -> Option<String> {
     if let Some(mode) = requested {
         return Some(mode.to_owned());
+    }
+    let parent_tier = parent_effective_tier(parent, parent_decl);
+    if read_only
+        && parent_tier != PermissionTier::Bypass
+        && let Some(ro_mode) =
+            read_only_mode_for_child(parent.mode.permission_mode.as_deref(), child_decl)
+    {
+        return Some(ro_mode);
     }
     let parent_mode = parent.mode.permission_mode.as_deref()?;
     if child_decl.id == parent.kind {
@@ -1374,10 +1452,67 @@ impl Agents {
             tracing::warn!(parent = %parent.id, child = %child.id, "a child finished; its parent's queue is full or unreadable, so it is not told");
             return Some(parent.id);
         }
+        let swarm_member = self
+            .store()
+            .get_workspace_swarm_member_by_session(&child.id)
+            .ok()
+            .flatten()
+            .and_then(|member| {
+                let mission = self
+                    .store()
+                    .get_workspace_swarm_mission(&member.mission_id)
+                    .ok()
+                    .flatten()?;
+                (mission.status == "active" && mission.coordinator_session_id == parent.id)
+                    .then_some((mission, member))
+            });
+        let (notice_text, is_internal) = if let Some((mission, member)) = swarm_member {
+            let new_state = if outcome == "done" { "done" } else { "stopped" };
+            let signal = if outcome == "done" { "done" } else { "blocked" };
+            let now = now_ms();
+            let _ = self.store().update_workspace_swarm_member_state(
+                &mission.id,
+                &member.name,
+                new_state,
+                now,
+            );
+            let board_text = if outcome == "done" {
+                format!(
+                    "@coordinator [done] {} ({}) finished turn.",
+                    member.name, child.id
+                )
+            } else {
+                format!(
+                    "@coordinator [blocked] {} ({}) ended: {outcome}.",
+                    member.name, child.id
+                )
+            };
+            let posted = self.store().insert_workspace_swarm_message(
+                &mission.id,
+                &member.name,
+                &board_text,
+                Some(signal),
+                r#"["coordinator"]"#,
+                now,
+            );
+            let wakeup = match posted {
+                Ok(msg) => format!(
+                    "[Swarm Board #{}] {} [{}] ({}) — {outcome}. Inspect via `massorca agent status {} --json` or `massorca swarm read`.",
+                    msg.seq, member.name, signal, child.id, child.id
+                ),
+                Err(_) => format!(
+                    "[Swarm Board] {} [{}] ({}) — {outcome}. Inspect via `massorca agent status {} --json` or `massorca swarm read`.",
+                    member.name, signal, child.id, child.id
+                ),
+            };
+            (wakeup, true)
+        } else {
+            (child_notice(child, outcome), false)
+        };
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: parent.id.clone(),
-            text: child_notice(child, outcome),
+            text: notice_text,
             request_id: Some(request_id),
             at: now_ms(),
             // The service writes it and it holds no secret, so a parent run that holds vault secrets still takes it.
@@ -1385,7 +1520,7 @@ impl Agents {
             attachments_json: "[]".to_owned(),
             reply_to_json: None,
             wire_text: None,
-            internal: false,
+            internal: is_internal,
         });
         match stored {
             Ok(row) => {
@@ -1503,10 +1638,10 @@ fn one_line(text: &str, max: usize) -> String {
     line.trim().to_owned()
 }
 
-/// Prepends read-only delegation discipline instructions when a read-only child inherits a bypass permission mode,
-/// keeping the original prompt intact when writing, non-bypass, or if prepending would exceed prompt limits.
-fn delegated_child_prompt(prompt: &str, read_only: bool, bypass_mode: bool) -> String {
-    if !read_only || !bypass_mode || prompt.trim().is_empty() {
+/// Prepends read-only delegation discipline instructions unconditionally whenever `read_only` is true,
+/// keeping the original prompt intact when writing, blank, or if prepending would exceed prompt limits.
+fn delegated_child_prompt(prompt: &str, read_only: bool) -> String {
+    if !read_only || prompt.trim().is_empty() {
         return prompt.to_owned();
     }
     let candidate = format!("{READ_ONLY_DELEGATION_INSTRUCTION}\n\n{prompt}");
@@ -1984,7 +2119,57 @@ then report"
             Some("plan")
         );
 
-        // Auto / accept-edits tier maps equivalently.
+        // Non-bypass parents (`auto`, `acceptEdits`, `accept-edits`, `default`, `None`) downgrade `--read-only`
+        // children to a read-only mode across both same-kind and cross-kind delegations.
+        for (p_kind, p_mode, p_decl) in [
+            ("claude", Some("auto"), &claude),
+            ("claude", Some("acceptEdits"), &claude),
+            ("claude", Some("default"), &claude),
+            ("claude", None, &claude),
+            ("codex", Some("auto"), &codex),
+            ("antigravity", Some("accept-edits"), &antigravity),
+        ] {
+            let parent = parent_in(p_kind, p_mode);
+            assert_eq!(
+                super::resolve_delegate_permission_mode(&parent, Some(p_decl), &claude, None, true)
+                    .as_deref(),
+                Some("plan"),
+                "{p_kind}:{p_mode:?} -> claude read-only"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(&parent, Some(p_decl), &codex, None, true)
+                    .as_deref(),
+                Some("read-only"),
+                "{p_kind}:{p_mode:?} -> codex read-only"
+            );
+            assert_eq!(
+                super::resolve_delegate_permission_mode(
+                    &parent,
+                    Some(p_decl),
+                    &antigravity,
+                    None,
+                    true
+                )
+                .as_deref(),
+                Some("plan"),
+                "{p_kind}:{p_mode:?} -> antigravity read-only"
+            );
+        }
+
+        // Kinds without a read-only mode (like gentle-shell) still keep a valid mode and rely on prompt discipline.
+        assert_eq!(
+            super::resolve_delegate_permission_mode(
+                &parent_in("claude", Some("auto")),
+                Some(&claude),
+                &gentle,
+                None,
+                true,
+            )
+            .as_deref(),
+            Some("auto")
+        );
+
+        // Auto / accept-edits tier maps equivalently for writing children.
         let accept_parent = parent_in("claude", Some("acceptEdits"));
         assert_eq!(
             super::resolve_delegate_permission_mode(
@@ -3681,21 +3866,264 @@ then report"
     }
 
     #[test]
-    fn read_only_bypass_delegation_prepends_read_only_discipline_instruction() {
-        let augmented = super::delegated_child_prompt("Audit auth flow", true, true);
+    fn read_only_delegation_prepends_read_only_discipline_instruction() {
+        let augmented = super::delegated_child_prompt("Audit auth flow", true);
         assert!(augmented.starts_with(super::READ_ONLY_DELEGATION_INSTRUCTION));
         assert!(augmented.ends_with("Audit auth flow"));
         check_prompt(&augmented).unwrap();
 
-        // Writing or non-bypass prompts stay untouched.
+        // Writing or blank prompts stay untouched.
         assert_eq!(
-            super::delegated_child_prompt("Audit auth flow", false, true),
+            super::delegated_child_prompt("Audit auth flow", false),
             "Audit auth flow"
         );
-        assert_eq!(
-            super::delegated_child_prompt("Audit auth flow", true, false),
-            "Audit auth flow"
-        );
+        assert_eq!(super::delegated_child_prompt("   ", true), "   ");
+    }
+
+    #[test]
+    fn parent_initiated_bring_back_succeeds_while_parent_is_working() {
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let parent = AgentSessionRow {
+            terminal_id: None,
+            exit: None,
+            activity: Some(massorca_core_store::StoredActivity {
+                state: "working".to_owned(),
+                outcome: None,
+                source: "hook".to_owned(),
+                at: now_ms(),
+                seen_at: None,
+            }),
+            ..session_row(&workspace_id, None)
+        };
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        let plan = crate::launch::LaunchPlan {
+            program,
+            args,
+            env: BTreeMap::new(),
+            remove_env: Vec::new(),
+            files: Vec::new(),
+            agent_ref: None,
+            pending_prompt: None,
+            holds_secrets: false,
+            mcp_servers: Vec::new(),
+            subagents: Vec::new(),
+        };
+        let chat_run = agents
+            .spawn_chat_run(crate::sessions::chat::ChatLaunch {
+                session: &parent.id,
+                token: "parent-token".to_owned(),
+                plan,
+                workspace_id: &workspace_id,
+                cwd: &workspace_path,
+                adapter: Box::new(crate::chat::TestAdapter::default()),
+                mention: None,
+            })
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &parent,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&chat_run.run_id),
+                false,
+            )
+            .unwrap();
+
+        let child = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&child).unwrap();
+
+        let child_ws = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap();
+        // Calling claim_for_merge directly verifies parent_initiated bypasses AGENT_PARENT_BUSY while preserving
+        // third-party protection when parent_initiated is false.
+        let busy_err = agents
+            .claim_for_merge(&parent.id, &child_ws.id, false)
+            .err()
+            .expect("non-parent call must fail while parent works");
+        assert_eq!(busy_err.code, codes::AGENT_PARENT_BUSY);
+
+        let claim = agents
+            .claim_for_merge(&parent.id, &child_ws.id, true)
+            .expect("parent-initiated claim succeeds while parent works");
+        drop(claim);
+
+        // Full bring_back with parent's run token succeeds while parent is Working.
+        let brought = agents
+            .bring_back(
+                &AgentBringBackParams {
+                    child: child.id.clone(),
+                    merge: false,
+                    prompt: false,
+                    token: Some("parent-token".to_owned()),
+                },
+                &NoGit,
+            )
+            .expect("parent-initiated bring_back succeeds");
+        assert!(brought.child.brought_back_at_ms.is_some());
+        agents.stop_chat_run(&parent.id, true);
+    }
+
+    #[test]
+    fn active_working_kind_counts_excludes_idle_and_done_sessions() {
+        let (agents, workspace_id, _profile) = service();
+        let make = |kind: &str, state: &str| AgentSessionRow {
+            kind: kind.to_owned(),
+            exit: None,
+            terminal_id: None,
+            activity: Some(massorca_core_store::StoredActivity {
+                state: state.to_owned(),
+                outcome: None,
+                source: "hook".to_owned(),
+                at: now_ms(),
+                seen_at: None,
+            }),
+            ..session_row(&workspace_id, None)
+        };
+        agents
+            .store()
+            .insert_agent_session(&make("claude", "working"))
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session(&make("claude", "done"))
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session(&make("codex", "idle"))
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session(&make("codex", "working"))
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session(&make("codex", "working"))
+            .unwrap();
+
+        let counts = agents.active_working_kind_counts();
+        assert_eq!(counts.get("claude").copied(), Some(1));
+        assert_eq!(counts.get("codex").copied(), Some(2));
+    }
+
+    #[test]
+    fn queue_child_notice_routes_workspace_swarm_worker_to_board_with_internal_wakeup() {
+        let (agents, workspace_id, _profile) = service();
+        let parent = claude_row(&workspace_id, None);
+        let child = AgentSessionRow {
+            unlisted: true,
+            ..session_row(&workspace_id, Some(&parent.id))
+        };
+        agents.store().insert_agent_session(&parent).unwrap();
+        agents.store().insert_agent_session(&child).unwrap();
+
+        let mission = massorca_core_store::WorkspaceSwarmMissionRow {
+            id: "ws-mission-1".to_owned(),
+            workspace_id: workspace_id.clone(),
+            coordinator_session_id: parent.id.clone(),
+            title: "Swarm".to_owned(),
+            goal: "Test".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        let coord_member = massorca_core_store::WorkspaceSwarmMemberRow {
+            id: "m-coord".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "coordinator".to_owned(),
+            role: "coordinator".to_owned(),
+            session_id: Some(parent.id.clone()),
+            kind: Some("claude".to_owned()),
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "working".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let monitor_member = massorca_core_store::WorkspaceSwarmMemberRow {
+            id: "m-monitor".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "monitor".to_owned(),
+            role: "monitor".to_owned(),
+            session_id: None,
+            kind: None,
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "awake".to_owned(),
+            created_at_ms: 1_001,
+            updated_at_ms: 1_001,
+        };
+        let worker_member = massorca_core_store::WorkspaceSwarmMemberRow {
+            id: "m-worker".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "lane-a".to_owned(),
+            role: "worker".to_owned(),
+            session_id: Some(child.id.clone()),
+            kind: Some("codex".to_owned()),
+            model: None,
+            effort: None,
+            task_title: Some("Do work".to_owned()),
+            state: "working".to_owned(),
+            created_at_ms: 1_002,
+            updated_at_ms: 1_002,
+        };
+        agents
+            .store()
+            .init_workspace_swarm_mission(&mission, &coord_member, &monitor_member)
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_member(&worker_member)
+            .unwrap();
+
+        {
+            let live = lock(&agents.inner.status);
+            let notified = agents.queue_child_notice(&live, &child, "done", "done:1");
+            assert_eq!(notified.as_deref(), Some(parent.id.as_str()));
+        }
+
+        let msgs = agents
+            .store()
+            .list_workspace_swarm_messages(&mission.id, None, None)
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].sender, "lane-a");
+        assert_eq!(msgs[0].signal.as_deref(), Some("done"));
+        assert!(msgs[0].text.contains("@coordinator [done]"));
+
+        let member = agents
+            .store()
+            .get_workspace_swarm_member(&mission.id, "lane-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(member.state, "done");
+
+        let queued = agents.store().list_queued_prompts(&parent.id).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].internal, "swarm wakeup must set internal = true");
+        assert!(queued[0].text.contains("[Swarm Board #"));
     }
 
     #[test]

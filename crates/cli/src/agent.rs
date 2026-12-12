@@ -258,6 +258,9 @@ pub struct AgentDelegateArgs {
     /// Pick the child's agent kind automatically by cached `usage/1` quota headroom. Cannot be combined with --kind.
     #[arg(long, conflicts_with = "kind")]
     pub auto: bool,
+    /// Hide the delegated child session from normal Sidebar and Child sessions lists (for swarm workers).
+    #[arg(long)]
+    pub unlisted: bool,
 }
 
 #[derive(Debug, Args)]
@@ -857,7 +860,7 @@ pub async fn execute(
                     effort: args.effort,
                     fast: args.fast.then_some(true),
                     auto: args.auto,
-                    unlisted: false,
+                    unlisted: args.unlisted,
                 })
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);

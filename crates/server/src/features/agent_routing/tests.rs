@@ -335,3 +335,193 @@ fn routing_prefers_sooner_reset_and_distributes_batch_load_across_subscriptions(
             .expect("second pick distributes");
     assert_eq!(second.kind, "claude");
 }
+
+#[test]
+fn active_loads_include_working_sessions_reservations_and_mission_siblings_not_idle_chats() {
+    use massorca_core_store::{
+        AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, StoredActivity, WorkspaceKind,
+        WorkspaceRow, WorkspaceState, WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow,
+    };
+
+    use std::sync::Arc;
+
+    use massorca_core_agents::{
+        Agents, AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+    };
+    use massorca_core_git::Git;
+    use massorca_core_terminal::{
+        ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+    };
+    use massorca_core_workspace::Workspaces;
+
+    use super::{KindReservation, compute_active_loads};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("in-memory store");
+    let agents = Agents::new(AgentsConfig {
+        store: store.clone(),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
+        workspaces: Arc::new(Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            dir.path().join("workspaces"),
+        )),
+        profile_dir: dir.path().join("profile"),
+        massorca_bin: std::path::PathBuf::from("massorca"),
+        conversations_default: dir.path().join("conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::current()),
+        kind_settings: Some(KindSettingsStore::in_memory()),
+    });
+
+    store
+        .insert_project(&ProjectRow {
+            id: "p1".to_owned(),
+            kind: ProjectKind::Folder,
+            path: dir.path().display().to_string(),
+            path_key: dir.path().display().to_string(),
+            name: "p1".to_owned(),
+            workspaces_root: dir.path().display().to_string(),
+            added_at: 1_000,
+            base_ref: None,
+            icon: None,
+        })
+        .unwrap();
+    store
+        .insert_workspace(&WorkspaceRow {
+            in_place: false,
+            id: "ws-1".to_owned(),
+            project_id: "p1".to_owned(),
+            kind: WorkspaceKind::Folder,
+            name: "ws-1".to_owned(),
+            path: dir.path().display().to_string(),
+            path_key: dir.path().display().to_string(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: 1_000,
+            comment: None,
+            name_generated: false,
+        })
+        .unwrap();
+
+    let insert_session = |id: &str, kind: &str, state: &str| {
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                workspace_id: "ws-1".to_owned(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: 1_000,
+                exit: None,
+                activity: Some(StoredActivity {
+                    state: state.to_owned(),
+                    outcome: None,
+                    source: "hook".to_owned(),
+                    at: 1_000,
+                    seen_at: None,
+                }),
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .unwrap();
+    };
+
+    insert_session("coord-1", "claude", "working");
+    // Old idle/done chats must NOT inflate active load.
+    insert_session("old-idle-1", "codex", "idle");
+    insert_session("old-done-1", "codex", "done");
+
+    let mission = WorkspaceSwarmMissionRow {
+        id: "m1".to_owned(),
+        workspace_id: "ws-1".to_owned(),
+        coordinator_session_id: "coord-1".to_owned(),
+        title: "Swarm".to_owned(),
+        goal: "Distribute".to_owned(),
+        status: "active".to_owned(),
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+        closed_at_ms: None,
+    };
+    store
+        .init_workspace_swarm_mission(
+            &mission,
+            &WorkspaceSwarmMemberRow {
+                id: "mc".to_owned(),
+                mission_id: "m1".to_owned(),
+                name: "coordinator".to_owned(),
+                role: "coordinator".to_owned(),
+                session_id: Some("coord-1".to_owned()),
+                kind: Some("claude".to_owned()),
+                model: None,
+                effort: None,
+                task_title: None,
+                state: "working".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+            &WorkspaceSwarmMemberRow {
+                id: "mm".to_owned(),
+                mission_id: "m1".to_owned(),
+                name: "monitor".to_owned(),
+                role: "monitor".to_owned(),
+                session_id: None,
+                kind: None,
+                model: None,
+                effort: None,
+                task_title: None,
+                state: "awake".to_owned(),
+                created_at_ms: 1_001,
+                updated_at_ms: 1_001,
+            },
+        )
+        .unwrap();
+    store
+        .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+            id: "mw1".to_owned(),
+            mission_id: "m1".to_owned(),
+            name: "lane-a".to_owned(),
+            role: "worker".to_owned(),
+            session_id: Some("s-w1".to_owned()),
+            kind: Some("antigravity".to_owned()),
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "waiting".to_owned(),
+            created_at_ms: 1_002,
+            updated_at_ms: 1_002,
+        })
+        .unwrap();
+
+    let loads_before = compute_active_loads(&agents, &store, "coord-1");
+    assert_eq!(loads_before.get("claude").copied(), Some(1));
+    assert_eq!(loads_before.get("codex").copied(), None);
+    assert_eq!(loads_before.get("antigravity").copied(), Some(1));
+
+    // Holding an atomic reservation increments load while the guard is alive and releases on drop.
+    let guard = KindReservation::acquire("codex");
+    let loads_during = compute_active_loads(&agents, &store, "coord-1");
+    assert_eq!(loads_during.get("codex").copied(), Some(1));
+    drop(guard);
+    let loads_after = compute_active_loads(&agents, &store, "coord-1");
+    assert_eq!(loads_after.get("codex").copied(), None);
+}

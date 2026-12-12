@@ -1,15 +1,18 @@
 //! Workspace slash commands (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`):
 //! - Parses leading `/massorca:*` commands from Workspace prompts (`start`, `chat_start`, `prompt`, `queue`).
 //! - Augments each command with its structured execution protocol while keeping the original command header intact
-//!   so transcript inline command pills continue to render cleanly.
-//! - Tracks active Workspace `/massorca:swarm` missions in a lightweight zero-cost registry watched by the shared
-//!   `swarm_monitor` loop.
+//!   so transcript inline command pills continue to render cleanly (without parenthesized `(/massorca:...)`
+//!   fragments inside internal banners that would trigger duplicate pills).
+//! - Tracks active Workspace `/massorca:swarm` and `/massorca:boost` missions in a lightweight zero-cost registry
+//!   watched by the shared `swarm_monitor` loop, and auto-initializes persistent Workspace Swarm missions.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use massorca_core_store::now_ms;
 
+use super::{usage, workspace_swarm};
 use crate::context::AppState;
 
 /// Canonical slash command tokens supported in Workspaces.
@@ -19,6 +22,8 @@ pub(crate) const CMD_PLAN: &str = "/massorca:plan";
 
 /// Default maximum number of concurrent child worker sessions recommended to a Workspace Swarm Coordinator.
 const SWARM_MAX_CONCURRENT_WORKERS: usize = 4;
+/// Bounded wait for background usage refresh on Swarm / Boost startup.
+const STARTUP_USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Which `/massorca:*` workspace command was invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +102,7 @@ fn render_augmented_prompt(parsed: &ParsedWorkspaceCommand) -> String {
         format!("{} {}", parsed.kind.token(), parsed.objective)
     };
     let objective_line = if parsed.objective.is_empty() {
-        "No explicit objective was supplied after the command; use the active conversation context or ask one concise clarifying question before acting."
+        "No explicit objective was supplied after the command; inspect the active workspace context and ask one concise clarifying question if the goal is still ambiguous before acting."
     } else {
         parsed.objective.as_str()
     };
@@ -106,66 +111,72 @@ fn render_augmented_prompt(parsed: &ParsedWorkspaceCommand) -> String {
         WorkspaceCommandKind::Swarm => format!(
             "{header}\n\n\
 [MassOrca Workspace Swarm Protocol]\n\
-You are promoted to Coordinator for this Workspace session. Do not wait for pre-created bots; spawn and orchestrate ephemeral worker sessions dynamically.\n\
+You are promoted to Coordinator for this Workspace Swarm mission (auto-initialized on the Swarm Board; verify or customize with `massorca swarm status` / `massorca swarm init`). Do not wait for pre-created bots; spawn and orchestrate unlisted ephemeral workers dynamically using the `massorca swarm` CLI.\n\
 \n\
 Objective:\n\
 {objective_line}\n\
 \n\
 Operating rules:\n\
-1. Map scope first: briefly inspect the relevant files and partition the work into disjoint parallel lanes with strict, non-overlapping file ownership.\n\
-2. Dynamic worker spawning: delegate independent lanes via `massorca agent delegate` (cap at most {SWARM_MAX_CONCURRENT_WORKERS} concurrent active child sessions at once). Use `--read-only --same-workspace` for read-only exploration/verification lanes; let writing workers run in their own worktrees (never pass `--same-workspace` for writing children on git worktrees).\n\
-3. Dedicated verifier lane: spawn a read-only `verifier` worker after implementation lanes finish to independently audit diffs, formatting, lints, and tests before final sign-off.\n\
-4. Waiting and completion: rely on MassOrca's automatic child completion notices or wait with `massorca agent status <CHILD> --until done --timeout <SECS>`. NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
-5. Integration and synthesis: inspect results with `massorca agent status <CHILD> --json`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, resolve any issues, and deliver one concise final synthesis.\n\
-6. Progress visibility: maintain a clear `Plan`, keep an up-to-date ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) as milestones complete, and summarize `Child sessions` and `Results` so the Session summary stays accurate.\n\
-7. Shared Monitor: MassOrca's lightweight Monitor is watching this mission for stalled children (>120s) and pending approvals; it may enqueue concise `[Monitor]` nudges into this session without editing code or killing processes."
+1. Map scope first: briefly inspect the relevant files and partition the work into disjoint parallel per-task lanes with strict, non-overlapping file ownership.\n\
+2. Dynamic worker spawning via `massorca swarm`: spawn each per-task worker with `massorca swarm add <name> --brief \"...\"` (cap at most {SWARM_MAX_CONCURRENT_WORKERS} concurrent active workers at once). Omit `--kind` by default so MassOrca routes each worker across healthy labs by remaining quota, reset window, active load, and task profile; pass `--read-only` for exploration/audit lanes and let writing workers run in isolated worktrees (never pass `--same-workspace` for writing children on git worktrees). If spawning directly via `massorca agent delegate`, always pass `--unlisted`.\n\
+3. Dedicated verifier lane: whenever any code/config edits occur or 3+ workers run, spawn a dedicated read-only `verifier` (`massorca swarm add verifier --role verifier --read-only --brief \"...\"`) to independently audit diffs, formatting, lints, and tests before final sign-off.\n\
+4. Swarm Board & waiting: coordinate peer handoffs and completion signals (`[done]`, `[blocked]`, `[ready-for-review]`, `[changes-requested]`) on the Swarm Board (`massorca swarm post`, `massorca swarm read`, `massorca swarm wait`). Rely on automatic internal board wakeups or wait with `massorca swarm wait` / `massorca agent status <CHILD> --until done --timeout <SECS>`. NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
+5. Model failover & cleanup: switch a stalled/quota-limited worker's model with `massorca swarm model <member> <model>`, stop unneeded workers with `massorca swarm kill <member>`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, close the mission with `massorca swarm close --summary \"...\"`, and deliver one concise final synthesis.\n\
+6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) as waves complete so Session summary stays accurate.\n\
+7. Continuous Monitor: MassOrca's Monitor (`Awake`/`Sleeping`, 0 cost at rest) stays awake across waves until `massorca swarm close` or Coordinator exit, posting `[stall]` with `#seq` to the Swarm Board (never polluting main chat) and never editing code or killing processes."
         ),
         WorkspaceCommandKind::Boost => format!(
             "{header}\n\n\
-[MassOrca Deep Research & Synthesis Mode (/massorca:boost)]\n\
-Run a rigorous, evidence-backed deep analysis before proposing or making changes.\n\
+[MassOrca Boost Pipeline]\n\
+Run a rigorous, multi-agent iterative pipeline matching Antigravity Boost.\n\
 \n\
 Objective:\n\
 {objective_line}\n\
 \n\
+Phase 1 — Mode Classification:\n\
+- **`DeepCoder`** (DEFAULT for bugs, race conditions, deadlocks, algorithms, refactors, feature implementations, or any change request): implement the complete solution and focused tests, then run up to **3 independent `--read-only` Challenger rounds** (`massorca agent delegate --read-only --same-workspace --unlisted`) actively trying to break the live diff (edge cases, concurrency, error paths, contract regressions). Fix every valid Challenger finding and re-verify tests/lints after each round before concluding.\n\
+- **`DeepInvestigator`** (strictly read-only ONLY when the user explicitly asks for root-cause analysis, audit, or explanation without code edits): spawn parallel `--read-only --same-workspace --unlisted` explorers to investigate independent hypotheses, then run a **round-2 independent falsification pass** challenging the primary hypothesis before delivering evidence-backed findings (`path:line`).\n\
+\n\
 Operating rules:\n\
-1. No premature edits: stay read-only during research. Do not edit source files, commit, or mutate workspace state unless the user explicitly asks to implement afterward.\n\
-2. Parallel read-only exploration: when the question spans multiple independent modules, logs, or hypotheses, spawn parallel read-only explorers with `massorca agent delegate --read-only --same-workspace` and wait using automatic completion notices or `massorca agent status <CHILD> --until done --timeout <SECS>` (never `--until exited`).\n\
-3. Strict evidence: ground every claim in concrete code (`path:line`), test results, or observed logs. Verify assumptions directly instead of speculating.\n\
-4. Structured synthesis: deliver (a) root-cause / architectural findings with citations, (b) explicit alternatives and tradeoffs, (c) risks and unknowns, and (d) a concrete verification plan.\n\
-5. Progress tracking: include a concise ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) when tracking multi-part research so Session summary stays clear."
+1. Waiting & completion: wait via automatic completion notices or `massorca agent status <CHILD> --until done --timeout <SECS>` — NEVER use `--until exited`.\n\
+2. Evidence & discipline: ground every claim in observed code (`path:line`), diffs, and real test/lint output.\n\
+3. Progress visibility: include a concise ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
         ),
         WorkspaceCommandKind::Plan => format!(
             "{header}\n\n\
-[MassOrca Read-Only Planning Mode (/massorca:plan)]\n\
-You are in strictly read-only planning mode. Explore the codebase, design a complete execution plan, and STOP for explicit user approval before editing any files.\n\
+[MassOrca Read-Only Planning Mode]\n\
+You are in strictly read-only planning mode. Explore the codebase, resolve real ambiguities, design a complete execution plan, run a quick review pass, and STOP for explicit user confirmation before editing any files.\n\
 \n\
 Objective:\n\
 {objective_line}\n\
 \n\
 Operating rules:\n\
 1. Strictly read-only: inspect files, search code, and run read-only checks only. NEVER create, modify, or delete repository files, and NEVER run mutating commands.\n\
-2. Structured output: present your response with:\n\
-   - `## Plan`: ordered, concrete implementation steps naming exact files, interfaces, and scope boundaries.\n\
+2. Discovery & clarifying questions: inspect the codebase first; whenever real ambiguity, missing constraints, or meaningful architecture/UX tradeoffs remain (even when an objective was passed), ask concise, targeted clarifying questions (one focused round) and wait for the user's answer before locking down the final plan.\n\
+3. Structured plan output: present your plan with these sections:\n\
+   - `## Goal & Scope`: crisp problem statement, non-goals, and affected components.\n\
+   - `## Plan`: ordered, concrete implementation steps naming exact files, interfaces, and boundaries.\n\
    - An ```orca-checklist``` fenced code block containing `- [ ] <step>` items so MassOrca populates the Session summary checklist automatically.\n\
-   - `## Risks`: edge cases, compatibility/regression hazards, and key tradeoffs.\n\
-   - `## Verification criteria`: exact build, lint, and test commands (plus observable acceptance checks) that prove completion.\n\
-3. Approval gate: end by asking for explicit user approval (or feedback on open decisions) and wait before performing any edits."
+   - `## Tradeoffs & Risks`: alternatives considered, edge cases, and regression hazards.\n\
+   - `## Verification criteria`: exact build, lint, and test commands (plus observable acceptance checks).\n\
+   - `## Open decisions`: remaining questions or explicit defaults awaiting user sign-off.\n\
+4. Iterative review & confirmation gate: double-check the plan against codebase invariants (optionally using a `--read-only --same-workspace --unlisted` reviewer if complex) and end by asking for explicit user confirmation before performing any edits."
         ),
     }
 }
 
-/// Lifecycle state of the shared Monitor for a Workspace `/massorca:swarm` mission.
+/// Lifecycle state of the shared Monitor for a Workspace mission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceMonitorState {
     Awake,
     Sleeping,
 }
 
-/// One active Workspace `/massorca:swarm` mission watched by the shared Monitor.
+/// One active Workspace command mission (`/massorca:swarm` or `/massorca:boost`) watched by the shared Monitor.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspaceSwarmMission {
     pub(crate) coordinator_session_id: String,
+    pub(crate) kind: WorkspaceCommandKind,
     pub(crate) started_at_ms: i64,
     pub(crate) saw_children: bool,
     pub(crate) monitor_state: WorkspaceMonitorState,
@@ -173,7 +184,7 @@ pub(crate) struct WorkspaceSwarmMission {
     pub(crate) last_nudge_by_key: HashMap<String, i64>,
 }
 
-/// In-memory registry of active Workspace `/massorca:swarm` missions (zero-cost when empty).
+/// In-memory registry of active Workspace Swarm / Boost missions (zero-cost when empty).
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceSwarmRegistry {
     missions: Mutex<HashMap<String, WorkspaceSwarmMission>>,
@@ -187,32 +198,60 @@ pub(crate) fn workspace_swarm_registry() -> &'static WorkspaceSwarmRegistry {
     &WORKSPACE_SWARMS
 }
 
-/// Registers an active Workspace `/massorca:swarm` mission and wakes the shared Monitor.
-pub(crate) fn register_workspace_swarm(state: &AppState, session_id: &str) {
-    workspace_swarm_registry().register(session_id, now_ms());
-    state.swarm_wakeup.notify_one();
-}
-
-/// Registers any multi-round Workspace command (`/massorca:swarm` or `/massorca:boost`) for monitoring.
+/// Registers any multi-round Workspace command (`/massorca:swarm` or `/massorca:boost`) for monitoring,
+/// auto-initializes persistent Swarm missions, and triggers a bounded background usage refresh when needed.
 pub(crate) fn register_monitored_command(
-    state: &std::sync::Arc<AppState>,
+    state: &Arc<AppState>,
     session_id: &str,
     kind: WorkspaceCommandKind,
-    _objective: &str,
+    objective: &str,
 ) {
-    if kind == WorkspaceCommandKind::Swarm {
-        register_workspace_swarm(state, session_id);
+    match kind {
+        WorkspaceCommandKind::Swarm => {
+            workspace_swarm::auto_init_for_session(state, session_id, objective);
+            workspace_swarm_registry().register(session_id, kind, now_ms());
+            state.swarm_wakeup.notify_one();
+            trigger_bounded_usage_refresh(state);
+        }
+        WorkspaceCommandKind::Boost => {
+            workspace_swarm_registry().register(session_id, kind, now_ms());
+            state.swarm_wakeup.notify_one();
+            trigger_bounded_usage_refresh(state);
+        }
+        WorkspaceCommandKind::Plan => {}
     }
 }
 
+fn trigger_bounded_usage_refresh(state: &Arc<AppState>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let state = Arc::clone(state);
+    handle.spawn(async move {
+        usage::refresh_missing_or_stale(&state, STARTUP_USAGE_REFRESH_TIMEOUT).await;
+    });
+}
+
 impl WorkspaceSwarmRegistry {
-    /// Registers (or refreshes) an active Workspace swarm mission for `coordinator_session_id`.
-    pub(crate) fn register(&self, coordinator_session_id: &str, now: i64) {
+    /// Registers (or refreshes) an active monitored mission for `coordinator_session_id`.
+    pub(crate) fn register(
+        &self,
+        coordinator_session_id: &str,
+        kind: WorkspaceCommandKind,
+        now: i64,
+    ) {
         let mut guard = self.missions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get_mut(coordinator_session_id)
+            && existing.monitor_state == WorkspaceMonitorState::Awake
+            && existing.kind == kind
+        {
+            return;
+        }
         guard.insert(
             coordinator_session_id.to_owned(),
             WorkspaceSwarmMission {
                 coordinator_session_id: coordinator_session_id.to_owned(),
+                kind,
                 started_at_ms: now,
                 saw_children: false,
                 monitor_state: WorkspaceMonitorState::Awake,
@@ -222,7 +261,13 @@ impl WorkspaceSwarmRegistry {
         );
     }
 
-    /// True while at least one Workspace swarm mission is awake and needs monitoring.
+    /// Puts `coordinator_session_id`'s mission to sleep immediately (e.g. on `workspace.swarm.close`).
+    pub(crate) fn sleep(&self, coordinator_session_id: &str) {
+        let mut guard = self.missions.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(coordinator_session_id);
+    }
+
+    /// True while at least one Workspace swarm or boost mission is awake and needs monitoring.
     pub(crate) fn has_active(&self) -> bool {
         let guard = self.missions.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -230,7 +275,7 @@ impl WorkspaceSwarmRegistry {
             .any(|mission| mission.monitor_state == WorkspaceMonitorState::Awake)
     }
 
-    /// Returns snapshots of all currently awake Workspace swarm missions.
+    /// Returns snapshots of all currently awake Workspace missions.
     pub(crate) fn list_active(&self) -> Vec<WorkspaceSwarmMission> {
         let guard = self.missions.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -307,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_swarm_prompt_with_coordinator_protocol_and_never_until_exited() {
+    fn rewrites_swarm_prompt_with_swarm_cli_verifier_and_no_parenthesized_pill_dupes() {
         let intercepted = intercept_prompt("/massorca:swarm refactor billing").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Swarm);
         assert_eq!(intercepted.objective, "refactor billing");
@@ -316,9 +361,11 @@ mod tests {
                 .prompt
                 .starts_with("/massorca:swarm refactor billing\n")
         );
+        assert!(!intercepted.prompt.contains("(/massorca:"));
         assert!(intercepted.prompt.contains("Coordinator"));
-        assert!(intercepted.prompt.contains("disjoint parallel lanes"));
-        assert!(intercepted.prompt.contains("massorca agent delegate"));
+        assert!(intercepted.prompt.contains("massorca swarm add"));
+        assert!(intercepted.prompt.contains("massorca swarm close"));
+        assert!(intercepted.prompt.contains("--unlisted"));
         assert!(intercepted.prompt.contains("verifier"));
         assert!(intercepted.prompt.contains("--until done"));
         assert!(intercepted.prompt.contains("NEVER use `--until exited`"));
@@ -327,24 +374,32 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_boost_prompt_with_deep_research_and_no_premature_edits() {
-        let intercepted = intercept_prompt("/massorca:boost audit websocket reconnects").unwrap();
+    fn rewrites_boost_prompt_with_deep_coder_challenger_and_deep_investigator() {
+        let intercepted = intercept_prompt("/massorca:boost fix websocket reconnect race").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Boost);
-        assert_eq!(intercepted.objective, "audit websocket reconnects");
+        assert_eq!(intercepted.objective, "fix websocket reconnect race");
         assert!(
             intercepted
                 .prompt
-                .starts_with("/massorca:boost audit websocket reconnects\n")
+                .starts_with("/massorca:boost fix websocket reconnect race\n")
         );
-        assert!(intercepted.prompt.contains("No premature edits"));
-        assert!(intercepted.prompt.contains("--read-only --same-workspace"));
+        assert!(!intercepted.prompt.contains("(/massorca:"));
+        assert!(intercepted.prompt.contains("DeepCoder"));
+        assert!(intercepted.prompt.contains("Challenger"));
+        assert!(intercepted.prompt.contains("DeepInvestigator"));
+        assert!(intercepted.prompt.contains("falsification"));
+        assert!(
+            intercepted
+                .prompt
+                .contains("--read-only --same-workspace --unlisted")
+        );
         assert!(intercepted.prompt.contains("--until done"));
-        assert!(intercepted.prompt.contains("tradeoffs"));
-        assert!(intercepted.prompt.contains("verification plan"));
+        assert!(intercepted.prompt.contains("NEVER use `--until exited`"));
+        assert!(intercepted.prompt.contains("orca-checklist"));
     }
 
     #[test]
-    fn rewrites_plan_prompt_as_strictly_read_only_with_checklist_and_approval_gate() {
+    fn rewrites_plan_prompt_with_discovery_questions_structured_sections_and_gate() {
         let intercepted = intercept_prompt("/massorca:plan add rate limiting").unwrap();
         assert_eq!(intercepted.kind, WorkspaceCommandKind::Plan);
         assert_eq!(intercepted.objective, "add rate limiting");
@@ -353,24 +408,30 @@ mod tests {
                 .prompt
                 .starts_with("/massorca:plan add rate limiting\n")
         );
+        assert!(!intercepted.prompt.contains("(/massorca:"));
         assert!(intercepted.prompt.contains("Strictly read-only"));
+        assert!(intercepted.prompt.contains("clarifying questions"));
+        assert!(intercepted.prompt.contains("## Goal & Scope"));
         assert!(intercepted.prompt.contains("## Plan"));
         assert!(intercepted.prompt.contains("orca-checklist"));
-        assert!(intercepted.prompt.contains("## Risks"));
+        assert!(intercepted.prompt.contains("## Tradeoffs & Risks"));
         assert!(intercepted.prompt.contains("## Verification criteria"));
-        assert!(intercepted.prompt.contains("explicit user approval"));
+        assert!(intercepted.prompt.contains("## Open decisions"));
+        assert!(intercepted.prompt.contains("explicit user confirmation"));
     }
 
     #[test]
-    fn workspace_swarm_registry_tracks_wake_and_sleep_lifecycle() {
+    fn workspace_swarm_registry_tracks_swarm_and_boost_wake_and_sleep_lifecycle() {
         let registry = WorkspaceSwarmRegistry::default();
         assert!(!registry.has_active());
 
-        registry.register("coord-1", 1_000);
+        registry.register("coord-1", WorkspaceCommandKind::Swarm, 1_000);
+        registry.register("boost-1", WorkspaceCommandKind::Boost, 1_100);
         assert!(registry.has_active());
-        assert_eq!(registry.list_active().len(), 1);
+        assert_eq!(registry.list_active().len(), 2);
 
         let mut mission = registry.get("coord-1").expect("registered mission");
+        assert_eq!(mission.kind, WorkspaceCommandKind::Swarm);
         mission.saw_children = true;
         mission.last_check_at_ms = Some(21_000);
         registry.commit(mission.clone());
@@ -379,7 +440,10 @@ mod tests {
 
         mission.monitor_state = WorkspaceMonitorState::Sleeping;
         registry.commit(mission);
-        assert!(!registry.has_active());
         assert!(registry.get("coord-1").is_none());
+        assert!(registry.has_active(), "boost-1 still awake");
+
+        registry.sleep("boost-1");
+        assert!(!registry.has_active());
     }
 }
