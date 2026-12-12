@@ -1509,7 +1509,8 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
         Some("First inspected line\nSecond verified line".to_owned())
     );
 
-    // Clicking Reply loads the reply banner above the session composer and Cancel dismisses it.
+    // Clicking Reply loads the reply banner above the session composer; clicking it jumps and highlights `answer`,
+    // and Cancel dismisses it.
     let reply_bounds = cx
         .debug_bounds("icon-button:transcript-reply-answer")
         .expect("assistant reply button");
@@ -1519,6 +1520,22 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
     assert!(cx.debug_bounds("session-replying").is_some());
     assert!(cx.debug_bounds("session-reply-author").is_some());
     assert!(cx.debug_bounds("session-reply-preview-text").is_some());
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-answer")
+            .is_none()
+    );
+
+    let jump_bounds = cx
+        .debug_bounds("session-reply-preview-jump")
+        .expect("reply banner jump target");
+    cx.simulate_click(jump_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-answer")
+            .is_some(),
+        "clicking reply banner highlights referenced bubble"
+    );
 
     let cancel_reply = cx
         .debug_bounds("icon-button:session-reply-cancel")
@@ -1528,7 +1545,7 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
     draw(cx);
     assert!(cx.debug_bounds("session-replying").is_none());
 
-    // Drag-select multiline assistant text, verify Ctrl+C + floating pill -> Side question.
+    // Drag-select multiline assistant text, verify Ctrl+C + floating pill -> Side question opens Work Panel.
     let select_answer = |cx: &mut VisualTestContext| {
         let bounds = cx
             .debug_bounds("transcript-message-text-answer")
@@ -1563,29 +1580,43 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
     cx.run_until_parked();
     draw(cx);
     assert!(cx.debug_bounds("transcript-selection-pill").is_none());
-    assert!(cx.debug_bounds("session-side-question-banner").is_some());
-
-    // Composer is focused right after picking Side question; typing + Enter sends contextual ask
-    // and accepted reply clears the banner.
-    cx.simulate_input("Why did it verify twice?");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    let (params, reply) = prompt_call(&mut rig.script).expect("side question prompt sent");
-    assert_eq!(params.session, "s1");
     assert!(
-        params
-            .text
-            .starts_with("Side question (about Claude Code):")
+        cx.debug_bounds("session-side-question-banner").is_none(),
+        "side question opens in Work panel instead of main composer banner"
     );
-    assert!(params.text.contains("> First inspected line"));
-    assert!(params.text.contains("Why did it verify twice?"));
-    let _ = reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
-    cx.run_until_parked();
-    draw(cx);
-    assert!(cx.debug_bounds("session-side-question-banner").is_none());
+    assert!(
+        cx.debug_bounds("work-side-question-sq-1").is_some(),
+        "ephemeral side question tab opens in Work panel"
+    );
+    let mut started_sq = None;
+    let mut main_prompts = 0usize;
+    while let Some(cmd) = rig.script.next() {
+        match cmd {
+            Command::Chat(crate::service::ChatCommand::Start { params, .. }) => {
+                started_sq = Some(params);
+            }
+            Command::AgentPrompt { .. } => {
+                main_prompts += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(main_prompts, 0, "main session must stay untouched");
+    let sq_params = started_sq.expect("side question calls agent.chat.start");
+    assert!(sq_params.read_only);
+    assert!(sq_params.unlisted);
+    assert_eq!(sq_params.side_question_of.as_deref(), Some("s1"));
+    assert_eq!(sq_params.workspace.as_deref(), Some("w1"));
+    assert_eq!(sq_params.kind, "claude");
+    assert!(
+        sq_params
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("First inspected line")),
+        "seed prompt carries selected excerpt"
+    );
 
-    // Floating Quote loads reply banner and prepends quote block to next sent prompt.
+    // Floating Quote loads reply banner and sends clean text with `reply_to` metadata (no raw `> `).
     select_answer(cx);
     let quote_btn = cx
         .debug_bounds("button:transcript-selection-quote")
@@ -1599,7 +1630,156 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    let (params, _reply) = prompt_call(&mut rig.script).expect("quoted prompt sent");
-    assert!(params.text.starts_with("> First inspected line"));
-    assert!(params.text.ends_with("Follow up on this."));
+    let (params, reply) = prompt_call(&mut rig.script).expect("quoted prompt sent");
+    assert_eq!(params.text, "Follow up on this.");
+    assert!(!params.text.starts_with('>'));
+    let reply_ref = params
+        .reply_to
+        .expect("reply_to metadata attached to AgentPromptParams");
+    assert_eq!(reply_ref.item_id, "answer");
+    assert_eq!(reply_ref.speaker, "Claude Code");
+    assert!(reply_ref.preview.contains("First inspected line"));
+    assert!(reply_ref.is_excerpt);
+    let _ = reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-replying").is_none());
+}
+
+#[gpui::test]
+fn chat_session_omits_session_header_and_terminal_arm_deduplicates_kind(cx: &mut TestAppContext) {
+    // Chat sessions omit session-header completely to reclaim vertical space.
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    assert!(
+        cx.debug_bounds("session-header").is_none(),
+        "chat session must omit redundant session-header"
+    );
+
+    // Terminal-arm session whose title matches its kind omits the duplicated kind label.
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![s1(false, None)]);
+    assert!(cx.debug_bounds("session-header").is_some());
+    assert!(cx.debug_bounds("session-arm").is_some());
+    assert!(
+        cx.debug_bounds("session-kind").is_none(),
+        "duplicated kind label omitted when title == kind"
+    );
+
+    // Terminal-arm session with a custom title shows the kind label beside it.
+    let mut titled = s1(false, None);
+    titled.title = Some("Fix auth bug".to_owned());
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![titled]);
+    assert!(cx.debug_bounds("session-header").is_some());
+    assert!(cx.debug_bounds("session-kind").is_some());
+}
+
+#[gpui::test]
+fn queued_chat_reply_sends_reply_to_without_raw_quote_prefix(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let mut busy_chat = chat_s1(false);
+    busy_chat.activity = Some(Activity {
+        state: ActivityState::Working,
+        ..crate::service::fixtures::base_activity()
+    });
+    let (mut rig, cx) = queue_rig(cx, vec![kind(false)], vec![busy_chat], Some(Vec::new()));
+    let mut transcript = crate::model::chat_transcript::ChatTranscript::default();
+    transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+        cursor: ChatCursor {
+            ..crate::service::fixtures::base_chat_cursor()
+        },
+        items: vec![ChatItem {
+            id: "a1".to_owned(),
+            position: 1,
+            seq: 1,
+            body: ChatItemBody::AssistantMessage {
+                text: "Working on step one".to_owned(),
+                state: MessageState::Completed,
+            },
+            ..crate::service::fixtures::base_chat_item()
+        }],
+        ..crate::service::fixtures::base_chat_snapshot()
+    })));
+    rig.shell.update(cx, |shell, _| {
+        shell.chat_transcripts.insert("s1".to_owned(), transcript);
+    });
+    draw(cx);
+    cx.run_until_parked();
+
+    click(cx, "icon-button:transcript-reply-a1");
+    draw(cx);
+    assert!(cx.debug_bounds("session-replying").is_some());
+
+    type_and_queue(&rig, cx, "Please check edge cases too.");
+    let Some(QueueCommand::Add { params, .. }) = queue_call(&mut rig.script) else {
+        panic!("queued prompt sent to service");
+    };
+    assert_eq!(params.text, "Please check edge cases too.");
+    assert!(!params.text.starts_with('>'));
+    let reply_ref = params
+        .reply_to
+        .expect("reply_to attached to AgentQueueParams");
+    assert_eq!(reply_ref.item_id, "a1");
+    assert_eq!(reply_ref.speaker, "Claude Code");
+    assert_eq!(reply_ref.preview, "Working on step one");
+    assert!(!reply_ref.is_excerpt);
+}
+
+#[gpui::test]
+fn sent_user_message_quote_card_jumps_and_highlights_referenced_row(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatReplyRef, ChatSnapshot, MessageState,
+    };
+
+    let (rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let mut transcript = crate::model::chat_transcript::ChatTranscript::default();
+    transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+        cursor: ChatCursor {
+            ..crate::service::fixtures::base_chat_cursor()
+        },
+        items: vec![
+            ChatItem {
+                id: "a1".to_owned(),
+                position: 1,
+                seq: 1,
+                body: ChatItemBody::AssistantMessage {
+                    text: "Root cause identified in parser.".to_owned(),
+                    state: MessageState::Completed,
+                },
+                ..crate::service::fixtures::base_chat_item()
+            },
+            ChatItem {
+                id: "u2".to_owned(),
+                position: 2,
+                seq: 2,
+                body: ChatItemBody::UserMessage {
+                    text: "Let us patch it.".to_owned(),
+                    reply_to: Some(ChatReplyRef {
+                        item_id: "a1".to_owned(),
+                        speaker: "Claude Code".to_owned(),
+                        preview: "Root cause identified in parser.".to_owned(),
+                        is_excerpt: false,
+                    }),
+                },
+                ..crate::service::fixtures::base_chat_item()
+            },
+        ],
+        ..crate::service::fixtures::base_chat_snapshot()
+    })));
+    rig.shell.update(cx, |shell, _| {
+        shell.chat_transcripts.insert("s1".to_owned(), transcript);
+    });
+    draw(cx);
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("transcript-quote-u2").is_some());
+    assert!(cx.debug_bounds("transcript-row-highlighted-a1").is_none());
+
+    click(cx, "transcript-quote-jump-u2");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-a1").is_some(),
+        "clicking sent quote card highlights referenced bubble"
+    );
 }

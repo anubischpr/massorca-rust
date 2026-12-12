@@ -19,6 +19,7 @@ use crate::components::secret_request_card::{SecretAction, SecretState};
 struct Host {
     rows: Rc<Vec<TranscriptRow>>,
     host: Option<SharedString>,
+    jump_to: Option<(u64, SharedString)>,
     asked: Rc<RefCell<Vec<TranscriptAction>>>,
     /// How many times the list said its first row is in view.
     reached: Rc<Cell<u32>>,
@@ -30,6 +31,7 @@ impl Render for Host {
         let reached = self.reached.clone();
         TranscriptView::new("transcript", self.rows.clone())
             .host_unreachable(self.host.clone())
+            .jump_to(self.jump_to.clone())
             .on_action(move |action, _, _| asked.borrow_mut().push(action))
             .on_reach_top(move |_, _| reached.set(reached.get() + 1))
     }
@@ -53,6 +55,7 @@ fn open(
     let (view, cx) = cx.add_window_view(|_, _| Host {
         rows: Rc::new(rows),
         host,
+        jump_to: None,
         asked: sink,
         reached: Rc::default(),
     });
@@ -101,6 +104,7 @@ fn text_rows_draw_in_timeline_order(cx: &mut TestAppContext) {
         TranscriptRow::UserMessage {
             id: "ask".into(),
             text: "Fix the parser.".into(),
+            reply_to: None,
         },
         prose("answer", "Reading the parser now."),
         TranscriptRow::Thinking {
@@ -560,6 +564,7 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
     let rows = vec![TranscriptRow::UserMessage {
         id: "ask".into(),
         text: sample.into(),
+        reply_to: None,
     }];
     let (_view, _asked, cx) = open(cx, rows, None);
 
@@ -627,6 +632,7 @@ fn user_and_assistant_messages_support_copy_reply_and_floating_selection_pill_ac
         TranscriptRow::UserMessage {
             id: "u1".into(),
             text: "First line of user ask\nSecond line of user ask".into(),
+            reply_to: None,
         },
         prose("a1", "Alpha paragraph line one\nBeta paragraph line two"),
     ];
@@ -736,4 +742,63 @@ fn user_and_assistant_messages_support_copy_reply_and_floating_selection_pill_ac
         &actions[1],
         TranscriptAction::SideQuestion { message_id, .. } if message_id == "a1"
     ));
+}
+
+#[test]
+fn jump_highlight_alpha_holds_for_500ms_then_eases_out_over_1000ms() {
+    assert_eq!(highlight_alpha(Duration::ZERO, false), 1.0);
+    assert_eq!(highlight_alpha(Duration::from_millis(499), false), 1.0);
+    let mid = highlight_alpha(Duration::from_millis(1000), false);
+    assert!(
+        (mid - 0.25).abs() < 1e-4,
+        "quadratic ease-out halfway through fade is 0.25, got {mid}"
+    );
+    assert_eq!(highlight_alpha(Duration::from_millis(1500), false), 0.0);
+    assert_eq!(highlight_alpha(Duration::from_millis(2000), false), 0.0);
+
+    // Reduced motion holds full opacity until duration expires without fade animation.
+    assert_eq!(highlight_alpha(Duration::from_millis(1000), true), 1.0);
+    assert_eq!(highlight_alpha(Duration::from_millis(1500), true), 0.0);
+}
+
+#[gpui::test]
+fn referential_quote_card_clicks_and_external_jump_highlight_target_row(cx: &mut TestAppContext) {
+    let rows = vec![
+        prose("a1", "Original assistant explanation"),
+        TranscriptRow::UserMessage {
+            id: "u2".into(),
+            text: "Can you double-check that?".into(),
+            reply_to: Some(TranscriptReplyRef {
+                item_id: "a1".into(),
+                speaker: "Claude Code".into(),
+                preview: "Original assistant explanation".into(),
+                is_excerpt: false,
+            }),
+        },
+    ];
+    let (view, _asked, cx) = open(cx, rows, None);
+
+    assert!(cx.debug_bounds("transcript-quote-u2").is_some());
+    assert!(cx.debug_bounds("transcript-quote-bar-u2").is_some());
+    assert!(cx.debug_bounds("transcript-quote-author-u2").is_some());
+    assert!(cx.debug_bounds("transcript-quote-jump-u2").is_some());
+    assert!(cx.debug_bounds("transcript-row-highlighted-a1").is_none());
+
+    // Clicking the referential quote card inside the user bubble jumps to and highlights `a1`.
+    click(cx, "transcript-quote-jump-u2");
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-a1").is_some(),
+        "clicking quote card highlights referenced assistant row"
+    );
+
+    // External jump_to request highlights `u2`.
+    view.update(cx, |host, cx| {
+        host.jump_to = Some((1, "u2".into()));
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-u2").is_some(),
+        "external jump_to highlights target row"
+    );
 }

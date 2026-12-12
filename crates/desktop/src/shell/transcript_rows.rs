@@ -7,7 +7,8 @@ use massorca_protocol::methods::chat as wire;
 use massorca_ui::components::diff_view::{DiffModel, FileStatus};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::transcript::{
-    ApprovalRow, ApprovalState, NoticeLevel, StepRow, StepState, TranscriptRow, TurnState,
+    ApprovalRow, ApprovalState, NoticeLevel, StepRow, StepState, TranscriptReplyRef, TranscriptRow,
+    TurnState,
 };
 
 use crate::model::chat_transcript::ChatTranscript;
@@ -41,9 +42,15 @@ pub(super) fn transcript_rows(
 fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
-        wire::ChatItemBody::UserMessage { text, .. } => TranscriptRow::UserMessage {
+        wire::ChatItemBody::UserMessage { text, reply_to } => TranscriptRow::UserMessage {
             id,
             text: text.clone().into(),
+            reply_to: reply_to.as_ref().map(|reply| TranscriptReplyRef {
+                item_id: reply.item_id.clone().into(),
+                speaker: reply.speaker.clone().into(),
+                preview: reply.preview.clone().into(),
+                is_excerpt: reply.is_excerpt,
+            }),
         },
         wire::ChatItemBody::AssistantMessage { text, .. } => TranscriptRow::Prose {
             id,
@@ -805,5 +812,67 @@ mod tests {
                 "Edit in this project's local settings",
             ]
         );
+    }
+
+    #[test]
+    fn user_message_preserves_referential_reply_to_metadata() {
+        let transcript = transcript(
+            vec![
+                item(
+                    "u1",
+                    1,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Check that detail".to_owned(),
+                        reply_to: Some(wire::ChatReplyRef {
+                            item_id: "a0".to_owned(),
+                            speaker: "Claude Code".to_owned(),
+                            preview: "Original paragraph".to_owned(),
+                            is_excerpt: false,
+                        }),
+                    },
+                ),
+                item(
+                    "u2",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Why this specific line?".to_owned(),
+                        reply_to: Some(wire::ChatReplyRef {
+                            item_id: "a1".to_owned(),
+                            speaker: "Claude Code".to_owned(),
+                            preview: "selected excerpt".to_owned(),
+                            is_excerpt: true,
+                        }),
+                    },
+                ),
+            ],
+            None,
+        );
+
+        let rows = transcript_rows(&transcript, &[]);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::UserMessage {
+                id,
+                text,
+                reply_to: Some(reply),
+            } if id == "u1"
+                && text == "Check that detail"
+                && reply.item_id == "a0"
+                && reply.speaker == "Claude Code"
+                && reply.preview == "Original paragraph"
+                && !reply.is_excerpt
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::UserMessage {
+                id,
+                text,
+                reply_to: Some(reply),
+            } if id == "u2"
+                && text == "Why this specific line?"
+                && reply.item_id == "a1"
+                && reply.preview == "selected excerpt"
+                && reply.is_excerpt
+        ));
     }
 }

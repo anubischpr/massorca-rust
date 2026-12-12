@@ -77,6 +77,93 @@ pub struct TerminalStrip {
     pub selected: Option<usize>,
 }
 
+/// Metadata for an ephemeral side-question tab in a workspace's Work panel strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideQuestionTab {
+    pub id: String,
+    pub workspace_id: String,
+    pub parent_session_id: String,
+    pub title: String,
+    pub loading: bool,
+}
+
+/// One tab in a workspace's Work panel strip: either a terminal or an ephemeral side question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkStripTab {
+    Terminal(TerminalTab),
+    SideQuestion(SideQuestionTab),
+}
+
+/// Per-workspace override selecting an active side-question tab over the workspace's terminal tab.
+/// When absent for a workspace, [`work_strip`] defers to the terminal selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkPanelSelection {
+    side_question_by_workspace: BTreeMap<String, String>,
+}
+
+impl WorkPanelSelection {
+    pub fn select_side_question(&mut self, workspace: &str, tab_id: &str) {
+        self.side_question_by_workspace
+            .insert(workspace.to_owned(), tab_id.to_owned());
+    }
+
+    /// Clears any side-question tab override for `workspace`, returning selection to terminals.
+    pub fn clear_workspace(&mut self, workspace: &str) {
+        self.side_question_by_workspace.remove(workspace);
+    }
+
+    /// Drops any workspace override referencing a closed side-question tab.
+    pub fn forget_side_question(&mut self, tab_id: &str) {
+        self.side_question_by_workspace
+            .retain(|_, selected| selected != tab_id);
+    }
+
+    pub fn selected_side_question(&self, workspace: &str) -> Option<&str> {
+        self.side_question_by_workspace
+            .get(workspace)
+            .map(String::as_str)
+    }
+}
+
+/// A workspace's combined Work panel strip: terminals first, then ephemeral side-question tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkStrip {
+    pub tabs: Vec<WorkStripTab>,
+    pub selected: Option<usize>,
+}
+
+/// Combines a workspace's terminal tabs and ephemeral side-question tabs into one ordered strip.
+pub fn work_strip(
+    terminals: &TerminalStrip,
+    side_questions: &[SideQuestionTab],
+    workspace: &str,
+    selection: &WorkPanelSelection,
+) -> WorkStrip {
+    let mut tabs: Vec<WorkStripTab> = terminals
+        .tabs
+        .iter()
+        .cloned()
+        .map(WorkStripTab::Terminal)
+        .collect();
+    tabs.extend(
+        side_questions
+            .iter()
+            .filter(|tab| tab.workspace_id == workspace)
+            .cloned()
+            .map(WorkStripTab::SideQuestion),
+    );
+    let chosen_sq = selection.selected_side_question(workspace).and_then(|id| {
+        tabs.iter().position(|tab| match tab {
+            WorkStripTab::SideQuestion(sq) => sq.id == id,
+            WorkStripTab::Terminal(_) => false,
+        })
+    });
+    let selected = chosen_sq
+        .or_else(|| terminals.selected.filter(|&index| index < tabs.len()))
+        .or((!tabs.is_empty()).then_some(0));
+    WorkStrip { tabs, selected }
+}
+
 /// The strip of `workspace`, from the terminals the store holds.
 pub fn terminal_strip(
     state: &StoreState,
@@ -321,5 +408,56 @@ mod tests {
             terminal_strip_with_pinned(&state, "w1", &TerminalSelection::default(), &pinned);
         let pinned_ids: Vec<&str> = with_pinned.tabs.iter().map(|tab| tab.id.as_str()).collect();
         assert_eq!(pinned_ids, vec!["t-plain", "t-agent"]);
+    }
+
+    fn side_q(id: &str, workspace: &str) -> SideQuestionTab {
+        SideQuestionTab {
+            id: id.to_owned(),
+            workspace_id: workspace.to_owned(),
+            parent_session_id: "s1".to_owned(),
+            title: "Side question".to_owned(),
+            loading: false,
+        }
+    }
+
+    #[test]
+    fn work_strip_coexists_terminals_and_side_questions_per_workspace() {
+        let terminals = terminal_strip(&two_in_w1(), "w1", &TerminalSelection::default());
+        let side_questions = vec![side_q("sq-1", "w1"), side_q("sq-2", "w2")];
+        let mut selection = WorkPanelSelection::default();
+
+        // Without side-question override, terminal selection remains active.
+        let initial = work_strip(&terminals, &side_questions, "w1", &selection);
+        assert_eq!(initial.tabs.len(), 3);
+        assert_eq!(initial.selected, Some(0));
+        assert!(matches!(initial.tabs[2], WorkStripTab::SideQuestion(ref sq) if sq.id == "sq-1"));
+
+        // Selecting the side question activates it without losing terminal tabs.
+        selection.select_side_question("w1", "sq-1");
+        let on_sq = work_strip(&terminals, &side_questions, "w1", &selection);
+        assert_eq!(on_sq.selected, Some(2));
+
+        // Switching back to a terminal clears the override cleanly.
+        selection.clear_workspace("w1");
+        let back_to_term = work_strip(&terminals, &side_questions, "w1", &selection);
+        assert_eq!(back_to_term.selected, Some(0));
+
+        // Closing the active side question falls back to the selected terminal tab.
+        selection.select_side_question("w1", "sq-1");
+        selection.forget_side_question("sq-1");
+        let after_close = work_strip(&terminals, &[], "w1", &selection);
+        assert_eq!(after_close.tabs.len(), 2);
+        assert_eq!(after_close.selected, Some(0));
+
+        // Workspace without terminals still selects its side question tab.
+        let only_sq = work_strip(
+            &TerminalStrip::default(),
+            &side_questions,
+            "w2",
+            &WorkPanelSelection::default(),
+        );
+        assert_eq!(only_sq.tabs.len(), 1);
+        assert_eq!(only_sq.selected, Some(0));
+        assert!(matches!(only_sq.tabs[0], WorkStripTab::SideQuestion(ref sq) if sq.id == "sq-2"));
     }
 }

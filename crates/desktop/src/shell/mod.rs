@@ -428,6 +428,8 @@ pub struct Shell {
     marketplace_placement_review: Option<marketplace::PlacementReview>,
     /// The terminal views of the Work panel, by terminal id; a view exists while its pane does.
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
+    /// Ephemeral side-question chat tabs hosted in the Work panel.
+    side_questions: work_panel::SideQuestionsState,
     /// Agent-run terminals explicitly pinned in the Work panel via "Open in Work panel"
     /// (`terminal_id -> seen in store.terminals`).
     pinned_session_terminals: BTreeMap<String, bool>,
@@ -883,6 +885,7 @@ impl Shell {
             marketplace_placement_request: 0,
             marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
+            side_questions: work_panel::SideQuestionsState::default(),
             pinned_session_terminals: BTreeMap::new(),
             remote_terminal: None,
             work_panel_size: Rc::default(),

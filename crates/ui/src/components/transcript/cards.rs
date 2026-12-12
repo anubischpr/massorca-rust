@@ -19,19 +19,21 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
 use crate::theme::TextStyled;
 use crate::tokens::{
-    LAYOUT_CONVERSATION_READING, Palette, RADIUS_LG, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
-    TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
+    LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1,
+    SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
 };
 
 use super::fold::Fold;
 use super::selectable::{
-    PillParser, SelectableMessage, SelectionExcerpt, attach_actions_bounds_probe,
+    PillParser, SelectableMessage, SelectionExcerpt, attach_actions_bounds_probe, clamp_preview,
     message_copy_reply_actions,
 };
-use super::{NoticeLevel, StepRow, StepState, TurnState};
+use super::{NoticeLevel, StepRow, StepState, TranscriptReplyRef, TurnState};
 
 /// A diff in a transcript is a snippet; the Work panel opens the whole file.
 const SNIPPET_HEIGHT: f32 = 240.0;
+const BUBBLE_QUOTE_MAX_LINES: usize = 3;
+const BUBBLE_QUOTE_MAX_CHARS: usize = 180;
 
 /// Kind of inline `@` mention or `/` command token recognized inside a session user message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,18 +286,85 @@ pub fn user_message(text: &SharedString, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// The person's selectable message with inline `@` / `/` pills and always-visible Copy & Reply icon buttons.
+/// Compact clickable referential quote card rendered inside a sent user message bubble.
+fn reply_quote_card(
+    msg_id: &SharedString,
+    reply: &TranscriptReplyRef,
+    on_jump: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    p: Palette,
+) -> AnyElement {
+    let preview = clamp_preview(
+        reply.preview.as_ref(),
+        BUBBLE_QUOTE_MAX_LINES,
+        BUBBLE_QUOTE_MAX_CHARS,
+    );
+    let target_id = reply.item_id.clone();
+    let card_id = SharedString::from(format!("transcript-quote-jump-{msg_id}"));
+    let quote_selector = format!("transcript-quote-{msg_id}");
+    let bar_selector = format!("transcript-quote-bar-{msg_id}");
+    let jump_selector = format!("transcript-quote-jump-{msg_id}");
+    let author_selector = format!("transcript-quote-author-{msg_id}");
+    div()
+        .id(card_id)
+        .debug_selector(move || quote_selector.clone())
+        .flex()
+        .items_stretch()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_SM))
+        .bg(p.surface.sunken)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| on_jump(target_id.clone(), window, cx))
+        .child(
+            div()
+                .w(px(3.0))
+                .flex_none()
+                .rounded(px(RADIUS_FULL))
+                .bg(p.accent.default)
+                .debug_selector(move || bar_selector.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .debug_selector(move || jump_selector.clone())
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.accent.fg)
+                        .debug_selector(move || author_selector.clone())
+                        .child(reply.speaker.clone()),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(preview),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The person's selectable message with optional referential quote card, inline `@` / `/` pills,
+/// and always-visible Copy & Reply icon buttons.
 #[expect(
     clippy::too_many_arguments,
-    reason = "renders user message bubble with selectable body and shared Copy/Reply actions"
+    reason = "renders user message bubble with optional quote card, highlight, selectable body, and shared actions"
 )]
 pub(super) fn user_message_bubble(
     id: &SharedString,
     text: &SharedString,
+    reply_to: Option<&TranscriptReplyRef>,
+    highlight: Option<AnyElement>,
     selectable: Option<Entity<SelectableMessage>>,
     active_selection: &Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     actions_bounds: &Rc<RefCell<Option<Bounds<Pixels>>>>,
     on_reply: impl Fn(SelectionExcerpt, bool, &mut Window, &mut App) + 'static,
+    on_jump: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     p: Palette,
     cx: &App,
 ) -> AnyElement {
@@ -329,15 +398,22 @@ pub(super) fn user_message_bubble(
         is_active_selection,
         actions_bounds.clone(),
     );
+    let quote = reply_to.map(|reply| reply_quote_card(id, reply, on_jump, p));
     let bubble = div()
+        .relative()
         .max_w(px(LAYOUT_CONVERSATION_READING))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
         .px(px(SPACE_3))
         .py(px(SPACE_2))
         .rounded(px(RADIUS_LG))
         .bg(p.surface.raised)
         .text_style(TYPE_CHAT)
         .text_color(p.text.primary)
-        .when_some(selectable, |bubble, msg| bubble.child(msg));
+        .when_some(quote, |bubble, card| bubble.child(card))
+        .when_some(selectable, |bubble, msg| bubble.child(msg))
+        .when_some(highlight, |bubble, overlay| bubble.child(overlay));
 
     div()
         .flex()
@@ -352,12 +428,13 @@ pub(super) fn user_message_bubble(
 /// The assistant's selectable Markdown prose with always-visible Copy & Reply icon buttons.
 #[expect(
     clippy::too_many_arguments,
-    reason = "renders assistant prose with selectable markdown body and shared Copy/Reply actions"
+    reason = "renders assistant prose with optional highlight, selectable markdown body, and shared actions"
 )]
 pub(super) fn prose_bubble(
     id: &SharedString,
     text: &SharedString,
     assistant_name: &SharedString,
+    highlight: Option<AnyElement>,
     selectable: Option<Entity<SelectableMessage>>,
     active_selection: &Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     actions_bounds: &Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -395,6 +472,14 @@ pub(super) fn prose_bubble(
         actions_bounds.clone(),
     );
 
+    let body = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(px(RADIUS_LG))
+        .when_some(selectable, |el, msg| el.child(msg))
+        .when_some(highlight, |el, overlay| el.child(overlay));
+
     div()
         .w_full()
         .min_w_0()
@@ -402,7 +487,7 @@ pub(super) fn prose_bubble(
         .flex_col()
         .items_start()
         .gap(px(SPACE_1))
-        .when_some(selectable, |col, msg| col.child(msg))
+        .child(body)
         .when(!action_icons_empty(text), |col| col.child(actions))
         .into_any_element()
 }

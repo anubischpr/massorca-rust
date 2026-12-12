@@ -4,11 +4,13 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, ElementId, Entity, FollowMode, KeyDownEvent, ListAlignment,
-    ListState, MouseButton, Pixels, Render, SharedString, WeakEntity, Window, div, list, px,
+    AnyElement, App, BorderStyle, Bounds, Context, ElementId, Entity, FollowMode, Hsla,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, Render, SharedString,
+    Task, WeakEntity, Window, canvas, div, list, px, quad,
 };
 
 use crate::components::diff_view::DiffModel;
@@ -16,7 +18,8 @@ use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
 use crate::theme::ActiveTheme;
 use crate::tokens::{
-    LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPACE_4, SPACE_12, TYPE_CHAT,
+    Color, LAYOUT_CONVERSATION_READING, Palette, RADIUS_LG, SPACE_1, SPACE_3, SPACE_4, SPACE_12,
+    TYPE_CHAT,
 };
 
 use cards::{ThinkingToggle, UserTokenParser};
@@ -40,12 +43,22 @@ pub use selectable::{
     quoted_markdown_block, selection_pill_overlay,
 };
 
+/// Compact reference to an earlier transcript row attached to a user message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptReplyRef {
+    pub item_id: SharedString,
+    pub speaker: SharedString,
+    pub preview: SharedString,
+    pub is_excerpt: bool,
+}
+
 /// One row of a transcript, as the view draws it.
 #[derive(Clone, Debug)]
 pub enum TranscriptRow {
     UserMessage {
         id: SharedString,
         text: SharedString,
+        reply_to: Option<TranscriptReplyRef>,
     },
     Prose {
         id: SharedString,
@@ -235,6 +248,144 @@ pub type ReachTopHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Rows drawn beyond the viewport, so a short scroll does not wait for them.
 const OVERDRAW: f32 = SPACE_12;
 
+/// Duration the jumped-to target row stays at full highlight before fading out.
+const JUMP_HIGHLIGHT_HOLD: Duration = Duration::from_millis(500);
+/// Ease-out fade duration for the jumped-to target row highlight.
+const JUMP_HIGHLIGHT_FADE: Duration = Duration::from_millis(1000);
+/// Total duration of the jump highlight (hold + fade).
+const JUMP_HIGHLIGHT_DURATION: Duration = Duration::from_millis(1500);
+
+#[derive(Clone, Debug)]
+struct HighlightedRow {
+    item_id: SharedString,
+    started_at: Instant,
+    generation: u64,
+}
+
+/// Computes highlight opacity: 1.0 during hold (`0..500ms`), smooth quadratic ease-out from
+/// `1.0` to `0.0` during fade (`500..1500ms`), and `0.0` thereafter.
+pub(crate) fn highlight_alpha(elapsed: Duration, reduced: bool) -> f32 {
+    if elapsed >= JUMP_HIGHLIGHT_DURATION {
+        return 0.0;
+    }
+    if reduced || elapsed < JUMP_HIGHLIGHT_HOLD {
+        return 1.0;
+    }
+    let t = ((elapsed - JUMP_HIGHLIGHT_HOLD).as_secs_f32() / JUMP_HIGHLIGHT_FADE.as_secs_f32())
+        .clamp(0.0, 1.0);
+    (1.0 - t).powi(2)
+}
+
+struct JumpHighlightOverlay {
+    item_id: SharedString,
+    started_at: Instant,
+    gen_id: u64,
+    hold_timer_gen: u64,
+    _hold_task: Option<Task<()>>,
+    color: Color,
+}
+
+impl JumpHighlightOverlay {
+    fn sync(
+        &mut self,
+        started_at: Instant,
+        gen_id: u64,
+        color: Color,
+        reduced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.color = color;
+        if self.gen_id != gen_id {
+            self.gen_id = gen_id;
+            self.started_at = started_at;
+            self._hold_task = None;
+        }
+        let elapsed = self.started_at.elapsed();
+        if !reduced && elapsed < JUMP_HIGHLIGHT_HOLD && self.hold_timer_gen != gen_id {
+            self.hold_timer_gen = gen_id;
+            let wait = JUMP_HIGHLIGHT_HOLD.saturating_sub(elapsed);
+            self._hold_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }));
+        }
+    }
+}
+
+impl Render for JumpHighlightOverlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduced = cx.reduce_motion();
+        let elapsed = self.started_at.elapsed();
+        let alpha = highlight_alpha(elapsed, reduced);
+        if !reduced && elapsed >= JUMP_HIGHLIGHT_HOLD && alpha > 0.0 {
+            window.request_animation_frame();
+        }
+        let started_at = self.started_at;
+        let base = self.color;
+        let item_id = self.item_id.clone();
+        let mut container = div().absolute().inset_0().rounded(px(RADIUS_LG));
+        if alpha > 0.0 {
+            container =
+                container.debug_selector(move || format!("transcript-row-highlighted-{item_id}"));
+        }
+        container.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    let live_alpha = highlight_alpha(started_at.elapsed(), reduced);
+                    if live_alpha <= 0.0 {
+                        return;
+                    }
+                    let border = Hsla::from(Color {
+                        a: base.a * live_alpha,
+                        ..base
+                    });
+                    let tint = Hsla::from(Color {
+                        a: 0.08 * live_alpha,
+                        ..base
+                    });
+                    window.paint_quad(quad(
+                        bounds,
+                        px(RADIUS_LG),
+                        tint,
+                        px(2.0),
+                        border,
+                        BorderStyle::Solid,
+                    ));
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+fn jump_highlight_overlay(
+    view_key: &SharedString,
+    item_id: &SharedString,
+    highlight: &HighlightedRow,
+    color: Color,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<JumpHighlightOverlay> {
+    let key = ElementId::Name(SharedString::from(format!("{view_key}-jump-hl:{item_id}")));
+    let started_at = highlight.started_at;
+    let gen_id = highlight.generation;
+    let id_owned = item_id.clone();
+    let entity = window.use_keyed_state(key, cx, |_, _| JumpHighlightOverlay {
+        item_id: id_owned,
+        started_at,
+        gen_id,
+        hold_timer_gen: 0,
+        _hold_task: None,
+        color,
+    });
+    let reduced = cx.reduce_motion();
+    entity.update(cx, |overlay, cx| {
+        overlay.sync(started_at, gen_id, color, reduced, cx);
+    });
+    entity
+}
+
 /// The view's own state, kept by its element id: the list that places the rows, the thinking rows
 /// opened so far, and the active message selection state.
 struct TranscriptUi {
@@ -249,6 +400,56 @@ struct TranscriptUi {
     on_action: Option<TranscriptActionHandler>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     active_selection_actions_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    highlighted: Option<HighlightedRow>,
+    highlight_gen: u64,
+    highlight_clear_task: Option<Task<()>>,
+    last_external_jump_gen: u64,
+}
+
+impl TranscriptUi {
+    fn find_entry_index(&self, item_id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| match entry {
+            Entry::Row(row) => row.id().as_ref() == item_id,
+            Entry::Fold(fold) => {
+                fold.id.as_ref() == item_id
+                    || fold.steps.iter().any(|step| step.id().as_ref() == item_id)
+            }
+        })
+    }
+
+    fn scroll_to_row(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.find_entry_index(item_id) else {
+            return;
+        };
+        if ix < self.list.logical_scroll_top().item_ix {
+            self.list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.0),
+            });
+        } else {
+            self.list.scroll_to_reveal_item(ix);
+        }
+        self.highlight_gen = self.highlight_gen.wrapping_add(1);
+        let gen_id = self.highlight_gen;
+        self.highlighted = Some(HighlightedRow {
+            item_id: item_id.to_owned().into(),
+            started_at: Instant::now(),
+            generation: gen_id,
+        });
+        self.highlight_clear_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(JUMP_HIGHLIGHT_DURATION)
+                .await;
+            let _ = this.update(cx, |ui, cx| {
+                if ui.highlight_gen == gen_id {
+                    ui.highlighted = None;
+                    ui.highlight_clear_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
 }
 
 impl Render for TranscriptUi {
@@ -259,6 +460,8 @@ impl Render for TranscriptUi {
         let host = self.host_unreachable.clone();
         let assistant_name = self.assistant_name.clone();
         let on_action = self.on_action.clone();
+        let highlighted = self.highlighted.clone();
+        let view_key = self.view_key.clone();
         let list_state = self.list.clone();
 
         let quote_action = self.on_action.clone();
@@ -331,6 +534,26 @@ impl Render for TranscriptUi {
                 list(list_state, move |ix, window, cx| {
                     let entry = &entries[ix];
                     let key = entry.id().clone();
+                    let row_highlight = highlighted.as_ref().and_then(|hl| {
+                        let matches = match entry {
+                            Entry::Row(row) => row.id() == &hl.item_id,
+                            Entry::Fold(fold) => {
+                                fold.id == hl.item_id
+                                    || fold.steps.iter().any(|step| step.id() == &hl.item_id)
+                            }
+                        };
+                        matches.then(|| {
+                            jump_highlight_overlay(
+                                &view_key,
+                                &hl.item_id,
+                                hl,
+                                p.accent.default,
+                                window,
+                                cx,
+                            )
+                            .into_any_element()
+                        })
+                    });
                     let body = match entry {
                         Entry::Row(row) => render_row(
                             row,
@@ -341,10 +564,21 @@ impl Render for TranscriptUi {
                             host.as_ref(),
                             &assistant_name,
                             on_action.clone(),
+                            row_highlight,
                             p,
                         ),
                         Entry::Fold(fold) => {
-                            render_fold(fold, ix, window, &ui, &assistant_name, p, cx)
+                            let fold_el =
+                                render_fold(fold, ix, window, &ui, &assistant_name, p, cx);
+                            match row_highlight {
+                                Some(overlay) => div()
+                                    .relative()
+                                    .rounded(px(RADIUS_LG))
+                                    .child(fold_el)
+                                    .child(overlay)
+                                    .into_any_element(),
+                                None => fold_el,
+                            }
                         }
                     };
                     div()
@@ -376,6 +610,7 @@ pub struct TranscriptView {
     rows: Rc<Vec<TranscriptRow>>,
     host_unreachable: Option<SharedString>,
     assistant_name: SharedString,
+    jump_to: Option<(u64, SharedString)>,
     on_action: Option<TranscriptActionHandler>,
     on_reach_top: Option<ReachTopHandler>,
 }
@@ -396,6 +631,7 @@ impl TranscriptView {
             rows: rows.into(),
             host_unreachable: None,
             assistant_name: "Assistant".into(),
+            jump_to: None,
             on_action: None,
             on_reach_top: None,
         }
@@ -410,6 +646,12 @@ impl TranscriptView {
     /// Display name shown in reply/quote and side-question banners for assistant messages.
     pub fn assistant_name(mut self, name: impl Into<SharedString>) -> Self {
         self.assistant_name = name.into();
+        self
+    }
+
+    /// Requests scrolling to and briefly highlighting the row with `item_id` whenever `generation` advances.
+    pub fn jump_to(mut self, request: Option<(u64, SharedString)>) -> Self {
+        self.jump_to = request;
         self
     }
 
@@ -446,6 +688,10 @@ impl RenderOnce for TranscriptView {
                 on_action: None,
                 active_selection: Rc::new(RefCell::new(None)),
                 active_selection_actions_bounds: Rc::new(RefCell::new(None)),
+                highlighted: None,
+                highlight_gen: 0,
+                highlight_clear_task: None,
+                last_external_jump_gen: 0,
             }
         });
         let list_state = ui.read(cx).list.clone();
@@ -471,13 +717,20 @@ impl RenderOnce for TranscriptView {
         let host = self.host_unreachable;
         let assistant_name = self.assistant_name;
         let on_action = self.on_action;
-        ui.update(cx, |ui, _| {
+        let jump_to = self.jump_to;
+        ui.update(cx, |ui, cx| {
             ui.view_key = view_key;
             ui.first = first;
             ui.entries = entries;
             ui.host_unreachable = host;
             ui.assistant_name = assistant_name;
             ui.on_action = on_action;
+            if let Some((gen_id, target_id)) = jump_to
+                && gen_id != ui.last_external_jump_gen
+            {
+                ui.last_external_jump_gen = gen_id;
+                ui.scroll_to_row(target_id.as_ref(), cx);
+            }
         });
         if let Some(reach_top) = self.on_reach_top.clone() {
             list_state.set_scroll_handler(move |event, window, cx| {
@@ -559,7 +812,18 @@ fn render_fold_step(
                 open.then(|| cards::diff(id, diff, *truncated, p)),
             )
         }
-        other => render_row(other, ix, window, cx, ui, None, assistant_name, None, p),
+        other => render_row(
+            other,
+            ix,
+            window,
+            cx,
+            ui,
+            None,
+            assistant_name,
+            None,
+            None,
+            p,
+        ),
     }
 }
 
@@ -602,11 +866,12 @@ fn render_row(
     host: Option<&SharedString>,
     assistant_name: &SharedString,
     on_action: Option<TranscriptActionHandler>,
+    highlight: Option<AnyElement>,
     p: Palette,
 ) -> AnyElement {
     let expanded = ui.read(cx).expanded.contains(row.id());
     match row {
-        TranscriptRow::UserMessage { id, text } => {
+        TranscriptRow::UserMessage { id, text, reply_to } => {
             let (view_key, active_selection, actions_bounds) = {
                 let ui_ref = ui.read(cx);
                 (
@@ -665,9 +930,12 @@ fn render_row(
                 entity
             });
             let reply_handler = on_action.clone();
+            let jump_ui = ui.downgrade();
             cards::user_message_bubble(
                 id,
                 text,
+                reply_to.as_ref(),
+                highlight,
                 selectable,
                 &active_selection,
                 &actions_bounds,
@@ -684,6 +952,9 @@ fn render_row(
                             cx,
                         );
                     }
+                },
+                move |target_id, _window, cx| {
+                    let _ = jump_ui.update(cx, |ui, cx| ui.scroll_to_row(target_id.as_ref(), cx));
                 },
                 p,
                 cx,
@@ -754,6 +1025,7 @@ fn render_row(
                 id,
                 text,
                 assistant_name,
+                highlight,
                 selectable,
                 &active_selection,
                 &actions_bounds,
@@ -774,39 +1046,55 @@ fn render_row(
                 cx,
             )
         }
-        TranscriptRow::Thinking {
-            id,
-            text,
-            streaming,
-        } => {
-            let toggle: ThinkingToggle = {
-                let (ui, id) = (ui.clone(), id.clone());
-                Rc::new(move |window, cx| {
-                    ui.update(cx, |ui, _| {
-                        if !ui.expanded.remove(&id) {
-                            ui.expanded.insert(id.clone());
-                        }
-                        ui.list.remeasure_items(ix..ix + 1);
-                    });
-                    window.refresh();
-                })
+        other => {
+            let body = match other {
+                TranscriptRow::Thinking {
+                    id,
+                    text,
+                    streaming,
+                } => {
+                    let toggle: ThinkingToggle = {
+                        let (ui, id) = (ui.clone(), id.clone());
+                        Rc::new(move |window, cx| {
+                            ui.update(cx, |ui, _| {
+                                if !ui.expanded.remove(&id) {
+                                    ui.expanded.insert(id.clone());
+                                }
+                                ui.list.remeasure_items(ix..ix + 1);
+                            });
+                            window.refresh();
+                        })
+                    };
+                    cards::thinking(id, text, *streaming, expanded, toggle, p)
+                }
+                TranscriptRow::Step { step, .. } => cards::step(step, p),
+                TranscriptRow::Plan { id, plan } => cards::plan(id, plan),
+                TranscriptRow::Diff {
+                    id,
+                    diff,
+                    truncated,
+                } => cards::diff(id, diff, *truncated, p),
+                TranscriptRow::Approval { id, approval } => {
+                    approval::approval_card(id, approval, host, on_action, p)
+                }
+                TranscriptRow::Secret { id, secret } => {
+                    secret::secret_card(id, secret, host.is_some(), on_action)
+                }
+                TranscriptRow::Notice { level, text, .. } => cards::notice(*level, text, p),
+                TranscriptRow::Turn { state, usage, .. } => {
+                    cards::turn_footer(*state, usage.as_ref(), p)
+                }
+                TranscriptRow::UserMessage { .. } | TranscriptRow::Prose { .. } => unreachable!(),
             };
-            cards::thinking(id, text, *streaming, expanded, toggle, p)
+            match highlight {
+                Some(overlay) => div()
+                    .relative()
+                    .rounded(px(RADIUS_LG))
+                    .child(body)
+                    .child(overlay)
+                    .into_any_element(),
+                None => body,
+            }
         }
-        TranscriptRow::Step { step, .. } => cards::step(step, p),
-        TranscriptRow::Plan { id, plan } => cards::plan(id, plan),
-        TranscriptRow::Diff {
-            id,
-            diff,
-            truncated,
-        } => cards::diff(id, diff, *truncated, p),
-        TranscriptRow::Approval { id, approval } => {
-            approval::approval_card(id, approval, host, on_action, p)
-        }
-        TranscriptRow::Secret { id, secret } => {
-            secret::secret_card(id, secret, host.is_some(), on_action)
-        }
-        TranscriptRow::Notice { level, text, .. } => cards::notice(*level, text, p),
-        TranscriptRow::Turn { state, usage, .. } => cards::turn_footer(*state, usage.as_ref(), p),
     }
 }

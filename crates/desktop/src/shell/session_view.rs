@@ -18,13 +18,12 @@ use massorca_protocol::methods::agents::{
 };
 use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams,
-    ChatHistoryParams, ChatItem, ChatItemBody, RunType,
+    ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
-use massorca_ui::components::badge::BadgeTone;
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
 use massorca_ui::components::model_picker::frame_interval::{
@@ -36,7 +35,7 @@ use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::transcript::{
     ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
-    clamp_preview, quote_banner_view, quoted_markdown_block,
+    clamp_preview, quote_banner_view,
 };
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
@@ -83,20 +82,17 @@ pub(super) enum SessionCall {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PendingSessionQuote {
+    message_id: String,
     author: String,
     preview: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PendingSessionSideQuestion {
-    author: String,
-    preview: String,
+    is_excerpt: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SessionChatContext {
     reply: Option<PendingSessionQuote>,
-    side_question: Option<PendingSessionSideQuestion>,
+    jump_request: Option<(u64, SharedString)>,
+    jump_gen: u64,
 }
 
 /// A session's composer and queue dock as the Shell keeps them, with the subscriptions that turn their events into
@@ -242,6 +238,7 @@ fn transcript_body(
     assistant_name: &str,
     host_unreachable: bool,
     host_label: &str,
+    jump_to: Option<(u64, SharedString)>,
 ) -> AnyElement {
     let (answers, older, session) = (shell.clone(), shell.clone(), session.to_owned());
     let host = host_unreachable.then(|| SharedString::from(host_label));
@@ -249,6 +246,7 @@ fn transcript_body(
     let view = TranscriptView::new(format!("session-transcript-{session}"), rows)
         .assistant_name(assistant_name.to_owned())
         .host_unreachable(host)
+        .jump_to(jump_to)
         .on_action(move |action, window, cx| {
             let _ = answers.update(cx, |shell, cx| {
                 shell.answer_transcript(&for_answers, action, window, cx)
@@ -349,33 +347,37 @@ impl RenderOnce for SessionPageView {
         });
         let assistant_name = frame.kind.clone();
         let context_shell = frame.shell.clone();
-        let header = div()
-            .debug_selector(|| "session-header".to_owned())
-            .flex()
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .gap(px(SPACE_2))
-            .h(px(SESSION_HEADER_HEIGHT))
-            .px(px(SPACE_4))
-            .child(AgentStatus::new(frame.status).size(AgentStatusSize::XSmall))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_style(TYPE_TITLE_SM)
-                    .text_color(p.text.primary)
-                    .child(frame.title),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.tertiary)
-                    .child(frame.kind),
-            )
-            .when(frame.terminal_arm, |header| {
-                header.child(
+        let header = frame.terminal_arm.then(|| {
+            let show_kind = frame.title != frame.kind;
+            div()
+                .debug_selector(|| "session-header".to_owned())
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(SPACE_2))
+                .h(px(SESSION_HEADER_HEIGHT))
+                .px(px(SPACE_4))
+                .child(AgentStatus::new(frame.status).size(AgentStatusSize::XSmall))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_TITLE_SM)
+                        .text_color(p.text.primary)
+                        .child(frame.title),
+                )
+                .when(show_kind, |header| {
+                    header.child(
+                        div()
+                            .debug_selector(|| "session-kind".to_owned())
+                            .flex_none()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.tertiary)
+                            .child(frame.kind),
+                    )
+                })
+                .child(
                     div()
                         .debug_selector(|| "session-arm".to_owned())
                         .flex_none()
@@ -383,35 +385,36 @@ impl RenderOnce for SessionPageView {
                         .text_color(p.text.tertiary)
                         .child("Terminal"),
                 )
-            })
-            .child(div().flex_1())
-            .when_some(frame.mode_chip, |header, chip| {
-                header.child(div().flex_none().child(chip))
-            })
-            .when_some(frame.mode_note, |header, note| {
-                header.child(
-                    div()
-                        .debug_selector(|| "session-mode-note".to_owned())
-                        .flex_none()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.tertiary)
-                        .child(note),
-                )
-            })
-            .when_some(delegate, |header, button| header.child(button))
-            .when_some(frame.stop_aside, |header, held| {
-                let shell = frame.shell.clone();
-                let session = frame.session.clone();
-                header.child(
-                    Button::new("session-stop", "Stop")
-                        .size(ButtonSize::Compact)
-                        .variant(ButtonVariant::Secondary)
-                        .disabled(held)
-                        .on_click(move |_, cx| {
-                            let _ = shell.update(cx, |shell, cx| shell.stop_session(&session, cx));
-                        }),
-                )
-            });
+                .child(div().flex_1())
+                .when_some(frame.mode_chip, |header, chip| {
+                    header.child(div().flex_none().child(chip))
+                })
+                .when_some(frame.mode_note, |header, note| {
+                    header.child(
+                        div()
+                            .debug_selector(|| "session-mode-note".to_owned())
+                            .flex_none()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.tertiary)
+                            .child(note),
+                    )
+                })
+                .when_some(delegate, |header, button| header.child(button))
+                .when_some(frame.stop_aside, |header, held| {
+                    let shell = frame.shell.clone();
+                    let session = frame.session.clone();
+                    header.child(
+                        Button::new("session-stop", "Stop")
+                            .size(ButtonSize::Compact)
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(held)
+                            .on_click(move |_, cx| {
+                                let _ =
+                                    shell.update(cx, |shell, cx| shell.stop_session(&session, cx));
+                            }),
+                    )
+                })
+        });
         let body = match (
             frame.transcript,
             frame.failure,
@@ -425,6 +428,7 @@ impl RenderOnce for SessionPageView {
                 &assistant_name,
                 frame.host_unreachable,
                 &frame.host_label,
+                chat_context.jump_request.clone(),
             ),
             (_, Some(detail), Some(terminal), _) => {
                 let (shell, workspace) = (frame.shell, frame.workspace);
@@ -455,7 +459,7 @@ impl RenderOnce for SessionPageView {
             .size_full()
             .flex()
             .flex_col()
-            .child(header)
+            .when_some(header, |page, header| page.child(header))
             .child(body)
             .when_some(frame.notice, |page, notice| {
                 page.child(
@@ -492,6 +496,9 @@ impl RenderOnce for SessionPageView {
                 let reply_banner = chat_context.reply.map(|reply| {
                     let entity = chat_context_entity.clone();
                     let cancel_shell = context_shell.clone();
+                    let jump_entity = chat_context_entity.clone();
+                    let jump_shell = context_shell.clone();
+                    let target_id: SharedString = reply.message_id.into();
                     quote_banner_view(
                         QuoteBannerProps {
                             banner_selector: "session-replying",
@@ -507,7 +514,15 @@ impl RenderOnce for SessionPageView {
                             badge: None,
                             bar_color: p.accent.default,
                             author_color: p.accent.fg,
-                            on_jump: None,
+                            on_jump: Some(Rc::new(move |_, cx| {
+                                jump_entity.update(cx, |ctx_state, cx| {
+                                    ctx_state.jump_gen = ctx_state.jump_gen.wrapping_add(1);
+                                    ctx_state.jump_request =
+                                        Some((ctx_state.jump_gen, target_id.clone()));
+                                    cx.notify();
+                                });
+                                let _ = jump_shell.update(cx, |_, cx| cx.notify());
+                            })),
                             on_cancel: Rc::new(move |_, cx| {
                                 entity.update(cx, |ctx_state, cx| {
                                     ctx_state.reply = None;
@@ -519,48 +534,7 @@ impl RenderOnce for SessionPageView {
                         p,
                     )
                 });
-                let side_question_banner = chat_context.side_question.map(|sq| {
-                    let entity = chat_context_entity.clone();
-                    let cancel_shell = context_shell.clone();
-                    quote_banner_view(
-                        QuoteBannerProps {
-                            banner_selector: "session-side-question-banner",
-                            bar_selector: None,
-                            jump_id: "session-side-question-jump",
-                            jump_selector: None,
-                            author_selector: None,
-                            preview_selector: None,
-                            cancel_id: "session-side-question-cancel",
-                            cancel_tooltip: "Cancel side question",
-                            author: sq.author.into(),
-                            preview: sq.preview.into(),
-                            badge: Some(("Side question", BadgeTone::Info)),
-                            bar_color: p.accent.default,
-                            author_color: p.accent.fg,
-                            on_jump: None,
-                            on_cancel: Rc::new(move |_, cx| {
-                                entity.update(cx, |ctx_state, cx| {
-                                    ctx_state.side_question = None;
-                                    cx.notify();
-                                });
-                                let _ = cancel_shell.update(cx, |_, cx| cx.notify());
-                            }),
-                        },
-                        p,
-                    )
-                });
                 page.when_some(reply_banner, |page, banner| {
-                    page.child(
-                        div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
-                            div()
-                                .w_full()
-                                .max_w(px(LAYOUT_CONVERSATION_READING))
-                                .mx_auto()
-                                .child(banner),
-                        ),
-                    )
-                })
-                .when_some(side_question_banner, |page, banner| {
                     page.child(
                         div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
                             div()
@@ -590,6 +564,7 @@ impl Shell {
 
     /// Follows the transcript of the chat session the view shows, and stops following the one it no longer shows.
     pub(super) fn sync_chat_watch(&mut self, cx: &mut Context<Self>) {
+        self.sync_side_questions(cx);
         let wanted = self.open_chat_session(cx);
         if wanted == self.chat_watched {
             return;
@@ -1025,12 +1000,11 @@ impl Shell {
     fn set_session_quote(
         &mut self,
         session: &str,
-        speaker: String,
-        text: String,
+        quote: PendingSessionQuote,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text.trim();
+        let trimmed = quote.preview.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -1047,11 +1021,7 @@ impl Shell {
             .and_then(|weak| weak.upgrade())
         {
             slot.update(cx, |ctx_state, cx| {
-                ctx_state.side_question = None;
-                ctx_state.reply = Some(PendingSessionQuote {
-                    author: speaker,
-                    preview,
-                });
+                ctx_state.reply = Some(PendingSessionQuote { preview, ..quote });
                 cx.notify();
             });
         }
@@ -1059,68 +1029,20 @@ impl Shell {
         cx.notify();
     }
 
-    fn set_session_side_question(
-        &mut self,
-        session: &str,
-        speaker: String,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let preview = clamp_preview(
-            trimmed,
-            SESSION_REPLY_PREVIEW_MAX_LINES,
-            SESSION_REPLY_PREVIEW_MAX_CHARS,
-        );
-        let composer = self.session_composer(session, cx);
-        if let Some(slot) = self
+    fn pending_reply_ref(&self, session: &str, cx: &App) -> Option<ChatReplyRef> {
+        let slot = self
             .session_composers
             .get(session)
             .and_then(|entry| entry.chat_context.borrow().clone())
-            .and_then(|weak| weak.upgrade())
-        {
-            slot.update(cx, |ctx_state, cx| {
-                ctx_state.reply = None;
-                ctx_state.side_question = Some(PendingSessionSideQuestion {
-                    author: speaker,
-                    preview,
-                });
-                cx.notify();
-            });
-        }
-        composer.update(cx, |composer, cx| composer.focus(window, cx));
-        cx.notify();
-    }
-
-    fn decorate_prompt_with_chat_context(&self, session: &str, text: String, cx: &App) -> String {
-        let Some(slot) = self
-            .session_composers
-            .get(session)
-            .and_then(|entry| entry.chat_context.borrow().clone())
-            .and_then(|weak| weak.upgrade())
-        else {
-            return text;
-        };
+            .and_then(|weak| weak.upgrade())?;
         let state = slot.read(cx);
-        if let Some(sq) = &state.side_question {
-            let quoted = quoted_markdown_block(&sq.preview);
-            if text.trim().is_empty() {
-                return format!("Side question (about {}):\n{quoted}", sq.author);
-            }
-            return format!("Side question (about {}):\n{quoted}\n\n{text}", sq.author);
-        }
-        if let Some(reply) = &state.reply {
-            let quoted = quoted_markdown_block(&reply.preview);
-            if text.trim().is_empty() {
-                return quoted;
-            }
-            return format!("{quoted}\n\n{text}");
-        }
-        text
+        let reply = state.reply.as_ref()?;
+        Some(ChatReplyRef {
+            item_id: reply.message_id.clone(),
+            speaker: reply.author.clone(),
+            preview: reply.preview.clone(),
+            is_excerpt: reply.is_excerpt,
+        })
     }
 
     fn clear_session_chat_context(&mut self, session: &str, cx: &mut Context<Self>) {
@@ -1132,21 +1054,20 @@ impl Shell {
         {
             slot.update(cx, |ctx_state, cx| {
                 ctx_state.reply = None;
-                ctx_state.side_question = None;
                 cx.notify();
             });
         }
     }
 
     /// Types the draft into the session. The draft stays, read-only, until the service accepts the prompt.
-    fn send_prompt(
+    pub(super) fn send_prompt(
         &mut self,
         session: &str,
         text: String,
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        let text = self.decorate_prompt_with_chat_context(session, text, cx);
+        let reply_to = self.pending_reply_ref(session, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
@@ -1155,7 +1076,7 @@ impl Shell {
             text,
             force: false,
             attachments: Vec::new(),
-            reply_to: None,
+            reply_to,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1193,14 +1114,14 @@ impl Shell {
     }
 
     /// Queues the draft behind the busy agent. As with a prompt, the draft stays until the service accepts it.
-    fn queue_prompt(
+    pub(super) fn queue_prompt(
         &mut self,
         session: &str,
         text: String,
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        let text = self.decorate_prompt_with_chat_context(session, text, cx);
+        let reply_to = self.pending_reply_ref(session, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Queueing, cx) else {
             return;
         };
@@ -1209,7 +1130,7 @@ impl Shell {
             text,
             request_id: None,
             attachments: Vec::new(),
-            reply_to: None,
+            reply_to,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1224,7 +1145,7 @@ impl Shell {
 
     /// Asks the service for what the person did in the dock. The dock changes only with the store's next read of the
     /// queue; a refusal is kept above the composer.
-    fn on_queue_event(
+    pub(super) fn on_queue_event(
         &mut self,
         session: &str,
         event: &QueuedMessagesEvent,
@@ -1295,7 +1216,7 @@ impl Shell {
 
     /// Sends the person's answer to a permission request of a chat session, with the `seq` of the item they saw, so an
     /// answer to a request the CLI sent again since is refused (decision 0101, D6). The item changes through the stream.
-    fn answer_transcript(
+    pub(super) fn answer_transcript(
         &mut self,
         session: &str,
         action: TranscriptAction,
@@ -1307,17 +1228,26 @@ impl Shell {
             TranscriptAction::Secret { request_id, action } => {
                 return self.secret_card_action(&request_id, action, cx);
             }
-            TranscriptAction::Reply { speaker, text, .. } => {
+            TranscriptAction::Reply {
+                message_id,
+                speaker,
+                text,
+                is_excerpt,
+            } => {
                 return self.set_session_quote(
                     session,
-                    speaker.to_string(),
-                    text.to_string(),
+                    PendingSessionQuote {
+                        message_id: message_id.to_string(),
+                        author: speaker.to_string(),
+                        preview: text.to_string(),
+                        is_excerpt,
+                    },
                     window,
                     cx,
                 );
             }
             TranscriptAction::SideQuestion { speaker, text, .. } => {
-                return self.set_session_side_question(
+                return self.open_side_question(
                     session,
                     speaker.to_string(),
                     text.to_string(),
@@ -1404,7 +1334,7 @@ impl Shell {
 
     /// Stops what the session is doing. A chat that works gets its turn interrupted and keeps its run (decision 0101,
     /// D8); any other Stop ends the run.
-    fn stop_session(&mut self, session: &str, cx: &mut Context<Self>) {
+    pub(super) fn stop_session(&mut self, session: &str, cx: &mut Context<Self>) {
         let interrupt = self.chat_turn_runs(session, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Stopping, cx) else {
             return;
@@ -1718,7 +1648,7 @@ fn session_title(session: &AgentSession, kinds: &[AgentKind]) -> String {
 }
 
 /// An agent kind's name: the service's name for it, or the desktop's own when the service does not declare it.
-fn kind_name(kind: &str, kinds: &[AgentKind]) -> String {
+pub(super) fn kind_name(kind: &str, kinds: &[AgentKind]) -> String {
     kinds
         .iter()
         .find(|declared| declared.id == kind)

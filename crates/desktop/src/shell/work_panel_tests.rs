@@ -899,3 +899,217 @@ fn closing_a_tab_that_failed_attach_with_not_found_closes_immediately_and_clears
         "the ghost tab is gone"
     );
 }
+
+#[gpui::test]
+fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState, RunType,
+    };
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+    assert!(cx.debug_bounds("work-tab-0").is_some());
+
+    // Add a parent chat session with explicit model & effort plus transcript context.
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    parent.meta.model = Some("claude-sonnet-4-6".to_owned());
+    parent.meta.effort = Some("high".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    seq: 2,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![
+                    ChatItem {
+                        id: "u1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: ChatItemBody::UserMessage {
+                            text: "Explain the state machine".to_owned(),
+                            reply_to: None,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    ChatItem {
+                        id: "a1".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "The state machine transitions from idle to running.".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                ],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    // Trigger opening an ephemeral side question from parent `s1`.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "transitions from idle to running".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    // Work panel shows Terminal (`work-tab-0`) and Side question (`work-tab-1`), with Side question active.
+    assert!(cx.debug_bounds("work-tab-0").is_some());
+    assert!(cx.debug_bounds("work-tab-1").is_some());
+    assert!(cx.debug_bounds("work-side-question-sq-1").is_some());
+    assert!(cx.debug_bounds("work-side-question-context").is_some());
+    assert!(cx.debug_bounds("work-side-question-composer").is_some());
+
+    // Verify `agent.chat.start` params inherit model/effort/kind/workspace and set read_only + unlisted.
+    let (start_params, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
+            Some((params, reply))
+        }
+        _ => None,
+    })
+    .expect("side question calls agent.chat.start");
+    assert_eq!(start_params.workspace.as_deref(), Some("w1"));
+    assert_eq!(start_params.kind, "claude");
+    assert_eq!(start_params.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(start_params.effort.as_deref(), Some("high"));
+    assert!(start_params.read_only);
+    assert!(start_params.unlisted);
+    assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
+    let seed = start_params.prompt.expect("seed prompt included");
+    assert!(seed.contains("Explain the state machine"));
+    assert!(seed.contains("transitions from idle to running"));
+
+    // Resolve `agent.chat.start` with unlisted session `sq-sess-1`.
+    let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    start_reply.send(Ok(sq_session)).expect("shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    // Side question watches its own chat stream.
+    let watched = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Watch { session }) => Some(session),
+        _ => None,
+    });
+    assert_eq!(watched.as_deref(), Some("sq-sess-1"));
+
+    // Push a transcript message into `sq-sess-1` and verify it draws in Work panel.
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "sq-sess-1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    seq: 1,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![ChatItem {
+                    id: "sq-a1".to_owned(),
+                    position: 1,
+                    seq: 1,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "Ready for your side question.".to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-row-sq-a1").is_some());
+
+    // Sending a prompt from the side-question composer targets `sq-sess-1`, never parent `s1`.
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("What triggers idle -> running?", cx);
+        cx.emit(ComposerEvent::Send(
+            "What triggers idle -> running?".to_owned(),
+        ));
+    });
+    cx.run_until_parked();
+    let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentPrompt { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+    .expect("side question prompt sent");
+    assert_eq!(prompt_params.session, "sq-sess-1");
+    assert_eq!(prompt_params.text, "What triggers idle -> running?");
+    let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+
+    // Switching to Terminal tab and back to Side question works cleanly.
+    click(cx, "work-tab-0");
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-sq-1").is_none());
+    click(cx, "work-tab-1");
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-sq-1").is_some());
+
+    // Closing the Side question tab removes it immediately, unwatches chat, and forgets with stop_if_running.
+    click(cx, "close-1");
+    draw(cx);
+    assert!(cx.debug_bounds("work-tab-1").is_none());
+    assert!(cx.debug_bounds("work-tab-0").is_some());
+    assert!(cx.debug_bounds("work-side-question-sq-1").is_none());
+
+    let mut unwatched = None;
+    let mut forgot = None;
+    while let Some(cmd) = rig.script.next() {
+        match cmd {
+            Command::Chat(crate::service::ChatCommand::Unwatch { session }) => {
+                unwatched = Some(session);
+            }
+            Command::AgentForget { params, reply } => {
+                forgot = Some(params);
+                let _ = reply.send(Ok(crate::service::fixtures::agent("sq-sess-1", "w1", 20)));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(unwatched.as_deref(), Some("sq-sess-1"));
+    let forgot = forgot.expect("closing side question calls agent.forget");
+    assert_eq!(forgot.session, "sq-sess-1");
+    assert!(forgot.stop_if_running);
+    assert!(!forgot.remove_workspace);
+}

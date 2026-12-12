@@ -5,45 +5,128 @@
 //! 0033), so its tab stays and "Show terminal" attaches it again.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, AsyncApp, Context, Entity, Task, WeakEntity, Window, div, px};
+use gpui::{
+    AnyElement, App, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity,
+    Window, div, px,
+};
 use massorca_client::AttachUpdate;
-use massorca_protocol::methods::terminals::Terminal;
+use massorca_protocol::methods::agents::{AgentSession, AgentStartParams};
+use massorca_protocol::methods::chat::ChatItemBody;
+use massorca_protocol::methods::terminals::{Terminal, TerminalState};
+use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
+use massorca_ui::components::composer::{Composer, ComposerEvent};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
 use massorca_ui::components::menu::{MenuEntry, MenuItem};
+use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
+use massorca_ui::components::transcript::{
+    TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
+};
 use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
 };
-use massorca_ui::tokens::{SIZE_CONTROL_DEFAULT, SPACE_2, SPACE_4, TYPE_BODY_SM};
+use massorca_ui::tokens::{
+    RADIUS_FULL, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION,
+};
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 use tokio::sync::watch;
 
 use super::Shell;
 use super::session_grid::pane_grid;
+use super::session_view::{SessionCall, composer_terms, kind_name};
+use super::transcript_rows::transcript_rows;
+use crate::model::agent_queue::queued_items;
+use crate::model::chat_transcript::ChatTranscript;
 use crate::model::regions::Region;
+use crate::model::remote_sessions::host_label_of_session;
 use crate::model::session_ended::is_agent_run_terminal;
+use crate::model::start_page::VOICE_LATER;
 use crate::model::terminals::{is_terminal_gone_code, new_terminal_params, shell_setting};
 use crate::model::work_panel::{
     BROWSER_LATER, CloseStep, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS,
-    TerminalStrip, close_step, detached_text, new_terminal_grid, status_banner,
-    terminal_strip_with_pinned, terminal_unavailable,
+    SideQuestionTab, WorkPanelSelection, WorkStrip, WorkStripTab, close_step, detached_text,
+    new_terminal_grid, status_banner, terminal_strip_with_pinned, terminal_unavailable, work_strip,
 };
 use crate::service::{
-    AttachRole, ConnectionState, Refusal, ServiceHandle, StoreState, StoreUpdate, StreamEnd,
-    TerminalStream, TerminalStreamItem, feed_events,
+    AttachRole, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle, StoreState,
+    StoreUpdate, StreamEnd, TerminalStream, TerminalStreamItem, feed_events,
 };
 
 /// The shell new terminals start (SET-01); empty uses the host default.
 const TERMINAL_SHELL_KEY: &str = "terminal.shell";
+const SIDE_QUESTION_PREVIEW_MAX_LINES: usize = 3;
+const SIDE_QUESTION_PREVIEW_MAX_CHARS: usize = 180;
+const SIDE_QUESTION_RECENT_MESSAGES: usize = 8;
+const SIDE_QUESTION_MESSAGE_MAX_CHARS: usize = 280;
+const SIDE_QUESTION_EXCERPT_MAX_CHARS: usize = 1200;
+const SIDE_QUESTION_PROMPT_MAX_BYTES: usize = 4096;
+
+/// One ephemeral side-question tab hosted in the Work panel.
+#[derive(Debug)]
+pub(super) struct SideQuestionSession {
+    pub(super) tab_id: String,
+    pub(super) workspace_id: String,
+    pub(super) parent_session_id: String,
+    pub(super) title: String,
+    pub(super) assistant_name: String,
+    pub(super) excerpt_speaker: String,
+    pub(super) excerpt_preview: String,
+    pub(super) session_id: Option<String>,
+    pub(super) starting: bool,
+    pub(super) notice: Option<String>,
+    pub(super) composer: Entity<Composer>,
+    pub(super) dock: Entity<QueuedMessages>,
+    queueing: bool,
+    _events: Subscription,
+    _dock_events: Subscription,
+}
+
+/// Shell-owned ephemeral side-question tabs and active tab override per workspace.
+#[derive(Debug, Default)]
+pub(super) struct SideQuestionsState {
+    pub(super) sessions: Vec<SideQuestionSession>,
+    pub(super) selection: WorkPanelSelection,
+    next_id: u64,
+}
+
+impl SideQuestionsState {
+    fn next_tab_id(&mut self) -> String {
+        self.next_id = self.next_id.wrapping_add(1);
+        format!("sq-{}", self.next_id)
+    }
+
+    fn tabs(&self) -> Vec<SideQuestionTab> {
+        self.sessions
+            .iter()
+            .map(|sq| SideQuestionTab {
+                id: sq.tab_id.clone(),
+                workspace_id: sq.workspace_id.clone(),
+                parent_session_id: sq.parent_session_id.clone(),
+                title: sq.title.clone(),
+                loading: sq.starting,
+            })
+            .collect()
+    }
+
+    pub(super) fn find(&self, tab_id: &str) -> Option<&SideQuestionSession> {
+        self.sessions.iter().find(|sq| sq.tab_id == tab_id)
+    }
+
+    fn find_mut(&mut self, tab_id: &str) -> Option<&mut SideQuestionSession> {
+        self.sessions.iter_mut().find(|sq| sq.tab_id == tab_id)
+    }
+}
 
 /// One terminal's view: its surface, and the task that follows it through the bridge. Dropping
 /// the view detaches; the terminal keeps running.
@@ -97,6 +180,23 @@ enum WorkBody {
         /// Where the pane records its size as it paints (`Shell::work_panel_size`).
         size: Rc<Cell<Option<(f32, f32)>>>,
     },
+    /// An ephemeral read-only side-question chat session opened from a main transcript selection.
+    SideQuestion(Box<SideQuestionFrame>),
+}
+
+struct SideQuestionFrame {
+    tab_id: String,
+    session_id: Option<String>,
+    assistant_name: String,
+    excerpt_speaker: String,
+    excerpt_preview: String,
+    rows: Vec<TranscriptRow>,
+    starting: bool,
+    notice: Option<String>,
+    composer: Entity<Composer>,
+    queue: Option<Entity<QueuedMessages>>,
+    host_unreachable: bool,
+    host_label: String,
 }
 
 /// What one attach update left to do.
@@ -119,18 +219,28 @@ impl Shell {
         self.pinned_session_terminals.keys().cloned().collect()
     }
 
+    fn workspace_work_strip(&self, state: &StoreState, workspace: Option<&str>) -> WorkStrip {
+        let pinned = self.pinned_terminal_ids();
+        let Some(workspace) = workspace else {
+            return WorkStrip::default();
+        };
+        let terminals =
+            terminal_strip_with_pinned(state, workspace, self.model.terminal_selection(), &pinned);
+        let side_tabs = self.side_questions.tabs();
+        work_strip(
+            &terminals,
+            &side_tabs,
+            workspace,
+            &self.side_questions.selection,
+        )
+    }
+
     /// The Work panel as this frame draws it: the selected workspace's strip, and the body of its
-    /// selected terminal.
+    /// selected terminal or ephemeral side question.
     pub(super) fn work_frame(&self, shell: WeakEntity<Shell>, cx: &App) -> WorkFrame {
         let state = self.store.read(cx).state();
         let workspace = self.model.current_workspace().map(str::to_owned);
-        let pinned = self.pinned_terminal_ids();
-        let strip = match &workspace {
-            Some(id) => {
-                terminal_strip_with_pinned(state, id, self.model.terminal_selection(), &pinned)
-            }
-            None => TerminalStrip::default(),
-        };
+        let strip = self.workspace_work_strip(state, workspace.as_deref());
         let unavailable =
             work_tab_unavailable(workspace.is_some(), state.connection.is_connected());
         let session_terminal = self.session_mounted_terminal(cx);
@@ -143,27 +253,83 @@ impl Shell {
                 workspace,
                 strip.selected.and_then(|index| strip.tabs.get(index)),
             ) {
-                (Some(_), Some(tab)) if session_terminal.as_deref() == Some(tab.id.as_str()) => {
+                (Some(_), Some(WorkStripTab::Terminal(tab)))
+                    if session_terminal.as_deref() == Some(tab.id.as_str()) =>
+                {
                     WorkBody::ShownInSession {
                         size: self.work_panel_size.clone(),
                     }
                 }
-                (Some(workspace), Some(tab)) => match self.terminal_views.get(&tab.id) {
-                    Some(view) => WorkBody::Pane {
-                        workspace,
-                        terminal: tab.id.clone(),
-                        surface: view.surface.clone(),
-                        banner: status_banner(tab.status),
-                        failure: view.failure.clone(),
-                        size: self.work_panel_size.clone(),
-                    },
-                    None => WorkBody::Detached {
-                        workspace,
-                        terminal: tab.id.clone(),
-                        text: detached_text(tab.status),
-                        banner: status_banner(tab.status),
-                    },
-                },
+                (Some(workspace), Some(WorkStripTab::Terminal(tab))) => {
+                    match self.terminal_views.get(&tab.id) {
+                        Some(view) => WorkBody::Pane {
+                            workspace,
+                            terminal: tab.id.clone(),
+                            surface: view.surface.clone(),
+                            banner: status_banner(tab.status),
+                            failure: view.failure.clone(),
+                            size: self.work_panel_size.clone(),
+                        },
+                        None => WorkBody::Detached {
+                            workspace,
+                            terminal: tab.id.clone(),
+                            text: detached_text(tab.status),
+                            banner: status_banner(tab.status),
+                        },
+                    }
+                }
+                (Some(_), Some(WorkStripTab::SideQuestion(tab))) => {
+                    match self.side_questions.find(&tab.id) {
+                        Some(sq) => {
+                            let rows = sq
+                                .session_id
+                                .as_deref()
+                                .map(|session_id| {
+                                    self.chat_transcripts
+                                        .get(session_id)
+                                        .or_else(|| state.chat.get(session_id))
+                                        .map(|transcript| transcript_rows(transcript, &[]))
+                                        .unwrap_or_else(|| {
+                                            transcript_rows(&ChatTranscript::default(), &[])
+                                        })
+                                })
+                                .unwrap_or_default();
+                            let queue = sq.session_id.as_deref().and_then(|session_id| {
+                                state
+                                    .agent_queues
+                                    .as_ref()
+                                    .and_then(|queues| queues.get(session_id))
+                                    .filter(|prompts| !prompts.is_empty())
+                                    .map(|_| sq.dock.clone())
+                            });
+                            let notice = sq.notice.clone().or_else(|| {
+                                sq.session_id
+                                    .as_deref()
+                                    .and_then(|id| self.session_notices.get(id).cloned())
+                            });
+                            let host_label = sq
+                                .session_id
+                                .as_deref()
+                                .map(|id| host_label_of_session(state, id))
+                                .unwrap_or_else(|| "this PC".to_owned());
+                            WorkBody::SideQuestion(Box::new(SideQuestionFrame {
+                                tab_id: sq.tab_id.clone(),
+                                session_id: sq.session_id.clone(),
+                                assistant_name: sq.assistant_name.clone(),
+                                excerpt_speaker: sq.excerpt_speaker.clone(),
+                                excerpt_preview: sq.excerpt_preview.clone(),
+                                rows,
+                                starting: sq.starting,
+                                notice,
+                                composer: sq.composer.clone(),
+                                queue,
+                                host_unreachable: self.service.is_none(),
+                                host_label,
+                            }))
+                        }
+                        None => WorkBody::Empty,
+                    }
+                }
                 _ => WorkBody::Empty,
             }
         };
@@ -172,13 +338,359 @@ impl Shell {
             tabs: strip
                 .tabs
                 .iter()
-                .map(|tab| WorkTab::new(WorkTabKind::Terminal, tab.title.clone()))
+                .map(|tab| match tab {
+                    WorkStripTab::Terminal(tab) => {
+                        WorkTab::new(WorkTabKind::Terminal, tab.title.clone())
+                    }
+                    WorkStripTab::SideQuestion(tab) => {
+                        WorkTab::new(WorkTabKind::SideQuestion, tab.title.clone())
+                            .loading(tab.loading)
+                    }
+                })
                 .collect(),
             selected: strip.selected.unwrap_or(0),
             unavailable,
             body,
             notice: self.terminal_notice.clone(),
         }
+    }
+
+    /// Starts an ephemeral read-only side-question chat session in the Work panel inheriting
+    /// `kind`, `model`, `effort`, and `workspace` from `parent_session_id` without polluting it.
+    pub(super) fn open_side_question(
+        &mut self,
+        parent_session_id: &str,
+        speaker: String,
+        excerpt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = excerpt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (workspace_id, kind, model, effort, assistant_name, seed_prompt, queueing) = {
+            let state = self.store.read(cx).state();
+            let Some(parent) = state
+                .agents
+                .iter()
+                .find(|session| session.id == parent_session_id)
+            else {
+                return;
+            };
+            let transcript = self
+                .chat_transcripts
+                .get(parent_session_id)
+                .or_else(|| state.chat.get(parent_session_id));
+            let seed = build_side_question_seed_prompt(transcript, &speaker, trimmed);
+            (
+                parent.workspace_id.clone(),
+                parent.kind.clone(),
+                parent.meta.model.clone(),
+                parent.meta.effort.clone(),
+                kind_name(&parent.kind, &state.agent_kinds),
+                seed,
+                state.agent_queues.is_some(),
+            )
+        };
+        let tab_id = self.side_questions.next_tab_id();
+        let preview = clamp_preview(
+            trimmed,
+            SIDE_QUESTION_PREVIEW_MAX_LINES,
+            SIDE_QUESTION_PREVIEW_MAX_CHARS,
+        );
+        let (composer, dock, events, dock_events) =
+            self.build_side_question_composer(&tab_id, queueing, cx);
+        let has_service = self.service.is_some();
+        let notice = (!has_service).then(|| "The service is not connected.".to_owned());
+        self.side_questions.sessions.push(SideQuestionSession {
+            tab_id: tab_id.clone(),
+            workspace_id: workspace_id.clone(),
+            parent_session_id: parent_session_id.to_owned(),
+            title: "Side question".to_owned(),
+            assistant_name,
+            excerpt_speaker: speaker,
+            excerpt_preview: preview,
+            session_id: None,
+            starting: has_service,
+            notice,
+            composer: composer.clone(),
+            dock,
+            queueing,
+            _events: events,
+            _dock_events: dock_events,
+        });
+        self.model.show_region(Region::WorkPanel);
+        self.side_questions
+            .selection
+            .select_side_question(&workspace_id, &tab_id);
+        self.sync_side_questions(cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+        if let Some(service) = self.service.clone() {
+            let params = AgentStartParams {
+                workspace: Some(workspace_id),
+                kind,
+                prompt: Some(seed_prompt),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                read_only: true,
+                title: Some("Side question".to_owned()),
+                cols: None,
+                rows: None,
+                request_id: None,
+                permission_mode: None,
+                model,
+                effort,
+                fast: None,
+                account: None,
+                trust_vendor_home: None,
+                unlisted: true,
+                side_question_of: Some(parent_session_id.to_owned()),
+            };
+            let shell = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let answer = service.agent_chat_start(params).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.finish_start_side_question(&tab_id, answer, cx);
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn build_side_question_composer(
+        &mut self,
+        tab_id: &str,
+        queueing: bool,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<Composer>,
+        Entity<QueuedMessages>,
+        Subscription,
+        Subscription,
+    ) {
+        let picker = PickerState::new(
+            Vec::new(),
+            Choice {
+                model: SharedString::default(),
+                effort: None,
+                fast: false,
+            },
+        );
+        let composer = cx.new(|cx| {
+            Composer::new(picker, Vec::new(), cx)
+                .voice_unavailable(VOICE_LATER)
+                .attach(false)
+                .model_picker(false)
+                .queueing(queueing)
+        });
+        let id = tab_id.to_owned();
+        let events = cx.subscribe(
+            &composer,
+            move |shell, composer, event: &ComposerEvent, cx| match event {
+                ComposerEvent::Send(text) => {
+                    if let Some(session_id) = shell
+                        .side_questions
+                        .find(&id)
+                        .and_then(|sq| sq.session_id.clone())
+                    {
+                        shell.send_prompt(&session_id, text.clone(), composer.clone(), cx);
+                    }
+                }
+                ComposerEvent::Queue(text) => {
+                    if let Some(session_id) = shell
+                        .side_questions
+                        .find(&id)
+                        .and_then(|sq| sq.session_id.clone())
+                    {
+                        shell.queue_prompt(&session_id, text.clone(), composer.clone(), cx);
+                    }
+                }
+                ComposerEvent::RetrySend => {
+                    if let Some(session_id) = shell
+                        .side_questions
+                        .find(&id)
+                        .and_then(|sq| sq.session_id.clone())
+                    {
+                        let text = composer.read(cx).composed_draft(cx);
+                        shell.send_prompt(&session_id, text, composer.clone(), cx);
+                    }
+                }
+                ComposerEvent::Stop => {
+                    if let Some(session_id) = shell
+                        .side_questions
+                        .find(&id)
+                        .and_then(|sq| sq.session_id.clone())
+                    {
+                        shell.stop_session(&session_id, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let dock = cx.new(|_| QueuedMessages::new());
+        let id = tab_id.to_owned();
+        let dock_events = cx.subscribe(&dock, move |shell, _, event: &QueuedMessagesEvent, cx| {
+            if let Some(session_id) = shell
+                .side_questions
+                .find(&id)
+                .and_then(|sq| sq.session_id.clone())
+            {
+                shell.on_queue_event(&session_id, event, cx);
+            }
+        });
+        (composer, dock, events, dock_events)
+    }
+
+    fn finish_start_side_question(
+        &mut self,
+        tab_id: &str,
+        answer: Result<AgentSession, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sq) = self.side_questions.find_mut(tab_id) else {
+            // The tab was already closed before start completed: clean up the orphaned session.
+            if let Ok(started) = answer
+                && let Some(service) = self.service.clone()
+            {
+                spawn_forget_side_question(service, started.id, cx);
+            }
+            return;
+        };
+        sq.starting = false;
+        match answer {
+            Ok(started) => {
+                sq.session_id = Some(started.id.clone());
+                sq.notice = None;
+                if let Some(service) = &self.service {
+                    service.watch_chat(&started.id);
+                }
+            }
+            Err(refusal) => {
+                sq.notice = Some(format!(
+                    "Could not start side question: {}",
+                    refusal.sentence()
+                ));
+            }
+        }
+        self.sync_side_questions(cx);
+        cx.notify();
+    }
+
+    /// Keeps each side-question composer and queue dock synced with the store's session state.
+    pub(super) fn sync_side_questions(&mut self, cx: &mut Context<Self>) {
+        if self.side_questions.sessions.is_empty() {
+            return;
+        }
+        let queueing = self.store.read(cx).state().agent_queues.is_some();
+        for index in 0..self.side_questions.sessions.len() {
+            if self.side_questions.sessions[index].queueing != queueing {
+                let tab_id = self.side_questions.sessions[index].tab_id.clone();
+                let draft = self.side_questions.sessions[index]
+                    .composer
+                    .read(cx)
+                    .composed_draft(cx);
+                let (composer, dock, events, dock_events) =
+                    self.build_side_question_composer(&tab_id, queueing, cx);
+                composer.update(cx, |c, cx| c.set_draft(&draft, cx));
+                let sq = &mut self.side_questions.sessions[index];
+                sq.composer = composer;
+                sq.dock = dock;
+                sq.queueing = queueing;
+                sq._events = events;
+                sq._dock_events = dock_events;
+            }
+        }
+        struct SideQuestionSnapshot {
+            composer: Entity<Composer>,
+            dock: Entity<QueuedMessages>,
+            starting: bool,
+            session_id: Option<String>,
+        }
+        let snapshots: Vec<SideQuestionSnapshot> = self
+            .side_questions
+            .sessions
+            .iter()
+            .map(|sq| SideQuestionSnapshot {
+                composer: sq.composer.clone(),
+                dock: sq.dock.clone(),
+                starting: sq.starting,
+                session_id: sq.session_id.clone(),
+            })
+            .collect();
+        for SideQuestionSnapshot {
+            composer,
+            dock,
+            starting,
+            session_id,
+        } in snapshots
+        {
+            let (busy, reason, queue_items, runs) = if starting {
+                (false, Some("Starting…"), None, false)
+            } else if let Some(session_id) = session_id.as_deref() {
+                let call = self.session_calls.get(session_id).copied();
+                let state = self.store.read(cx).state();
+                let session = state.agents.iter().find(|s| s.id == session_id);
+                let queue = state
+                    .agent_queues
+                    .as_ref()
+                    .and_then(|queues| queues.get(session_id).cloned());
+                match session {
+                    Some(session) => {
+                        let terms = composer_terms(session, false, call);
+                        let runs = session.execution.state != TerminalState::Exited;
+                        (terms.busy, terms.reason, queue, runs)
+                    }
+                    None => {
+                        let reason = match call {
+                            Some(SessionCall::Sending) => Some("Sending…"),
+                            Some(SessionCall::Queueing) => Some("Queueing…"),
+                            _ => None,
+                        };
+                        (false, reason, queue, true)
+                    }
+                }
+            } else {
+                (false, Some("Side question unavailable."), None, false)
+            };
+            composer.update(cx, |composer, cx| {
+                composer.set_busy(busy, cx);
+                composer.set_disabled_reason(reason.map(SharedString::from), cx);
+                composer.set_resume_offered(false, cx);
+            });
+            if let Some(prompts) = queue_items {
+                dock.update(cx, |dock, cx| {
+                    dock.set_items(queued_items(&prompts), cx);
+                    dock.set_send_now_enabled(runs, cx);
+                });
+            }
+        }
+    }
+
+    /// Closes an ephemeral side-question tab and stops/forgets its unlisted session.
+    pub(super) fn close_side_question(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .side_questions
+            .sessions
+            .iter()
+            .position(|sq| sq.tab_id == tab_id)
+        else {
+            return;
+        };
+        let removed = self.side_questions.sessions.remove(pos);
+        self.side_questions.selection.forget_side_question(tab_id);
+        if let Some(session_id) = removed.session_id {
+            self.session_calls.remove(&session_id);
+            self.session_notices.remove(&session_id);
+            self.chat_transcripts.remove(&session_id);
+            self.chat_history_pending.remove(&session_id);
+            if let Some(service) = self.service.clone() {
+                service.unwatch_chat(&session_id);
+                spawn_forget_side_question(service, session_id, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// The start page's "Open terminal": shows the Work panel and opens a terminal in `workspace`.
@@ -351,6 +863,7 @@ impl Shell {
             self.pinned_session_terminals
                 .insert(terminal.to_owned(), seen);
         }
+        self.side_questions.selection.clear_workspace(workspace);
         self.model.select_terminal(workspace, terminal);
         self.terminal_notice = None;
         if !self.terminal_views.contains_key(terminal) {
@@ -400,22 +913,27 @@ impl Shell {
         let Some(workspace) = self.model.current_workspace().map(str::to_owned) else {
             return;
         };
-        let pinned = self.pinned_terminal_ids();
-        let strip = terminal_strip_with_pinned(
-            self.store.read(cx).state(),
-            &workspace,
-            self.model.terminal_selection(),
-            &pinned,
-        );
+        let strip = self.workspace_work_strip(self.store.read(cx).state(), Some(&workspace));
         match action {
-            WorkTabsAction::Select(index) => {
-                if let Some(tab) = strip.tabs.get(index) {
+            WorkTabsAction::Select(index) => match strip.tabs.get(index) {
+                Some(WorkStripTab::Terminal(tab)) => {
                     let terminal = tab.id.clone();
                     self.select_terminal(&workspace, &terminal, window, cx);
                 }
-            }
-            WorkTabsAction::Close(index) => {
-                if let Some(tab) = strip.tabs.get(index) {
+                Some(WorkStripTab::SideQuestion(tab)) => {
+                    let tab_id = tab.id.clone();
+                    self.side_questions
+                        .selection
+                        .select_side_question(&workspace, &tab_id);
+                    if let Some(sq) = self.side_questions.find(&tab_id) {
+                        let composer = sq.composer.clone();
+                        composer.update(cx, |composer, cx| composer.focus(window, cx));
+                    }
+                }
+                None => {}
+            },
+            WorkTabsAction::Close(index) => match strip.tabs.get(index) {
+                Some(WorkStripTab::Terminal(tab)) => {
                     let attach_not_found = self
                         .terminal_views
                         .get(&tab.id)
@@ -430,7 +948,12 @@ impl Shell {
                         }
                     }
                 }
-            }
+                Some(WorkStripTab::SideQuestion(tab)) => {
+                    let tab_id = tab.id.clone();
+                    self.close_side_question(&tab_id, cx);
+                }
+                None => {}
+            },
             WorkTabsAction::Add => {
                 self.open_work_add_menu(window, cx);
             }
@@ -930,7 +1453,234 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
                 None => pane.child(measured_pane(size, surface)).into_any_element(),
             }
         }
+        WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
     }
+}
+
+/// Stops and forgets an ephemeral side-question session via `agent_forget` (with `agent_stop` fallback).
+fn spawn_forget_side_question(service: ServiceHandle, session_id: String, cx: &mut Context<Shell>) {
+    cx.spawn(async move |_, _| {
+        let answer = service
+            .agent_forget(ForgetSessionParams {
+                session: session_id.clone(),
+                remove_workspace: false,
+                force: false,
+                stop_if_running: true,
+            })
+            .await;
+        if answer.is_err() {
+            let _ = service.agent_stop(&session_id).await;
+        }
+    })
+    .detach();
+}
+
+/// Truncates `text` to at most `max_bytes` on a valid UTF-8 character boundary.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Builds a bounded read-only seed prompt containing recent main-session messages plus the selected excerpt.
+pub(super) fn build_side_question_seed_prompt(
+    transcript: Option<&ChatTranscript>,
+    speaker: &str,
+    excerpt: &str,
+) -> String {
+    let mut recent: Vec<String> = Vec::new();
+    if let Some(transcript) = transcript {
+        let mut collected: Vec<(&'static str, String)> = Vec::new();
+        for item in transcript.items().iter().rev() {
+            let entry = match &item.body {
+                ChatItemBody::UserMessage { text, .. } if !text.trim().is_empty() => Some((
+                    "User",
+                    clamp_preview(text, 4, SIDE_QUESTION_MESSAGE_MAX_CHARS),
+                )),
+                ChatItemBody::AssistantMessage { text, .. } if !text.trim().is_empty() => Some((
+                    "Assistant",
+                    clamp_preview(text, 4, SIDE_QUESTION_MESSAGE_MAX_CHARS),
+                )),
+                _ => None,
+            };
+            if let Some(entry) = entry {
+                collected.push(entry);
+                if collected.len() >= SIDE_QUESTION_RECENT_MESSAGES {
+                    break;
+                }
+            }
+        }
+        collected.reverse();
+        for (role, text) in collected {
+            recent.push(format!("- {role}: {text}"));
+        }
+    }
+
+    let bounded_excerpt = clamp_preview(excerpt, 12, SIDE_QUESTION_EXCERPT_MAX_CHARS);
+    let mut prompt = String::from(
+        "You are answering a read-only ephemeral side question about a separate main conversation.\n\
+         Do not edit files, run mutating commands, or modify the workspace. Answer concisely based on the context below.\n",
+    );
+    if !recent.is_empty() {
+        prompt.push_str("\nRecent main conversation context:\n");
+        for line in recent {
+            prompt.push_str(&line);
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str(&format!(
+        "\nSelected excerpt (from {speaker}):\n{bounded_excerpt}\n\n\
+         Acknowledge briefly that you have the context and wait for the user's question."
+    ));
+    if prompt.len() > SIDE_QUESTION_PROMPT_MAX_BYTES {
+        let trimmed = truncate_utf8_bytes(&prompt, SIDE_QUESTION_PROMPT_MAX_BYTES);
+        return trimmed.to_owned();
+    }
+    prompt
+}
+
+fn side_question_body(
+    sq: SideQuestionFrame,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let tab_id = sq.tab_id.clone();
+    let context_banner = div()
+        .debug_selector(|| "work-side-question-context".to_owned())
+        .flex_none()
+        .flex()
+        .items_stretch()
+        .gap(px(SPACE_2))
+        .mx(px(SPACE_3))
+        .mt(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface.raised)
+        .border_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .w(px(3.0))
+                .flex_none()
+                .rounded(px(RADIUS_FULL))
+                .bg(p.accent.default),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_STRONG)
+                                .text_color(p.accent.fg)
+                                .child(sq.excerpt_speaker),
+                        )
+                        .child(Badge::tag("Side question").tone(BadgeTone::Info)),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(sq.excerpt_preview),
+                ),
+        );
+
+    let host = sq
+        .host_unreachable
+        .then(|| SharedString::from(sq.host_label));
+    let transcript_el = if sq.starting && sq.rows.is_empty() {
+        div()
+            .debug_selector(|| "work-side-question-starting".to_owned())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(SPACE_4))
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.tertiary)
+            .child("Starting side question…")
+            .into_any_element()
+    } else {
+        let mut view =
+            TranscriptView::new(format!("work-side-question-transcript-{tab_id}"), sq.rows)
+                .assistant_name(sq.assistant_name)
+                .host_unreachable(host);
+        if let Some(session_id) = sq.session_id {
+            let answers = shell.clone();
+            let older = shell.clone();
+            let for_answers = session_id.clone();
+            view = view
+                .on_action(move |action, window, cx| match action {
+                    TranscriptAction::Answer { .. } | TranscriptAction::Secret { .. } => {
+                        let _ = answers.update(cx, |shell, cx| {
+                            shell.answer_transcript(&for_answers, action, window, cx)
+                        });
+                    }
+                    TranscriptAction::Reply { .. } | TranscriptAction::SideQuestion { .. } => {}
+                })
+                .on_reach_top(move |_, cx| {
+                    let _ = older.update(cx, |shell, cx| shell.load_older_chat(&session_id, cx));
+                });
+        }
+        div().flex_1().min_h_0().child(view).into_any_element()
+    };
+
+    div()
+        .debug_selector(move || format!("work-side-question-{tab_id}"))
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(context_banner)
+        .when_some(sq.notice, |col, notice| {
+            col.child(
+                div()
+                    .debug_selector(|| "work-side-question-notice".to_owned())
+                    .flex_none()
+                    .px(px(SPACE_3))
+                    .pt(px(SPACE_2))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.status.danger_fg)
+                    .child(notice),
+            )
+        })
+        .child(transcript_el)
+        .when_some(sq.queue, |col, dock| {
+            col.child(
+                div()
+                    .debug_selector(|| "work-side-question-queue".to_owned())
+                    .flex_none()
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_1))
+                    .child(dock),
+            )
+        })
+        .child(
+            div()
+                .debug_selector(|| "work-side-question-composer".to_owned())
+                .flex_none()
+                .px(px(SPACE_2))
+                .pb(px(SPACE_2))
+                .child(sq.composer),
+        )
+        .into_any_element()
 }
 
 /// A terminal's pane: `content`, over a probe that records the pane's size as it paints (the probe takes no room).

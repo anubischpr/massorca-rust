@@ -39,6 +39,7 @@ fn transcript(_: &mut Window, _: &mut App) -> AnyElement {
         TranscriptRow::UserMessage {
             id: "ask".into(),
             text: "Fix the cursor in the parser.".into(),
+            reply_to: None,
         },
         TranscriptRow::Thinking {
             id: "think".into(),
