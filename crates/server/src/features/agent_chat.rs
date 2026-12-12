@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::agent_redaction::for_caller;
 use super::agents::{on_agents, require_admin_for_session, secret_grant};
+use super::workspace_commands;
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::method::{StreamSource, encode};
@@ -77,7 +78,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 /// Starts a session whose run is a chat (decision 0101, D1). `cols`, `rows` and `args` do not apply to a chat and are
 /// refused; a kind that cannot run as one is refused with `agent.chat_unsupported`, whose data is its chat support.
 async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSession, ErrorBody> {
-    let start = params.start;
+    let mut start = params.start;
     for (name, given) in [
         ("cols", start.cols.is_some()),
         ("rows", start.rows.is_some()),
@@ -90,6 +91,13 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
             ));
         }
     }
+    let intercepted = start
+        .prompt
+        .as_deref()
+        .and_then(workspace_commands::intercept_prompt);
+    if let Some(cmd) = &intercepted {
+        start.prompt = Some(cmd.prompt.clone());
+    }
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // A run never picks a bypass mode itself; where it starts is checked by the agents core (decision 0191).
@@ -97,6 +105,11 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
         agents.start_chat_session(start, grant)
     })
     .await?;
+    if let Some(cmd) = intercepted
+        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
+    {
+        workspace_commands::register_workspace_swarm(&ctx.state, &session.id);
+    }
     Ok(for_caller(&ctx, session))
 }
 

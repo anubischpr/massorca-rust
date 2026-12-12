@@ -101,6 +101,12 @@ impl Composer {
         self
     }
 
+    /// Whether typing `/` opens slash command autocomplete in this composer.
+    pub fn slash_commands(mut self, offered: bool) -> Self {
+        self.slash_commands_offered = offered;
+        self
+    }
+
     /// A control shown in the bottom row after the access chip, before the flexible gap; `build`
     /// runs on each render.
     pub fn leading_control(
@@ -426,6 +432,13 @@ impl Composer {
 
     fn mention_menu_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.mention_menu_open() {
+            return None;
+        }
+        let is_slash_query = self
+            .mention_query
+            .as_ref()
+            .is_some_and(|(_, query)| query.starts_with('/'));
+        if is_slash_query && self.mention_suggestions.is_empty() && !self.mention_loading {
             return None;
         }
         let bounds = self.mention_trigger.get()?;
@@ -873,6 +886,7 @@ fn mention_kind_icon(
         MentionKind::Session => (IconName::MessageSquare, palette.status.info_fg.into()),
         MentionKind::Team => (IconName::Users, palette.status.info_fg.into()),
         MentionKind::Project => (IconName::Folder, palette.text.secondary.into()),
+        MentionKind::Command => (IconName::Command, palette.status.info_fg.into()),
     }
 }
 
@@ -880,7 +894,7 @@ fn mention_kind_tone(kind: MentionKind) -> BadgeTone {
     match kind {
         MentionKind::Agent | MentionKind::Bot(_) => BadgeTone::Accent,
         MentionKind::File | MentionKind::Project => BadgeTone::Neutral,
-        MentionKind::Session | MentionKind::Team => BadgeTone::Info,
+        MentionKind::Session | MentionKind::Team | MentionKind::Command => BadgeTone::Info,
     }
 }
 

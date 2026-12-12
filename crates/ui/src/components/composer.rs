@@ -30,7 +30,7 @@ use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
 use self::policy::{
     EnterAction, EscapeAction, PrimaryAction, SentHistory, Situation, compose_inline_draft,
-    enter_action, escape_action, mention_query_at, primary_action,
+    composer_query_at, enter_action, escape_action, primary_action,
 };
 pub use self::policy::{MentionCharacter, MentionChip, MentionItem, MentionKind};
 
@@ -136,6 +136,8 @@ pub struct Composer {
     model_note: Option<SharedString>,
     /// Whether a message sent while the agent runs queues behind its turn.
     queueing_offered: bool,
+    /// Whether typing `/` triggers slash command autocomplete in the mention menu.
+    slash_commands_offered: bool,
     primary_focus: FocusHandle,
     access_focus: FocusHandle,
     agent_busy: bool,
@@ -227,6 +229,7 @@ impl Composer {
             model_picker_offered: true,
             model_note: None,
             queueing_offered: true,
+            slash_commands_offered: true,
             primary_focus: cx.focus_handle().tab_stop(true),
             access_focus: cx.focus_handle().tab_stop(true),
             agent_busy: false,
@@ -645,7 +648,7 @@ impl Composer {
     fn sync_mention_query(&mut self, cx: &mut Context<Self>) {
         let next = {
             let area = self.text.read(cx);
-            mention_query_at(area.text(), area.cursor())
+            composer_query_at(area.text(), area.cursor(), self.slash_commands_offered)
                 .filter(|(range, _)| !area.has_mention_overlapping(range))
                 .map(|(range, query)| (range, query.to_owned()))
         };
@@ -2169,5 +2172,112 @@ mod tests {
                 "model chip stays inside composer at {width} px: {model:?} vs {column:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn slash_command_trigger_discovers_filters_inserts_inline_pill_and_keeps_at_mentions(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("/");
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::MentionQuery(Some("/".to_owned()))),
+            "{:?}",
+            events.borrow()
+        );
+
+        let slash_items = vec![
+            MentionItem::new(
+                "massorca:swarm",
+                MentionKind::Command,
+                "/massorca:swarm",
+                "/massorca:swarm",
+            )
+            .detail("Promote this session to Swarm Coordinator"),
+            MentionItem::new(
+                "massorca:boost",
+                MentionKind::Command,
+                "/massorca:boost",
+                "/massorca:boost",
+            )
+            .detail("Deep research and synthesis"),
+            MentionItem::new(
+                "massorca:plan",
+                MentionKind::Command,
+                "/massorca:plan",
+                "/massorca:plan",
+            )
+            .detail("Strictly read-only plan"),
+        ];
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(slash_items, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-mention-menu").is_some());
+
+        // Narrow with `sw` and confirm with Enter -> inserts inline Command pill with trailing space.
+        cx.simulate_input("sw");
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::MentionQuery(Some("/sw".to_owned())))
+        );
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(
+                vec![
+                    MentionItem::new(
+                        "massorca:swarm",
+                        MentionKind::Command,
+                        "/massorca:swarm",
+                        "/massorca:swarm",
+                    )
+                    .detail("Promote this session to Swarm Coordinator"),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(!composer.read_with(cx, |c, _| c.mention_menu_open()));
+        assert_eq!(draft_of(&composer, cx), "/massorca:swarm ");
+        assert!(cx.debug_bounds("composer-inline-mention-1").is_some());
+
+        // Typing objective text plus an `@` mention still triggers `@` autocomplete without regression.
+        cx.simulate_input("ship feature with @cl");
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::MentionQuery(Some("cl".to_owned()))),
+            "{:?}",
+            events.borrow()
+        );
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(vec![sample_mentions()[0].clone()], cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        composer.read_with(cx, |c, cx| {
+            let chips = c.mention_chips();
+            assert_eq!(chips.len(), 2);
+            assert_eq!(chips[0].kind, MentionKind::Command);
+            assert_eq!(chips[0].insert, "/massorca:swarm");
+            assert_eq!(chips[1].kind, MentionKind::Agent);
+            assert_eq!(
+                c.composed_draft(cx),
+                "/massorca:swarm ship feature with @agent:claude"
+            );
+        });
     }
 }

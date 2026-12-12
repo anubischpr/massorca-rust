@@ -22,6 +22,7 @@ enum InlineMentionKind {
     Agent,
     File,
     Session,
+    Command,
 }
 
 /// Finds whitespace-delimited `@agent:`, `@file:`, and `@session:` mention spans in `text`.
@@ -60,6 +61,8 @@ fn classify_mention_token(token: &str) -> Option<InlineMentionKind> {
         || token.starts_with("@team:") && token.len() > "@team:".len()
     {
         Some(InlineMentionKind::Session)
+    } else if token.starts_with("/massorca:") && token.len() > "/massorca:".len() {
+        Some(InlineMentionKind::Command)
     } else {
         None
     }
@@ -98,6 +101,7 @@ impl TextArea {
                         MentionKind::Session => IconName::MessageSquare,
                         MentionKind::Team => IconName::Users,
                         MentionKind::Project => IconName::Folder,
+                        MentionKind::Command => IconName::Command,
                     };
                     (
                         InlinePillIcon::Icon(icon_name),
@@ -106,7 +110,9 @@ impl TextArea {
                 };
                 let tone = match chip.kind {
                     MentionKind::Agent | MentionKind::Bot(_) => InlinePillTone::Accent,
-                    MentionKind::Session | MentionKind::Team => InlinePillTone::Info,
+                    MentionKind::Session | MentionKind::Team | MentionKind::Command => {
+                        InlinePillTone::Info
+                    }
                     MentionKind::File | MentionKind::Project => InlinePillTone::Neutral,
                 };
                 InlinePillSpec {
@@ -184,7 +190,7 @@ impl TextArea {
                 }
                 let (color, bg) = match kind {
                     InlineMentionKind::Agent => (p.accent.fg.into(), p.accent.subtle_raised.into()),
-                    InlineMentionKind::Session => {
+                    InlineMentionKind::Session | InlineMentionKind::Command => {
                         (p.status.info_fg.into(), p.status.info_bg.into())
                     }
                     InlineMentionKind::File => (p.text.primary.into(), p.surface.overlay.into()),
@@ -270,7 +276,7 @@ impl TextArea {
                 (Some(InlineMentionKind::Agent), Some(p)) => {
                     (p.accent.fg.into(), Some(p.accent.subtle_raised.into()))
                 }
-                (Some(InlineMentionKind::Session), Some(p)) => {
+                (Some(InlineMentionKind::Session | InlineMentionKind::Command), Some(p)) => {
                     (p.status.info_fg.into(), Some(p.status.info_bg.into()))
                 }
                 (Some(InlineMentionKind::File), Some(p)) => {

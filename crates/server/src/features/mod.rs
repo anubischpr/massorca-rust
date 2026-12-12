@@ -47,6 +47,7 @@ mod terminals;
 mod tools;
 mod usage;
 mod workspace_archive;
+pub(crate) mod workspace_commands;
 mod workspace_domain;
 mod workspace_setup;
 mod workspace_startup_agent;

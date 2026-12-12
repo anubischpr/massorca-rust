@@ -1,6 +1,6 @@
-//! `@` mention suggestions for the session and start-page composers (AG-37):
-//! suggests agents, workspace files (via `file.list` / `file.search` and git status), and sessions,
-//! and updates the composer's suggestion menu without blocking typing.
+//! `@` mention and `/` slash command suggestions for the session and start-page composers (AG-37):
+//! suggests agents, workspace files (via `file.list` / `file.search` and git status), sessions,
+//! and `/massorca:*` workspace commands, updating the composer's suggestion menu without blocking typing.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +22,41 @@ const MAX_FILE_MENTIONS: usize = 6;
 const MAX_SESSION_MENTIONS: usize = 4;
 /// File search waits this long after the last keystroke so rapid typing cancels intermediate RPCs.
 const MENTION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+struct WorkspaceSlashCommand {
+    id: &'static str,
+    command: &'static str,
+    description: &'static str,
+    keywords: &'static [&'static str],
+}
+
+const WORKSPACE_SLASH_COMMANDS: &[WorkspaceSlashCommand] = &[
+    WorkspaceSlashCommand {
+        id: "massorca:swarm",
+        command: "/massorca:swarm",
+        description: "Promote this session to Swarm Coordinator with parallel workers and verifier",
+        keywords: &["swarm", "massorca", "coordinator", "parallel", "workers"],
+    },
+    WorkspaceSlashCommand {
+        id: "massorca:boost",
+        command: "/massorca:boost",
+        description: "Deep research and synthesis with parallel read-only exploration and evidence",
+        keywords: &[
+            "boost",
+            "massorca",
+            "research",
+            "deep",
+            "analysis",
+            "synthesis",
+        ],
+    },
+    WorkspaceSlashCommand {
+        id: "massorca:plan",
+        command: "/massorca:plan",
+        description: "Strictly read-only plan with structured checklist, risks, and approval gate",
+        keywords: &["plan", "massorca", "readonly", "checklist", "design"],
+    },
+];
 
 /// Whether a file search started for `asked` is still the newest open query id.
 pub(super) fn is_latest(asked: u64, latest: u64) -> bool {
@@ -90,6 +125,15 @@ impl Shell {
         let seq = self.mention_seq;
         self.mention_requests
             .insert(entity_id, (seq, query.clone()));
+
+        if let Some(cmd_query) = query.strip_prefix('/') {
+            let items = build_slash_command_suggestions(cmd_query);
+            composer.update(cx, |composer, cx| {
+                composer.set_mention_loading(false, cx);
+                composer.set_mention_suggestions(items, cx);
+            });
+            return;
+        }
 
         let workspace_id = self.mention_workspace(target, cx);
         let exclude_session = match target {
@@ -253,6 +297,26 @@ impl Shell {
 enum FileFetch {
     List,
     Search(String),
+}
+
+/// Builds `/` workspace command suggestions (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`)
+/// filtered by `query` (the text typed after `/`).
+pub(super) fn build_slash_command_suggestions(query: &str) -> Vec<MentionItem> {
+    let needle = query.trim().to_ascii_lowercase();
+    WORKSPACE_SLASH_COMMANDS
+        .iter()
+        .filter(|spec| {
+            needle.is_empty()
+                || spec.command.contains(&needle)
+                || spec.id.contains(&needle)
+                || spec.description.to_ascii_lowercase().contains(&needle)
+                || spec.keywords.iter().any(|kw| kw.contains(&needle))
+        })
+        .map(|spec| {
+            MentionItem::new(spec.id, MentionKind::Command, spec.command, spec.command)
+                .detail(spec.description)
+        })
+        .collect()
 }
 
 /// Builds typed `@` mention suggestions across agents, workspace files, and past/active sessions.
@@ -445,5 +509,42 @@ mod tests {
         assert_eq!(scoped_file.len(), 1);
         assert_eq!(scoped_file[0].kind, MentionKind::File);
         assert_eq!(scoped_file[0].id, "src/auth.rs");
+    }
+
+    #[test]
+    fn builds_and_filters_workspace_slash_command_suggestions() {
+        let all = build_slash_command_suggestions("");
+        let labels: Vec<&str> = all.iter().map(|item| item.label.as_ref()).collect();
+        assert_eq!(
+            labels,
+            vec!["/massorca:swarm", "/massorca:boost", "/massorca:plan"]
+        );
+        for item in &all {
+            assert_eq!(item.kind, MentionKind::Command);
+            assert_eq!(item.insert, item.label);
+            assert!(
+                item.detail
+                    .as_deref()
+                    .is_some_and(|detail| !detail.trim().is_empty()),
+                "each slash command must carry a clear description"
+            );
+        }
+
+        let by_prefix = build_slash_command_suggestions("massorca:");
+        assert_eq!(by_prefix.len(), 3);
+
+        let swarm = build_slash_command_suggestions("sw");
+        assert_eq!(swarm.len(), 1);
+        assert_eq!(swarm[0].insert, "/massorca:swarm");
+
+        let boost = build_slash_command_suggestions("massorca:bo");
+        assert_eq!(boost.len(), 1);
+        assert_eq!(boost[0].insert, "/massorca:boost");
+
+        let plan = build_slash_command_suggestions("plan");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].insert, "/massorca:plan");
+
+        assert!(build_slash_command_suggestions("nonexistent").is_empty());
     }
 }

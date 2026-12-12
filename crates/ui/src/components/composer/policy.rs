@@ -44,6 +44,7 @@ pub enum MentionKind {
     Bot(Option<MentionCharacter>),
     Team,
     Project,
+    Command,
 }
 
 impl MentionKind {
@@ -56,6 +57,7 @@ impl MentionKind {
             Self::Bot(_) => "Bot",
             Self::Team => "Team",
             Self::Project => "Project",
+            Self::Command => "Command",
         }
     }
 
@@ -67,6 +69,7 @@ impl MentionKind {
             Self::Bot(character) => (3, character),
             Self::Team => (4, None),
             Self::Project => (5, None),
+            Self::Command => (6, None),
         }
     }
 }
@@ -178,6 +181,51 @@ pub fn mention_query_at(text: &str, cursor: usize) -> Option<(Range<usize>, &str
     let word = &before[word_start..];
     let query = word.strip_prefix('@')?;
     Some((word_start..cursor, query))
+}
+
+/// Detects an active `/<command>` token ending at byte `cursor` in `text`.
+///
+/// The `/` must sit at index 0 or immediately after whitespace, and the remainder may only contain
+/// command characters (ASCII alphanumeric, `:`, `-`, `_`) so paths like `src/lib.rs` or `/etc/hosts`
+/// do not trigger command autocomplete. Returns `(byte_range, "/<query>")` including the leading `/`.
+pub fn slash_command_query_at(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let before = &text[..cursor];
+    if before.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let word_start = before.rfind(char::is_whitespace).map_or(0, |at| {
+        at + before[at..].chars().next().map_or(1, char::len_utf8)
+    });
+    let word = &before[word_start..];
+    let body = word.strip_prefix('/')?;
+    if !body
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_'))
+    {
+        return None;
+    }
+    Some((word_start..cursor, word))
+}
+
+/// Detects an active `@` mention query or (when `allow_slash` is enabled) a `/` slash command query at `cursor`.
+///
+/// `@` queries return the text after `@`; `/` queries keep their leading `/` so callers can distinguish them.
+pub fn composer_query_at(
+    text: &str,
+    cursor: usize,
+    allow_slash: bool,
+) -> Option<(Range<usize>, &str)> {
+    if let Some(found) = mention_query_at(text, cursor) {
+        return Some(found);
+    }
+    if allow_slash {
+        return slash_command_query_at(text, cursor);
+    }
+    None
 }
 
 /// Combines inserted typed mention chips with the composer's draft text when sending.
@@ -500,6 +548,30 @@ mod tests {
         assert_eq!(mention_query_at("ask @cl ", 8), None);
         assert_eq!(mention_query_at("mail me@x", 9), None);
         assert_eq!(mention_query_at("", 0), None);
+    }
+
+    #[test]
+    fn slash_command_query_detects_commands_and_ignores_paths_without_regressing_at() {
+        assert_eq!(slash_command_query_at("/", 1), Some((0..1, "/")));
+        assert_eq!(
+            slash_command_query_at("/massorca:sw", 12),
+            Some((0..12, "/massorca:sw"))
+        );
+        assert_eq!(
+            slash_command_query_at("run /plan", 9),
+            Some((4..9, "/plan"))
+        );
+        assert_eq!(slash_command_query_at("/massorca:plan ", 15), None);
+        assert_eq!(slash_command_query_at("src/lib.rs", 10), None);
+        assert_eq!(slash_command_query_at("/etc/hosts", 10), None);
+        assert_eq!(slash_command_query_at("", 0), None);
+
+        assert_eq!(composer_query_at("/sw", 3, true), Some((0..3, "/sw")));
+        assert_eq!(composer_query_at("/sw", 3, false), None);
+        assert_eq!(
+            composer_query_at("/massorca:swarm @cl", 19, true),
+            Some((16..19, "cl"))
+        );
     }
 
     #[test]

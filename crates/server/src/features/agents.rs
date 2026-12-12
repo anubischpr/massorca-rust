@@ -36,7 +36,7 @@ use super::agent_redaction::{for_caller, is_host_admin, watch_item_for};
 use super::teams::start_gate;
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
-use crate::features::{NoParams, first_prompt_rename, sees_account_details};
+use crate::features::{NoParams, first_prompt_rename, sees_account_details, workspace_commands};
 use crate::method::{StreamSource, encode};
 use crate::owner::Owner;
 use crate::permission::{Permission, Principal, authorize};
@@ -443,22 +443,39 @@ async fn models(ctx: RequestCtx, params: AgentModelsParams) -> Result<AgentModel
     .await
 }
 
-async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession, ErrorBody> {
+async fn start(ctx: RequestCtx, mut params: AgentStartParams) -> Result<AgentSession, ErrorBody> {
     let grant = secret_grant(&ctx);
-    let (model, prompt) = (params.model.clone(), params.prompt.clone());
+    let (model, original_prompt) = (params.model.clone(), params.prompt.clone());
+    let intercepted = params
+        .prompt
+        .as_deref()
+        .and_then(workspace_commands::intercept_prompt);
+    if let Some(cmd) = &intercepted {
+        params.prompt = Some(cmd.prompt.clone());
+    }
     let session = on_agents(&ctx, move |agents| {
         // A run never picks a bypass mode itself (decision 0191, 0083 R1).
         agents.refuse_requested_bypass(&params.kind, params.permission_mode.as_deref())?;
         agents.start(params, grant)
     })
     .await?;
-    first_prompt_rename::note_started(&ctx.state, &session, model, prompt.as_deref());
+    if let Some(cmd) = intercepted
+        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
+    {
+        workspace_commands::register_workspace_swarm(&ctx.state, &session.id);
+    }
+    first_prompt_rename::note_started(&ctx.state, &session, model, original_prompt.as_deref());
     Ok(for_caller(&ctx, session))
 }
 
 async fn list(ctx: RequestCtx, params: AgentListParams) -> Result<AgentSessionList, ErrorBody> {
     let sessions = on_agents(&ctx, move |agents| {
-        session_list(agents, params.workspace.as_deref(), params.include_archived)
+        session_list_filtered(
+            agents,
+            params.workspace.as_deref(),
+            params.include_archived,
+            params.include_unlisted,
+        )
     })
     .await?;
     Ok(AgentSessionList {
@@ -726,16 +743,35 @@ async fn set_options(
 async fn prompt(ctx: RequestCtx, params: AgentPromptParams) -> Result<PromptReceipt, ErrorBody> {
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let files = attachment_paths(params.attachments);
-    on_agents(&ctx, move |agents| {
-        agents.prompt_with_reply(
+    let intercepted = workspace_commands::intercept_prompt(&params.text);
+    let effective_text = intercepted
+        .as_ref()
+        .map_or(params.text, |cmd| cmd.prompt.clone());
+    let is_swarm = intercepted
+        .as_ref()
+        .is_some_and(|cmd| cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm);
+    let (receipt, resolved_id) = on_agents(&ctx, move |agents| {
+        let receipt = agents.prompt_with_reply(
             &params.session,
-            &params.text,
+            &effective_text,
             params.force,
             &files,
             params.reply_to.as_ref(),
-        )
+        )?;
+        let resolved_id = if is_swarm {
+            agents.show(&params.session).ok().map(|session| session.id)
+        } else {
+            None
+        };
+        Ok((receipt, resolved_id))
     })
-    .await
+    .await?;
+    if let (Some(cmd), Some(session_id)) = (intercepted, resolved_id)
+        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
+    {
+        workspace_commands::register_workspace_swarm(&ctx.state, &session_id);
+    }
+    Ok(receipt)
 }
 
 /// Queues a prompt behind a session's busy agent (decision 0084), with the files it names (decision 0172). A queued
@@ -745,17 +781,27 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
     // The caller's scope is kept with the prompt, so a run that later holds secrets types only prompts an admin queued.
     let host_admin = is_host_admin(&ctx);
     let files = attachment_paths(params.attachments);
-    on_agents(&ctx, move |agents| {
+    let intercepted = workspace_commands::intercept_prompt(&params.text);
+    let effective_text = intercepted
+        .as_ref()
+        .map_or(params.text, |cmd| cmd.prompt.clone());
+    let queued = on_agents(&ctx, move |agents| {
         agents.queue_add_with_reply(
             &params.session,
-            &params.text,
+            &effective_text,
             params.request_id.as_deref(),
             host_admin,
             &files,
             params.reply_to.as_ref(),
         )
     })
-    .await
+    .await?;
+    if let Some(cmd) = intercepted
+        && cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm
+    {
+        workspace_commands::register_workspace_swarm(&ctx.state, &queued.session);
+    }
+    Ok(queued)
 }
 
 /// A session's queued prompts, head first (decision 0084).
@@ -1036,13 +1082,32 @@ impl Selection {
 }
 
 /// The sessions of `workspace` the caller may list (decision 0191, G-d): the owner's list, or a run's, which keeps only the
-/// sessions its scope permits.
+/// sessions its scope permits, excluding unlisted sessions unless requested.
+#[cfg(test)]
 pub(crate) fn session_list(
     agents: &Agents,
     workspace: Option<&str>,
     include_archived: bool,
 ) -> Result<Vec<AgentSession>, AgentError> {
-    agents.visible_to_caller(agents.list_visible(workspace, include_archived)?)
+    session_list_filtered(agents, workspace, include_archived, false)
+}
+
+/// Lists sessions visible to the caller, filtering out `unlisted` sessions unless `include_unlisted` is `true`.
+pub(crate) fn session_list_filtered(
+    agents: &Agents,
+    workspace: Option<&str>,
+    include_archived: bool,
+    include_unlisted: bool,
+) -> Result<Vec<AgentSession>, AgentError> {
+    let sessions = agents.visible_to_caller(agents.list_visible(workspace, include_archived)?)?;
+    Ok(if include_unlisted {
+        sessions
+    } else {
+        sessions
+            .into_iter()
+            .filter(|session| !session.unlisted)
+            .collect()
+    })
 }
 
 /// The event for a session that changed, when the watcher selects it and the caller may see it (decision 0191, G-d).
@@ -1737,5 +1802,123 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn session_list_hides_unlisted_sessions_unless_include_unlisted_is_true() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            Agents, AgentsConfig, BuiltInPackages, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::{
+            AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, WorkspaceRow, WorkspaceState,
+            now_ms,
+        };
+        use massorca_core_terminal::shell::EnvSnapshot;
+        use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
+        use massorca_core_workspace::Workspaces;
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-1".to_owned(),
+                kind: ProjectKind::Folder,
+                path: "/p/proj-1".to_owned(),
+                path_key: "/p/proj-1".to_owned(),
+                name: "proj-1".to_owned(),
+                workspaces_root: "/p/proj-1-ws".to_owned(),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "ws-1".to_owned(),
+                project_id: "proj-1".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "ws-1".to_owned(),
+                path: "/w/ws-1".to_owned(),
+                path_key: "/w/ws-1".to_owned(),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+
+        for (id, unlisted, side_question_of, created_at) in [
+            ("s-main", false, None, 10),
+            ("s-side", true, Some("s-main"), 20),
+        ] {
+            store
+                .insert_agent_session(&AgentSessionRow {
+                    id: id.to_owned(),
+                    kind: "claude".to_owned(),
+                    workspace_id: "ws-1".to_owned(),
+                    parent_id: None,
+                    title: None,
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at,
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted,
+                    side_question_of: side_question_of.map(str::to_owned),
+                })
+                .unwrap();
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let workspaces = Arc::new(Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            profile.path().join("workspaces"),
+        ));
+        let agents = Agents::new(AgentsConfig {
+            store,
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces,
+            profile_dir: profile.path().to_path_buf(),
+            massorca_bin: PathBuf::from("massorca"),
+            conversations_default: profile.path().join("Conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: None,
+        });
+
+        let default_list = super::session_list_filtered(&agents, Some("ws-1"), false, false)
+            .expect("default list");
+        let default_ids: Vec<&str> = default_list.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(default_ids, vec!["s-main"]);
+
+        let full_list = super::session_list_filtered(&agents, Some("ws-1"), false, true)
+            .expect("list including unlisted");
+        let full_ids: Vec<&str> = full_list.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(full_ids, vec!["s-side", "s-main"]);
+        assert!(full_list[0].unlisted);
+        assert_eq!(full_list[0].side_question_of.as_deref(), Some("s-main"));
     }
 }
