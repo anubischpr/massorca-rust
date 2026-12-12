@@ -126,6 +126,9 @@ impl Titles {
     /// Decides a prompt delivered to `session`: independently schedules workspace rename (keyed by `workspace_id`)
     /// and session rename (keyed by `session_id`).
     fn prompt(&mut self, session: &str, prompt: &str) -> Step {
+        let Some(clean_prompt) = normalize_title_prompt(prompt) else {
+            return Step::Untracked;
+        };
         let Some(known) = self.sessions.get_mut(session) else {
             return Step::Untracked;
         };
@@ -194,7 +197,7 @@ impl Titles {
                 workspace,
                 kind,
                 model,
-                prompt: prompt.to_owned(),
+                prompt: clean_prompt,
                 rename_workspace,
                 workspace_retry,
                 rename_session,
@@ -219,6 +222,16 @@ impl Titles {
     fn settle_session(&mut self, session: &str, stage: Stage) {
         self.session_stages.insert(session.to_owned(), stage);
     }
+}
+
+/// Extracts the clean title-worthy prompt text, stripping `/massorca:*` command tokens so titles reflect the user's
+/// objective rather than slash boilerplate. Returns `None` for empty prompts or bare `/massorca:*` commands.
+fn normalize_title_prompt(prompt: &str) -> Option<String> {
+    if let Some(cmd) = crate::features::workspace_commands::parse_workspace_command(prompt) {
+        return (!cmd.objective.is_empty()).then_some(cmd.objective);
+    }
+    let trimmed = prompt.trim();
+    (!trimmed.is_empty()).then(|| prompt.to_owned())
 }
 
 /// The title table behind a lock, held only while a prompt is decided.
@@ -870,6 +883,32 @@ mod tests {
         match titles.prompt("s1", "Fix") {
             Step::Start(run) => assert_eq!(run.model.as_deref(), Some("big")),
             other => panic!("the first prompt should start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_commands_strip_slash_token_and_bare_commands_do_not_consume_first_prompt() {
+        let mut titles = Titles::default();
+        learn(&mut titles, "s1", "w1");
+        match titles.prompt("s1", "/massorca:swarm explore auth deadlock") {
+            Step::Start(run) => {
+                assert!(run.rename_workspace);
+                assert!(run.rename_session);
+                assert_eq!(run.prompt, "explore auth deadlock");
+            }
+            other => panic!("expected Start with clean objective, got {other:?}"),
+        }
+
+        // Bare `/massorca:swarm` without an objective leaves `prompted = false` so the real prompt still renames.
+        learn(&mut titles, "s2", "w2");
+        assert_eq!(titles.prompt("s2", "/massorca:swarm"), Step::Untracked);
+        match titles.prompt("s2", "Fix login timeout") {
+            Step::Start(run) => {
+                assert!(run.rename_workspace);
+                assert!(run.rename_session);
+                assert_eq!(run.prompt, "Fix login timeout");
+            }
+            other => panic!("expected Start after bare slash command, got {other:?}"),
         }
     }
 }

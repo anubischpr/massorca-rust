@@ -14,7 +14,7 @@ use gpui::{
     Window, div, px,
 };
 use massorca_client::AttachUpdate;
-use massorca_protocol::methods::agents::{AgentSession, AgentStartParams};
+use massorca_protocol::methods::agents::{ActivityState, AgentSession, AgentStartParams};
 use massorca_protocol::methods::chat::ChatItemBody;
 use massorca_protocol::methods::terminals::{Terminal, TerminalState};
 use massorca_ui::components::badge::{Badge, BadgeTone};
@@ -45,7 +45,7 @@ use tokio::sync::watch;
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
-use super::transcript_rows::transcript_rows;
+use super::transcript_rows::transcript_rows_for_activity;
 use crate::model::agent_queue::queued_items;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::regions::Region;
@@ -78,10 +78,14 @@ pub(super) struct SideQuestionSession {
     pub(super) tab_id: String,
     pub(super) workspace_id: String,
     pub(super) parent_session_id: String,
+    pub(super) kind: String,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
     pub(super) title: String,
     pub(super) assistant_name: String,
     pub(super) excerpt_speaker: String,
     pub(super) excerpt_preview: String,
+    pub(super) pending_context: Option<String>,
     pub(super) session_id: Option<String>,
     pub(super) starting: bool,
     pub(super) notice: Option<String>,
@@ -290,12 +294,39 @@ impl Shell {
                                 .session_id
                                 .as_deref()
                                 .map(|session_id| {
+                                    let session_working = state
+                                        .agents
+                                        .iter()
+                                        .find(|session| session.id == session_id)
+                                        .is_some_and(|session| {
+                                            session.execution.state != TerminalState::Exited
+                                                && matches!(
+                                                    session
+                                                        .activity
+                                                        .as_ref()
+                                                        .map(|activity| activity.state),
+                                                    Some(
+                                                        ActivityState::Working
+                                                            | ActivityState::Waiting
+                                                    )
+                                                )
+                                        });
                                     self.chat_transcripts
                                         .get(session_id)
                                         .or_else(|| state.chat.get(session_id))
-                                        .map(|transcript| transcript_rows(transcript, &[]))
+                                        .map(|transcript| {
+                                            transcript_rows_for_activity(
+                                                transcript,
+                                                &[],
+                                                session_working,
+                                            )
+                                        })
                                         .unwrap_or_else(|| {
-                                            transcript_rows(&ChatTranscript::default(), &[])
+                                            transcript_rows_for_activity(
+                                                &ChatTranscript::default(),
+                                                &[],
+                                                session_working,
+                                            )
                                         })
                                 })
                                 .unwrap_or_default();
@@ -367,8 +398,9 @@ impl Shell {
         }
     }
 
-    /// Starts an ephemeral read-only side-question chat session in the Work panel inheriting
-    /// `kind`, `model`, `effort`, and `workspace` from `parent_session_id` without polluting it.
+    /// Opens a blank ephemeral read-only side-question tab in the Work panel inheriting `kind`, `model`,
+    /// `effort`, and `workspace` from `parent_session_id`. The backend chat session starts lazily on the first
+    /// user question so no priming turn or context dump appears in the transcript.
     pub(super) fn open_side_question(
         &mut self,
         parent_session_id: &str,
@@ -381,7 +413,7 @@ impl Shell {
         if trimmed.is_empty() {
             return;
         }
-        let (workspace_id, kind, model, effort, assistant_name, seed_prompt, queueing) = {
+        let (workspace_id, kind, model, effort, assistant_name, pending_context, queueing) = {
             let state = self.store.read(cx).state();
             let Some(parent) = state
                 .agents
@@ -394,14 +426,14 @@ impl Shell {
                 .chat_transcripts
                 .get(parent_session_id)
                 .or_else(|| state.chat.get(parent_session_id));
-            let seed = build_side_question_seed_prompt(transcript, &speaker, trimmed);
+            let context = build_side_question_context(transcript, &speaker, trimmed);
             (
                 parent.workspace_id.clone(),
                 parent.kind.clone(),
                 parent.meta.model.clone(),
                 parent.meta.effort.clone(),
                 kind_name(&parent.kind, &state.agent_kinds),
-                seed,
+                context,
                 state.agent_queues.is_some(),
             )
         };
@@ -419,12 +451,16 @@ impl Shell {
             tab_id: tab_id.clone(),
             workspace_id: workspace_id.clone(),
             parent_session_id: parent_session_id.to_owned(),
+            kind,
+            model,
+            effort,
             title: "Side question".to_owned(),
             assistant_name,
             excerpt_speaker: speaker,
             excerpt_preview: preview,
+            pending_context: Some(pending_context),
             session_id: None,
-            starting: has_service,
+            starting: false,
             notice,
             composer: composer.clone(),
             dock,
@@ -438,11 +474,51 @@ impl Shell {
             .select_side_question(&workspace_id, &tab_id);
         self.sync_side_questions(cx);
         composer.update(cx, |composer, cx| composer.focus(window, cx));
-        if let Some(service) = self.service.clone() {
-            let params = AgentStartParams {
-                workspace: Some(workspace_id),
-                kind,
-                prompt: Some(seed_prompt),
+        cx.notify();
+    }
+
+    /// Starts the lazy side-question chat session on the user's first question, keeping only the user's clean
+    /// question in the transcript while sending `pending_context` + question over `wire_prompt`.
+    fn start_side_question_with_question(
+        &mut self,
+        tab_id: &str,
+        question: String,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        if question.trim().is_empty() {
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            composer.update(cx, |composer, cx| {
+                composer.set_error(Some("The service is not connected.".into()), cx);
+            });
+            return;
+        };
+        let params = {
+            let Some(sq) = self.side_questions.find_mut(tab_id) else {
+                return;
+            };
+            if sq.starting || sq.session_id.is_some() {
+                return;
+            }
+            let wire_prompt = sq.pending_context.as_deref().map(|context| {
+                let suffix = format!("\n\nUser question:\n{question}");
+                let max_context = massorca_protocol::methods::agents::MAX_PROMPT_BYTES
+                    .saturating_sub(suffix.len());
+                let bounded_context = if context.len() > max_context {
+                    truncate_utf8_bytes(context, max_context)
+                } else {
+                    context
+                };
+                format!("{bounded_context}{suffix}")
+            });
+            sq.starting = true;
+            sq.notice = None;
+            AgentStartParams {
+                workspace: Some(sq.workspace_id.clone()),
+                kind: sq.kind.clone(),
+                prompt: Some(question),
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 read_only: true,
@@ -451,24 +527,29 @@ impl Shell {
                 rows: None,
                 request_id: None,
                 permission_mode: None,
-                model,
-                effort,
+                model: sq.model.clone(),
+                effort: sq.effort.clone(),
                 fast: None,
                 account: None,
                 trust_vendor_home: None,
                 unlisted: true,
-                side_question_of: Some(parent_session_id.to_owned()),
-                wire_prompt: None,
-            };
-            let shell = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                let answer = service.agent_chat_start(params).await;
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.finish_start_side_question(&tab_id, answer, cx);
-                });
-            })
-            .detach();
-        }
+                side_question_of: Some(sq.parent_session_id.clone()),
+                wire_prompt,
+            }
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_error(None, cx);
+        });
+        self.sync_side_questions(cx);
+        let tab_id = tab_id.to_owned();
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let answer = service.agent_chat_start(params).await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.finish_start_side_question(&tab_id, answer, cx);
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -503,12 +584,21 @@ impl Shell {
             &composer,
             move |shell, composer, event: &ComposerEvent, cx| match event {
                 ComposerEvent::Send(text) => {
-                    if let Some(session_id) = shell
+                    if let Some((session_id, starting)) = shell
                         .side_questions
                         .find(&id)
-                        .and_then(|sq| sq.session_id.clone())
+                        .map(|sq| (sq.session_id.clone(), sq.starting))
                     {
-                        shell.send_prompt(&session_id, text.clone(), composer.clone(), cx);
+                        if let Some(session_id) = session_id {
+                            shell.send_prompt(&session_id, text.clone(), composer.clone(), cx);
+                        } else if !starting {
+                            shell.start_side_question_with_question(
+                                &id,
+                                text.clone(),
+                                composer.clone(),
+                                cx,
+                            );
+                        }
                     }
                 }
                 ComposerEvent::Queue(text) => {
@@ -521,13 +611,22 @@ impl Shell {
                     }
                 }
                 ComposerEvent::RetrySend => {
-                    if let Some(session_id) = shell
+                    if let Some((session_id, starting)) = shell
                         .side_questions
                         .find(&id)
-                        .and_then(|sq| sq.session_id.clone())
+                        .map(|sq| (sq.session_id.clone(), sq.starting))
                     {
                         let text = composer.read(cx).composed_draft(cx);
-                        shell.send_prompt(&session_id, text, composer.clone(), cx);
+                        if let Some(session_id) = session_id {
+                            shell.send_prompt(&session_id, text, composer.clone(), cx);
+                        } else if !starting {
+                            shell.start_side_question_with_question(
+                                &id,
+                                text,
+                                composer.clone(),
+                                cx,
+                            );
+                        }
                     }
                 }
                 ComposerEvent::Stop => {
@@ -572,19 +671,27 @@ impl Shell {
             return;
         };
         sq.starting = false;
+        let composer = sq.composer.clone();
         match answer {
             Ok(started) => {
                 sq.session_id = Some(started.id.clone());
+                sq.pending_context = None;
                 sq.notice = None;
+                composer.update(cx, |composer, cx| {
+                    composer.set_disabled_reason(None, cx);
+                    composer.set_error(None, cx);
+                    composer.set_draft("", cx);
+                });
                 if let Some(service) = &self.service {
                     service.watch_chat(&started.id);
                 }
             }
             Err(refusal) => {
-                sq.notice = Some(format!(
-                    "Could not start side question: {}",
-                    refusal.sentence()
-                ));
+                let sentence = refusal.sentence();
+                sq.notice = Some(format!("Could not start side question: {sentence}"));
+                composer.update(cx, |composer, cx| {
+                    composer.set_error(Some(sentence.into()), cx);
+                });
             }
         }
         self.sync_side_questions(cx);
@@ -615,11 +722,13 @@ impl Shell {
                 sq._dock_events = dock_events;
             }
         }
+        let has_service = self.service.is_some();
         struct SideQuestionSnapshot {
             composer: Entity<Composer>,
             dock: Entity<QueuedMessages>,
             starting: bool,
             session_id: Option<String>,
+            pending_ready: bool,
         }
         let snapshots: Vec<SideQuestionSnapshot> = self
             .side_questions
@@ -630,6 +739,7 @@ impl Shell {
                 dock: sq.dock.clone(),
                 starting: sq.starting,
                 session_id: sq.session_id.clone(),
+                pending_ready: sq.pending_context.is_some(),
             })
             .collect();
         for SideQuestionSnapshot {
@@ -637,6 +747,7 @@ impl Shell {
             dock,
             starting,
             session_id,
+            pending_ready,
         } in snapshots
         {
             let (busy, reason, queue_items, runs) = if starting {
@@ -664,6 +775,10 @@ impl Shell {
                         (false, reason, queue, true)
                     }
                 }
+            } else if !has_service {
+                (false, Some("The service is not connected."), None, false)
+            } else if pending_ready {
+                (false, None, None, false)
             } else {
                 (false, Some("Side question unavailable."), None, false)
             };
@@ -1513,8 +1628,8 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Builds a bounded read-only seed prompt containing recent main-session messages plus the selected excerpt.
-pub(super) fn build_side_question_seed_prompt(
+/// Builds a bounded read-only context block containing recent main-session messages plus the selected excerpt.
+pub(super) fn build_side_question_context(
     transcript: Option<&ChatTranscript>,
     speaker: &str,
     excerpt: &str,
@@ -1560,8 +1675,7 @@ pub(super) fn build_side_question_seed_prompt(
         }
     }
     prompt.push_str(&format!(
-        "\nSelected excerpt (from {speaker}):\n{bounded_excerpt}\n\n\
-         Acknowledge briefly that you have the context and wait for the user's question."
+        "\nSelected excerpt (from {speaker}):\n{bounded_excerpt}"
     ));
     if prompt.len() > SIDE_QUESTION_PROMPT_MAX_BYTES {
         let trimmed = truncate_utf8_bytes(&prompt, SIDE_QUESTION_PROMPT_MAX_BYTES);

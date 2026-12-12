@@ -19,8 +19,8 @@ use massorca_protocol::{ErrorBody, capabilities};
 use tokio::sync::{broadcast, mpsc};
 
 use super::agent_redaction::for_caller;
-use super::agents::{on_agents, require_admin_for_session, secret_grant};
-use super::workspace_commands;
+use super::agents::{on_agents, prepare_start_command, require_admin_for_session, secret_grant};
+use super::{first_prompt_rename, workspace_commands};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::method::{StreamSource, encode};
@@ -91,13 +91,8 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
             ));
         }
     }
-    let intercepted = start
-        .prompt
-        .as_deref()
-        .and_then(workspace_commands::intercept_prompt);
-    if let Some(cmd) = &intercepted {
-        start.prompt = Some(cmd.prompt.clone());
-    }
+    let (model, original_prompt) = (start.model.clone(), start.prompt.clone());
+    let intercepted = prepare_start_command(start.prompt.as_deref(), &mut start.wire_prompt);
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // A run never picks a bypass mode itself; where it starts is checked by the agents core (decision 0191).
@@ -113,6 +108,7 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
             &cmd.objective,
         );
     }
+    first_prompt_rename::note_started(&ctx.state, &session, model, original_prompt.as_deref());
     Ok(for_caller(&ctx, session))
 }
 

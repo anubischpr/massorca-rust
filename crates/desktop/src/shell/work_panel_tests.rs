@@ -978,21 +978,55 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
     cx.run_until_parked();
     draw(cx);
 
-    // Work panel shows Terminal (`work-tab-0`) and Side question (`work-tab-1`), with Side question active.
+    // Work panel shows Terminal (`work-tab-0`) and Side question (`work-tab-1`), with Side question active,
+    // blank (no priming turn, no starting spinner), and an enabled composer holding `pending_context`.
     assert!(cx.debug_bounds("work-tab-0").is_some());
     assert!(cx.debug_bounds("work-tab-1").is_some());
     assert!(cx.debug_bounds("work-side-question-sq-1").is_some());
     assert!(cx.debug_bounds("work-side-question-context").is_some());
     assert!(cx.debug_bounds("work-side-question-composer").is_some());
+    assert!(cx.debug_bounds("work-side-question-starting").is_none());
+    assert!(
+        rig.script.next().is_none(),
+        "opening side question must be lazy and must not call agent.chat.start before the first message"
+    );
 
-    // Verify `agent.chat.start` params inherit model/effort/kind/workspace and set read_only + unlisted.
+    let (sq_composer, pending_ctx) = rig.shell.read_with(cx, |shell, cx| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert_eq!(sq.session_id, None);
+        assert!(!sq.starting);
+        assert!(sq.composer.read(cx).disabled_reason().is_none());
+        (
+            sq.composer.clone(),
+            sq.pending_context
+                .clone()
+                .expect("pending_context is stored on tab"),
+        )
+    });
+    assert!(pending_ctx.contains("Explain the state machine"));
+    assert!(pending_ctx.contains("transitions from idle to running"));
+    assert!(
+        !pending_ctx.contains("Acknowledge briefly"),
+        "lazy-start context must not ask the model to acknowledge before the question"
+    );
+
+    // First question in the composer triggers `agent.chat.start` ONCE with clean `prompt` and full `wire_prompt`.
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("What triggers idle -> running?", cx);
+        cx.emit(ComposerEvent::Send(
+            "What triggers idle -> running?".to_owned(),
+        ));
+    });
+    cx.run_until_parked();
+    draw(cx);
+
     let (start_params, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
         Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
             Some((params, reply))
         }
         _ => None,
     })
-    .expect("side question calls agent.chat.start");
+    .expect("first side question message calls agent.chat.start");
     assert_eq!(start_params.workspace.as_deref(), Some("w1"));
     assert_eq!(start_params.kind, "claude");
     assert_eq!(start_params.model.as_deref(), Some("claude-sonnet-4-6"));
@@ -1000,9 +1034,15 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
     assert!(start_params.read_only);
     assert!(start_params.unlisted);
     assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
-    let seed = start_params.prompt.expect("seed prompt included");
-    assert!(seed.contains("Explain the state machine"));
-    assert!(seed.contains("transitions from idle to running"));
+    assert_eq!(
+        start_params.prompt.as_deref(),
+        Some("What triggers idle -> running?")
+    );
+    let wire = start_params.wire_prompt.expect("wire_prompt included");
+    assert_eq!(
+        wire,
+        format!("{pending_ctx}\n\nUser question:\nWhat triggers idle -> running?")
+    );
 
     // Resolve `agent.chat.start` with unlisted session `sq-sess-1`.
     let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
@@ -1018,6 +1058,15 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
     cx.run_until_parked();
     draw(cx);
 
+    // Draft is cleared and pending_context consumed once the session starts.
+    rig.shell.read_with(cx, |shell, cx| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert_eq!(sq.session_id.as_deref(), Some("sq-sess-1"));
+        assert!(!sq.starting);
+        assert_eq!(sq.pending_context, None);
+        assert_eq!(sq.composer.read(cx).composed_draft(cx), "");
+    });
+
     // Side question watches its own chat stream.
     let watched = find_call(&mut rig.script, |cmd| match cmd {
         Command::Chat(crate::service::ChatCommand::Watch { session }) => Some(session),
@@ -1025,56 +1074,59 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
     });
     assert_eq!(watched.as_deref(), Some("sq-sess-1"));
 
-    // Push a transcript message into `sq-sess-1` and verify it draws in Work panel.
+    // Push the real user question + assistant answer into `sq-sess-1` and verify it draws in Work panel.
     rig.updates
         .send(StoreUpdate::Chat {
             session: "sq-sess-1".to_owned(),
             event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
                 cursor: ChatCursor {
-                    seq: 1,
+                    seq: 2,
                     ..crate::service::fixtures::base_chat_cursor()
                 },
-                items: vec![ChatItem {
-                    id: "sq-a1".to_owned(),
-                    position: 1,
-                    seq: 1,
-                    body: ChatItemBody::AssistantMessage {
-                        text: "Ready for your side question.".to_owned(),
-                        state: MessageState::Completed,
+                items: vec![
+                    ChatItem {
+                        id: "sq-u1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: ChatItemBody::UserMessage {
+                            text: "What triggers idle -> running?".to_owned(),
+                            reply_to: None,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
                     },
-                    ..crate::service::fixtures::base_chat_item()
-                }],
+                    ChatItem {
+                        id: "sq-a1".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "Submitting a prompt transitions idle to running.".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                ],
                 ..crate::service::fixtures::base_chat_snapshot()
             })),
         })
         .expect("store listens");
     cx.run_until_parked();
     draw(cx);
+    assert!(cx.debug_bounds("transcript-row-sq-u1").is_some());
     assert!(cx.debug_bounds("transcript-row-sq-a1").is_some());
 
-    // Sending a prompt from the side-question composer targets `sq-sess-1`, never parent `s1`.
-    let sq_composer = rig.shell.read_with(cx, |shell, _| {
-        shell
-            .side_questions
-            .find("sq-1")
-            .expect("sq-1 exists")
-            .composer
-            .clone()
-    });
+    // Subsequent turns from the side-question composer use `agent.prompt` targeting `sq-sess-1`, never `agent.chat.start`.
     sq_composer.update(cx, |composer, cx| {
-        composer.set_draft("What triggers idle -> running?", cx);
-        cx.emit(ComposerEvent::Send(
-            "What triggers idle -> running?".to_owned(),
-        ));
+        composer.set_draft("And running -> idle?", cx);
+        cx.emit(ComposerEvent::Send("And running -> idle?".to_owned()));
     });
     cx.run_until_parked();
     let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
         Command::AgentPrompt { params, reply } => Some((params, reply)),
         _ => None,
     })
-    .expect("side question prompt sent");
+    .expect("subsequent side question prompt sent via agent.prompt");
     assert_eq!(prompt_params.session, "sq-sess-1");
-    assert_eq!(prompt_params.text, "What triggers idle -> running?");
+    assert_eq!(prompt_params.text, "And running -> idle?");
     let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
     cx.run_until_parked();
 
@@ -1112,4 +1164,98 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
     assert_eq!(forgot.session, "sq-sess-1");
     assert!(forgot.stop_if_running);
     assert!(!forgot.remove_workspace);
+}
+
+#[gpui::test]
+fn side_question_failed_lazy_start_retains_context_and_closing_blank_tab_sends_nothing(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    // Open and immediately close a blank side-question tab: no RPC calls made.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "quoted line".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "close-1");
+    draw(cx);
+    assert!(rig.script.next().is_none());
+
+    // Open another side question, fail the first `agent.chat.start`, and verify retry stays possible.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "quoted line".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-2")
+            .expect("sq-2 exists")
+            .composer
+            .clone()
+    });
+    composer.update(cx, |c, cx| {
+        c.set_draft("First try", cx);
+        cx.emit(ComposerEvent::Send("First try".to_owned()));
+    });
+    cx.run_until_parked();
+
+    let (_params, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
+            Some((params, reply))
+        }
+        _ => None,
+    })
+    .expect("first try starts chat");
+    start_reply
+        .send(Err(Refusal::Failed {
+            code: "agent.start_failed".to_owned(),
+            message: "cli failed".to_owned(),
+        }))
+        .expect("shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("work-side-question-notice").is_some());
+    rig.shell.read_with(cx, |shell, cx| {
+        let sq = shell.side_questions.find("sq-2").expect("sq-2 exists");
+        assert!(!sq.starting);
+        assert_eq!(sq.session_id, None);
+        assert!(sq.pending_context.is_some());
+        assert!(sq.composer.read(cx).disabled_reason().is_none());
+    });
 }

@@ -443,16 +443,31 @@ async fn models(ctx: RequestCtx, params: AgentModelsParams) -> Result<AgentModel
     .await
 }
 
+pub(super) fn prepare_start_command(
+    prompt: Option<&str>,
+    wire_prompt: &mut Option<String>,
+) -> Option<workspace_commands::InterceptedWorkspaceCommand> {
+    let intercepted = prompt.and_then(workspace_commands::intercept_prompt);
+    if let Some(cmd) = &intercepted
+        && wire_prompt.is_none()
+    {
+        *wire_prompt = Some(cmd.prompt.clone());
+    }
+    intercepted
+}
+
+fn is_monitored_command(cmd: &workspace_commands::InterceptedWorkspaceCommand) -> bool {
+    matches!(
+        cmd.kind,
+        workspace_commands::WorkspaceCommandKind::Swarm
+            | workspace_commands::WorkspaceCommandKind::Boost
+    )
+}
+
 async fn start(ctx: RequestCtx, mut params: AgentStartParams) -> Result<AgentSession, ErrorBody> {
     let grant = secret_grant(&ctx);
     let (model, original_prompt) = (params.model.clone(), params.prompt.clone());
-    let intercepted = params
-        .prompt
-        .as_deref()
-        .and_then(workspace_commands::intercept_prompt);
-    if let Some(cmd) = &intercepted {
-        params.prompt = Some(cmd.prompt.clone());
-    }
+    let intercepted = prepare_start_command(params.prompt.as_deref(), &mut params.wire_prompt);
     let session = on_agents(&ctx, move |agents| {
         // A run never picks a bypass mode itself (decision 0191, 0083 R1).
         agents.refuse_requested_bypass(&params.kind, params.permission_mode.as_deref())?;
@@ -747,21 +762,21 @@ async fn prompt(ctx: RequestCtx, params: AgentPromptParams) -> Result<PromptRece
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let files = attachment_paths(params.attachments);
     let intercepted = workspace_commands::intercept_prompt(&params.text);
-    let effective_text = intercepted
-        .as_ref()
-        .map_or(params.text, |cmd| cmd.prompt.clone());
-    let is_swarm = intercepted
-        .as_ref()
-        .is_some_and(|cmd| cmd.kind == workspace_commands::WorkspaceCommandKind::Swarm);
+    let wire_text = params
+        .wire_prompt
+        .clone()
+        .or_else(|| intercepted.as_ref().map(|cmd| cmd.prompt.clone()));
+    let is_monitored = intercepted.as_ref().is_some_and(is_monitored_command);
     let (receipt, resolved_id) = on_agents(&ctx, move |agents| {
-        let receipt = agents.prompt_with_reply(
+        let receipt = agents.prompt_with_wire_and_reply(
             &params.session,
-            &effective_text,
+            &params.text,
+            wire_text.as_deref(),
             params.force,
             &files,
             params.reply_to.as_ref(),
         )?;
-        let resolved_id = if is_swarm {
+        let resolved_id = if is_monitored {
             agents.show(&params.session).ok().map(|session| session.id)
         } else {
             None
@@ -788,13 +803,12 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
     let host_admin = is_host_admin(&ctx);
     let files = attachment_paths(params.attachments);
     let intercepted = workspace_commands::intercept_prompt(&params.text);
-    let effective_text = intercepted
-        .as_ref()
-        .map_or(params.text, |cmd| cmd.prompt.clone());
+    let wire_text = intercepted.as_ref().map(|cmd| cmd.prompt.clone());
     let queued = on_agents(&ctx, move |agents| {
-        agents.queue_add_with_reply(
+        agents.queue_add_with_wire_and_reply(
             &params.session,
-            &effective_text,
+            &params.text,
+            wire_text.as_deref(),
             params.request_id.as_deref(),
             host_admin,
             &files,
@@ -829,10 +843,21 @@ async fn queue_edit(
     require_admin_for_session(&ctx, session).await?;
     // An edit makes the text the caller's, so the prompt takes the caller's scope, as a queued prompt does.
     let host_admin = is_host_admin(&ctx);
-    on_agents(&ctx, move |agents| {
-        agents.queue_edit(&params.id, &params.text, host_admin)
+    let intercepted = workspace_commands::intercept_prompt(&params.text);
+    let wire_text = intercepted.as_ref().map(|cmd| cmd.prompt.clone());
+    let queued = on_agents(&ctx, move |agents| {
+        agents.queue_edit_with_wire(&params.id, &params.text, wire_text.as_deref(), host_admin)
     })
-    .await
+    .await?;
+    if let Some(cmd) = intercepted {
+        workspace_commands::register_monitored_command(
+            &ctx.state,
+            &queued.session,
+            cmd.kind,
+            &cmd.objective,
+        );
+    }
+    Ok(queued)
 }
 
 /// Removes a queued prompt (decision 0084). The admin check follows the prompt's session.
@@ -1930,5 +1955,181 @@ mod tests {
         assert_eq!(full_ids, vec!["s-side", "s-main"]);
         assert!(full_list[0].unlisted);
         assert_eq!(full_list[0].side_question_of.as_deref(), Some("s-main"));
+    }
+
+    #[test]
+    fn start_and_queue_edit_keep_display_prompt_clean_while_populating_wire_prompt() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            Agents, AgentsConfig, BuiltInPackages, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::{
+            AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, WorkspaceRow, WorkspaceState,
+            now_ms,
+        };
+        use massorca_core_terminal::shell::EnvSnapshot;
+        use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
+        use massorca_core_workspace::Workspaces;
+
+        use crate::features::workspace_commands;
+
+        let mut prompt = Some("/massorca:swarm explore auth".to_owned());
+        let mut wire_prompt = None;
+        let cmd = super::prepare_start_command(prompt.as_deref(), &mut wire_prompt)
+            .expect("swarm command intercepted");
+        assert!(super::is_monitored_command(&cmd));
+        assert_eq!(prompt.as_deref(), Some("/massorca:swarm explore auth"));
+        assert!(
+            wire_prompt
+                .as_deref()
+                .is_some_and(|w| w.contains("[MassOrca Workspace Swarm Protocol]"))
+        );
+
+        // Explicit wire_prompt (e.g. Side question) is preserved untouched.
+        prompt = Some("Why did it fail?".to_owned());
+        let mut explicit_wire = Some("Context\n\nUser question:\nWhy did it fail?".to_owned());
+        assert!(super::prepare_start_command(prompt.as_deref(), &mut explicit_wire).is_none());
+        assert_eq!(
+            explicit_wire.as_deref(),
+            Some("Context\n\nUser question:\nWhy did it fail?")
+        );
+
+        let boost = workspace_commands::intercept_prompt("/massorca:boost audit race").unwrap();
+        assert!(super::is_monitored_command(&boost));
+        let plan = workspace_commands::intercept_prompt("/massorca:plan refactor queue").unwrap();
+        assert!(!super::is_monitored_command(&plan));
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-q".to_owned(),
+                kind: ProjectKind::Folder,
+                path: "/p/proj-q".to_owned(),
+                path_key: "/p/proj-q".to_owned(),
+                name: "proj-q".to_owned(),
+                workspaces_root: "/p/proj-q-ws".to_owned(),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "ws-q".to_owned(),
+                project_id: "proj-q".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "ws-q".to_owned(),
+                path: "/w/ws-q".to_owned(),
+                path_key: "/w/ws-q".to_owned(),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: "s-q".to_owned(),
+                kind: "claude".to_owned(),
+                workspace_id: "ws-q".to_owned(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .unwrap();
+
+        let profile = tempfile::tempdir().unwrap();
+        let workspaces = Arc::new(Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            profile.path().join("workspaces"),
+        ));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces,
+            profile_dir: profile.path().to_path_buf(),
+            massorca_bin: PathBuf::from("massorca"),
+            conversations_default: profile.path().join("Conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: None,
+        });
+
+        let intercepted = workspace_commands::intercept_prompt("/massorca:swarm ship tests");
+        let queued = agents
+            .queue_add_with_wire_and_reply(
+                "s-q",
+                "/massorca:swarm ship tests",
+                intercepted.as_ref().map(|c| c.prompt.as_str()),
+                None,
+                true,
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued.text, "/massorca:swarm ship tests");
+
+        // Editing the queued item to `/massorca:plan ...` updates `wire_text` while keeping `text` clean.
+        let edited_cmd = workspace_commands::intercept_prompt("/massorca:plan verify queue");
+        let edited = agents
+            .queue_edit_with_wire(
+                &queued.id,
+                "/massorca:plan verify queue",
+                edited_cmd.as_ref().map(|c| c.prompt.as_str()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(edited.text, "/massorca:plan verify queue");
+        let stored = store.get_queued_prompt(&queued.id).unwrap().unwrap();
+        assert_eq!(stored.text, "/massorca:plan verify queue");
+        assert!(
+            stored
+                .wire_text
+                .as_deref()
+                .is_some_and(|w| w.contains("[MassOrca Read-Only Planning Mode"))
+        );
+
+        // Editing back to a normal prompt clears `wire_text`.
+        let plain = agents
+            .queue_edit_with_wire(&queued.id, "just run tests", None, true)
+            .unwrap();
+        assert_eq!(plain.text, "just run tests");
+        assert_eq!(
+            store
+                .get_queued_prompt(&queued.id)
+                .unwrap()
+                .unwrap()
+                .wire_text,
+            None
+        );
     }
 }

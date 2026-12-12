@@ -64,7 +64,37 @@ impl Agents {
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<QueuedPrompt, AgentError> {
-        launch::check_prompt(text)?;
+        self.queue_add_with_wire_and_reply(
+            selector,
+            text,
+            None,
+            request_id,
+            host_admin,
+            attachments,
+            reply_to,
+        )
+    }
+
+    /// [`Agents::queue_add_with_reply`] storing a clean `display_text` in the queue/journal while delivering
+    /// optional `wire_text` to the agent run.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside queue metadata"
+    )]
+    pub fn queue_add_with_wire_and_reply(
+        &self,
+        selector: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        request_id: Option<&str>,
+        host_admin: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<QueuedPrompt, AgentError> {
+        launch::check_prompt(display_text)?;
+        if let Some(wire) = wire_text {
+            launch::check_prompt(wire)?;
+        }
         let row = self.resolve(selector)?;
         // A chat session reports its activity through its journal, whatever its kind declares (decision 0101).
         let chat = self.run_type_of(&row.id)? == RunType::Chat;
@@ -118,13 +148,13 @@ impl Agents {
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: row.id.clone(),
-            text: text.to_owned(),
+            text: display_text.to_owned(),
             request_id: request_id.map(str::to_owned),
             at: now_ms(),
             host_admin,
             attachments_json,
             reply_to_json,
-            wire_text: None,
+            wire_text: wire_text.map(str::to_owned),
             internal: false,
         })?;
         self.notify(Change::Queue(row.id.clone()));
@@ -218,14 +248,34 @@ impl Agents {
         text: &str,
         host_admin: bool,
     ) -> Result<QueuedPrompt, AgentError> {
-        launch::check_prompt(text)?;
+        self.queue_edit_with_wire(id, text, None, host_admin)
+    }
+
+    /// Replaces the display text and optional `wire_text` of a waiting or failed prompt; a failed prompt stays failed
+    /// (decision 0084). A prompt being sent is refused with `agent.busy`.
+    pub fn queue_edit_with_wire(
+        &self,
+        id: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        host_admin: bool,
+    ) -> Result<QueuedPrompt, AgentError> {
+        launch::check_prompt(display_text)?;
+        if let Some(wire) = wire_text {
+            launch::check_prompt(wire)?;
+        }
         let mut live = lock(&self.inner.status);
         let row = self.queue_row(id)?;
         if row.state == QueuedState::Sending {
             return Err(sending_refusal(id));
         }
-        self.store()
-            .update_queued_prompt_text(&row.id, text, host_admin, now_ms())?;
+        self.store().update_queued_prompt_text_with_wire(
+            &row.id,
+            display_text,
+            wire_text,
+            host_admin,
+            now_ms(),
+        )?;
         self.notify(Change::Queue(row.session_id.clone()));
         self.queued_item(&mut live, &row.session_id, &row.id)
     }
@@ -362,6 +412,7 @@ struct Delivery {
     session: String,
     item: String,
     text: String,
+    internal: bool,
     target: Target,
 }
 
@@ -373,6 +424,7 @@ enum Target {
     /// a person's send-now.
     Chat {
         text: String,
+        wire_text: Option<String>,
         files: Vec<Attachment>,
         force: bool,
         reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
@@ -551,6 +603,7 @@ impl Agents {
             session: item.session_id.clone(),
             item: item.id.clone(),
             text: item.text.clone(),
+            internal: item.internal,
             target: Target::Terminal {
                 terminal,
                 bytes: prompt::input_bytes(typed, run.prompt.paste, &run.prompt.submit),
@@ -582,8 +635,10 @@ impl Agents {
             session: item.session_id.clone(),
             item: item.id.clone(),
             text: item.text.clone(),
+            internal: item.internal,
             target: Target::Chat {
                 text: item.text.clone(),
+                wire_text: item.wire_text.clone(),
                 files,
                 force,
                 reply_to: item
@@ -647,14 +702,22 @@ impl Agents {
                 }),
             Target::Chat {
                 text,
+                wire_text,
                 files,
                 force,
                 reply_to,
-            } => self.deliver_chat_text(&delivery.session, text, files, *force, reply_to.as_ref()),
+            } => self.deliver_chat_text(
+                &delivery.session,
+                text,
+                wire_text.as_deref(),
+                files,
+                *force,
+                reply_to.as_ref(),
+            ),
         };
         self.finish_delivery(&delivery.session, &delivery.item, written.clone(), true);
-        // A queued prompt is the person's, so it reaches the prompt listener like a typed one (decision 0118).
-        if written.is_ok() {
+        // A queued prompt is the person's unless `internal`, so internal notices never rename the session (decision 0118).
+        if written.is_ok() && !delivery.internal {
             self.announce_prompt(&delivery.session, &delivery.text);
         }
         written
@@ -858,7 +921,8 @@ fn queued_typed(
 ) -> Result<String, AgentError> {
     let files = files?;
     attachments::refuse_images(&files, attachments::TERMINAL_IMAGE_REFUSAL)?;
-    let typed = attachments::with_mentions(&item.text, mention, &files);
+    let raw = item.wire_text.as_deref().unwrap_or(&item.text);
+    let typed = attachments::with_mentions(raw, mention, &files);
     launch::check_prompt(&typed)?;
     Ok(typed)
 }
@@ -1634,5 +1698,249 @@ mod tests {
             .expect("the prompt is stored");
         assert_eq!(stored.attachments_json, r#"["notes.txt"]"#);
         assert_eq!(queued.text, "look");
+    }
+
+    #[test]
+    fn queued_wire_text_stays_hidden_and_internal_prompts_never_announce_to_title_listener() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
+        use std::sync::{Arc, Mutex};
+
+        let (agents, workspace, _profile) = service();
+        let announced: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&announced);
+        agents.set_prompt_listener(Box::new(move |prompt| {
+            sink.lock().unwrap().push(prompt.text);
+        }));
+
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        #[derive(Default)]
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let session = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let run = agents.spawn_test_chat_run(
+            &session,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        let row = AgentSessionRow {
+            id: session.clone(),
+            kind: "claude".to_owned(),
+            workspace_id: workspace,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state = crate::chat::journal::JournalState::open(agents.store(), &session).unwrap();
+            journals.insert(session.clone(), state);
+        }
+
+        // Queue a prompt with display_text != wire_text while not yet busy? Make sure it queues first by
+        // adding via store or pausing; pause via sending a prompt first or test queue_edit_with_wire while paused.
+        let queued = agents
+            .queue_add_with_wire_and_reply(
+                &session,
+                "/massorca:swarm explore auth",
+                Some("[Protocol]\nexplore auth"),
+                None,
+                true,
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(queued.text, "/massorca:swarm explore auth");
+
+        // Wait for async drain delivery (both journal write and prompt listener announcement).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let history = agents
+                .chat_history(&ChatHistoryParams {
+                    session: session.clone(),
+                    before: None,
+                    limit: None,
+                })
+                .unwrap();
+            let announced_ready = !announced.lock().unwrap().is_empty();
+            if announced_ready
+                && history
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.body, ChatItemBody::UserMessage { .. }))
+            {
+                assert!(
+                    history.items.iter().any(|item| matches!(
+                        &item.body,
+                        ChatItemBody::UserMessage { text, .. } if text == "/massorca:swarm explore auth"
+                    )),
+                    "journal UserMessage must store clean display_text, got: {:?}",
+                    history.items
+                );
+                assert!(
+                    !history.items.iter().any(|item| matches!(
+                        &item.body,
+                        ChatItemBody::UserMessage { text, .. } if text.contains("[Protocol]")
+                    )),
+                    "journal UserMessage must never leak wire_text"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for queued chat delivery"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Adapter stdin received full wire_text, while prompt listener received clean display_text.
+        assert_eq!(
+            *encoded.lock().unwrap(),
+            vec!["[Protocol]\nexplore auth".to_owned()]
+        );
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec!["/massorca:swarm explore auth".to_owned()]
+        );
+
+        // Now queue an internal notice while busy/paused and deliver via send_delivery: it must NOT announce.
+        let internal = agents
+            .queue_internal_prompt(&session, "Child session finished.", None)
+            .unwrap();
+        let row = agents
+            .store()
+            .get_queued_prompt(&internal.id)
+            .unwrap()
+            .unwrap();
+        assert!(row.internal);
+        let delivery = super::Delivery {
+            session: session.clone(),
+            item: internal.id.clone(),
+            text: row.text.clone(),
+            internal: true,
+            target: super::Target::Chat {
+                text: row.text,
+                wire_text: None,
+                files: Vec::new(),
+                force: true,
+                reply_to: None,
+            },
+        };
+        agents
+            .send_delivery(delivery, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec!["/massorca:swarm explore auth".to_owned()],
+            "internal queued prompts must never trigger announce_prompt"
+        );
+
+        // Also verify queue_edit_with_wire updates display text and wire_text cleanly.
+        let edited_item = agents
+            .store()
+            .insert_queued_prompt(&massorca_core_store::NewQueuedPrompt {
+                id: new_id(),
+                session_id: session.clone(),
+                text: "initial".to_owned(),
+                request_id: None,
+                at: now_ms(),
+                host_admin: false,
+                attachments_json: "[]".to_owned(),
+                reply_to_json: None,
+                wire_text: None,
+                internal: false,
+            })
+            .unwrap();
+        let edited = agents
+            .queue_edit_with_wire(
+                &edited_item.id,
+                "/massorca:plan fix bug",
+                Some("[Plan]\nfix bug"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(edited.text, "/massorca:plan fix bug");
+        let stored_edited = agents
+            .store()
+            .get_queued_prompt(&edited_item.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_edited.wire_text.as_deref(), Some("[Plan]\nfix bug"));
+
+        agents.stop_chat_run(&session, true);
     }
 }

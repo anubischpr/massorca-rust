@@ -310,11 +310,13 @@ impl Agents {
     }
 
     /// Opens the journal of a started chat session, lets its output in, and sends its first message.
+    /// `prompt` is recorded in the journal (`UserMessage`) while `wire_prompt`, when given, is what is encoded onto stdin.
     pub(super) fn begin_chat(
         &self,
         session: &str,
         run: &ChatRun,
         prompt: Option<&str>,
+        wire_prompt: Option<&str>,
     ) -> Result<(), AgentError> {
         let opened = JournalState::open(self.store(), session).map(|state| {
             // A change applied meanwhile opened the same journal; its writer state stays.
@@ -342,7 +344,9 @@ impl Agents {
             })?;
         }
         if let Some(text) = prompt {
-            self.send_chat_text(session, run, text)?;
+            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None)?;
+        } else if let Some(wire) = wire_prompt {
+            self.send_chat_prompt(session, run, wire, None, &[], true, None)?;
         }
         Ok(())
     }
@@ -360,42 +364,46 @@ impl Agents {
         }
     }
 
-    /// Opens a turn with the person's `text` in the journal, then writes it to the run.
-    fn send_chat_text(&self, session: &str, run: &ChatRun, text: &str) -> Result<(), AgentError> {
-        self.send_chat_prompt(session, run, text, &[], true, None)
-            .map(drop)
-    }
-
-    /// Sends the person's `text` and the `files` it names to a chat run (decision 0101, D7; decision 0172): while no turn
-    /// runs and no request waits, it opens a turn and is written; otherwise it is refused with `agent.busy`, unless
-    /// `force`, which hands it to the CLI to hold for its next turn (its turn opens when the running one ends). The files
-    /// are named in the text by the run's mention. Returns the bytes written.
+    /// Sends `display_text` (shown in the journal) and optional `wire_override` (sent to the agent CLI) with the `files`
+    /// it names to a chat run (decision 0101, D7; decision 0172): while no turn runs and no request waits, it opens a
+    /// turn and is written; otherwise it is refused with `agent.busy`, unless `force`, which hands it to the CLI to hold
+    /// for its next turn (its turn opens when the running one ends). Returns the bytes written.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_override alongside chat prompt flags"
+    )]
     fn send_chat_prompt(
         &self,
         session: &str,
         run: &ChatRun,
-        text: &str,
+        display_text: &str,
+        wire_override: Option<&str>,
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<usize, AgentError> {
-        let typed = attachments::with_mentions(text, run.mention.as_deref(), files);
+        let typed = attachments::with_mentions(display_text, run.mention.as_deref(), files);
+        let wire_base = match wire_override {
+            Some(wire) => attachments::with_mentions(wire, run.mention.as_deref(), files),
+            None => typed.clone(),
+        };
         let wire_text = match reply_to {
             Some(reply) if reply.is_excerpt && !reply.preview.trim().is_empty() => {
                 format!(
-                    "[Quoting {} (ref {}): \"{}\"]\n\n{typed}",
+                    "[Quoting {} (ref {}): \"{}\"]\n\n{wire_base}",
                     reply.speaker,
                     reply.item_id,
                     reply.preview.trim()
                 )
             }
             Some(reply) => format!(
-                "[Replying to {} (ref {})]\n\n{typed}",
+                "[Replying to {} (ref {})]\n\n{wire_base}",
                 reply.speaker, reply.item_id
             ),
-            None => typed.clone(),
+            None => wire_base,
         };
         // The mentions may take the text over the prompt limit, as on a terminal run (decision 0172).
+        crate::launch::check_prompt(&typed)?;
         crate::launch::check_prompt(&wire_text)?;
         // The images are read, and the dialect checked, before the journal takes the prompt: a refusal opens no turn.
         let images = Self::prompt_images(run, files)?;
@@ -471,10 +479,15 @@ impl Agents {
     }
 
     /// `agent.prompt` on a chat session (decision 0101, D7): a stream-json user message, with receipt `sent_to_chat`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside chat prompt flags"
+    )]
     pub(super) fn chat_prompt(
         &self,
         row: &massorca_core_store::AgentSessionRow,
-        text: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
         files: &[Attachment],
         force: bool,
         lift_queue_pauses: bool,
@@ -495,7 +508,15 @@ impl Agents {
                 ),
             ));
         }
-        let bytes = self.send_chat_prompt(&row.id, &run, text, files, force, reply_to)?;
+        let bytes = self.send_chat_prompt(
+            &row.id,
+            &run,
+            display_text,
+            wire_text,
+            files,
+            force,
+            reply_to,
+        )?;
         if lift_queue_pauses {
             self.lift_pauses(&row.id);
         }
@@ -518,7 +539,8 @@ impl Agents {
     pub(super) fn deliver_chat_text(
         &self,
         session: &str,
-        text: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
@@ -527,8 +549,16 @@ impl Agents {
             .chat_run(session)
             .filter(|run| !run.pipe.has_exited())
             .ok_or_else(|| not_live(session))?;
-        self.send_chat_prompt(session, &run, text, files, force, reply_to)
-            .map(drop)
+        self.send_chat_prompt(
+            session,
+            &run,
+            display_text,
+            wire_text,
+            files,
+            force,
+            reply_to,
+        )
+        .map(drop)
     }
 
     /// Applies `change` to the session's journal and announces the batch it made, under the journal lock. While the
@@ -536,6 +566,17 @@ impl Agents {
     fn change_journal(
         &self,
         session: &str,
+        change: impl FnOnce(&mut JournalWriter<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), AgentError> {
+        self.change_journal_inner(session, false, change)
+    }
+
+    /// Applies `change` under the journal lock, optionally finalizing any orphaned running `tool_use` / `subagent`
+    /// items into the same emitted `ChatBatch` (used when a chat process exits).
+    fn change_journal_inner(
+        &self,
+        session: &str,
+        reconcile_orphans: bool,
         change: impl FnOnce(&mut JournalWriter<'_>) -> Result<(), StoreError>,
     ) -> Result<(), AgentError> {
         let (applied, activity) = {
@@ -550,9 +591,15 @@ impl Agents {
             let mut writer = JournalWriter::new(self.store(), session, state);
             let had_open_turn = writer.open_turn().is_some();
             let applied = change(&mut writer);
+            if applied.is_ok() && reconcile_orphans {
+                self.finalize_keyed_orphans(session, &mut writer)?;
+            }
             let activity = writer.activity_change();
             let result = writer.last_result().map(str::to_owned);
-            let batch = writer.finish();
+            let mut batch = writer.finish();
+            if applied.is_ok() && reconcile_orphans {
+                self.finalize_unkeyed_orphans(session, state, &mut batch)?;
+            }
             let interrupted_outcome = had_open_turn
                 .then(|| {
                     batch.as_ref().and_then(|batch| {
@@ -753,7 +800,7 @@ impl Agents {
                 "The answer to permission request {request_id} could not be sent to the agent."
             );
             let _ = self.change_journal(&session, |writer| {
-                writer.apply(JournalOp::Add {
+                writer.apply(crate::chat::JournalOp::Add {
                     key: None,
                     parent: None,
                     body: ChatItemBody::Notice {
@@ -1058,7 +1105,7 @@ impl Agents {
             .is_some();
         if !stderr_trimmed.is_empty() && exit_failed && has_journal {
             let _ = self.change_journal(session, |writer| {
-                writer.apply(JournalOp::Add {
+                writer.apply(crate::chat::JournalOp::Add {
                     key: None,
                     parent: None,
                     body: ChatItemBody::Notice {
@@ -1076,9 +1123,125 @@ impl Agents {
         } else {
             TurnState::Unverifiable
         };
-        if let Err(error) = self.change_journal(session, |writer| writer.end_turn(state, None)) {
+        if let Err(error) =
+            self.change_journal_inner(session, true, |writer| writer.end_turn(state, None))
+        {
             tracing::warn!(session = %session, code = error.code, "a chat run's open turn could not be ended");
         }
+    }
+
+    /// Finalizes orphaned running `tool_use` / `subagent` items whose adapter keys are still known to `writer`.
+    fn finalize_keyed_orphans(
+        &self,
+        session: &str,
+        writer: &mut JournalWriter<'_>,
+    ) -> Result<(), StoreError> {
+        for (id, tool_use_id, body) in self.collect_orphaned_running_calls(session)? {
+            for prefix in ["tool", "call", "tc"] {
+                let key = format!("{prefix}:{tool_use_id}");
+                if writer.item_id(&key).as_deref() == Some(id.as_str()) {
+                    writer.apply(JournalOp::Replace { key, body })?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalizes any remaining orphaned running `tool_use` / `subagent` items (e.g. after a journal reopen) and
+    /// appends their `ChatUpdate::Item` updates into `batch`.
+    fn finalize_unkeyed_orphans(
+        &self,
+        session: &str,
+        state: &JournalState,
+        batch: &mut Option<massorca_protocol::methods::chat::ChatBatch>,
+    ) -> Result<(), StoreError> {
+        for (id, _, body) in self.collect_orphaned_running_calls(session)? {
+            let Ok(body_json) = serde_json::to_string(&body) else {
+                continue;
+            };
+            if let Some(row) = self
+                .store()
+                .replace_chat_item(session, &id, &body_json, None)?
+            {
+                let item = crate::chat::journal::item_of(row);
+                let seq = item.seq;
+                let update = massorca_protocol::methods::chat::ChatUpdate::Item { item };
+                match batch.as_mut() {
+                    Some(existing) => {
+                        existing.cursor.seq = existing.cursor.seq.max(seq);
+                        existing.updates.push(update);
+                    }
+                    None => {
+                        *batch = Some(massorca_protocol::methods::chat::ChatBatch {
+                            cursor: ChatCursor {
+                                epoch: state.epoch.clone(),
+                                seq,
+                            },
+                            updates: vec![update],
+                            activity: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans `session`'s journal for any running `tool_use` or `subagent` items and builds their interrupted bodies.
+    fn collect_orphaned_running_calls(
+        &self,
+        session: &str,
+    ) -> Result<Vec<(String, String, ChatItemBody)>, StoreError> {
+        use massorca_protocol::methods::chat::{SubagentStatus, ToolStatus};
+
+        let mut orphaned = Vec::new();
+        let mut before = None;
+        loop {
+            let (rows, has_older) = self.store().chat_items_before(session, before, 500)?;
+            let Some(oldest) = rows.first() else {
+                break;
+            };
+            let next_before = oldest.position;
+            for row in rows {
+                let item = crate::chat::journal::item_of(row);
+                let replacement = match item.body {
+                    ChatItemBody::ToolUse(mut tool)
+                        if matches!(tool.status, ToolStatus::Started | ToolStatus::Updated) =>
+                    {
+                        let tool_use_id = tool.tool_use_id.clone();
+                        tool.status = ToolStatus::Interrupted;
+                        Some((tool_use_id, ChatItemBody::ToolUse(tool)))
+                    }
+                    ChatItemBody::Subagent {
+                        tool_use_id,
+                        description,
+                        agent_type,
+                        status: SubagentStatus::Running,
+                    } => {
+                        let key_id = tool_use_id.clone();
+                        Some((
+                            key_id,
+                            ChatItemBody::Subagent {
+                                tool_use_id,
+                                description,
+                                agent_type,
+                                status: SubagentStatus::Interrupted,
+                            },
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((tool_use_id, body)) = replacement {
+                    orphaned.push((item.id, tool_use_id, body));
+                }
+            }
+            if !has_older {
+                break;
+            }
+            before = Some(next_before);
+        }
+        Ok(orphaned)
     }
 
     /// The adapter a chat run of `decl` speaks with, once its CLI's version is in range (decision 0101, D10), read under a
@@ -1881,5 +2044,244 @@ mod tests {
         agents.stop_chat_run(&child_acp_id, true);
         agents.stop_chat_run(&child_by_parent_id, true);
         agents.stop_chat_run(&parent_id, true);
+    }
+
+    #[test]
+    fn prompt_with_wire_stores_display_in_journal_and_sends_wire_to_adapter_and_exit_reconciles_orphans()
+     {
+        use massorca_protocol::methods::chat::{
+            ChatHistoryParams, ChatItemBody, SubagentStatus, ToolStatus, ToolUse,
+        };
+        use std::sync::{Arc, Mutex};
+
+        /// Minimal adapter recording every prompt string sent to stdin.
+        #[derive(Default)]
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let announced: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ann_sink = Arc::clone(&announced);
+        agents.set_prompt_listener(Box::new(move |prompt| {
+            ann_sink.lock().unwrap().push(prompt.text);
+        }));
+
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let session_id = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: "claude".to_owned(),
+            workspace_id,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        let run = agents.spawn_test_chat_run(
+            &session_id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        agents
+            .begin_chat(
+                &session_id,
+                &run,
+                Some("/massorca:swarm explore auth"),
+                Some("[MassOrca Protocol]\nexplore auth"),
+            )
+            .unwrap();
+
+        // Follow-up prompt with wire_prompt.
+        agents
+            .prompt_with_wire_and_reply(
+                &session_id,
+                "/massorca:boost check race",
+                Some("[Boost Protocol]\ncheck race"),
+                true,
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let sent = encoded.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![
+                "[MassOrca Protocol]\nexplore auth",
+                "[Boost Protocol]\ncheck race"
+            ]
+        );
+        assert_eq!(
+            *announced.lock().unwrap(),
+            vec!["/massorca:boost check race".to_owned()]
+        );
+
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        let user_texts: Vec<&str> = history
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec!["/massorca:swarm explore auth", "/massorca:boost check race"]
+        );
+
+        // Seed an orphaned running tool_use (keyed) and subagent (unkeyed, turn = None) and close open turn first.
+        agents
+            .change_journal(&session_id, |writer| {
+                writer.end_turn(massorca_protocol::methods::chat::TurnState::Completed, None)?;
+                writer.apply(crate::chat::JournalOp::Add {
+                    key: Some("tool:orphan-1".to_owned()),
+                    parent: None,
+                    body: ChatItemBody::ToolUse(ToolUse {
+                        tool_use_id: "orphan-1".to_owned(),
+                        name: "PowerShell".to_owned(),
+                        input_summary: "Get-Date".to_owned(),
+                        status: ToolStatus::Started,
+                        output_summary: None,
+                        truncated: false,
+                    }),
+                })
+            })
+            .unwrap();
+        agents
+            .store()
+            .add_chat_item(
+                &session_id,
+                &massorca_core_store::NewChatItem {
+                    id: "unkeyed-subagent",
+                    turn: None,
+                    parent: None,
+                    at_ms: now_ms(),
+                    item_type: "subagent",
+                    body: &serde_json::to_string(&ChatItemBody::Subagent {
+                        tool_use_id: "sub-orphan".to_owned(),
+                        description: "Orphaned worker".to_owned(),
+                        agent_type: Some("Explore".to_owned()),
+                        status: SubagentStatus::Running,
+                    })
+                    .unwrap(),
+                    text: None,
+                },
+                1000,
+            )
+            .unwrap();
+
+        // Exit reconciles both orphaned items via change_journal.
+        agents.on_chat_exit(
+            &session_id,
+            &run.run_id,
+            RunExit {
+                code: Some(0),
+                signal: None,
+                reason: RunExitReason::Exited,
+                at: now_ms(),
+            },
+        );
+        let after_exit = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(after_exit.items.iter().any(|item| matches!(
+            &item.body,
+            ChatItemBody::ToolUse(tool)
+                if tool.tool_use_id == "orphan-1" && tool.status == ToolStatus::Interrupted
+        )));
+        assert!(after_exit.items.iter().any(|item| matches!(
+            &item.body,
+            ChatItemBody::Subagent {
+                tool_use_id,
+                status: SubagentStatus::Interrupted,
+                ..
+            } if tool_use_id == "sub-orphan"
+        )));
     }
 }

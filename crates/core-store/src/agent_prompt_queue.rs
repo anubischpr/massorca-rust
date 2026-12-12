@@ -165,8 +165,8 @@ impl Store {
         )
     }
 
-    /// Replaces a prompt's text and records the scope of the caller that made the edit, which is the scope a run that holds
-    /// vault secrets is checked against (decision 0084, D7). Returns whether a row matched.
+    /// Replaces a prompt's text and clears any previous `wire_text`, recording the caller's scope (decision 0084, D7).
+    /// Returns whether a row matched.
     pub fn update_queued_prompt_text(
         &self,
         id: &str,
@@ -174,9 +174,22 @@ impl Store {
         host_admin: bool,
         at: i64,
     ) -> Result<bool, StoreError> {
+        self.update_queued_prompt_text_with_wire(id, text, None, host_admin, at)
+    }
+
+    /// Replaces a prompt's display `text` and optional `wire_text`, recording the caller's scope (decision 0084, D7).
+    /// Returns whether a row matched.
+    pub fn update_queued_prompt_text_with_wire(
+        &self,
+        id: &str,
+        text: &str,
+        wire_text: Option<&str>,
+        host_admin: bool,
+        at: i64,
+    ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE agent_prompt_queue SET text = ?2, host_admin = ?3, updated_at_ms = ?4 WHERE id = ?1",
-            params![id, text, host_admin, at],
+            "UPDATE agent_prompt_queue SET text = ?2, wire_text = ?3, host_admin = ?4, updated_at_ms = ?5 WHERE id = ?1",
+            params![id, text, wire_text, host_admin, at],
         )?;
         Ok(changed > 0)
     }
@@ -279,5 +292,142 @@ impl Store {
             [session_id, request_id],
             |row| row.get(0),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_sessions::{AgentSessionRow, RunMode};
+    use crate::projects::{ProjectKind, ProjectRow};
+    use crate::workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
+    use crate::{new_id, now_ms};
+
+    fn store_with_session() -> (Store, String) {
+        let store = Store::open_in_memory().unwrap();
+        let project = ProjectRow {
+            id: new_id(),
+            kind: ProjectKind::Folder,
+            path: "/repos/app".to_owned(),
+            path_key: "/repos/app".to_owned(),
+            name: "app".to_owned(),
+            workspaces_root: "/repos/app-ws".to_owned(),
+            added_at: now_ms(),
+            base_ref: None,
+            icon: None,
+        };
+        store.insert_project(&project).unwrap();
+        let workspace = WorkspaceRow {
+            in_place: false,
+            id: new_id(),
+            project_id: project.id,
+            kind: WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: "/repos/app-ws/main".to_owned(),
+            path_key: "/repos/app-ws/main".to_owned(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        };
+        store.insert_workspace(&workspace).unwrap();
+        let session = AgentSessionRow {
+            id: new_id(),
+            kind: "claude".to_owned(),
+            workspace_id: workspace.id,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        store.insert_agent_session(&session).unwrap();
+        (store, session.id)
+    }
+
+    #[test]
+    fn queued_prompt_persists_wire_text_internal_flag_and_edits() {
+        let (store, session_id) = store_with_session();
+        let row = store
+            .insert_queued_prompt(&NewQueuedPrompt {
+                id: new_id(),
+                session_id: session_id.clone(),
+                text: "/massorca:swarm explore auth".to_owned(),
+                request_id: None,
+                at: 10,
+                host_admin: true,
+                attachments_json: "[]".to_owned(),
+                reply_to_json: None,
+                wire_text: Some("[Protocol]\nexplore auth".to_owned()),
+                internal: false,
+            })
+            .unwrap();
+        assert_eq!(row.text, "/massorca:swarm explore auth");
+        assert_eq!(row.wire_text.as_deref(), Some("[Protocol]\nexplore auth"));
+        assert!(!row.internal);
+
+        let internal = store
+            .insert_queued_prompt(&NewQueuedPrompt {
+                id: new_id(),
+                session_id: session_id.clone(),
+                text: "Child session finished.".to_owned(),
+                request_id: None,
+                at: 15,
+                host_admin: true,
+                attachments_json: "[]".to_owned(),
+                reply_to_json: None,
+                wire_text: None,
+                internal: true,
+            })
+            .unwrap();
+        assert!(internal.internal);
+
+        assert!(
+            store
+                .update_queued_prompt_text_with_wire(
+                    &row.id,
+                    "/massorca:plan fix race",
+                    Some("[Plan Protocol]\nfix race"),
+                    false,
+                    20,
+                )
+                .unwrap()
+        );
+        let edited = store.get_queued_prompt(&row.id).unwrap().unwrap();
+        assert_eq!(edited.text, "/massorca:plan fix race");
+        assert_eq!(
+            edited.wire_text.as_deref(),
+            Some("[Plan Protocol]\nfix race")
+        );
+        assert!(!edited.host_admin);
+        assert_eq!(edited.updated_at_ms, 20);
+
+        assert!(
+            store
+                .update_queued_prompt_text_with_wire(&row.id, "plain follow-up", None, true, 30)
+                .unwrap()
+        );
+        let cleared = store.get_queued_prompt(&row.id).unwrap().unwrap();
+        assert_eq!(cleared.text, "plain follow-up");
+        assert_eq!(cleared.wire_text, None);
+        assert!(cleared.host_admin);
+        assert_eq!(cleared.updated_at_ms, 30);
     }
 }

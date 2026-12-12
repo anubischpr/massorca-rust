@@ -915,16 +915,22 @@ impl Agents {
         let fast = decl.fast_for(params.model.as_deref(), params.fast.unwrap_or(false))?;
         if let Some(prompt) = &params.prompt {
             launch::check_prompt(prompt)?;
-            // A kind that takes no prompt at launch gets it at its first idle, which only a status mechanism reports.
-            if !chat && decl.prompt.mode == PromptMode::None && !decl.reports_idle() {
-                return Err(AgentError::new(
-                    codes::AGENT_PROMPT_INVALID,
-                    format!(
-                        "kind {} takes no prompt at launch and reports no idle state to send it on",
-                        decl.id
-                    ),
-                ));
-            }
+        }
+        if let Some(wire_prompt) = &params.wire_prompt {
+            launch::check_prompt(wire_prompt)?;
+        }
+        if (params.prompt.is_some() || params.wire_prompt.is_some())
+            && !chat
+            && decl.prompt.mode == PromptMode::None
+            && !decl.reports_idle()
+        {
+            return Err(AgentError::new(
+                codes::AGENT_PROMPT_INVALID,
+                format!(
+                    "kind {} takes no prompt at launch and reports no idle state to send it on",
+                    decl.id
+                ),
+            ));
         }
         let session_id = new_id();
         // A session without a project gets its own folder once the start is valid (decision 0094).
@@ -1006,6 +1012,7 @@ impl Agents {
             usual.as_ref(),
             trust_vendor,
         );
+        let launch_prompt = params.wire_prompt.as_deref().or(params.prompt.as_deref());
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -1013,11 +1020,11 @@ impl Agents {
             token: &token,
             run: match fork {
                 Some(fork) => Run::Fork {
-                    prompt: params.prompt.as_deref(),
+                    prompt: launch_prompt,
                     source_ref: &fork.source_ref,
                 },
                 None => Run::First {
-                    prompt: params.prompt.as_deref().filter(|_| !chat),
+                    prompt: launch_prompt.filter(|_| !chat),
                     new_ref: &new_ref,
                 },
             },
@@ -1203,7 +1210,12 @@ impl Agents {
         let begun = match (&started, &viewed) {
             // Its journal opens, its output is read and its first prompt is sent only now that its row exists.
             (Started::Chat(chat_run), Ok(_)) => self
-                .begin_chat(&session_id, chat_run, params.prompt.as_deref())
+                .begin_chat(
+                    &session_id,
+                    chat_run,
+                    params.prompt.as_deref(),
+                    params.wire_prompt.as_deref(),
+                )
                 .and_then(|()| self.show(&session_id)),
             _ => viewed.clone(),
         };
@@ -1619,7 +1631,7 @@ impl Agents {
             // The journal carries on in its epoch; the run's output is let in now that the row names it (decision
             // 0101, D9). A resume sends no prompt.
             drop((_gate, gate));
-            if let Err(mut error) = self.begin_chat(&row.id, chat_run, None) {
+            if let Err(mut error) = self.begin_chat(&row.id, chat_run, None, None) {
                 self.abandon_chat_run(&row.id, chat_run);
                 error
                     .data
@@ -1907,7 +1919,29 @@ impl Agents {
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
-        self.send_prompt(selector, text, force, true, attachments, reply_to)
+        self.prompt_with_wire_and_reply(selector, text, None, force, attachments, reply_to)
+    }
+
+    /// `agent.prompt` storing clean `display_text` in the journal/title hook while sending optional `wire_text` to
+    /// the agent CLI.
+    pub fn prompt_with_wire_and_reply(
+        &self,
+        selector: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        force: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<PromptReceipt, AgentError> {
+        self.send_prompt_with_wire(
+            selector,
+            display_text,
+            wire_text,
+            force,
+            true,
+            attachments,
+            reply_to,
+        )
     }
 
     /// The files a prompt names, resolved inside the workspace `workspace_id` and checked for the kind of run it goes to: a
@@ -1951,23 +1985,65 @@ impl Agents {
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
-        launch::check_prompt(text)?;
+        self.send_prompt_with_wire(
+            selector,
+            text,
+            None,
+            force,
+            lift_queue_pauses,
+            attachments,
+            reply_to,
+        )
+    }
+
+    /// [`Self::send_prompt`] with optional `wire_text` sent to the CLI while keeping `display_text` in the journal and
+    /// prompt listener.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside prompt delivery flags"
+    )]
+    pub(crate) fn send_prompt_with_wire(
+        &self,
+        selector: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        force: bool,
+        lift_queue_pauses: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<PromptReceipt, AgentError> {
+        launch::check_prompt(display_text)?;
+        if let Some(wire) = wire_text {
+            launch::check_prompt(wire)?;
+        }
         let row = self.resolve(selector)?;
-        let receipt =
-            self.type_prompt(&row, text, force, lift_queue_pauses, attachments, reply_to)?;
-        // Only the person's prompts are announced: a system prompt, such as a delegated child's report, is not work.
+        let receipt = self.type_prompt(
+            &row,
+            display_text,
+            wire_text,
+            force,
+            lift_queue_pauses,
+            attachments,
+            reply_to,
+        )?;
+        // Only the person's prompts are announced, and always with clean `display_text` (decision 0118).
         if lift_queue_pauses {
-            self.announce_prompt(&row.id, text);
+            self.announce_prompt(&row.id, display_text);
         }
         Ok(receipt)
     }
 
-    /// Types `text` into the session `row` names, a terminal or a chat, as [`Agents::send_prompt`] does, with the
-    /// workspace files `attachments` names.
+    /// Types `display_text` (or `wire_text` when given) into the session `row` names, a terminal or a chat, as
+    /// [`Agents::send_prompt_with_wire`] does, with the workspace files `attachments` names.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside prompt delivery flags"
+    )]
     fn type_prompt(
         &self,
         row: &AgentSessionRow,
-        text: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
         force: bool,
         lift_queue_pauses: bool,
         attachments: &[String],
@@ -1981,7 +2057,15 @@ impl Agents {
             if !force && let Some(child) = self.writing_child(&lock(&self.inner.status), row) {
                 return Err(child_writing(&row.id, &child));
             }
-            return self.chat_prompt(row, text, &files, force, lift_queue_pauses, reply_to);
+            return self.chat_prompt(
+                row,
+                display_text,
+                wire_text,
+                &files,
+                force,
+                lift_queue_pauses,
+                reply_to,
+            );
         }
         // The readiness check and the copy of the input rules happen under the status lock. The write does not: it can
         // wait for the agent to read, and the agent's own hook reports need the lock to return.
@@ -2003,7 +2087,11 @@ impl Agents {
             if let Some(refusal) = input_refusal(run, &session.id, state, force) {
                 return Err(refusal);
             }
-            let typed = attachments::with_mentions(text, run.prompt.mention.as_deref(), &files);
+            let typed = attachments::with_mentions(
+                wire_text.unwrap_or(display_text),
+                run.prompt.mention.as_deref(),
+                &files,
+            );
             launch::check_prompt(&typed)?;
             let bytes = prompt::input_bytes(&typed, run.prompt.paste, &run.prompt.submit);
             let Some(terminal) = session.terminal_id.clone() else {
