@@ -673,14 +673,26 @@ impl Shell {
         crate::tray::register_visibility_hooks(
             cx,
             move |_, cx| {
-                let _ = tray_hide_shell.update(cx, |shell, _| {
-                    shell.hide_browser_webviews_for_overlay();
-                });
+                let shell = tray_hide_shell.clone();
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| {
+                        let _ = shell.update(cx, |shell, _| {
+                            shell.hide_browser_webviews_for_overlay();
+                        });
+                    });
+                })
+                .detach();
             },
             move |_, cx| {
-                let _ = tray_restore_shell.update(cx, |_, cx| {
-                    cx.notify();
-                });
+                let shell = tray_restore_shell.clone();
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| {
+                        let _ = shell.update(cx, |_, cx| {
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
             },
         );
         let rail = RailState::new(snapshot.usage.len(), cx);

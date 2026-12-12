@@ -248,20 +248,32 @@ pub(super) struct SessionFrame {
 /// The height of the session view's header, the band above the terminal's pane (`start_grid` fits the pane below it).
 pub(super) const SESSION_HEADER_HEIGHT: f32 = SIZE_TOOLBAR;
 
-/// A chat session's body: its transcript, whose answers go to the shell's answer hook and whose top asks for the
-/// older page.
-fn transcript_body(
+struct TranscriptBodyProps<'a> {
     rows: Vec<TranscriptRow>,
-    shell: &WeakEntity<Shell>,
-    session: &str,
-    assistant_name: &str,
+    shell: &'a WeakEntity<Shell>,
+    session: &'a str,
+    assistant_name: &'a str,
     agent_descriptions: Vec<(String, String)>,
     host_unreachable: bool,
-    host_label: &str,
+    host_label: &'a str,
     jump_to: Option<(u64, SharedString)>,
-) -> AnyElement {
+}
+
+/// A chat session's body: its transcript, whose answers go to the shell's answer hook and whose top asks for the
+/// older page.
+fn transcript_body(props: TranscriptBodyProps<'_>) -> AnyElement {
+    let TranscriptBodyProps {
+        rows,
+        shell,
+        session,
+        assistant_name,
+        agent_descriptions,
+        host_unreachable,
+        host_label,
+        jump_to,
+    } = props;
     let (answers, older, session) = (shell.clone(), shell.clone(), session.to_owned());
-    let host = host_unreachable.then(|| SharedString::from(host_label));
+    let host = host_unreachable.then(|| SharedString::from(host_label.to_owned()));
     let for_answers = session.clone();
     let view = TranscriptView::new(format!("session-transcript-{session}"), rows)
         .assistant_name(assistant_name.to_owned())
@@ -442,16 +454,16 @@ impl RenderOnce for SessionPageView {
             frame.terminal,
             frame.surface,
         ) {
-            (Some(rows), _, _, _) => transcript_body(
+            (Some(rows), _, _, _) => transcript_body(TranscriptBodyProps {
                 rows,
-                &frame.shell,
-                &frame.session,
-                &assistant_name,
-                frame.agent_descriptions,
-                frame.host_unreachable,
-                &frame.host_label,
-                chat_context.jump_request.clone(),
-            ),
+                shell: &frame.shell,
+                session: &frame.session,
+                assistant_name: &assistant_name,
+                agent_descriptions: frame.agent_descriptions,
+                host_unreachable: frame.host_unreachable,
+                host_label: &frame.host_label,
+                jump_to: chat_context.jump_request.clone(),
+            }),
             (_, Some(detail), Some(terminal), _) => {
                 let (shell, workspace) = (frame.shell, frame.workspace);
                 attach_failed_banner(SESSION_ATTACH_FAILED, detail, move |_, cx| {

@@ -84,6 +84,7 @@ impl Shell {
             &self.store.read(cx).state().agents,
         ) {
             CloseDecision::HideToTray => {
+                self.hide_browser_webviews_for_overlay();
                 crate::tray::hide_window_to_tray(window, cx);
                 false
             }

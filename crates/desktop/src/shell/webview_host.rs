@@ -33,6 +33,8 @@ impl raw_window_handle::HasWindowHandle for HostWindowHandle {
     fn window_handle(
         &self,
     ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        // SAFETY: `HostWindowHandle` is captured from an open `gpui::Window` on the UI thread and
+        // is borrowed exclusively on that same UI thread while the window handle remains valid.
         #[expect(
             unsafe_code,
             reason = "HostWindowHandle is captured from gpui::Window on the UI thread and borrowed only on the UI thread while the window remains open"
