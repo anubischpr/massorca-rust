@@ -7,6 +7,8 @@
 //! automated checks (see `launch_options`). A second launch for the same profile raises the running
 //! window and exits (PLAT-07).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui::{
     AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, point, px,
     size,
@@ -18,20 +20,23 @@ use massorca_desktop::model::teams::SampleTeamsSource;
 use massorca_desktop::service::{LaunchOptions, close_link_on_quit};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::single_instance::{self, LaunchPlan};
+use massorca_desktop::startup_diagnostics;
 use massorca_desktop::store::ClientDataSource;
 use massorca_desktop::ui_state;
 use massorca_desktop::window_identity;
 use massorca_profile::claim_desktop;
 use massorca_ui::Assets;
 use massorca_ui::tokens::{LAYOUT_WINDOW_MIN_HEIGHT, LAYOUT_WINDOW_MIN_WIDTH};
-use std::io::Write;
 
 fn main() {
+    startup_diagnostics::attach_parent_console();
+    let launch = WindowLaunch::from_env(|key| std::env::var(key).ok());
+    let interactive = !launch.background;
     let options =
         match LaunchOptions::parse(std::env::args_os().skip(1), |key| std::env::var(key).ok()) {
             Ok(options) => options,
             Err(message) => {
-                report(&message);
+                startup_diagnostics::report_fatal(&message, interactive, None);
                 std::process::exit(2);
             }
         };
@@ -39,11 +44,11 @@ fn main() {
     let _local_log = match local_log::start_for_launch(&options) {
         Ok(guard) => guard,
         Err(message) => {
-            report(&message);
+            startup_diagnostics::report_error(&message);
             None
         }
     };
-    let launch = WindowLaunch::from_env(|key| std::env::var(key).ok());
+    startup_diagnostics::install_panic_hook();
     // An automated launch is never handed off to the user's window, so it claims nothing.
     let profile = if launch.background {
         None
@@ -51,15 +56,17 @@ fn main() {
         match options.resolve_profile() {
             Ok(profile) => Some(profile),
             Err(message) => {
-                report(&message);
+                startup_diagnostics::report_fatal(&message, interactive, None);
+                drop(_local_log);
                 std::process::exit(2);
             }
         }
     };
+    let logs_dir = profile.as_ref().map(|p| p.logs_dir());
     // A claim that fails must not stop the person from opening the app, so it only costs single-instance.
     let (plan, claim_error) = single_instance::plan_launch(profile.as_ref().map(claim_desktop));
     if let Some(message) = claim_error {
-        report(&message);
+        startup_diagnostics::report_error(&message);
     }
     let owner = match plan {
         LaunchPlan::Open(owner) => owner,
@@ -73,7 +80,7 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx| {
             if let Err(error) = massorca_ui::init(saved.theme, cx) {
-                report(&error.to_string());
+                startup_diagnostics::report_error(&error.to_string());
             }
             if let Some(profile) = profile {
                 ui_state::install(cx, profile, saved.clone());
@@ -86,7 +93,11 @@ fn main() {
                 match start_client(&options) {
                     Ok(source) => Some(source),
                     Err(message) => {
-                        report(&message);
+                        startup_diagnostics::report_fatal(
+                            &message,
+                            interactive,
+                            logs_dir.as_deref(),
+                        );
                         cx.quit();
                         return;
                     }
@@ -161,7 +172,9 @@ fn main() {
             // Only an opened window can be raised, so later launches are answered from here on.
             if let (Some(owner), Ok(window)) = (owner, opened.as_ref()) {
                 single_instance::raise_on_handoff(owner, *window, cx).unwrap_or_else(|error| {
-                    report(&format!("cannot answer later launches: {error}"))
+                    startup_diagnostics::report_error(&format!(
+                        "cannot answer later launches: {error}"
+                    ))
                 });
             }
             match opened {
@@ -171,7 +184,11 @@ fn main() {
                 }
                 Ok(_) => cx.activate(true),
                 Err(error) => {
-                    report(&format!("{error:#}"));
+                    startup_diagnostics::report_fatal(
+                        &format!("{error:#}"),
+                        interactive,
+                        logs_dir.as_deref(),
+                    );
                     cx.quit();
                 }
             }
@@ -186,9 +203,4 @@ fn start_client(options: &LaunchOptions) -> Result<ClientDataSource, String> {
         .map_err(|error| format!("cannot locate the desktop executable: {error}"))?;
     ClientDataSource::start(profile, options.autostart(&exe))
         .map_err(|error| format!("cannot start the service link: {error}"))
-}
-
-fn report(message: &str) {
-    // The window never opened, so stderr is the only place the reason can go.
-    let _ = writeln!(std::io::stderr(), "massorca-desktop: {message}");
 }
