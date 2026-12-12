@@ -10,6 +10,7 @@ use std::path::Path;
 use super::Shell;
 use crate::model::project_add::{ADD_PROJECT_LABEL, AddProjectForm, NO_PROJECTS_LABEL};
 use crate::model::regions::Region;
+use crate::model::service_view::is_teams_folder;
 use crate::model::session_delete::{SessionDeleteFlow, SessionDeleteStage};
 use crate::model::session_menu::{
     SessionFacts, SessionMenuFacts, SessionMenuId, SessionMenuRow, session_menu,
@@ -52,7 +53,10 @@ pub(super) fn project_menu(
 ) -> (Vec<MenuEntry>, Vec<Option<ProjectMenuChoice>>) {
     let mut entries: Vec<MenuEntry> = Vec::new();
     let mut choices: Vec<Option<ProjectMenuChoice>> = Vec::new();
-    if projects.is_empty() {
+    if !projects
+        .iter()
+        .any(|project| !is_teams_folder(&project.path))
+    {
         entries.push(MenuEntry::Group(NO_PROJECTS_LABEL.into()));
         choices.push(None);
     }

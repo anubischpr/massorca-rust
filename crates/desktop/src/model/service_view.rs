@@ -132,11 +132,11 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
 /// The folder under the workspaces root that holds every team's folder (`bot-teams`, as the service names it).
 const TEAMS_FOLDER: &str = "bot-teams";
 
-/// Whether `path` is the Bot teams folder project, which holds the teams' folders.
-fn is_teams_folder(path: &str) -> bool {
+/// Whether `path` is the internal Bot teams folder project, which holds the teams' folders.
+pub fn is_teams_folder(path: &str) -> bool {
     Path::new(path)
         .file_name()
-        .is_some_and(|name| name == TEAMS_FOLDER)
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(TEAMS_FOLDER))
 }
 
 fn in_teams_folder(workspace: &Workspace) -> bool {

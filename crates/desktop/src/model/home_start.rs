@@ -5,6 +5,7 @@ use massorca_protocol::methods::agents::AgentStartParams;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 
+use super::service_view::is_teams_folder;
 use super::start_page::{StartOptions, start_params};
 use super::workspace_flow::ProjectChoice;
 
@@ -106,11 +107,20 @@ pub fn name_is_derived(details: &WorkspaceDetails) -> bool {
     !details.in_place && details.name.trim().is_empty()
 }
 
-/// The project the page creates in: the chosen one while the service lists it, else the first.
+/// The project the page creates in: the chosen user project while the service lists it, else the first user
+/// project, never the internal Bot teams folder project.
 pub fn home_project<'a>(projects: &'a [Project], chosen: Option<&str>) -> Option<&'a Project> {
     chosen
-        .and_then(|id| projects.iter().find(|project| project.id == id))
-        .or_else(|| projects.first())
+        .and_then(|id| {
+            projects
+                .iter()
+                .find(|project| project.id == id && !is_teams_folder(&project.path))
+        })
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|project| !is_teams_folder(&project.path))
+        })
 }
 
 /// What Send starts in: "No project" when the person chose it, else the project `home_project` picks, or `None` when
@@ -756,5 +766,31 @@ mod tests {
         };
         let workspaces = [workspace_at("w1", "p1", "/work/notes")];
         assert!(folder_start_workspace(&git, &workspaces).is_none());
+    }
+
+    #[test]
+    fn internal_bot_teams_project_is_skipped_for_home_selection() {
+        let internal_win =
+            folder_project("bt", "C:\\Users\\palom\\MassOrca\\workspaces\\bot-teams");
+        let internal_unix = folder_project("bt2", "/ws/Bot-Teams");
+        let duwest = folder_project("du", "D:\\projects\\duwest");
+
+        // Internal project listed first must never win by default or when explicitly passed as chosen.
+        let projects = [internal_win.clone(), duwest.clone()];
+        assert_eq!(
+            home_project(&projects, None).map(|p| p.id.as_str()),
+            Some("du")
+        );
+        assert_eq!(
+            home_project(&projects, Some("bt")).map(|p| p.id.as_str()),
+            Some("du")
+        );
+        assert_eq!(
+            home_choice(&projects, Some(&ProjectChoice::Project("bt".to_owned()))),
+            Some(ProjectChoice::Project("du".to_owned()))
+        );
+
+        // When only internal bot-teams projects exist, home picks none.
+        assert!(home_project(&[internal_win, internal_unix], None).is_none());
     }
 }

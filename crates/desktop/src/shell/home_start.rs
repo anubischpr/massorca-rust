@@ -35,7 +35,7 @@ use crate::model::home_start::{
     home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
     no_project_start_params, worktree_location_hint,
 };
-use crate::model::service_view::LOCAL_HOST;
+use crate::model::service_view::{LOCAL_HOST, is_teams_folder};
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
 use crate::service::StoreUpdate;
@@ -510,7 +510,9 @@ impl Shell {
             state
                 .projects
                 .iter()
-                .any(|project| project.id == workspace.project_id)
+                .any(|project| {
+                    project.id == workspace.project_id && !is_teams_folder(&project.path)
+                })
                 .then(|| workspace.project_id.clone())
         });
         if let Some(project_id) = project_id {

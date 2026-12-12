@@ -2,6 +2,7 @@
 //! (decision 0028). The views draw them; the service answers decide how they move.
 
 use crate::model::project_icon::ProjectGlyph;
+use crate::model::service_view::is_teams_folder;
 use massorca_protocol::methods::projects::Project;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceKind, WorkspaceRemoveParams};
 
@@ -52,10 +53,11 @@ pub struct ProjectMenuRow {
     pub choice: ProjectChoice,
 }
 
-/// The rows of the project menu: every project, then "No project" (A95).
+/// The rows of the project menu: every user project (excluding the internal Bot teams folder), then "No project" (A95).
 pub fn project_menu_rows(projects: &[Project]) -> Vec<ProjectMenuRow> {
     let mut rows: Vec<ProjectMenuRow> = projects
         .iter()
+        .filter(|project| !is_teams_folder(&project.path))
         .map(|project| ProjectMenuRow {
             label: project.name.clone(),
             icon: ProjectIcon::Folder,
@@ -686,5 +688,15 @@ mod glyph_tests {
         assert_eq!(rows[0].glyph, Some(ProjectGlyph::Emoji("🚀".into())));
         assert_eq!(rows[1].glyph, Some(ProjectGlyph::Folder));
         assert_eq!(rows[2].glyph, None);
+    }
+
+    #[test]
+    fn project_menu_rows_omits_internal_bot_teams_project() {
+        let mut internal = project("bot-teams", None);
+        internal.path = "C:\\Users\\palom\\MassOrca\\workspaces\\bot-teams".into();
+        internal.name = "Bot teams".into();
+        let rows = project_menu_rows(&[internal, project("duwest", None)]);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["duwest", NO_PROJECT_LABEL]);
     }
 }
