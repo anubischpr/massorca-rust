@@ -10,6 +10,19 @@ pub(super) mod commands {
     pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         vec![
             command(
+                "swarm.get",
+                "Show the active Workspace Swarm mission snapshot",
+                workspace_swarm::GET,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "session": { "type": "string" },
+                        "workspace_id": { "type": "string" }
+                    }
+                }),
+            ),
+            command(
                 "swarm.init",
                 "Initialize or inspect the active Workspace Swarm mission for a coordinator session",
                 workspace_swarm::INIT,

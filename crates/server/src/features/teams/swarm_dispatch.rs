@@ -2734,17 +2734,63 @@ mod tests {
         assert_eq!(simple_claude.effort.as_deref(), Some("low"));
     }
 
+    fn agents_with_fake_claude(store: &Store, workspaces: &Arc<Workspaces>, root: &Path) -> Agents {
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                bin_dir.join("claude.cmd"),
+                "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n",
+            )
+            .expect("claude.cmd");
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = bin_dir.join("claude");
+            std::fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("claude.sh");
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        Agents::new(massorca_core_agents::AgentsConfig {
+            store: store.clone(),
+            terminals: massorca_core_terminal::TerminalBackend::Embedded(
+                massorca_core_terminal::TerminalManager::new(
+                    massorca_core_terminal::ManagerConfig::new(
+                        massorca_core_terminal::shell::EnvSnapshot::current(),
+                        "test",
+                    ),
+                ),
+            ),
+            workspaces: Arc::clone(workspaces),
+            profile_dir: root.join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: root.join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(massorca_core_agents::BuiltInPackages),
+            vendor_env: None,
+            vendor_search: massorca_core_agents::VendorSearch::fixed(
+                massorca_core_agents::SearchEnv {
+                    path: Some(bin_dir.into_os_string()),
+                    pathext: Some(".CMD;.BAT;.EXE;.COM".to_owned()),
+                },
+            ),
+            kind_settings: Some(massorca_core_agents::KindSettingsStore::in_memory()),
+        })
+    }
+
     #[test]
     fn peer_handoff_wakes_mentioned_worker_directly_without_coordinator() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open_in_memory().expect("store");
-        let agents =
-            crate::features::teams::task_start::run_scope_tests::agents_over(&store, dir.path());
-        let workspaces = Workspaces::new(
+        let workspaces = Arc::new(Workspaces::new(
             store.clone(),
             massorca_core_git::Git::with_binary("git"),
             dir.path().join("ws"),
-        );
+        ));
+        let agents = agents_with_fake_claude(&store, &workspaces, dir.path());
 
         let team = TeamRow {
             id: new_id(),
@@ -2897,57 +2943,13 @@ mod tests {
     #[test]
     fn dispatch_team_lanes_immediately_dispatches_start_error_retry_without_stranding_queued() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("bin dir");
-        #[cfg(windows)]
-        {
-            std::fs::write(
-                bin_dir.join("claude.cmd"),
-                "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 2\"\r\n",
-            )
-            .expect("claude.cmd");
-        }
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let script = bin_dir.join("claude");
-            std::fs::write(&script, "#!/bin/sh\nsleep 2\n").expect("claude.sh");
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
         let store = Store::open_in_memory().expect("store");
         let workspaces = Arc::new(Workspaces::new(
             store.clone(),
             massorca_core_git::Git::with_binary("git"),
             dir.path().join("workspaces"),
         ));
-        let agents = Agents::new(massorca_core_agents::AgentsConfig {
-            store: store.clone(),
-            terminals: massorca_core_terminal::TerminalBackend::Embedded(
-                massorca_core_terminal::TerminalManager::new(
-                    massorca_core_terminal::ManagerConfig::new(
-                        massorca_core_terminal::shell::EnvSnapshot::current(),
-                        "test",
-                    ),
-                ),
-            ),
-            workspaces: Arc::clone(&workspaces),
-            profile_dir: dir.path().join("profile"),
-            massorca_bin: std::path::PathBuf::from("massorca"),
-            conversations_default: dir.path().join("conversations"),
-            env_provider: None,
-            kind_packages: Arc::new(massorca_core_agents::BuiltInPackages),
-            vendor_env: None,
-            vendor_search: massorca_core_agents::VendorSearch::fixed(
-                massorca_core_agents::SearchEnv {
-                    path: Some(bin_dir.into_os_string()),
-                    pathext: Some(".CMD;.BAT;.EXE;.COM".to_owned()),
-                },
-            ),
-            kind_settings: Some(massorca_core_agents::KindSettingsStore::in_memory()),
-        });
+        let agents = agents_with_fake_claude(&store, &workspaces, dir.path());
 
         let team = TeamRow {
             id: new_id(),

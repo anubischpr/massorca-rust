@@ -238,6 +238,9 @@ const READS: &[&str] = &[
     "workspace.current",
     "workspace.list",
     "workspace.show",
+    "workspace.swarm.get",
+    "workspace.swarm.read",
+    "workspace.swarm.status",
 ];
 
 /// Methods whose handler or the agents core checks the run's scope, with where.
@@ -381,6 +384,30 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "team.swarm_escalate",
         "verified by bot_run session + agent_token inside the caller's own team",
+    ),
+    (
+        "workspace.swarm.add",
+        "the handler resolves the mission through scoped agents_for(&ctx) and require_admin_for_session",
+    ),
+    (
+        "workspace.swarm.close",
+        "the handler resolves the mission through scoped agents_for(&ctx) and require_admin_for_session",
+    ),
+    (
+        "workspace.swarm.init",
+        "the handler enforces require_admin_for_session and scoped agents.show on coordinator_session_id",
+    ),
+    (
+        "workspace.swarm.kill",
+        "the handler resolves the mission through scoped agents_for(&ctx) and require_admin_for_session",
+    ),
+    (
+        "workspace.swarm.model",
+        "the handler resolves the mission through scoped agents_for(&ctx) and require_admin_for_session",
+    ),
+    (
+        "workspace.swarm.post",
+        "the handler resolves the mission through scoped agents_for(&ctx) (ensure_mission_visible)",
     ),
 ];
 
