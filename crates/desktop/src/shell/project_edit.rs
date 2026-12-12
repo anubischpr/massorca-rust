@@ -52,6 +52,7 @@ impl Shell {
         if self.project_edit.is_some() {
             return;
         }
+        self.hide_browser_webviews_for_overlay();
         let (project, host_names, form) = {
             let store = self.store.read(cx);
             let state = store.state();

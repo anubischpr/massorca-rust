@@ -668,6 +668,21 @@ impl Shell {
             ui_state::remember_window(cx, ui_state::WindowLayout::of(window.window_bounds()));
         })
         .detach();
+        let tray_hide_shell = cx.entity().downgrade();
+        let tray_restore_shell = cx.entity().downgrade();
+        crate::tray::register_visibility_hooks(
+            cx,
+            move |_, cx| {
+                let _ = tray_hide_shell.update(cx, |shell, _| {
+                    shell.hide_browser_webviews_for_overlay();
+                });
+            },
+            move |_, cx| {
+                let _ = tray_restore_shell.update(cx, |_, cx| {
+                    cx.notify();
+                });
+            },
+        );
         let rail = RailState::new(snapshot.usage.len(), cx);
         let zones = ZoneFocus::new(cx);
         let search = cx.new(|cx| SearchField::new("Search", cx));

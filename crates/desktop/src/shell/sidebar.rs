@@ -10,7 +10,7 @@ use super::sidebar_rows::{nav_row, tree_item};
 use super::teams;
 use super::tooltip::with_tooltip;
 use crate::model::morph::ease;
-use crate::model::regions::{RAIL_WIDTH, Region};
+use crate::model::regions::RAIL_WIDTH;
 use crate::model::shell::AgentState;
 use crate::model::shell_state::ShellModel;
 use crate::model::sidebar::{NavRow, SidebarContent, TreeRow, collapse_projects, session_indent};
@@ -45,7 +45,7 @@ fn sidebar_limits(model: &ShellModel) -> SplitterLimits {
     let other_regions: f32 = model
         .inline_regions()
         .into_iter()
-        .map(Region::default_width)
+        .map(|region| model.region_width(region))
         .sum();
     SplitterLimits {
         default: LAYOUT_SIDEBAR_DEFAULT,

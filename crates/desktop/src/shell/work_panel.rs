@@ -484,6 +484,7 @@ struct SideQuestionFrame {
     queue: Option<Entity<QueuedMessages>>,
     host_unreachable: bool,
     host_label: String,
+    agent_descriptions: Vec<(String, String)>,
 }
 
 /// What one attach update left to do.
@@ -735,6 +736,15 @@ impl Shell {
                                 .as_deref()
                                 .map(|id| host_label_of_session(state, id))
                                 .unwrap_or_else(|| "this PC".to_owned());
+                            let agent_descriptions = state
+                                .agent_kinds
+                                .iter()
+                                .filter_map(|kind| {
+                                    kind.description
+                                        .as_ref()
+                                        .map(|desc| (kind.id.clone(), desc.clone()))
+                                })
+                                .collect();
                             WorkBody::SideQuestion(Box::new(SideQuestionFrame {
                                 tab_id: sq.tab_id.clone(),
                                 session_id: sq.session_id.clone(),
@@ -748,6 +758,7 @@ impl Shell {
                                 queue,
                                 host_unreachable: self.service.is_none(),
                                 host_label,
+                                agent_descriptions,
                             }))
                         }
                         None => WorkBody::Empty,
@@ -781,7 +792,12 @@ impl Shell {
                             .loading(tab.loading)
                     }
                     WorkStripTab::Swarm(tab) => {
-                        WorkTab::new(WorkTabKind::Swarm, tab.title.clone()).loading(tab.active)
+                        let mut work_tab =
+                            WorkTab::new(WorkTabKind::Swarm, tab.title.clone()).loading(tab.active);
+                        if let Some(reason) = self.swarm_tab_close_reason(&tab.mission_id, cx) {
+                            work_tab = work_tab.close_disabled_reason(reason);
+                        }
+                        work_tab
                     }
                 })
                 .collect(),
@@ -2950,6 +2966,7 @@ fn side_question_body(
         let mut view =
             TranscriptView::new(format!("work-side-question-transcript-{tab_id}"), sq.rows)
                 .assistant_name(sq.assistant_name)
+                .agent_descriptions(sq.agent_descriptions)
                 .host_unreachable(host);
         if let Some(session_id) = sq.session_id {
             let answers = shell.clone();

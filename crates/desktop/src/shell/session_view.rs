@@ -239,6 +239,8 @@ pub(super) struct SessionFrame {
     pub transcript: Option<Vec<TranscriptRow>>,
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
+    /// Agent descriptions `(kind_id, description)` passed through to inline mention pills.
+    pub agent_descriptions: Vec<(String, String)>,
     /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
     pub chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
 }
@@ -253,6 +255,7 @@ fn transcript_body(
     shell: &WeakEntity<Shell>,
     session: &str,
     assistant_name: &str,
+    agent_descriptions: Vec<(String, String)>,
     host_unreachable: bool,
     host_label: &str,
     jump_to: Option<(u64, SharedString)>,
@@ -262,6 +265,7 @@ fn transcript_body(
     let for_answers = session.clone();
     let view = TranscriptView::new(format!("session-transcript-{session}"), rows)
         .assistant_name(assistant_name.to_owned())
+        .agent_descriptions(agent_descriptions)
         .host_unreachable(host)
         .jump_to(jump_to)
         .on_action(move |action, window, cx| {
@@ -443,6 +447,7 @@ impl RenderOnce for SessionPageView {
                 &frame.shell,
                 &frame.session,
                 &assistant_name,
+                frame.agent_descriptions,
                 frame.host_unreachable,
                 &frame.host_label,
                 chat_context.jump_request.clone(),
@@ -933,6 +938,14 @@ impl Shell {
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
             swarm_link,
+            agent_descriptions: kinds
+                .iter()
+                .filter_map(|kind| {
+                    kind.description
+                        .as_ref()
+                        .map(|desc| (kind.id.clone(), desc.clone()))
+                })
+                .collect(),
             chat_context,
         })
     }
