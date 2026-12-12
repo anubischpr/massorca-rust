@@ -437,8 +437,10 @@ impl Render for TerminalSurface {
 
         div()
             .id("terminal-surface")
+            .debug_selector(|| "terminal-surface".into())
             .relative()
             .size_full()
+            .overflow_hidden()
             .p(px(SPACE_2))
             .bg(palette.terminal.bg)
             .font_family(text_preferences::terminal_family())
@@ -933,5 +935,101 @@ mod tests {
         });
         assert!(rev_after_theme > rev_after_resize);
         assert_eq!(builds_after_theme, 7);
+    }
+
+    #[gpui::test]
+    fn rapid_width_changes_within_debounce_fire_only_one_final_resize(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        let resizes = Rc::new(RefCell::new(Vec::new()));
+        let (harness, vcx) = cx.add_window_view(|_, cx| {
+            let log = resizes.clone();
+            let surface = cx.new(|cx| {
+                TerminalSurface::new(80, 24, cx).on_resize(move |cols, rows, _, _| {
+                    log.borrow_mut().push((cols, rows));
+                })
+            });
+            ResizeHarness {
+                surface,
+                width: 600.0,
+                height: 300.0,
+            }
+        });
+
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        assert_eq!(resizes.borrow().len(), 1);
+
+        // Rapid width changes shorter than RESIZE_DEBOUNCE must not trigger intermediate PTY resizes.
+        for next_width in [520.0, 440.0, 360.0, 280.0] {
+            harness.update(vcx, |h, cx| {
+                h.width = next_width;
+                cx.notify();
+            });
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        vcx.run_until_parked();
+        assert_eq!(
+            resizes.borrow().len(),
+            1,
+            "intermediate drags during the 100ms debounce must not cause a PTY resize storm"
+        );
+
+        // Once the pane rests for RESIZE_DEBOUNCE, exactly one resize commits for the final width.
+        vcx.executor().advance_clock(RESIZE_DEBOUNCE);
+        vcx.run_until_parked();
+        let recorded = resizes.borrow().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].0 < recorded[0].0);
+    }
+
+    #[gpui::test]
+    fn shrinking_surface_before_debounce_clips_bounds_and_repaints_safely(cx: &mut TestAppContext) {
+        let wide_line = "W".repeat(80);
+        let (harness, vcx) = cx.add_window_view(|_, cx| {
+            let surface = cx.new(|cx| {
+                let mut surface = TerminalSurface::new(80, 24, cx);
+                surface
+                    .apply(FeedEvent::Attached { offset: 0 }, cx)
+                    .expect("attach");
+                surface
+                    .apply(
+                        FeedEvent::Output {
+                            offset: 0,
+                            bytes: wide_line.as_bytes(),
+                        },
+                        cx,
+                    )
+                    .expect("output");
+                surface
+            });
+            ResizeHarness {
+                surface,
+                width: 640.0,
+                height: 240.0,
+            }
+        });
+
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let initial_cols = harness.read_with(vcx, |h, cx| h.surface.read(cx).feed().columns());
+
+        harness.update(vcx, |h, cx| {
+            h.width = 240.0;
+            cx.notify();
+        });
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // During the debounce window, the feed still holds the wider column count while the view's
+        // bounds shrink and `paint_grid` masks output to `bounds`.
+        let surface_bounds = vcx
+            .debug_bounds("terminal-surface")
+            .expect("terminal-surface bounds recorded");
+        assert_eq!(f32::from(surface_bounds.size.width), 240.0);
+        harness.read_with(vcx, |h, cx| {
+            assert_eq!(h.surface.read(cx).feed().columns(), initial_cols);
+        });
     }
 }

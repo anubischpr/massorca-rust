@@ -8,6 +8,8 @@ pub mod agent_queue;
 pub mod agent_sessions;
 pub mod app_theme;
 pub mod automations;
+pub mod browser_navigation;
+pub mod browser_pane;
 pub mod calendar;
 pub mod canvas;
 pub mod chat_transcript;

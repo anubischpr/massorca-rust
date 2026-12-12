@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
-    App, BorderStyle, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point,
-    ShapedLine, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font,
+    App, BorderStyle, Bounds, ContentMask, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels,
+    Point, ShapedLine, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font,
     outline, point, px, size,
 };
 
@@ -245,39 +245,41 @@ pub fn paint_grid(bounds: Bounds<Pixels>, frame: Option<Frame>, window: &mut Win
     let Some(frame) = frame else {
         return;
     };
-    let cell = frame.cell;
-    for (line, row) in frame.grid.rows.iter().enumerate() {
-        let y = bounds.origin.y + px(line as f32 * cell.height);
-        for rect in &row.fills {
-            let x = bounds.origin.x + px(rect.column as f32 * cell.width);
-            let extent = size(px(rect.columns as f32 * cell.width), px(cell.height));
-            window.paint_quad(fill(
-                Bounds::new(point(x, y), extent),
-                Hsla::from(rect.color),
-            ));
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        let cell = frame.cell;
+        for (line, row) in frame.grid.rows.iter().enumerate() {
+            let y = bounds.origin.y + px(line as f32 * cell.height);
+            for rect in &row.fills {
+                let x = bounds.origin.x + px(rect.column as f32 * cell.width);
+                let extent = size(px(rect.columns as f32 * cell.width), px(cell.height));
+                window.paint_quad(fill(
+                    Bounds::new(point(x, y), extent),
+                    Hsla::from(rect.color),
+                ));
+            }
+            for span in &row.spans {
+                let x = bounds.origin.x + px(span.column as f32 * cell.width);
+                let _ = span.line.paint(
+                    point(x, y),
+                    px(cell.height),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         }
-        for span in &row.spans {
-            let x = bounds.origin.x + px(span.column as f32 * cell.width);
-            let _ = span.line.paint(
-                point(x, y),
-                px(cell.height),
-                TextAlign::Left,
-                None,
+        if let Some(cursor) = frame.grid.cursor {
+            paint_cursor(
+                cursor,
+                frame.focused,
+                cell,
+                bounds.origin,
+                frame.palette.cursor,
                 window,
-                cx,
             );
         }
-    }
-    if let Some(cursor) = frame.grid.cursor {
-        paint_cursor(
-            cursor,
-            frame.focused,
-            cell,
-            bounds.origin,
-            frame.palette.cursor,
-            window,
-        );
-    }
+    });
 }
 
 fn shape_span(

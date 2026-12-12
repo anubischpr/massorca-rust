@@ -272,6 +272,7 @@ impl RenderOnce for BrowserChrome {
                 IconButton::new((id.clone(), "reload"), IconName::RefreshCw, "Reload")
                     .variant(IconButtonVariant::Ghost)
                     .size(ButtonSize::Default)
+                    .disabled(self.current_url.trim().is_empty())
                     .on_click(emit(&handler, BrowserAction::Reload)),
             )
         };
@@ -282,6 +283,7 @@ impl RenderOnce for BrowserChrome {
         let typed_handler = handler.clone();
         let mut bar = div()
             .id((id.clone(), "address"))
+            .debug_selector(|| "browser-address".into())
             .role(Role::TextInput)
             .aria_label("Address")
             .flex_1()

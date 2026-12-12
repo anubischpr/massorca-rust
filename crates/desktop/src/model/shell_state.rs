@@ -13,7 +13,11 @@ use super::regions::{Placement, Region, RegionState};
 use super::remote_sessions::{RemoteSessions, remote_row, session_tree_rows};
 use massorca_protocol::methods::teams::{SystemRoleKind, TeamCharacter};
 use massorca_protocol::methods::usage::UsageParams;
-use massorca_ui::tokens::{LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MAX, LAYOUT_SIDEBAR_MIN};
+use massorca_ui::components::splitter::{SplitterLimits, room_beside_conversation};
+use massorca_ui::tokens::{
+    LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MAX, LAYOUT_SIDEBAR_MIN, LAYOUT_WORKPANEL_DEFAULT,
+    LAYOUT_WORKPANEL_MIN,
+};
 
 use super::shell::{ProjectGroup, SessionRow, ShellSnapshot, find_session};
 use super::sidebar::{SessionTeamCharacter, SidebarContent, TreeRow, sidebar_content};
@@ -37,6 +41,8 @@ pub struct ShellModel {
     session_summary_offered: bool,
     /// Preferred inline left sidebar width in logical pixels.
     sidebar_width: f32,
+    /// Preferred inline Work panel width in logical pixels.
+    work_panel_width: f32,
     /// The paired remote hosts and their states, listed under the projects in the Sidebar (D-HO-01).
     remote_hosts: Vec<(String, HostState)>,
     /// The agent sessions each paired host runs, listed under its row (STAT-16).
@@ -90,6 +96,7 @@ impl ShellModel {
         Self {
             session_summary_offered: true,
             sidebar_width: LAYOUT_SIDEBAR_DEFAULT,
+            work_panel_width: LAYOUT_WORKPANEL_DEFAULT,
             snapshot,
             navigation: Navigation::default(),
             regions: RegionState::default(),
@@ -239,6 +246,60 @@ impl ShellModel {
     /// Resets the preferred inline left sidebar width to `LAYOUT_SIDEBAR_DEFAULT`.
     pub fn reset_sidebar_width(&mut self) {
         self.sidebar_width = LAYOUT_SIDEBAR_DEFAULT;
+    }
+
+    /// The preferred width of `region` in logical pixels.
+    pub fn region_width(&self, region: Region) -> f32 {
+        match region {
+            Region::Sidebar => self.sidebar_width,
+            Region::WorkPanel => self.work_panel_width,
+            Region::SessionSummary | Region::ProjectSidebar => region.default_width(),
+        }
+    }
+
+    /// Width bounds for the inline Work panel given the current window width and other open inline regions.
+    pub fn work_panel_limits(&self) -> SplitterLimits {
+        let sidebar = if self.sidebar_inline() {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let other_inline: f32 = self
+            .inline_regions()
+            .into_iter()
+            .filter(|region| *region != Region::WorkPanel)
+            .map(|region| self.region_width(region))
+            .sum();
+        let room = room_beside_conversation(
+            self.window_width - super::regions::RAIL_WIDTH,
+            sidebar + other_inline,
+        );
+        SplitterLimits {
+            default: LAYOUT_WORKPANEL_DEFAULT,
+            min: LAYOUT_WORKPANEL_MIN,
+            max: room.max(LAYOUT_WORKPANEL_MIN),
+            room,
+        }
+    }
+
+    /// The preferred inline Work panel width in logical pixels.
+    pub fn work_panel_width(&self) -> f32 {
+        self.work_panel_width
+    }
+
+    /// Sets the preferred inline Work panel width, clamped between `LAYOUT_WORKPANEL_MIN` and
+    /// the room left beside the Conversation and other open inline regions.
+    pub fn set_work_panel_width(&mut self, width: f32) {
+        if width.is_finite() {
+            let limits = self.work_panel_limits();
+            self.work_panel_width = width.clamp(limits.min, limits.ceiling());
+        }
+    }
+
+    /// Resets the preferred inline Work panel width to `LAYOUT_WORKPANEL_DEFAULT`, clamped to available room.
+    pub fn reset_work_panel_width(&mut self) {
+        let limits = self.work_panel_limits();
+        self.work_panel_width = LAYOUT_WORKPANEL_DEFAULT.clamp(limits.min, limits.ceiling());
     }
 
     pub fn placement(&self, region: Region) -> Placement {
@@ -1565,6 +1626,34 @@ mod tests {
 
         model.reset_sidebar_width();
         assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_DEFAULT);
+    }
+
+    #[test]
+    fn work_panel_width_clamps_to_room_and_resets_to_default() {
+        let mut model = shell(1440.0);
+        assert_eq!(model.work_panel_width(), LAYOUT_WORKPANEL_DEFAULT);
+        assert_eq!(model.region_width(Region::Sidebar), LAYOUT_SIDEBAR_DEFAULT);
+        assert_eq!(
+            model.region_width(Region::WorkPanel),
+            LAYOUT_WORKPANEL_DEFAULT
+        );
+
+        let ceiling = model.work_panel_limits().ceiling();
+        model.set_work_panel_width(560.0);
+        assert_eq!(model.work_panel_width(), 560.0);
+        assert_eq!(model.region_width(Region::WorkPanel), 560.0);
+
+        model.set_work_panel_width(100.0);
+        assert_eq!(model.work_panel_width(), LAYOUT_WORKPANEL_MIN);
+
+        model.set_work_panel_width(2000.0);
+        assert_eq!(model.work_panel_width(), ceiling);
+
+        model.set_work_panel_width(f32::NAN);
+        assert_eq!(model.work_panel_width(), ceiling);
+
+        model.reset_work_panel_width();
+        assert_eq!(model.work_panel_width(), LAYOUT_WORKPANEL_DEFAULT);
     }
 
     #[test]

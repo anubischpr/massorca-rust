@@ -76,6 +76,7 @@ pub struct WorkTab {
     dirty: bool,
     loading: bool,
     path: Option<SharedString>,
+    pub close_disabled_reason: Option<SharedString>,
 }
 
 impl WorkTab {
@@ -86,6 +87,7 @@ impl WorkTab {
             dirty: false,
             loading: false,
             path: None,
+            close_disabled_reason: None,
         }
     }
 
@@ -104,6 +106,12 @@ impl WorkTab {
     /// The full path of a file tab, shown as its tooltip.
     pub fn path(mut self, path: impl Into<SharedString>) -> Self {
         self.path = Some(path.into());
+        self
+    }
+
+    /// Disables the tab's close button with `reason` as its tooltip.
+    pub fn close_disabled_reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.close_disabled_reason = Some(reason.into());
         self
     }
 
@@ -290,17 +298,20 @@ fn tab_element(
         from: index,
         title: tab.title.clone(),
     };
+    let mut close_button = IconButton::new((tab_key(id, index), "close"), IconName::X, "Close tab")
+        .variant(IconButtonVariant::Ghost)
+        .size(ButtonSize::Compact);
+    if let Some(reason) = tab.close_disabled_reason {
+        close_button = close_button.disabled(true).disabled_reason(reason);
+    } else {
+        close_button = close_button.on_click(emit(handler, WorkTabsAction::Close(index)));
+    }
     let close = div()
         .id((tab_key(id, index), "close-wrap"))
         .debug_selector(move || format!("close-{index}"))
         .flex_none()
         .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            IconButton::new((tab_key(id, index), "close"), IconName::X, "Close tab")
-                .variant(IconButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .on_click(emit(handler, WorkTabsAction::Close(index))),
-        );
+        .child(close_button);
     let drop_target = handler.clone();
     let mut element = div()
         .id(tab_key(id, index))
@@ -426,6 +437,26 @@ impl RenderOnce for WorkPanelTabs {
                 &theme,
             ));
         }
+        let browser_button = match self
+            .unavailable
+            .iter()
+            .find(|(kind, _)| *kind == WorkTabKind::Browser)
+        {
+            Some((_, reason)) => {
+                IconButton::new((id.clone(), "new-browser"), IconName::Globe, reason.clone())
+                    .variant(IconButtonVariant::Ghost)
+                    .size(ButtonSize::Default)
+                    .disabled(true)
+            }
+            None => IconButton::new(
+                (id.clone(), "new-browser"),
+                IconName::Globe,
+                "New browser tab",
+            )
+            .variant(IconButtonVariant::Ghost)
+            .size(ButtonSize::Default)
+            .on_click(emit(&handler, WorkTabsAction::New(WorkTabKind::Browser))),
+        };
         let add = IconButton::new((id.clone(), "add"), IconName::Plus, "New tab")
             .variant(IconButtonVariant::Ghost)
             .size(ButtonSize::Default)
@@ -443,6 +474,11 @@ impl RenderOnce for WorkPanelTabs {
             .border_color(p.border.subtle)
             .bg(p.surface.canvas)
             .child(row)
+            .child(
+                div()
+                    .debug_selector(|| "work-new-browser".into())
+                    .child(browser_button),
+            )
             .child(add)
             .into_any_element()
     }
@@ -610,6 +646,68 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             vec![WorkTabsAction::Select(0), WorkTabsAction::Close(0)]
+        );
+    }
+
+    #[gpui::test]
+    fn strip_browser_button_requests_new_browser_tab_when_available(cx: &mut gpui::TestAppContext) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| StripHarness {
+            seen: seen.clone(),
+            tabs: 1,
+            unavailable: Vec::new(),
+        });
+        cx.run_until_parked();
+
+        let new_browser = cx
+            .debug_bounds("work-new-browser")
+            .expect("browser button is drawn in strip")
+            .center();
+        cx.simulate_click(new_browser, gpui::Modifiers::none());
+        assert_eq!(
+            *seen.borrow(),
+            vec![WorkTabsAction::New(WorkTabKind::Browser)]
+        );
+    }
+
+    #[gpui::test]
+    fn close_disabled_reason_disables_close_button_and_blocks_action(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+
+        struct GuardedHarness {
+            seen: Rc<RefCell<Vec<WorkTabsAction>>>,
+        }
+
+        impl Render for GuardedHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div().child(
+                    WorkPanelTabs::new(
+                        "work-guarded",
+                        vec![
+                            WorkTab::new(WorkTabKind::Swarm, "Swarm")
+                                .close_disabled_reason("Active mission running"),
+                        ],
+                    )
+                    .selected(0)
+                    .on_action(move |action, _, _| seen.borrow_mut().push(action)),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| GuardedHarness { seen: seen.clone() });
+        cx.run_until_parked();
+
+        let close = cx
+            .debug_bounds("close-0")
+            .expect("guarded close button is drawn")
+            .center();
+        cx.simulate_click(close, gpui::Modifiers::none());
+        assert!(
+            seen.borrow().is_empty(),
+            "close button with close_disabled_reason must not fire Close action"
         );
     }
 

@@ -6,6 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use massorca_protocol::methods::workspace_swarm::WorkspaceSwarmMissionStatus;
 
+pub use super::browser_navigation::{
+    BrowserTabModel, is_allowed_webview_navigation, navigation_url, popup_target_url,
+    profile_data_store_id, site_security,
+};
+pub use super::browser_pane::{
+    LogicalRect, PhysicalRect, ToastPlacement, WebViewVisibility, WebViewVisibilityInput,
+    rects_overlap, resolve_webview_visibility, scale_rect_to_physical, toast_placement,
+};
 use super::terminals::{
     TerminalStatus, may_run, status_of, tab_title, unverifiable_text,
     workspace_terminals_with_pinned,
@@ -25,7 +33,6 @@ pub fn new_terminal_grid(measured: Option<(u16, u16)>, applied: Option<(u16, u16
 }
 
 /// Why the kinds of the empty state that have no layer yet are off (A43).
-pub const BROWSER_LATER: &str = "Browser tabs come later.";
 pub const MARKDOWN_LATER: &str = "Markdown tabs come later.";
 pub const MOBILE_LATER: &str = "Mobile emulators come later.";
 
@@ -99,10 +106,18 @@ pub struct SwarmTab {
     pub active: bool,
 }
 
-/// One tab in a workspace's Work panel strip: a terminal, an ephemeral side question, or a Swarm panel.
+/// Identifies a tab in the Work panel strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkTabId {
+    Terminal(String),
+    Browser(String),
+}
+
+/// One tab in a workspace's Work panel strip: a terminal, browser, side question, or Swarm panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkStripTab {
     Terminal(TerminalTab),
+    Browser(BrowserTabModel),
     SideQuestion(SideQuestionTab),
     Swarm(SwarmTab),
 }
@@ -110,12 +125,14 @@ pub enum WorkStripTab {
 /// Which non-terminal tab overrides the terminal selection in a workspace's Work panel strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkPanelTabOverride {
+    Browser(String),
     SideQuestion(String),
     Swarm(String),
 }
 
-/// Per-workspace override selecting an active side-question or swarm tab over the workspace's
-/// terminal tab. When absent for a workspace, [`work_strip`] defers to the terminal selection.
+/// Per-workspace override selecting an active browser, side-question, or swarm tab over the
+/// workspace's terminal tab. When absent for a workspace, [`work_strip_with_all`] defers to the
+/// terminal selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkPanelSelection {
     override_by_workspace: BTreeMap<String, WorkPanelTabOverride>,
@@ -126,6 +143,13 @@ pub struct WorkPanelSelection {
 pub type WorkspaceSwarmSelection = WorkPanelSelection;
 
 impl WorkPanelSelection {
+    pub fn select_browser(&mut self, workspace: &str, tab_id: &str) {
+        self.override_by_workspace.insert(
+            workspace.to_owned(),
+            WorkPanelTabOverride::Browser(tab_id.to_owned()),
+        );
+    }
+
     pub fn select_side_question(&mut self, workspace: &str, tab_id: &str) {
         self.override_by_workspace.insert(
             workspace.to_owned(),
@@ -146,6 +170,13 @@ impl WorkPanelSelection {
         self.override_by_workspace.remove(workspace);
     }
 
+    /// Drops any workspace override referencing a closed browser tab.
+    pub fn forget_browser(&mut self, tab_id: &str) {
+        self.override_by_workspace.retain(
+            |_, selected| !matches!(selected, WorkPanelTabOverride::Browser(id) if id == tab_id),
+        );
+    }
+
     /// Drops any workspace override referencing a closed side-question tab.
     pub fn forget_side_question(&mut self, tab_id: &str) {
         self.override_by_workspace.retain(
@@ -158,6 +189,13 @@ impl WorkPanelSelection {
         self.override_by_workspace.retain(
             |_, selected| !matches!(selected, WorkPanelTabOverride::Swarm(id) if id == mission_id),
         );
+    }
+
+    pub fn selected_browser(&self, workspace: &str) -> Option<&str> {
+        match self.override_by_workspace.get(workspace) {
+            Some(WorkPanelTabOverride::Browser(id)) => Some(id.as_str()),
+            _ => None,
+        }
     }
 
     pub fn selected_side_question(&self, workspace: &str) -> Option<&str> {
@@ -175,7 +213,7 @@ impl WorkPanelSelection {
     }
 }
 
-/// A workspace's combined Work panel strip: terminals first, then side-question tabs, then Swarm tabs.
+/// A workspace's combined Work panel strip: terminals, then browsers, then side-question tabs, then Swarm tabs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkStrip {
     pub tabs: Vec<WorkStripTab>,
@@ -183,8 +221,8 @@ pub struct WorkStrip {
 }
 
 /// Builds the [`SwarmTab`] entries visible in `workspace`'s Work panel strip from `state.workspace_swarms`.
-/// Lists non-closed missions for `active_session_id` plus any active missions in `workspace`,
-/// excluding missions locally dismissed via `dismissed_missions`.
+/// Lists missions for `active_session_id` plus any active missions in `workspace`, keeping `Closed`
+/// missions visible until locally dismissed via `dismissed_missions`, and sorting active missions first.
 pub fn workspace_swarm_tabs(
     state: &StoreState,
     workspace: &str,
@@ -196,7 +234,6 @@ pub fn workspace_swarm_tabs(
         .values()
         .filter(|snapshot| {
             snapshot.mission.workspace_id == workspace
-                && snapshot.mission.status != WorkspaceSwarmMissionStatus::Closed
                 && !dismissed_missions.contains(&snapshot.mission.id)
                 && (snapshot.mission.status == WorkspaceSwarmMissionStatus::Active
                     || active_session_id
@@ -237,7 +274,7 @@ pub fn work_strip(
     workspace: &str,
     selection: &WorkPanelSelection,
 ) -> WorkStrip {
-    work_strip_with_swarm(terminals, side_questions, &[], workspace, selection)
+    work_strip_with_all(terminals, &[], side_questions, &[], workspace, selection)
 }
 
 /// Combines a workspace's terminal tabs, ephemeral side-question tabs, and Workspace Swarm tabs
@@ -249,12 +286,26 @@ pub fn work_strip_with_swarm(
     workspace: &str,
     selection: &WorkPanelSelection,
 ) -> WorkStrip {
+    work_strip_with_all(terminals, &[], side_questions, swarms, workspace, selection)
+}
+
+/// Combines a workspace's terminal, browser, ephemeral side-question, and Workspace Swarm tabs
+/// into one ordered strip.
+pub fn work_strip_with_all(
+    terminals: &TerminalStrip,
+    browsers: &[BrowserTabModel],
+    side_questions: &[SideQuestionTab],
+    swarms: &[SwarmTab],
+    workspace: &str,
+    selection: &WorkPanelSelection,
+) -> WorkStrip {
     let mut tabs: Vec<WorkStripTab> = terminals
         .tabs
         .iter()
         .cloned()
         .map(WorkStripTab::Terminal)
         .collect();
+    tabs.extend(browsers.iter().cloned().map(WorkStripTab::Browser));
     tabs.extend(
         side_questions
             .iter()
@@ -270,13 +321,17 @@ pub fn work_strip_with_swarm(
             .map(WorkStripTab::Swarm),
     );
     let chosen_override = match selection.override_by_workspace.get(workspace) {
+        Some(WorkPanelTabOverride::Browser(id)) => tabs.iter().position(|tab| match tab {
+            WorkStripTab::Browser(browser) => browser.id == *id,
+            _ => false,
+        }),
         Some(WorkPanelTabOverride::SideQuestion(id)) => tabs.iter().position(|tab| match tab {
             WorkStripTab::SideQuestion(sq) => sq.id == *id,
-            WorkStripTab::Terminal(_) | WorkStripTab::Swarm(_) => false,
+            _ => false,
         }),
         Some(WorkPanelTabOverride::Swarm(mission_id)) => tabs.iter().position(|tab| match tab {
             WorkStripTab::Swarm(sw) => sw.mission_id == *mission_id,
-            WorkStripTab::Terminal(_) | WorkStripTab::SideQuestion(_) => false,
+            _ => false,
         }),
         None => None,
     };
@@ -284,6 +339,41 @@ pub fn work_strip_with_swarm(
         .or_else(|| terminals.selected.filter(|&index| index < tabs.len()))
         .or((!tabs.is_empty()).then_some(0));
     WorkStrip { tabs, selected }
+}
+
+/// Chooses the browser tab to keep selected after closing the selected browser tab at `closed_index`.
+pub fn next_selection_after_browser_close(
+    remaining_browsers: &[BrowserTabModel],
+    closed_index: usize,
+) -> Option<WorkTabId> {
+    if remaining_browsers.is_empty() {
+        return None;
+    }
+    let next_index = closed_index.min(remaining_browsers.len() - 1);
+    Some(WorkTabId::Browser(
+        remaining_browsers[next_index].id.clone(),
+    ))
+}
+
+/// Reorders a browser tab inside `browsers` when both strip indices `from` and `to` fall in the browser slice.
+pub fn reorder_browser_tabs(
+    browsers: &mut Vec<BrowserTabModel>,
+    terminal_count: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    let Some(from_idx) = from.checked_sub(terminal_count) else {
+        return false;
+    };
+    let Some(to_idx) = to.checked_sub(terminal_count) else {
+        return false;
+    };
+    if from_idx >= browsers.len() || to_idx >= browsers.len() || from_idx == to_idx {
+        return false;
+    }
+    let tab = browsers.remove(from_idx);
+    browsers.insert(to_idx, tab);
+    true
 }
 
 /// The strip of `workspace`, from the terminals the store holds.
@@ -731,6 +821,24 @@ mod tests {
         assert_eq!(for_done[1].title, "Swarm");
         assert!(!for_done[1].active);
 
+        // Viewing s-closed keeps both the active mission and the closed mission (active sorted first)
+        // until the user explicitly dismisses the closed mission.
+        let for_closed = workspace_swarm_tabs(&state, "w1", Some("s-closed"), &empty_dismissed);
+        assert_eq!(for_closed.len(), 2);
+        assert_eq!(for_closed[0].mission_id, "m-active");
+        assert!(for_closed[0].active);
+        assert_eq!(for_closed[1].mission_id, "m-closed");
+        assert!(!for_closed[1].active);
+
+        let after_closed_dismiss = workspace_swarm_tabs(
+            &state,
+            "w1",
+            Some("s-closed"),
+            &BTreeSet::from(["m-closed".to_owned()]),
+        );
+        assert_eq!(after_closed_dismiss.len(), 1);
+        assert_eq!(after_closed_dismiss[0].mission_id, "m-active");
+
         // Viewing an unrelated session in w1 hides completed m-done and closed m-closed, keeping active m-active.
         let for_other = workspace_swarm_tabs(&state, "w1", Some("s-other"), &empty_dismissed);
         assert_eq!(for_other.len(), 1);
@@ -740,5 +848,47 @@ mod tests {
         let dismissed = BTreeSet::from(["m-active".to_owned()]);
         let after_dismiss = workspace_swarm_tabs(&state, "w1", Some("s-other"), &dismissed);
         assert!(after_dismiss.is_empty());
+    }
+
+    #[test]
+    fn browser_tabs_join_the_strip_after_terminals_and_keep_selection() {
+        let strip = terminal_strip(&two_in_w1(), "w1", &TerminalSelection::default());
+        let browsers = vec![BrowserTabModel::new("b1")];
+        let mut selection = WorkPanelSelection::default();
+        selection.select_browser("w1", "b1");
+        let combined = work_strip_with_all(&strip, &browsers, &[], &[], "w1", &selection);
+        assert_eq!(combined.tabs.len(), 3);
+        assert_eq!(combined.selected, Some(2));
+
+        let mut missing = WorkPanelSelection::default();
+        missing.select_browser("w1", "gone");
+        let fallback = work_strip_with_all(&strip, &browsers, &[], &[], "w1", &missing);
+        assert_eq!(fallback.selected, Some(0));
+    }
+
+    #[test]
+    fn closing_and_reordering_browser_tabs_preserve_expected_order_and_selection() {
+        let mut browsers = vec![
+            BrowserTabModel::new("b1"),
+            BrowserTabModel::new("b2"),
+            BrowserTabModel::new("b3"),
+        ];
+        assert!(!reorder_browser_tabs(&mut browsers, 1, 0, 2));
+        assert!(reorder_browser_tabs(&mut browsers, 1, 1, 3));
+        let ids: Vec<&str> = browsers.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, vec!["b2", "b3", "b1"]);
+
+        browsers.remove(1);
+        assert_eq!(
+            next_selection_after_browser_close(&browsers, 1),
+            Some(WorkTabId::Browser("b1".to_owned()))
+        );
+        browsers.remove(1);
+        assert_eq!(
+            next_selection_after_browser_close(&browsers, 1),
+            Some(WorkTabId::Browser("b2".to_owned()))
+        );
+        browsers.clear();
+        assert_eq!(next_selection_after_browser_close(&browsers, 0), None);
     }
 }

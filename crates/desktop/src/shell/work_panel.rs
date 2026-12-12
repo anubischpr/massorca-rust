@@ -4,14 +4,15 @@
 //! tab asks first; "Keep running" drops the view and the process goes on in the service (decision
 //! 0033), so its tab stays and "Show terminal" attaches it again.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity,
-    Window, div, px,
+    AnyElement, App, AsyncApp, Context, ElementId, Entity, Focusable, SharedString, Subscription,
+    Task, WeakEntity, Window, div, px,
 };
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::agents::{ActivityState, AgentSession, AgentStartParams};
@@ -19,6 +20,7 @@ use massorca_protocol::methods::chat::ChatItemBody;
 use massorca_protocol::methods::terminals::{Terminal, TerminalState};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::banner::{Banner, BannerVariant};
+use massorca_ui::components::browser_chrome::{BrowserAction, BrowserChrome, resolve_address};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
@@ -29,6 +31,7 @@ use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEven
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
+use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::components::transcript::{
     TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
 };
@@ -36,16 +39,21 @@ use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
 };
 use massorca_ui::tokens::{
-    RADIUS_FULL, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_BODY_STRONG, TYPE_CAPTION,
+    LAYOUT_WORKPANEL_DEFAULT, RADIUS_FULL, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
 };
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
 use super::transcript_rows::transcript_rows_for_activity;
+#[cfg(target_os = "windows")]
+use super::webview_host::{EnvApplier, capture_windows_env};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::webview_host::{HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview};
 use crate::model::agent_queue::queued_items;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::regions::Region;
@@ -53,11 +61,16 @@ use crate::model::remote_sessions::host_label_of_session;
 use crate::model::session_ended::is_agent_run_terminal;
 use crate::model::start_page::VOICE_LATER;
 use crate::model::terminals::{is_terminal_gone_code, new_terminal_params, shell_setting};
+#[cfg(target_os = "macos")]
+use crate::model::work_panel::profile_data_store_id;
 use crate::model::work_panel::{
-    BROWSER_LATER, CloseStep, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS,
-    SideQuestionTab, WorkPanelSelection, WorkStrip, WorkStripTab, close_step, detached_text,
-    new_terminal_grid, status_banner, terminal_strip_with_pinned, terminal_unavailable,
-    work_strip_with_swarm,
+    BrowserTabModel, CloseStep, LogicalRect, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS,
+    NEW_TERMINAL_ROWS, PhysicalRect, SideQuestionTab, WebViewVisibility, WebViewVisibilityInput,
+    WorkPanelSelection, WorkStrip, WorkStripTab, WorkTabId, close_step, detached_text,
+    is_allowed_webview_navigation, navigation_url, new_terminal_grid,
+    next_selection_after_browser_close, popup_target_url, reorder_browser_tabs,
+    resolve_webview_visibility, scale_rect_to_physical, site_security, status_banner,
+    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_all,
 };
 use crate::service::{
     AttachRole, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle, StoreState,
@@ -133,6 +146,263 @@ impl SideQuestionsState {
     }
 }
 
+/// Async notifications coming from a `wry::WebView` back to `Shell`.
+#[derive(Clone, Debug)]
+pub(super) enum BrowserEngineEvent {
+    TitleChanged(String),
+    LoadStarted(String),
+    LoadFinished(String),
+    OpenTabRequested(String),
+}
+
+/// Rebindable event sender passed into a mounted child `wry::WebView` so recycled hosts can
+/// route callbacks to a newly opened browser tab without recreating the WebView.
+pub(super) type BrowserEventSink = Rc<RefCell<UnboundedSender<BrowserEngineEvent>>>;
+
+/// A detached `wry::WebView` kept in the warm pool after its tab closes so reopening skips
+/// WebView2 environment/controller creation and avoids nested message-pump re-entrancy.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(super) struct RecycledBrowserWebView {
+    pub(super) webview: wry::WebView,
+    pub(super) events_sink: BrowserEventSink,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl std::fmt::Debug for RecycledBrowserWebView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecycledBrowserWebView")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct BrowserMountPlan {
+    data_directory: Option<PathBuf>,
+    #[cfg(target_os = "windows")]
+    cached_env: Option<EnvApplier>,
+}
+
+/// Synchronized state of a child WebView host, shared between prepaint and `Shell` overlay/focus rules.
+#[derive(Default)]
+pub(super) struct BrowserHostSync {
+    pub(super) last_logical_bounds: Option<LogicalRect>,
+    pub(super) last_physical_bounds: Option<PhysicalRect>,
+    pub(super) last_scale_factor: Option<f32>,
+    pub(super) visible: bool,
+    pub(super) mounted: bool,
+    pub(super) mounting: bool,
+    pub(super) mount_error: Option<String>,
+    pub(super) focus_returned_count: u32,
+    pub(super) focus_page_count: u32,
+    pub(super) back_count: u32,
+    pub(super) forward_count: u32,
+    pub(super) reload_count: u32,
+    pub(super) stop_count: u32,
+    pub(super) loaded_urls: Vec<String>,
+    pending_url: Option<String>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    mounted_host: Option<RecycledBrowserWebView>,
+}
+
+impl std::fmt::Debug for BrowserHostSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserHostSync")
+            .field("last_logical_bounds", &self.last_logical_bounds)
+            .field("last_physical_bounds", &self.last_physical_bounds)
+            .field("last_scale_factor", &self.last_scale_factor)
+            .field("visible", &self.visible)
+            .field("mounted", &self.mounted)
+            .field("mounting", &self.mounting)
+            .field("mount_error", &self.mount_error)
+            .field("focus_returned_count", &self.focus_returned_count)
+            .field("focus_page_count", &self.focus_page_count)
+            .field("back_count", &self.back_count)
+            .field("forward_count", &self.forward_count)
+            .field("reload_count", &self.reload_count)
+            .field("stop_count", &self.stop_count)
+            .field("loaded_urls", &self.loaded_urls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrowserHostSync {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn webview(&self) -> Option<&wry::WebView> {
+        self.mounted_host.as_ref().map(|host| &host.webview)
+    }
+
+    fn hide_and_return_focus(&mut self) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.set_visible(false);
+            let _ = webview.focus_parent();
+        }
+        if self.visible {
+            self.visible = false;
+            self.focus_returned_count += 1;
+        }
+    }
+
+    fn return_focus_to_parent(&mut self) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.focus_parent();
+        }
+        self.focus_returned_count += 1;
+    }
+
+    fn focus_page(&mut self) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.focus();
+        }
+        self.focus_page_count += 1;
+    }
+
+    fn load_url(&mut self, url: &str) {
+        self.loaded_urls.push(url.to_owned());
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.load_url(url);
+            return;
+        }
+        self.pending_url = Some(url.to_owned());
+    }
+
+    fn go_back(&mut self) {
+        self.back_count += 1;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.go_back();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        self.forward_count += 1;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.go_forward();
+        }
+    }
+
+    fn reload(&mut self) {
+        self.reload_count += 1;
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.reload();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_count += 1;
+        self.eval_script("window.stop();");
+    }
+
+    fn history_state(&self) -> Option<(bool, bool)> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let can_back = webview.can_go_back().unwrap_or(false);
+            let can_forward = webview.can_go_forward().unwrap_or(false);
+            return Some((can_back, can_forward));
+        }
+        None
+    }
+
+    fn eval_script(&self, script: &str) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.evaluate_script(script);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = script;
+    }
+
+    fn set_zoom(&self, zoom_percent: u32) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(webview) = self.webview() {
+            let _ = webview.zoom(f64::from(zoom_percent) / 100.0);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let _ = zoom_percent;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn take_for_recycle(&mut self) -> Option<RecycledBrowserWebView> {
+        self.hide_and_return_focus();
+        self.mounted = false;
+        self.mounting = false;
+        self.pending_url = None;
+        let recycled = self.mounted_host.take()?;
+        let _ = recycled.webview.load_url("about:blank");
+        Some(recycled)
+    }
+}
+
+/// One browser tab's live view state in `Shell`.
+#[derive(Debug)]
+pub(super) struct BrowserView {
+    pub(super) address: Entity<TextField>,
+    pub(super) host_sync: Rc<RefCell<BrowserHostSync>>,
+    pub(super) events_tx: UnboundedSender<BrowserEngineEvent>,
+    _address_sub: Subscription,
+    _events_task: Task<()>,
+}
+
+/// Per-workspace browser tabs and their live WebView hosts owned by `Shell`.
+#[derive(Default)]
+pub(super) struct BrowserTabsState {
+    next_id: u64,
+    pub(super) tabs_by_workspace: BTreeMap<String, Vec<BrowserTabModel>>,
+    pub(super) selected_by_workspace: BTreeMap<String, WorkTabId>,
+    pub(super) views: BTreeMap<String, BrowserView>,
+    pub(super) active_page_rect: Rc<Cell<Option<LogicalRect>>>,
+    pub(super) active_browser_id: Option<String>,
+    pub(super) data_directory: Option<PathBuf>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(super) recycled_webviews: Vec<RecycledBrowserWebView>,
+    #[cfg(target_os = "windows")]
+    pub(super) cached_env: Option<EnvApplier>,
+}
+
+impl std::fmt::Debug for BrowserTabsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserTabsState")
+            .field("next_id", &self.next_id)
+            .field("tabs_by_workspace", &self.tabs_by_workspace)
+            .field("selected_by_workspace", &self.selected_by_workspace)
+            .field("views", &self.views)
+            .field("active_browser_id", &self.active_browser_id)
+            .field("data_directory", &self.data_directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrowserTabsState {
+    pub(super) fn set_data_directory(&mut self, dir: Option<PathBuf>) {
+        if self.data_directory == dir {
+            return;
+        }
+        self.data_directory = dir;
+        #[cfg(target_os = "windows")]
+        {
+            self.cached_env = None;
+        }
+    }
+}
+
+/// Returns whether a closed child WebView should be kept in the warm recycling pool.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn should_keep_recycled_webview(pool_len: usize) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        pool_len < MAX_RECYCLED_WEBVIEWS
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        pool_len < 2
+    }
+}
+
 /// One terminal's view: its surface, and the task that follows it through the bridge. Dropping
 /// the view detaches; the terminal keeps running.
 #[derive(Debug)]
@@ -185,6 +455,16 @@ enum WorkBody {
         /// Where the pane records its size as it paints (`Shell::work_panel_size`).
         size: Rc<Cell<Option<(f32, f32)>>>,
     },
+    /// The selected browser tab's chrome and `wry` child WebView slot.
+    Browser {
+        tab: BrowserTabModel,
+        address: Entity<TextField>,
+        host_sync: Rc<RefCell<BrowserHostSync>>,
+        events_tx: UnboundedSender<BrowserEngineEvent>,
+        visibility: WebViewVisibility,
+        page_rect: Rc<Cell<Option<LogicalRect>>>,
+        pane_size: Rc<Cell<Option<(f32, f32)>>>,
+    },
     /// An ephemeral read-only side-question chat session opened from a main transcript selection.
     SideQuestion(Box<SideQuestionFrame>),
     /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
@@ -233,10 +513,17 @@ impl Shell {
         };
         let terminals =
             terminal_strip_with_pinned(state, workspace, self.model.terminal_selection(), &pinned);
+        let browsers = self
+            .browser
+            .tabs_by_workspace
+            .get(workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let side_tabs = self.side_questions.tabs();
         let swarm_tabs = self.workspace_swarm_tabs(state, workspace);
-        work_strip_with_swarm(
+        work_strip_with_all(
             &terminals,
+            browsers,
             &side_tabs,
             &swarm_tabs,
             workspace,
@@ -244,9 +531,82 @@ impl Shell {
         )
     }
 
+    /// Whether the Work panel is currently visible with a browser tab selected.
+    pub(super) fn has_active_browser_tab(&self, cx: &App) -> Option<String> {
+        if !self.model.region_visible(Region::WorkPanel) || self.pane_waits > 0 {
+            return None;
+        }
+        let workspace = self.model.current_workspace()?;
+        let state = self.store.read(cx).state();
+        let strip = self.workspace_work_strip(state, Some(workspace));
+        match strip.selected.and_then(|idx| strip.tabs.get(idx)) {
+            Some(WorkStripTab::Browser(tab)) => Some(tab.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Hides every child WebView that is not the active visible tab (for overlay occlusion or tab/panel switches).
+    pub(super) fn sync_browser_visibility(
+        browser: &mut BrowserTabsState,
+        active_browser_id: Option<&str>,
+        occluded: bool,
+    ) {
+        browser.active_browser_id = if occluded {
+            None
+        } else {
+            active_browser_id.map(str::to_owned)
+        };
+        if active_browser_id.is_none() || occluded {
+            browser.active_page_rect.set(None);
+        }
+        for (id, view) in &browser.views {
+            if occluded || active_browser_id != Some(id.as_str()) {
+                view.host_sync.borrow_mut().hide_and_return_focus();
+            }
+        }
+    }
+
+    /// Immediately hides all native child WebViews before opening a modal overlay like the Command Palette.
+    pub(super) fn hide_browser_webviews_for_overlay(&mut self) {
+        self.browser.active_browser_id = None;
+        self.browser.active_page_rect.set(None);
+        for view in self.browser.views.values() {
+            view.host_sync.borrow_mut().hide_and_return_focus();
+        }
+    }
+
+    /// Hands native and GPUI focus back when a pointer down lands outside the active child WebView rectangle.
+    pub(super) fn handle_window_mouse_down(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        if let Some(active_id) = self.browser.active_browser_id.as_deref()
+            && let Some(page_rect) = self.browser.active_page_rect.get()
+            && !page_rect.contains(x, y)
+        {
+            if let Some(view) = self.browser.views.get(active_id) {
+                let mut sync = view.host_sync.borrow_mut();
+                if sync.visible {
+                    sync.return_focus_to_parent();
+                }
+            }
+            if window.focused(cx).is_none() {
+                window.focus(&self.focus, cx);
+            }
+        }
+    }
+
     /// The Work panel as this frame draws it: the selected workspace's strip, and the body of its
-    /// selected terminal or ephemeral side question.
-    pub(super) fn work_frame(&self, shell: WeakEntity<Shell>, cx: &App) -> WorkFrame {
+    /// selected terminal, browser tab, side question, or Swarm panel.
+    pub(super) fn work_frame(
+        &self,
+        shell: WeakEntity<Shell>,
+        overlay_visibility: WebViewVisibilityInput,
+        cx: &App,
+    ) -> WorkFrame {
         let state = self.store.read(cx).state();
         let workspace = self.model.current_workspace().map(str::to_owned);
         let strip = self.workspace_work_strip(state, workspace.as_deref());
@@ -285,6 +645,33 @@ impl Shell {
                             text: detached_text(tab.status),
                             banner: status_banner(tab.status),
                         },
+                    }
+                }
+                (Some(_), Some(WorkStripTab::Browser(tab))) => {
+                    match self.browser.views.get(&tab.id) {
+                        Some(view) => {
+                            let bounds_non_empty = view
+                                .host_sync
+                                .borrow()
+                                .last_logical_bounds
+                                .is_none_or(LogicalRect::is_non_empty);
+                            let visibility = resolve_webview_visibility(WebViewVisibilityInput {
+                                work_panel_visible: true,
+                                browser_tab_selected: true,
+                                bounds_non_empty,
+                                ..overlay_visibility
+                            });
+                            WorkBody::Browser {
+                                tab: tab.clone(),
+                                address: view.address.clone(),
+                                host_sync: view.host_sync.clone(),
+                                events_tx: view.events_tx.clone(),
+                                visibility,
+                                page_rect: self.browser.active_page_rect.clone(),
+                                pane_size: self.work_panel_size.clone(),
+                            }
+                        }
+                        None => WorkBody::Empty,
                     }
                 }
                 (Some(_), Some(WorkStripTab::SideQuestion(tab))) => {
@@ -385,6 +772,9 @@ impl Shell {
                 .map(|tab| match tab {
                     WorkStripTab::Terminal(tab) => {
                         WorkTab::new(WorkTabKind::Terminal, tab.title.clone())
+                    }
+                    WorkStripTab::Browser(tab) => {
+                        WorkTab::new(WorkTabKind::Browser, tab.title.clone()).loading(tab.loading)
                     }
                     WorkStripTab::SideQuestion(tab) => {
                         WorkTab::new(WorkTabKind::SideQuestion, tab.title.clone())
@@ -997,6 +1387,10 @@ impl Shell {
         }
         self.side_questions.selection.clear_workspace(workspace);
         self.model.select_terminal(workspace, terminal);
+        self.browser.selected_by_workspace.insert(
+            workspace.to_owned(),
+            WorkTabId::Terminal(terminal.to_owned()),
+        );
         self.terminal_notice = None;
         if !self.terminal_views.contains_key(terminal) {
             self.attach_view(workspace, terminal, cx);
@@ -1052,11 +1446,22 @@ impl Shell {
                     let terminal = tab.id.clone();
                     self.select_terminal(&workspace, &terminal, window, cx);
                 }
+                Some(WorkStripTab::Browser(tab)) => {
+                    let tab_id = tab.id.clone();
+                    self.side_questions
+                        .selection
+                        .select_browser(&workspace, &tab_id);
+                    self.browser
+                        .selected_by_workspace
+                        .insert(workspace, WorkTabId::Browser(tab_id));
+                    self.terminal_notice = None;
+                }
                 Some(WorkStripTab::SideQuestion(tab)) => {
                     let tab_id = tab.id.clone();
                     self.side_questions
                         .selection
                         .select_side_question(&workspace, &tab_id);
+                    self.browser.selected_by_workspace.remove(&workspace);
                     if let Some(sq) = self.side_questions.find(&tab_id) {
                         let composer = sq.composer.clone();
                         composer.update(cx, |composer, cx| composer.focus(window, cx));
@@ -1064,6 +1469,7 @@ impl Shell {
                 }
                 Some(WorkStripTab::Swarm(tab)) => {
                     let mission_id = tab.mission_id.clone();
+                    self.browser.selected_by_workspace.remove(&workspace);
                     self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
                 }
                 None => {}
@@ -1084,6 +1490,10 @@ impl Shell {
                         }
                     }
                 }
+                Some(WorkStripTab::Browser(tab)) => {
+                    let tab_id = tab.id.clone();
+                    self.close_browser_tab(&workspace, &tab_id, cx);
+                }
                 Some(WorkStripTab::SideQuestion(tab)) => {
                     let tab_id = tab.id.clone();
                     self.close_side_question(&tab_id, cx);
@@ -1100,9 +1510,429 @@ impl Shell {
             WorkTabsAction::New(WorkTabKind::Terminal) => {
                 self.create_terminal(workspace, window, cx);
             }
-            WorkTabsAction::New(_) | WorkTabsAction::Move { .. } => {}
+            WorkTabsAction::New(WorkTabKind::Browser) => {
+                self.open_browser_tab(&workspace, None, window, cx);
+            }
+            WorkTabsAction::Move { from, to } => {
+                let terminal_count = strip
+                    .tabs
+                    .iter()
+                    .filter(|tab| matches!(tab, WorkStripTab::Terminal(_)))
+                    .count();
+                if let Some(browsers) = self.browser.tabs_by_workspace.get_mut(&workspace) {
+                    reorder_browser_tabs(browsers, terminal_count, from, to);
+                }
+            }
+            WorkTabsAction::New(_) => {}
         }
         cx.notify();
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn recycle_or_drop_webview(
+        &mut self,
+        recycled: RecycledBrowserWebView,
+        cx: &mut Context<Self>,
+    ) {
+        if should_keep_recycled_webview(self.browser.recycled_webviews.len()) {
+            self.browser.recycled_webviews.push(recycled);
+        } else {
+            defer_drop_webview(recycled.webview, cx);
+        }
+    }
+
+    pub(super) fn ensure_browser_web_context(&mut self, cx: &App) {
+        if self.browser.data_directory.is_none()
+            && let Some(dir) = crate::ui_state::browser_data_dir(cx)
+        {
+            self.browser.set_data_directory(Some(dir));
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn prepare_browser_webview_mount(
+        &mut self,
+        host_sync: &Rc<RefCell<BrowserHostSync>>,
+        initial_url: &str,
+        events_tx: &UnboundedSender<BrowserEngineEvent>,
+        cx: &mut Context<Self>,
+    ) -> Option<BrowserMountPlan> {
+        let is_live = self
+            .browser
+            .views
+            .values()
+            .any(|view| Rc::ptr_eq(&view.host_sync, host_sync));
+        if !is_live {
+            host_sync.borrow_mut().mounting = false;
+            return None;
+        }
+        if let Some(recycled) = self.browser.recycled_webviews.pop() {
+            *recycled.events_sink.borrow_mut() = events_tx.clone();
+            let mut sync = host_sync.borrow_mut();
+            let pending = sync.pending_url.take();
+            let target_url = pending.as_deref().unwrap_or(initial_url);
+            if !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank") {
+                let _ = recycled.webview.load_url(target_url);
+            }
+            if let Some(bounds) = sync.last_physical_bounds
+                && bounds.width > 0
+                && bounds.height > 0
+            {
+                let _ = recycled.webview.set_bounds(to_wry_rect(bounds));
+            }
+            let _ = recycled.webview.set_visible(sync.visible);
+            sync.mounted_host = Some(recycled);
+            sync.mounted = true;
+            sync.mounting = false;
+            cx.notify();
+            return None;
+        }
+        self.ensure_browser_web_context(cx);
+        Some(BrowserMountPlan {
+            data_directory: self.browser.data_directory.clone(),
+            #[cfg(target_os = "windows")]
+            cached_env: self.browser.cached_env.clone(),
+        })
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn finish_browser_webview_mount(
+        &mut self,
+        host_sync: &Rc<RefCell<BrowserHostSync>>,
+        built: Result<wry::WebView, String>,
+        events_sink: BrowserEventSink,
+        cx: &mut Context<Self>,
+    ) {
+        let is_live = self
+            .browser
+            .views
+            .values()
+            .any(|view| Rc::ptr_eq(&view.host_sync, host_sync));
+        match built {
+            Ok(webview) => {
+                #[cfg(target_os = "windows")]
+                if self.browser.cached_env.is_none() {
+                    self.browser.cached_env = Some(capture_windows_env(&webview));
+                }
+                if !is_live {
+                    host_sync.borrow_mut().mounting = false;
+                    let _ = webview.set_visible(false);
+                    let _ = webview.load_url("about:blank");
+                    self.recycle_or_drop_webview(
+                        RecycledBrowserWebView {
+                            webview,
+                            events_sink,
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                let mut sync = host_sync.borrow_mut();
+                if let Some(pending) = sync.pending_url.take() {
+                    let _ = webview.load_url(&pending);
+                }
+                if let Some(bounds) = sync.last_physical_bounds
+                    && bounds.width > 0
+                    && bounds.height > 0
+                {
+                    let _ = webview.set_bounds(to_wry_rect(bounds));
+                }
+                let _ = webview.set_visible(sync.visible);
+                sync.mounted_host = Some(RecycledBrowserWebView {
+                    webview,
+                    events_sink,
+                });
+                sync.mounted = true;
+                sync.mounting = false;
+                cx.notify();
+            }
+            Err(error) => {
+                let mut sync = host_sync.borrow_mut();
+                sync.mounting = false;
+                sync.mount_error = Some(error);
+                if is_live {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Opens a new browser tab in `workspace`'s Work panel and selects it.
+    pub(super) fn open_browser_tab(
+        &mut self,
+        workspace: &str,
+        initial_url: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_browser_web_context(cx);
+        self.browser.next_id += 1;
+        let id = format!("browser-{}", self.browser.next_id);
+        let mut model = BrowserTabModel::new(id.clone());
+        let mut host_sync = BrowserHostSync::default();
+        if let Some(url) = initial_url.filter(|u| !u.trim().is_empty()) {
+            model.navigate(url);
+            host_sync.loaded_urls.push(model.url.clone());
+        }
+        let address = cx.new(|cx| {
+            let mut field = TextField::new(cx).placeholder("Search or enter an address");
+            if !model.url.is_empty() {
+                field.set_text(&model.url, window, cx);
+            }
+            field
+        });
+        if model.url.is_empty() {
+            let focus = address.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        let submit_tab_id = id.clone();
+        let address_sub = cx.subscribe_in(
+            &address,
+            window,
+            move |shell, field, event: &TextFieldEvent, window, cx| {
+                if matches!(event, TextFieldEvent::Submitted)
+                    && let Some(intent) = resolve_address(field.read(cx).text())
+                {
+                    shell.browser_action(
+                        &submit_tab_id,
+                        BrowserAction::Navigate(intent),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let tab_id = id.clone();
+        let window_handle = window.window_handle();
+        let events_task = cx.spawn(async move |shell, cx| {
+            while let Some(event) = events_rx.recv().await {
+                let updated = cx
+                    .update_window(window_handle, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.apply_browser_event(&tab_id, event, window, cx);
+                        })
+                    })
+                    .is_ok_and(|inner| inner.is_ok());
+                if !updated {
+                    break;
+                }
+            }
+        });
+        self.browser.views.insert(
+            id.clone(),
+            BrowserView {
+                address,
+                host_sync: Rc::new(RefCell::new(host_sync)),
+                events_tx,
+                _address_sub: address_sub,
+                _events_task: events_task,
+            },
+        );
+        self.browser
+            .tabs_by_workspace
+            .entry(workspace.to_owned())
+            .or_default()
+            .push(model);
+        self.side_questions.selection.select_browser(workspace, &id);
+        self.browser
+            .selected_by_workspace
+            .insert(workspace.to_owned(), WorkTabId::Browser(id));
+        self.terminal_notice = None;
+        cx.notify();
+    }
+
+    fn close_browser_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let mut next_selected = None;
+        let mut remove_workspace = false;
+        if let Some(tabs) = self.browser.tabs_by_workspace.get_mut(workspace)
+            && let Some(closed_idx) = tabs.iter().position(|tab| tab.id == tab_id)
+        {
+            tabs.remove(closed_idx);
+            next_selected = next_selection_after_browser_close(tabs, closed_idx);
+            remove_workspace = tabs.is_empty();
+        }
+        if remove_workspace {
+            self.browser.tabs_by_workspace.remove(workspace);
+        }
+        if let Some(view) = self.browser.views.remove(tab_id) {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if let Some(recycled) = view.host_sync.borrow_mut().take_for_recycle() {
+                self.recycle_or_drop_webview(recycled, cx);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            view.host_sync.borrow_mut().hide_and_return_focus();
+        }
+        if self.browser.active_browser_id.as_deref() == Some(tab_id) {
+            self.browser.active_browser_id = None;
+            self.browser.active_page_rect.set(None);
+        }
+        if self.side_questions.selection.selected_browser(workspace) == Some(tab_id) {
+            match next_selected {
+                Some(WorkTabId::Browser(next_id)) => {
+                    self.side_questions
+                        .selection
+                        .select_browser(workspace, &next_id);
+                    self.browser
+                        .selected_by_workspace
+                        .insert(workspace.to_owned(), WorkTabId::Browser(next_id));
+                }
+                _ => {
+                    self.side_questions.selection.forget_browser(tab_id);
+                    self.browser.selected_by_workspace.remove(workspace);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn browser_action(
+        &mut self,
+        tab_id: &str,
+        action: BrowserAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let BrowserTabsState {
+            tabs_by_workspace,
+            views,
+            ..
+        } = &mut self.browser;
+        let Some(tab) = tabs_by_workspace
+            .values_mut()
+            .find_map(|tabs| tabs.iter_mut().find(|tab| tab.id == tab_id))
+        else {
+            return;
+        };
+        let Some(view) = views.get(tab_id) else {
+            return;
+        };
+        match action {
+            BrowserAction::Navigate(intent) => {
+                let target = navigation_url(&intent);
+                tab.navigate(&target);
+                view.address
+                    .update(cx, |field, cx| field.set_text(&target, window, cx));
+                view.host_sync.borrow_mut().load_url(&target);
+            }
+            BrowserAction::Reload => {
+                tab.loading = true;
+                tab.error = None;
+                view.host_sync.borrow_mut().reload();
+            }
+            BrowserAction::Stop => {
+                tab.loading = false;
+                view.host_sync.borrow_mut().stop();
+            }
+            BrowserAction::Back => {
+                view.host_sync.borrow_mut().go_back();
+                if let Some((can_back, can_forward)) = view.host_sync.borrow().history_state() {
+                    tab.apply_engine_history_flags(can_back, can_forward);
+                } else if let Some(target) = tab.go_back() {
+                    tab.loading = false;
+                    view.address
+                        .update(cx, |field, cx| field.set_text(&target, window, cx));
+                }
+            }
+            BrowserAction::Forward => {
+                view.host_sync.borrow_mut().go_forward();
+                if let Some((can_back, can_forward)) = view.host_sync.borrow().history_state() {
+                    tab.apply_engine_history_flags(can_back, can_forward);
+                } else if let Some(target) = tab.go_forward() {
+                    tab.loading = false;
+                    view.address
+                        .update(cx, |field, cx| field.set_text(&target, window, cx));
+                }
+            }
+            BrowserAction::ResetZoom => {
+                tab.zoom_percent = 100;
+                view.host_sync.borrow().set_zoom(100);
+            }
+            BrowserAction::FocusPage => {
+                view.host_sync.borrow_mut().focus_page();
+            }
+            BrowserAction::Find
+            | BrowserAction::Grab
+            | BrowserAction::More
+            | BrowserAction::TakeOver => {}
+        }
+        cx.notify();
+    }
+
+    fn apply_browser_event(
+        &mut self,
+        tab_id: &str,
+        event: BrowserEngineEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let BrowserEngineEvent::OpenTabRequested(raw_url) = event {
+            if let Some(target) = popup_target_url(&raw_url)
+                && let Some(workspace) = self.workspace_of_browser_tab(tab_id).map(str::to_owned)
+            {
+                self.open_browser_tab(&workspace, Some(&target), window, cx);
+            }
+            return;
+        }
+        let history_state = self
+            .browser
+            .views
+            .get(tab_id)
+            .and_then(|view| view.host_sync.borrow().history_state());
+        let Some(tab) = self.find_browser_tab_mut(tab_id) else {
+            return;
+        };
+        let previous_url = tab.url.clone();
+        match event {
+            BrowserEngineEvent::TitleChanged(title) => {
+                if !title.trim().is_empty() {
+                    tab.title = title;
+                }
+            }
+            BrowserEngineEvent::LoadStarted(url) => {
+                tab.record_engine_navigation(&url);
+                tab.loading = true;
+            }
+            BrowserEngineEvent::LoadFinished(url) => {
+                tab.record_engine_navigation(&url);
+                tab.loading = false;
+            }
+            BrowserEngineEvent::OpenTabRequested(_) => return,
+        }
+        if let Some((can_back, can_forward)) = history_state {
+            tab.apply_engine_history_flags(can_back, can_forward);
+        }
+        let next_url = tab.url.clone();
+        if !next_url.is_empty()
+            && next_url != previous_url
+            && let Some(view) = self.browser.views.get(tab_id)
+        {
+            let is_focused = view.address.read(cx).focus_handle(cx).is_focused(window);
+            let field_text = view.address.read(cx).text().to_owned();
+            if !is_focused || field_text == previous_url || field_text.is_empty() {
+                view.address
+                    .update(cx, |field, cx| field.set_text(&next_url, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn workspace_of_browser_tab(&self, tab_id: &str) -> Option<&str> {
+        self.browser
+            .tabs_by_workspace
+            .iter()
+            .find_map(|(workspace, tabs)| {
+                tabs.iter()
+                    .any(|tab| tab.id == tab_id)
+                    .then_some(workspace.as_str())
+            })
+    }
+
+    fn find_browser_tab_mut(&mut self, tab_id: &str) -> Option<&mut BrowserTabModel> {
+        self.browser
+            .tabs_by_workspace
+            .values_mut()
+            .find_map(|tabs| tabs.iter_mut().find(|tab| tab.id == tab_id))
     }
 
     /// Opens the "+" menu of core Work panel tab kinds anchored at the pointer.
@@ -1595,7 +2425,367 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
         WorkBody::Swarm(panel) => panel,
+        WorkBody::Browser {
+            tab,
+            address,
+            host_sync,
+            events_tx,
+            visibility,
+            page_rect,
+            pane_size,
+        } => {
+            let pane_width = pane_size
+                .get()
+                .map_or(LAYOUT_WORKPANEL_DEFAULT, |(width, _)| width);
+            let compact = pane_width < 400.0;
+            let tab_id = tab.id.clone();
+            let action_shell = shell.clone();
+            let page_slot = browser_page_slot(
+                shell.clone(),
+                tab.url.clone(),
+                host_sync,
+                events_tx,
+                visibility,
+                page_rect,
+                pane_size,
+                theme,
+            );
+            let chrome = BrowserChrome::new(
+                ElementId::Name(format!("browser-chrome-{}", tab.id).into()),
+                address,
+                tab.url.clone(),
+            )
+            .security(site_security(&tab.url))
+            .loading(tab.loading, None)
+            .history(tab.can_back, tab.can_forward)
+            .zoom(tab.zoom_percent)
+            .compact(compact)
+            .content(page_slot)
+            .on_action(move |action, window, cx| {
+                let _ = action_shell.update(cx, |shell, cx| {
+                    shell.browser_action(&tab_id, action, window, cx);
+                });
+            });
+            pane.child(chrome).into_any_element()
+        }
     }
+}
+
+/// The page rectangle below `BrowserChrome`: syncs bounds, DPI scale, and visibility on every prepaint,
+/// and shows a static `surface.sunken` placeholder whenever an overlay covers it (ADR 0258).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "browser_page_slot threads GPUI handles and sync cells directly into prepaint"
+)]
+fn browser_page_slot(
+    shell: WeakEntity<Shell>,
+    initial_url: String,
+    host_sync: Rc<RefCell<BrowserHostSync>>,
+    events_tx: UnboundedSender<BrowserEngineEvent>,
+    visibility: WebViewVisibility,
+    page_rect: Rc<Cell<Option<LogicalRect>>>,
+    pane_size: Rc<Cell<Option<(f32, f32)>>>,
+    theme: &Theme,
+) -> AnyElement {
+    let should_show = visibility == WebViewVisibility::Visible;
+    let mut surface = div().size_full().bg(theme.palette.surface.sunken);
+    if visibility == WebViewVisibility::HiddenPlaceholder {
+        surface = surface.debug_selector(|| "browser-placeholder".to_owned());
+    } else {
+        surface = surface.debug_selector(|| "browser-webview-host".to_owned());
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            surface = surface.flex().items_center().justify_center().child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.tertiary)
+                    .child("Browser engine requires WebKitGTK on Linux."),
+            );
+        }
+    }
+    div()
+        .relative()
+        .flex_1()
+        .size_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(
+            gpui::canvas(
+                move |bounds, window, app| {
+                    let logical = LogicalRect {
+                        x: f32::from(bounds.origin.x),
+                        y: f32::from(bounds.origin.y),
+                        width: f32::from(bounds.size.width),
+                        height: f32::from(bounds.size.height),
+                    };
+                    pane_size.set(Some((logical.width, logical.height)));
+                    page_rect.set(if should_show && logical.is_non_empty() {
+                        Some(logical)
+                    } else {
+                        None
+                    });
+                    let scale = window.scale_factor();
+                    let physical = scale_rect_to_physical(logical, scale);
+                    let mount_request = {
+                        let mut sync = host_sync.borrow_mut();
+                        sync_webview_in_prepaint(
+                            &mut sync,
+                            logical,
+                            physical,
+                            scale,
+                            should_show,
+                            window,
+                        )
+                    };
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some(host_handle) = mount_request {
+                        let shell = shell.clone();
+                        let host_sync = host_sync.clone();
+                        let initial_url = initial_url.clone();
+                        let events_tx = events_tx.clone();
+                        app.spawn(async move |cx| {
+                            let Ok(Some(plan)) = shell.update(cx, |shell, cx| {
+                                shell.prepare_browser_webview_mount(
+                                    &host_sync,
+                                    &initial_url,
+                                    &events_tx,
+                                    cx,
+                                )
+                            }) else {
+                                return;
+                            };
+                            let mut local_context = plan
+                                .data_directory
+                                .as_ref()
+                                .map(|dir| wry::WebContext::new(Some(dir.clone())));
+                            let events_sink = Rc::new(RefCell::new(events_tx));
+                            let built = build_child_webview(
+                                &host_handle,
+                                &initial_url,
+                                physical,
+                                should_show,
+                                &events_sink,
+                                plan.data_directory.as_deref(),
+                                local_context.as_mut(),
+                                #[cfg(target_os = "windows")]
+                                plan.cached_env.as_ref(),
+                            );
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.finish_browser_webview_mount(
+                                    &host_sync,
+                                    built,
+                                    events_sink,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = (&shell, &initial_url, &events_tx, app, mount_request);
+                    }
+                },
+                |_, (), _, _| (),
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(surface)
+        .into_any_element()
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+type MountRequest = Option<HostWindowHandle>;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+type MountRequest = ();
+
+fn sync_webview_in_prepaint(
+    sync: &mut BrowserHostSync,
+    logical: LogicalRect,
+    physical: PhysicalRect,
+    scale_factor: f32,
+    should_show: bool,
+    window: &Window,
+) -> MountRequest {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let mount_request = if sync.mounted_host.is_none()
+            && !sync.mounting
+            && sync.mount_error.is_none()
+            && physical.width > 0
+            && physical.height > 0
+        {
+            match HostWindowHandle::from_window(window) {
+                Ok(handle) => {
+                    sync.mounting = true;
+                    Some(handle)
+                }
+                Err(error) => {
+                    sync.mount_error = Some(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        sync_child_webview_geometry_and_visibility(
+            sync.mounted_host.as_ref().map(|host| &host.webview),
+            logical,
+            physical,
+            scale_factor,
+            should_show,
+            &mut sync.last_logical_bounds,
+            &mut sync.last_physical_bounds,
+            &mut sync.last_scale_factor,
+            &mut sync.visible,
+            &mut sync.focus_returned_count,
+        );
+        mount_request
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+        sync_child_webview_geometry_and_visibility(
+            logical,
+            physical,
+            scale_factor,
+            should_show,
+            &mut sync.last_logical_bounds,
+            &mut sync.last_physical_bounds,
+            &mut sync.last_scale_factor,
+            &mut sync.visible,
+            &mut sync.focus_returned_count,
+        );
+    }
+}
+
+/// Shared child WebView bounds, DPI, visibility, and focus-return synchronization (ADR 0258).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sync helper updates explicit state references without allocating a transient struct"
+)]
+pub(super) fn sync_child_webview_geometry_and_visibility(
+    #[cfg(any(target_os = "windows", target_os = "macos"))] webview: Option<&wry::WebView>,
+    logical: LogicalRect,
+    physical: PhysicalRect,
+    scale_factor: f32,
+    should_show: bool,
+    last_logical_bounds: &mut Option<LogicalRect>,
+    last_physical_bounds: &mut Option<PhysicalRect>,
+    last_scale_factor: &mut Option<f32>,
+    visible: &mut bool,
+    focus_returned_count: &mut u32,
+) {
+    let bounds_or_dpi_changed =
+        *last_physical_bounds != Some(physical) || *last_scale_factor != Some(scale_factor);
+    *last_logical_bounds = Some(logical);
+    *last_physical_bounds = Some(physical);
+    *last_scale_factor = Some(scale_factor);
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if let Some(webview) = webview {
+        if bounds_or_dpi_changed {
+            let _ = webview.set_bounds(to_wry_rect(physical));
+        }
+        if *visible != should_show {
+            let _ = webview.set_visible(should_show);
+            if !should_show {
+                let _ = webview.focus_parent();
+                *focus_returned_count += 1;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = bounds_or_dpi_changed;
+
+    if !should_show && *visible {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            *focus_returned_count += 1;
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if webview.is_none() {
+            *focus_returned_count += 1;
+        }
+    }
+    *visible = should_show;
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(super) fn to_wry_rect(physical: PhysicalRect) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(physical.x, physical.y).into(),
+        size: wry::dpi::PhysicalSize::new(physical.width, physical.height).into(),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builder wrapper passes platform webview configuration directly to wry"
+)]
+fn build_child_webview(
+    parent: &HostWindowHandle,
+    initial_url: &str,
+    physical: PhysicalRect,
+    visible: bool,
+    events_sink: &BrowserEventSink,
+    data_directory: Option<&std::path::Path>,
+    web_context: Option<&mut wry::WebContext>,
+    #[cfg(target_os = "windows")] cached_env: Option<&EnvApplier>,
+) -> Result<wry::WebView, String> {
+    let title_sink = Rc::clone(events_sink);
+    let load_sink = Rc::clone(events_sink);
+    let popup_sink = Rc::clone(events_sink);
+    let mut builder = match web_context {
+        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
+        None => wry::WebViewBuilder::new(),
+    };
+    #[cfg(target_os = "windows")]
+    if let Some(apply_env) = cached_env {
+        builder = apply_env(builder);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = data_directory {
+        use wry::WebViewBuilderExtDarwin;
+        builder = builder.with_data_store_identifier(profile_data_store_id(dir));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = data_directory;
+    builder = builder
+        .with_bounds(to_wry_rect(physical))
+        .with_visible(visible)
+        .with_focused(false)
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_sink
+                .borrow()
+                .send(BrowserEngineEvent::TitleChanged(title));
+        })
+        .with_on_page_load_handler(move |event, url| {
+            let msg = match event {
+                wry::PageLoadEvent::Started => BrowserEngineEvent::LoadStarted(url),
+                wry::PageLoadEvent::Finished => BrowserEngineEvent::LoadFinished(url),
+            };
+            let _ = load_sink.borrow().send(msg);
+        })
+        .with_navigation_handler(|url| is_allowed_webview_navigation(&url))
+        .with_new_window_req_handler(move |url, _features| {
+            if let Some(target) = popup_target_url(&url) {
+                let _ = popup_sink
+                    .borrow()
+                    .send(BrowserEngineEvent::OpenTabRequested(target));
+            }
+            wry::NewWindowResponse::Deny
+        });
+    if !initial_url.is_empty() {
+        builder = builder.with_url(initial_url);
+    } else {
+        builder = builder.with_html("");
+    }
+    builder
+        .build_as_child(parent)
+        .map_err(|err| err.to_string())
 }
 
 /// Stops and forgets an ephemeral side-question session via `agent_forget` (with `agent_stop` fallback).
@@ -1832,6 +3022,8 @@ fn measured_pane(
         .relative()
         .flex_1()
         .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .child(
             gpui::canvas(
                 |_, _, _| (),
@@ -1861,13 +3053,18 @@ fn unreachable_banner(message: &'static str) -> impl IntoElement {
 }
 
 /// The unavailable Work panel tab kinds and the reason each is disabled.
-fn work_tab_unavailable(has_workspace: bool, connected: bool) -> Vec<(WorkTabKind, &'static str)> {
+pub(super) fn work_tab_unavailable(
+    has_workspace: bool,
+    connected: bool,
+) -> Vec<(WorkTabKind, &'static str)> {
     let mut unavailable = Vec::new();
     if let Some(reason) = terminal_unavailable(has_workspace, connected) {
         unavailable.push((WorkTabKind::Terminal, reason));
     }
+    if !has_workspace {
+        unavailable.push((WorkTabKind::Browser, "Choose a workspace first."));
+    }
     unavailable.extend([
-        (WorkTabKind::Browser, BROWSER_LATER),
         (WorkTabKind::Markdown, MARKDOWN_LATER),
         (WorkTabKind::MobileEmulator, MOBILE_LATER),
     ]);

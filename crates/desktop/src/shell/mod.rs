@@ -65,6 +65,7 @@ mod title_bar;
 mod tooltip;
 mod transcript_rows;
 mod usage_popover;
+mod webview_host;
 mod work_panel;
 mod work_panel_swarm;
 mod workspace_dialog_views;
@@ -432,6 +433,8 @@ pub struct Shell {
     marketplace_placement_review: Option<marketplace::PlacementReview>,
     /// The terminal views of the Work panel, by terminal id; a view exists while its pane does.
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
+    /// The Work panel's browser tabs and their `wry` child WebView hosts.
+    browser: work_panel::BrowserTabsState,
     /// Ephemeral side-question chat tabs hosted in the Work panel.
     side_questions: work_panel::SideQuestionsState,
     /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
@@ -669,6 +672,9 @@ impl Shell {
         let zones = ZoneFocus::new(cx);
         let search = cx.new(|cx| SearchField::new("Search", cx));
         let mut model = ShellModel::new(snapshot, width);
+        if let Some(work_panel_width) = ui_state::saved_work_panel_width(cx) {
+            model.set_work_panel_width(work_panel_width);
+        }
         model.set_teams(teams);
         model.set_remote_hosts(crate::model::hosts::host_rows(
             &store.read(cx).state().hosts,
@@ -902,6 +908,7 @@ impl Shell {
             marketplace_placement_request: 0,
             marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
+            browser: work_panel::BrowserTabsState::default(),
             side_questions: work_panel::SideQuestionsState::default(),
             work_panel_swarm: work_panel_swarm::WorkPanelSwarmState::default(),
             pinned_session_terminals: BTreeMap::new(),
@@ -972,6 +979,7 @@ impl Shell {
             self.palette_input = None;
             self.palette_events = None;
         } else {
+            self.hide_browser_webviews_for_overlay();
             self.palette_restore = window.focused(cx);
         }
         self.model.open_palette(mode);
@@ -1260,10 +1268,200 @@ impl Render for Shell {
             self.store.read(cx).state(),
             if theme.is_dark() { "Dark" } else { "Light" },
         );
+        let palette = match (self.model.palette(), self.palette_input.clone()) {
+            (Some(palette), Some(input)) => Some(palette::palette(palette, &input, cx)),
+            _ => None,
+        };
+        let init_git = self.store.read(cx).state().project_init_git;
+        let add_project =
+            self.dialogs.add_project.as_ref().map(|dialog| {
+                workspace_dialog_views::add_project_dialog(dialog, &shell, init_git, cx)
+            });
+        let remove = self
+            .dialogs
+            .remove
+            .as_ref()
+            .map(|flow| workspace_dialog_views::remove_dialog(flow, &shell, cx));
+        let delete_session = self
+            .dialogs
+            .delete_session
+            .as_ref()
+            .map(|flow| workspace_dialog_views::session_delete_dialog(flow, &shell, cx));
+        let menu = self
+            .dialogs
+            .menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let base_dialog = self
+            .project_base
+            .as_ref()
+            .map(|base| project_base::project_base_dialog(base, &shell, cx));
+        let edit_project = self
+            .project_edit
+            .as_ref()
+            .map(|dialog| project_edit::edit_project_dialog(dialog, &shell, cx));
+        let remove_project = self
+            .project_remove
+            .as_ref()
+            .map(|flow| project_remove::project_remove_dialog(flow, &shell, cx));
+        let discard = self
+            .source_control
+            .discard
+            .as_ref()
+            .map(|flow| source_control_dialogs::discard_dialog(flow, &shell, cx));
+        let team_dialog = self
+            .team_dialog
+            .as_ref()
+            .map(|dialog| teams::team_dialog_view(dialog, self.model.teams(), &shell, cx));
+        let team_confirm = self
+            .team_confirm
+            .as_ref()
+            .map(|confirm| teams::team_confirm_view(confirm, &shell, cx));
+        let automation_editor = self
+            .automation_editor
+            .as_ref()
+            .map(|editor| automations::editor_dialog(editor, &shell, cx));
+        let automation_delete = self
+            .automations
+            .delete_target()
+            .and_then(|id| self.automations.find(id))
+            .map(|automation| automations::delete_dialog(&automation.name, &shell, &theme));
+        let team_menu = self
+            .team_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let team_switch = self
+            .team_switch
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let memory_menu = self
+            .memory_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let routine_menu = self
+            .routine_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let routine_confirm = self
+            .routine_confirm
+            .as_ref()
+            .map(|confirm| teams::routine_confirm_view(confirm, &shell, cx));
+        let receiver_menu = self
+            .room_page
+            .receiver_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let filter_menu = self
+            .filter_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let revoke = self
+            .revoke
+            .as_ref()
+            .map(|flow| pairing::revoke_dialog(flow, &shell));
+        let add_host = self
+            .add_host
+            .as_ref()
+            .map(|flow| add_host::add_host_dialog(flow, &shell, cx));
+        let host_remove = self
+            .host_remove
+            .as_ref()
+            .map(|flow| host_remove::remove_host_dialog(flow, &shell, cx));
+        let vault_dialog = self.vault_dialog.as_ref().map(|dialog| {
+            let connected = self.store.read(cx).state().connection.is_connected();
+            settings_secret_dialog::secret_dialog(dialog, &shell, connected, cx)
+        });
+        let vault_remove = self.vault_remove.as_ref().map(|dialog| {
+            let connected = self.store.read(cx).state().connection.is_connected();
+            settings_remove_dialog::remove_dialog_view(dialog, &shell, connected, cx)
+        });
+        let marketplace_dialog = marketplace::dialog(self, &shell, cx);
+        let git_install_dialog = git_install::dialog(self, &shell, cx);
+        let history_import_dialog = history_import_views::dialog(self, &shell, cx);
+        let bring_back_dialog = bring_back::dialog(self, &shell, cx);
+        let delegate_dialog = delegate::dialog(self, &shell, cx);
+        let close_dialog = close_confirm::dialog(self, &shell, cx);
+        let stop_terminal = self
+            .stop_prompt
+            .is_some()
+            .then(|| work_panel::stop_dialog(&shell, cx));
+
+        let palette_open = palette.is_some();
+        let modal_dialog_open = add_project.is_some()
+            || remove.is_some()
+            || delete_session.is_some()
+            || base_dialog.is_some()
+            || edit_project.is_some()
+            || remove_project.is_some()
+            || discard.is_some()
+            || team_dialog.is_some()
+            || team_confirm.is_some()
+            || automation_editor.is_some()
+            || automation_delete.is_some()
+            || routine_confirm.is_some()
+            || revoke.is_some()
+            || add_host.is_some()
+            || host_remove.is_some()
+            || vault_dialog.is_some()
+            || vault_remove.is_some()
+            || marketplace_dialog.is_some()
+            || git_install_dialog.is_some()
+            || history_import_dialog.is_some()
+            || bring_back_dialog.is_some()
+            || delegate_dialog.is_some()
+            || stop_terminal.is_some()
+            || close_dialog.is_some();
+        let popover_over_page = menu.is_some()
+            || team_menu.is_some()
+            || team_switch.is_some()
+            || memory_menu.is_some()
+            || routine_menu.is_some()
+            || receiver_menu.is_some()
+            || filter_menu.is_some()
+            || self.project_icon.is_some()
+            || self.model.usage_popover().is_some()
+            || self.model.shortcut_list_open();
+        let occluding_region_overlay = matches!(
+            self.model.overlay(),
+            Some(Region::ProjectSidebar | Region::SessionSummary)
+        );
+        let active_browser_id = self.has_active_browser_tab(cx);
+        let browser_occluded =
+            palette_open || modal_dialog_open || popover_over_page || occluding_region_overlay;
+        Self::sync_browser_visibility(
+            &mut self.browser,
+            active_browser_id.as_deref(),
+            browser_occluded,
+        );
+
+        let left_clearance = if self.model.overlay() == Some(Region::WorkPanel) {
+            self.conversation_size
+                .get()
+                .map(|(w, _)| (w - massorca_ui::tokens::LAYOUT_WORKPANEL_DEFAULT).max(0.0))
+        } else {
+            self.conversation_size.get().map(|(w, _)| w)
+        };
+        let toast_placement = crate::model::work_panel::toast_placement(
+            active_browser_id.is_some() && !palette_open && !modal_dialog_open,
+            left_clearance,
+            massorca_ui::tokens::LAYOUT_TOAST_WIDTH_DEFAULT,
+            massorca_ui::tokens::LAYOUT_TOAST_WIDTH_MIN,
+            massorca_ui::tokens::SPACE_4,
+        );
+        let overlay_visibility = crate::model::work_panel::WebViewVisibilityInput {
+            work_panel_visible: self.model.region_visible(Region::WorkPanel),
+            browser_tab_selected: active_browser_id.is_some(),
+            palette_open,
+            modal_dialog_open,
+            occluding_region_overlay,
+            popover_over_page,
+            toast_overlaps_page: false,
+            bounds_non_empty: true,
+        };
         let work_panel = self
             .model
             .region_visible(Region::WorkPanel)
-            .then(|| self.work_frame(shell.clone(), cx));
+            .then(|| self.work_frame(shell.clone(), overlay_visibility, cx));
         let diff = self
             .source_control
             .open
@@ -1305,6 +1503,7 @@ impl Render for Shell {
                 remote_session,
                 room,
                 routine_form: self.routine_form.as_ref(),
+                toast_placement,
             },
             self.conversation_size.clone(),
             window,
@@ -1440,123 +1639,6 @@ impl Render for Shell {
                     }),
                 )
             });
-        let palette = match (self.model.palette(), self.palette_input.clone()) {
-            (Some(palette), Some(input)) => Some(palette::palette(palette, &input, cx)),
-            _ => None,
-        };
-        let init_git = self.store.read(cx).state().project_init_git;
-        let add_project =
-            self.dialogs.add_project.as_ref().map(|dialog| {
-                workspace_dialog_views::add_project_dialog(dialog, &shell, init_git, cx)
-            });
-        let remove = self
-            .dialogs
-            .remove
-            .as_ref()
-            .map(|flow| workspace_dialog_views::remove_dialog(flow, &shell, cx));
-        let delete_session = self
-            .dialogs
-            .delete_session
-            .as_ref()
-            .map(|flow| workspace_dialog_views::session_delete_dialog(flow, &shell, cx));
-        let menu = self
-            .dialogs
-            .menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let base_dialog = self
-            .project_base
-            .as_ref()
-            .map(|base| project_base::project_base_dialog(base, &shell, cx));
-        let edit_project = self
-            .project_edit
-            .as_ref()
-            .map(|dialog| project_edit::edit_project_dialog(dialog, &shell, cx));
-        let remove_project = self
-            .project_remove
-            .as_ref()
-            .map(|flow| project_remove::project_remove_dialog(flow, &shell, cx));
-        let discard = self
-            .source_control
-            .discard
-            .as_ref()
-            .map(|flow| source_control_dialogs::discard_dialog(flow, &shell, cx));
-        let team_dialog = self
-            .team_dialog
-            .as_ref()
-            .map(|dialog| teams::team_dialog_view(dialog, self.model.teams(), &shell, cx));
-        let team_confirm = self
-            .team_confirm
-            .as_ref()
-            .map(|confirm| teams::team_confirm_view(confirm, &shell, cx));
-        let automation_editor = self
-            .automation_editor
-            .as_ref()
-            .map(|editor| automations::editor_dialog(editor, &shell, cx));
-        let automation_delete = self
-            .automations
-            .delete_target()
-            .and_then(|id| self.automations.find(id))
-            .map(|automation| automations::delete_dialog(&automation.name, &shell, &theme));
-        let team_menu = self
-            .team_menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let team_switch = self
-            .team_switch
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let memory_menu = self
-            .memory_menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let routine_menu = self
-            .routine_menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let routine_confirm = self
-            .routine_confirm
-            .as_ref()
-            .map(|confirm| teams::routine_confirm_view(confirm, &shell, cx));
-        let receiver_menu = self
-            .room_page
-            .receiver_menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let filter_menu = self
-            .filter_menu
-            .as_ref()
-            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
-        let revoke = self
-            .revoke
-            .as_ref()
-            .map(|flow| pairing::revoke_dialog(flow, &shell));
-        let add_host = self
-            .add_host
-            .as_ref()
-            .map(|flow| add_host::add_host_dialog(flow, &shell, cx));
-        let host_remove = self
-            .host_remove
-            .as_ref()
-            .map(|flow| host_remove::remove_host_dialog(flow, &shell, cx));
-        let vault_dialog = self.vault_dialog.as_ref().map(|dialog| {
-            let connected = self.store.read(cx).state().connection.is_connected();
-            settings_secret_dialog::secret_dialog(dialog, &shell, connected, cx)
-        });
-        let vault_remove = self.vault_remove.as_ref().map(|dialog| {
-            let connected = self.store.read(cx).state().connection.is_connected();
-            settings_remove_dialog::remove_dialog_view(dialog, &shell, connected, cx)
-        });
-        let marketplace_dialog = marketplace::dialog(self, &shell, cx);
-        let git_install_dialog = git_install::dialog(self, &shell, cx);
-        let history_import_dialog = history_import_views::dialog(self, &shell, cx);
-        let bring_back_dialog = bring_back::dialog(self, &shell, cx);
-        let delegate_dialog = delegate::dialog(self, &shell, cx);
-        let close_dialog = close_confirm::dialog(self, &shell, cx);
-        let stop_terminal = self
-            .stop_prompt
-            .is_some()
-            .then(|| work_panel::stop_dialog(&shell, cx));
         div()
             .size_full()
             .flex()
@@ -1565,6 +1647,9 @@ impl Render for Shell {
             .text_color(theme.palette.text.primary)
             .text_body()
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|shell, event: &MouseDownEvent, window, cx| {
+                shell.handle_window_mouse_down(event.position, window, cx);
+            }))
             // Tab moves focus after the focused widget had the key, so a dialog, sheet, menu or
             // terminal that handles Tab keeps it. A key binding would run before them.
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {

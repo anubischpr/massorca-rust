@@ -20,16 +20,19 @@ use super::zones::{ZoneFocus, region_focus_ring};
 use crate::model::canvas::Canvas;
 use crate::model::navigation::{Mode, Page};
 use crate::model::region_cycle::Zone;
-use crate::model::regions::Region;
+use crate::model::regions::{Placement, Region};
 use crate::model::shell::{ServiceNotice, ServiceTone};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{BoardOwner, TeamPage};
+use crate::model::work_panel::ToastPlacement;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, IntoElement, MouseButton, WeakEntity, Window, div,
     prelude::*, px,
 };
 use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
 use massorca_ui::components::rose_logo::rose_logo;
+use massorca_ui::components::splitter::{Extent, RegionSide, Splitter, SplitterModel};
+use massorca_ui::components::toast::Toasts;
 use massorca_ui::theme::box_shadows;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_MIN, LAYOUT_CONVERSATION_READING, RADIUS_CANVAS, RADIUS_LG, SIZE_TOOLBAR,
@@ -69,6 +72,8 @@ pub(super) struct PageFrames<'a> {
     pub room: Option<teams::RoomFrame>,
     /// The New or Edit routine form, while the Canvas shows that page.
     pub routine_form: Option<&'a teams::RoutineForm>,
+    /// Where the Canvas toast stack anchors to stay clear of any active browser tab.
+    pub toast_placement: ToastPlacement,
 }
 
 pub(super) fn canvas(
@@ -88,6 +93,7 @@ pub(super) fn canvas(
     let mut work = pages.work_panel.take();
     let mut project = pages.project.take();
     let mut session_summary = pages.session_summary.take();
+    let toast_placement = pages.toast_placement;
     let surface = div()
         .debug_selector(|| "canvas".to_owned())
         .track_focus(zones.get(Zone::Conversation))
@@ -112,22 +118,41 @@ pub(super) fn canvas(
         ))
         .children(inline_regions.into_iter().map(|region| {
             let body = region_body(region, &mut work, &mut project, &mut session_summary, cx);
-            region_column(
+            inline_region_column(
                 region,
+                model,
+                &shell,
                 zones.get(Zone::of_region(region)).clone(),
                 &theme,
                 body,
             )
         }));
-    surface.children(overlay.and_then(|region| {
-        let body = region_body(region, &mut work, &mut project, &mut session_summary, cx)?;
-        Some(overlay_panel(
-            region,
-            zones.get(Zone::of_region(region)).clone(),
-            &theme,
-            body,
-        ))
-    }))
+    let toast_host = match toast_placement {
+        ToastPlacement::BottomRight => div()
+            .debug_selector(|| "toast-host-right".to_owned())
+            .absolute()
+            .inset_0()
+            .child(Toasts::stack(cx)),
+        ToastPlacement::BottomLeft { lane_width, .. } => div()
+            .debug_selector(|| "toast-host-left".to_owned())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(lane_width))
+            .child(Toasts::stack(cx)),
+    };
+    surface
+        .children(overlay.and_then(|region| {
+            let body = region_body(region, &mut work, &mut project, &mut session_summary, cx)?;
+            Some(overlay_panel(
+                region,
+                zones.get(Zone::of_region(region)).clone(),
+                &theme,
+                body,
+            ))
+        }))
+        .child(toast_host)
 }
 
 /// The body of a region, taken once: the Work panel's pane, the Project sidebar's body, or the
@@ -356,18 +381,80 @@ fn service_down_page(notice: &ServiceNotice, shell: &WeakEntity<Shell>) -> AnyEl
         .into_any_element()
 }
 
-/// A region docked beside the Conversation, at its default width (D-SH-01).
-fn region_column(
+/// A region docked beside the Conversation, at its preferred width, with a draggable splitter
+/// on the left edge of the Work panel (D-SH-01).
+fn inline_region_column(
+    region: Region,
+    model: &ShellModel,
+    shell: &WeakEntity<Shell>,
+    focus: FocusHandle,
+    theme: &Theme,
+    body: Option<AnyElement>,
+) -> AnyElement {
+    if region != Region::WorkPanel {
+        return region_column_with_width(region, model.region_width(region), focus, theme, body)
+            .into_any_element();
+    }
+    let limits = model.work_panel_limits();
+    let width = model.work_panel_width().clamp(limits.min, limits.ceiling());
+    let splitter_model = SplitterModel::new(RegionSide::Right, limits, Extent::Open(width));
+    let splitter_shell = shell.clone();
+    let column = region_column_with_width(region, width, focus, theme, body);
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h_full()
+        .child(
+            div()
+                .h_full()
+                .flex_none()
+                .debug_selector(|| "work-panel-splitter".to_owned())
+                .child(
+                    Splitter::new("work-panel-splitter", "Work panel", splitter_model)
+                        .hidden_at_rest(true)
+                        .hover_color(theme.palette.border.default.into())
+                        .on_change(move |extent, _, cx| {
+                            let _ = splitter_shell.update(cx, |shell, cx| {
+                                match extent {
+                                    Extent::Open(next_width) => {
+                                        shell.model.set_work_panel_width(next_width);
+                                        crate::ui_state::remember_work_panel_width(
+                                            cx,
+                                            shell.model.work_panel_width(),
+                                        );
+                                    }
+                                    Extent::Collapsed => {
+                                        if shell.model.region_visible(Region::WorkPanel)
+                                            && shell.model.placement(Region::WorkPanel)
+                                                == Placement::Inline
+                                        {
+                                            shell.model.toggle_region(Region::WorkPanel);
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(column)
+        .into_any_element()
+}
+
+#[cfg(test)]
+fn region_column_div(
     region: Region,
     focus: FocusHandle,
     theme: &Theme,
     body: Option<AnyElement>,
-) -> impl IntoElement {
-    region_column_div(region, focus, theme, body)
+) -> Div {
+    region_column_with_width(region, region.default_width(), focus, theme, body)
 }
 
-fn region_column_div(
+fn region_column_with_width(
     region: Region,
+    width: f32,
     focus: FocusHandle,
     theme: &Theme,
     body: Option<AnyElement>,
@@ -378,7 +465,7 @@ fn region_column_div(
         .track_focus(&focus)
         .focus_visible(|style| style.shadow(region_focus_ring(theme)))
         .flex_none()
-        .w(px(region.default_width()))
+        .w(px(width))
         .min_w(px(region.min_width()))
         .h_full()
         .flex()
@@ -616,5 +703,109 @@ mod tests {
         }));
         assert!(cx.debug_bounds("region-overlay-Sidebar").is_none());
         assert!(cx.debug_bounds("sidebar-panel").is_some());
+    }
+
+    #[gpui::test]
+    fn inline_work_panel_resizes_on_drag_clamps_resets_and_persists_width(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseDownEvent, MouseUpEvent, point};
+        use massorca_profile::Profile;
+        use massorca_ui::tokens::{LAYOUT_WORKPANEL_DEFAULT, LAYOUT_WORKPANEL_MIN};
+
+        let temp = tempfile::tempdir().expect("temp home");
+        let profile = Profile::resolve_with(Some(temp.path().to_path_buf()), None, |_| None)
+            .expect("profile resolves");
+
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+            crate::ui_state::install(cx, profile.clone(), crate::ui_state::UiState::default());
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        shell.update(cx, |shell, cx| {
+            shell.model.show_region(Region::WorkPanel);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let initial_bounds = cx
+            .debug_bounds("region-column-Work panel")
+            .expect("inline work panel is drawn");
+        assert_eq!(
+            f32::from(initial_bounds.size.width),
+            LAYOUT_WORKPANEL_DEFAULT
+        );
+
+        let hit = cx
+            .debug_bounds("work-panel-splitter")
+            .expect("work panel splitter is drawn")
+            .center();
+        let at = |dx: f32| hit + point(px(dx), px(0.));
+
+        // Dragging left widens the right-side Work panel by 80px.
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(-20.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(-80.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at(-80.0), MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let widened = shell.read_with(cx, |shell, _| shell.model().work_panel_width());
+        assert_eq!(widened, 560.0);
+        assert_eq!(
+            f32::from(
+                cx.debug_bounds("region-column-Work panel")
+                    .unwrap()
+                    .size
+                    .width
+            ),
+            560.0
+        );
+        cx.update(|_, cx| {
+            assert_eq!(crate::ui_state::saved_work_panel_width(cx), Some(560.0));
+        });
+
+        // Dragging far right clamps to LAYOUT_WORKPANEL_MIN before the snap distance.
+        let hit = cx.debug_bounds("work-panel-splitter").unwrap().center();
+        let at = |dx: f32| hit + point(px(dx), px(0.));
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(20.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(240.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at(240.0), MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.model().work_panel_width()),
+            LAYOUT_WORKPANEL_MIN
+        );
+
+        // Double-clicking resets to LAYOUT_WORKPANEL_DEFAULT and persists it.
+        let hit = cx.debug_bounds("work-panel-splitter").unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            position: hit,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: hit,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.model().work_panel_width()),
+            LAYOUT_WORKPANEL_DEFAULT
+        );
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::ui_state::saved_work_panel_width(cx),
+                Some(LAYOUT_WORKPANEL_DEFAULT)
+            );
+        });
     }
 }
