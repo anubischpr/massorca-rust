@@ -107,14 +107,14 @@ mod tests {
         let (name, body) = (
             "probe-agent.cmd",
             format!(
-                "@echo off\r\nif defined DEMO_TOKEN (\r\n  echo %* DEMO_TOKEN=set>> \"{log}\"\r\n) else (\r\n  echo %* DEMO_TOKEN=unset>> \"{log}\"\r\n)\r\nping -n 30 127.0.0.1 >nul\r\n"
+                "@echo off\r\nif defined DEMO_TOKEN (\r\n  echo %1 %2 DEMO_TOKEN=set>> \"{log}\"\r\n) else (\r\n  echo %1 %2 DEMO_TOKEN=unset>> \"{log}\"\r\n)\r\nping -n 30 127.0.0.1 >nul\r\n"
             ),
         );
         #[cfg(not(windows))]
         let (name, body) = (
             "probe-agent.sh",
             format!(
-                "#!/bin/sh\nif [ -n \"${{DEMO_TOKEN:-}}\" ]; then\n  echo \"$* DEMO_TOKEN=set\" >> \"{log}\"\nelse\n  echo \"$* DEMO_TOKEN=unset\" >> \"{log}\"\nfi\nsleep 30\n"
+                "#!/bin/sh\nif [ -n \"${{DEMO_TOKEN:-}}\" ]; then\n  echo \"$1 $2 DEMO_TOKEN=set\" >> \"{log}\"\nelse\n  echo \"$1 $2 DEMO_TOKEN=unset\" >> \"{log}\"\nfi\nsleep 30\n"
             ),
         );
         let script = dir.join(name);
@@ -286,7 +286,7 @@ mod tests {
         let delegated_ref = delegated.agent_ref.clone().expect("delegated ref");
         wait_for_log_line(
             &log_path,
-            &format!("--session-id {delegated_ref} child DEMO_TOKEN=unset"),
+            &format!("--session-id {delegated_ref} DEMO_TOKEN=unset"),
         );
         assert!(delegated.holds_secrets, "inherits sticky mark from parent");
 
