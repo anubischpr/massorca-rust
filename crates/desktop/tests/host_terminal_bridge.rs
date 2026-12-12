@@ -403,6 +403,8 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
         effort: None,
         fast: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

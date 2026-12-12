@@ -253,6 +253,8 @@ fn start_session(store: &Store, workspace: &str, task: &str, attempt: &str, crea
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         })
         .expect("session");
 }

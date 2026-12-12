@@ -148,7 +148,7 @@ fn prompts_forced_into_a_running_turn_show_at_once_and_end_with_the_result_that_
             .until("the held prompts", |items| {
                 let shown = items
                     .iter()
-                    .filter(|item| matches!(&item.body, ChatItemBody::UserMessage { text } if text == "second" || text == "third"))
+                    .filter(|item| matches!(&item.body, ChatItemBody::UserMessage { text, .. } if text == "second" || text == "third"))
                     .count();
                 (shown == 2 && turns(items).iter().all(|turn| turn.0 == TurnState::Running) && turns(items).len() == 3)
                     .then_some(())

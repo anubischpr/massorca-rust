@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::methods::chat::{KindChat, RunType};
+use crate::methods::chat::{ChatReplyRef, KindChat, RunType};
 use crate::methods::terminals::{TerminalExit, TerminalState};
 use crate::methods::workspaces::{WorkspaceKind, WorkspaceRemoved};
 
@@ -149,6 +149,8 @@ pub struct AgentQueueParams {
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ChatReplyRef>,
 }
 
 /// Params of `agent.queue.edit`. Only a waiting or failed prompt can be edited.
@@ -621,6 +623,12 @@ pub struct AgentStartParams {
     /// is used (decision 0248); `None` follows the `agents.trust_vendor_homes` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_vendor_home: Option<bool>,
+    /// Hide the session from normal workspace session lists (used for ephemeral side questions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// The parent session id when this session is an ephemeral side question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_question_of: Option<String>,
 }
 
 /// Params of `agent.list`.
@@ -632,6 +640,9 @@ pub struct AgentListParams {
     /// List archived sessions too (capability `agent-archive/1`, decision 0163); they are left out without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_archived: bool,
+    /// List unlisted sessions (such as ephemeral side questions) too; they are left out without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_unlisted: bool,
 }
 
 /// Result of `agent.list`, newest first.
@@ -682,6 +693,8 @@ pub struct AgentPromptParams {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ChatReplyRef>,
 }
 
 /// What `agent.prompt` can honestly say about a delivery (0054).
@@ -1087,6 +1100,8 @@ impl std::fmt::Debug for AgentStartParams {
             .field("effort", &self.effort)
             .field("fast", &self.fast)
             .field("trust_vendor_home", &self.trust_vendor_home)
+            .field("unlisted", &self.unlisted)
+            .field("side_question_of", &self.side_question_of)
             .finish()
     }
 }
@@ -1277,6 +1292,10 @@ pub struct AgentSession {
     /// needs is cleaned up. Absent when false, and from a peer without capability `agent-archive/1`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_question_of: Option<String>,
     /// Whether `agent.resume` could start a new run of the session now (decision 0160). Set by the service on every
     /// session view; absent from an older peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -79,6 +79,8 @@ fn seed(store: &Store) -> String {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     store.insert_agent_session(&row).expect("session");
     row.id
@@ -302,6 +304,8 @@ async fn agent_forget_cascades_descendants_stops_running_and_closes_terminals() 
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
     store
         .insert_agent_session(&make_row("p-cascade", None, &p_term.id, true))

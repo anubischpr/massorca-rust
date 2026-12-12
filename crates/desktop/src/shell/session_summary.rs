@@ -716,7 +716,7 @@ fn parse_direction_filename(name: &str) -> Option<(String, u32)> {
 
 fn items_reference_set(items: &[wire::ChatItem], set_id: &str, folder_rel: &str) -> bool {
     items.iter().any(|item| match &item.body {
-        wire::ChatItemBody::UserMessage { text }
+        wire::ChatItemBody::UserMessage { text, .. }
         | wire::ChatItemBody::AssistantMessage { text, .. } => {
             text.contains(folder_rel) || text.contains(set_id)
         }

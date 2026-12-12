@@ -82,6 +82,8 @@ fn seed(store: &Store, notes: usize) -> (String, String, String) {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     let terminal = row(Some(new_id()));
     store

@@ -26,6 +26,7 @@ pub(super) async fn list_sessions(client: &Client) -> Result<Vec<AgentSession>, 
     let params = massorca_protocol::methods::agents::AgentListParams {
         workspace: None,
         include_archived: client.has_capability(agent_forget::AGENT_ARCHIVE),
+        include_unlisted: false,
     };
     match client.agent_list_with(&params).await {
         Ok(list) => Ok(list.sessions),

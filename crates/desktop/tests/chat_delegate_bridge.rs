@@ -247,6 +247,8 @@ async fn delegating_from_a_live_chat_session_nests_the_child_under_the_parent_in
             effort: None,
             fast: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         })
         .await
         .expect("parent chat starts");

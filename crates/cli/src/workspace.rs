@@ -226,6 +226,7 @@ pub async fn execute(
                     .agent_list_with(&AgentListParams {
                         workspace: Some(workspace.clone()),
                         include_archived: false,
+                        include_unlisted: false,
                     })
                     .await?;
                 let terminals = client.terminal_list(Some(&workspace)).await?;

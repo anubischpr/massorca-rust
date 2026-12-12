@@ -465,6 +465,8 @@ fn start_params_default_every_optional_field() {
             fast: None,
             effort: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         }
     );
 }
@@ -490,6 +492,8 @@ fn a_start_without_a_workspace_omits_the_key() {
         fast: None,
         effort: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     };
     assert_wire(&no_project, &json!({ "kind": "fake", "read_only": false }));
     let decoded: AgentStartParams =
@@ -517,6 +521,8 @@ fn a_start_with_a_model_and_an_effort_carries_both_keys() {
         fast: None,
         effort: Some("high".to_owned()),
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     };
     assert_wire(
         &chosen,
@@ -893,6 +899,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             text: "later".to_owned(),
             request_id: None,
             attachments: Vec::new(),
+            reply_to: None,
         },
         &json!({ "session": "s-1", "text": "later" }),
     );
@@ -902,6 +909,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             text: "later".to_owned(),
             request_id: Some("req-1".to_owned()),
             attachments: Vec::new(),
+            reply_to: None,
         },
         &json!({ "session": "s-1", "text": "later", "request_id": "req-1" }),
     );
@@ -913,6 +921,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             attachments: vec![PromptAttachment {
                 path: "notes/a.txt".to_owned(),
             }],
+            reply_to: None,
         },
         &json!({ "session": "s-1", "text": "later", "attachments": [{ "path": "notes/a.txt" }] }),
     );
@@ -922,6 +931,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             text: "look".to_owned(),
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         },
         &json!({ "session": "s-1", "text": "look", "force": false }),
     );
@@ -933,6 +943,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             attachments: vec![PromptAttachment {
                 path: "shots/a.png".to_owned(),
             }],
+            reply_to: None,
         },
         &json!({ "session": "s-1", "text": "look", "force": true, "attachments": [{ "path": "shots/a.png" }] }),
     );
@@ -1302,6 +1313,7 @@ fn archive_and_list_params_and_the_archived_flag() {
         &AgentListParams {
             workspace: None,
             include_archived: true,
+            include_unlisted: false,
         },
         &json!({ "include_archived": true }),
     );
@@ -1444,6 +1456,8 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         effort: None,
         fast: Some(true),
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     };
     assert_wire(
         &asked,

@@ -1549,6 +1549,8 @@ mod tests {
                     pending_permission_mode: None,
                     retained: false,
                     released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 &SessionOrigin::default(),
                 Some("run-w1"),

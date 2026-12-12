@@ -727,7 +727,13 @@ async fn prompt(ctx: RequestCtx, params: AgentPromptParams) -> Result<PromptRece
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let files = attachment_paths(params.attachments);
     on_agents(&ctx, move |agents| {
-        agents.prompt_with_attachments(&params.session, &params.text, params.force, &files)
+        agents.prompt_with_reply(
+            &params.session,
+            &params.text,
+            params.force,
+            &files,
+            params.reply_to.as_ref(),
+        )
     })
     .await
 }
@@ -740,12 +746,13 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
     let host_admin = is_host_admin(&ctx);
     let files = attachment_paths(params.attachments);
     on_agents(&ctx, move |agents| {
-        agents.queue_add_with_attachments(
+        agents.queue_add_with_reply(
             &params.session,
             &params.text,
             params.request_id.as_deref(),
             host_admin,
             &files,
+            params.reply_to.as_ref(),
         )
     })
     .await

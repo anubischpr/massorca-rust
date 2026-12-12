@@ -108,6 +108,10 @@ pub struct AgentSessionRow {
     pub retained: bool,
     /// When the session was released (`agent release`): its terminal is freed and its archive is kept. `None` until then.
     pub released_at: Option<i64>,
+    /// Whether the session is hidden from normal workspace session lists (ephemeral side questions).
+    pub unlisted: bool,
+    /// The parent session id when this session is an ephemeral side question.
+    pub side_question_of: Option<String>,
 }
 
 /// What a session was started with, written once with its row (decision 0168).
@@ -148,7 +152,7 @@ pub struct AgentSessionArchive {
     pub released_at: i64,
 }
 
-const SELECT_SESSIONS: &str = "SELECT id, kind, workspace_id, parent_id, title, read_only, agent_ref, terminal_id, request_id, created_at, exit_code, exit_signal, exit_reason, exited_at, activity, activity_outcome, activity_source, activity_at, activity_seen_at, result, brought_back_at, holds_secrets, permission_mode, mode_source, mode_confirmed, pending_permission_mode, retained, released_at FROM agent_sessions";
+const SELECT_SESSIONS: &str = "SELECT id, kind, workspace_id, parent_id, title, read_only, agent_ref, terminal_id, request_id, created_at, exit_code, exit_signal, exit_reason, exited_at, activity, activity_outcome, activity_source, activity_at, activity_seen_at, result, brought_back_at, holds_secrets, permission_mode, mode_source, mode_confirmed, pending_permission_mode, retained, released_at, unlisted, side_question_of FROM agent_sessions";
 
 fn session_from_row(row: &Row<'_>) -> rusqlite::Result<AgentSessionRow> {
     let exit = match row.get::<_, Option<RunExitReason>>("exit_reason")? {
@@ -196,6 +200,8 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<AgentSessionRow> {
         pending_permission_mode: row.get("pending_permission_mode")?,
         retained: row.get("retained")?,
         released_at: row.get("released_at")?,
+        unlisted: row.get("unlisted")?,
+        side_question_of: row.get("side_question_of")?,
     })
 }
 
@@ -214,7 +220,7 @@ impl Store {
         let exit = row.exit.as_ref();
         let activity = row.activity.as_ref();
         connection.execute(
-            "INSERT INTO agent_sessions (id, kind, workspace_id, parent_id, title, read_only, agent_ref, terminal_id, request_id, created_at, exit_code, exit_signal, exit_reason, exited_at, activity, activity_outcome, activity_source, activity_at, activity_seen_at, result, brought_back_at, holds_secrets, permission_mode, mode_source, mode_confirmed, pending_permission_mode, retained, released_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+            "INSERT INTO agent_sessions (id, kind, workspace_id, parent_id, title, read_only, agent_ref, terminal_id, request_id, created_at, exit_code, exit_signal, exit_reason, exited_at, activity, activity_outcome, activity_source, activity_at, activity_seen_at, result, brought_back_at, holds_secrets, permission_mode, mode_source, mode_confirmed, pending_permission_mode, retained, released_at, unlisted, side_question_of) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
             params![
                 row.id,
                 row.kind,
@@ -243,7 +249,9 @@ impl Store {
                 row.mode.confirmed,
                 row.pending_permission_mode,
                 row.retained,
-                row.released_at
+                row.released_at,
+                row.unlisted,
+                row.side_question_of
             ],
         )?;
         Ok(())
@@ -877,6 +885,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         for row in [
             make("p", None, 1),

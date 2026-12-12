@@ -1338,6 +1338,8 @@ mod tests {
                         fast: None,
                         account: None,
                         trust_vendor_home,
+                        unlisted: false,
+                        side_question_of: None,
                     },
                     SecretGrant::Withhold("test"),
                 )

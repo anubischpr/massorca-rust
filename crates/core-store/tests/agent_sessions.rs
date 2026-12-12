@@ -39,6 +39,8 @@ fn session_row(workspace_id: &str, created_at: i64) -> AgentSessionRow {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

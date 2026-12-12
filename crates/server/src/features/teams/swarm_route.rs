@@ -2597,6 +2597,8 @@ mod tests {
                     pending_permission_mode: None,
                     retained: false,
                     released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 &massorca_core_store::SessionOrigin::default(),
                 Some("run-coord-1"),

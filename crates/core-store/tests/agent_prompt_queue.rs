@@ -42,6 +42,8 @@ fn session_row(workspace_id: &str) -> AgentSessionRow {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 
@@ -55,6 +57,7 @@ fn queue(store: &Store, session: &str, text: &str, request_id: Option<&str>) -> 
             at: 10,
             host_admin: false,
             attachments_json: "[]".to_owned(),
+            reply_to_json: None,
         })
         .unwrap()
 }
@@ -121,6 +124,7 @@ fn a_request_id_is_unique_within_its_session_only() {
         at: 11,
         host_admin: false,
         attachments_json: "[]".to_owned(),
+        reply_to_json: None,
     });
     assert_conflict(
         again.map(|_| ()),
@@ -142,6 +146,7 @@ fn a_request_id_is_unique_within_its_session_only() {
         at: 11,
         host_admin: false,
         attachments_json: "[]".to_owned(),
+        reply_to_json: None,
     });
     assert!(
         elsewhere.is_ok(),
@@ -285,6 +290,7 @@ fn a_prompt_must_belong_to_a_session() {
         at: 1,
         host_admin: false,
         attachments_json: "[]".to_owned(),
+        reply_to_json: None,
     });
     assert!(
         matches!(orphan, Err(StoreError::Constraint { .. })),
@@ -304,6 +310,7 @@ fn a_queued_prompt_keeps_whether_its_caller_held_host_admin() {
             at: 10,
             host_admin: true,
             attachments_json: "[]".to_owned(),
+            reply_to_json: None,
         })
         .unwrap();
 
@@ -365,6 +372,7 @@ fn a_queued_prompt_keeps_the_attachments_it_was_queued_with() {
             at: 10,
             host_admin: false,
             attachments_json: r#"["notes/a.txt","shots/b.png"]"#.to_owned(),
+            reply_to_json: None,
         })
         .unwrap();
     let plain = queue(&store, &session, "plain", None);

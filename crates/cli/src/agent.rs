@@ -606,6 +606,8 @@ pub async fn execute(
                 effort: args.effort,
                 fast: args.fast.then_some(true),
                 trust_vendor_home: args.no_trust_vendor_home.then_some(false),
+                unlisted: false,
+                side_question_of: None,
             };
             let started = if args.chat {
                 client.agent_chat_start(&params).await?
@@ -619,6 +621,7 @@ pub async fn execute(
                 .agent_list_with(&AgentListParams {
                     workspace: args.workspace,
                     include_archived: args.archived,
+                    include_unlisted: false,
                 })
                 .await?;
             output.success(&list, &agent_text::sessions_lines(&list.sessions));
@@ -663,6 +666,7 @@ pub async fn execute(
                         .into_iter()
                         .map(|path| PromptAttachment { path })
                         .collect(),
+                    reply_to: None,
                 })
                 .await?;
             let lines = [format!("handed to the terminal: {} bytes", receipt.bytes)];
@@ -919,6 +923,7 @@ async fn queue_command(
                     text,
                     request_id: None,
                     attachments: Vec::new(),
+                    reply_to: None,
                 })
                 .await?;
             output.success(&queued, &agent_text::queued_lines(&queued));

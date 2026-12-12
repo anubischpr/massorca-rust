@@ -285,7 +285,7 @@ fn imports_claude_and_codex_deduplicates_resumes_and_forgets_without_touching_ve
             .items
             .iter()
             .filter_map(|item| match &item.body {
-                ChatItemBody::UserMessage { text } => Some(format!("user:{text}")),
+                ChatItemBody::UserMessage { text, .. } => Some(format!("user:{text}")),
                 ChatItemBody::AssistantMessage { text, .. } => Some(format!("assistant:{text}")),
                 _ => None,
             })
@@ -310,7 +310,7 @@ fn imports_claude_and_codex_deduplicates_resumes_and_forgets_without_touching_ve
             .items
             .iter()
             .filter_map(|item| match &item.body {
-                ChatItemBody::UserMessage { text } => Some(format!("user:{text}")),
+                ChatItemBody::UserMessage { text, .. } => Some(format!("user:{text}")),
                 ChatItemBody::AssistantMessage { text, .. } => Some(format!("assistant:{text}")),
                 _ => None,
             })

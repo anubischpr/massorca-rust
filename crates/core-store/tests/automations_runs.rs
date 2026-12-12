@@ -244,6 +244,8 @@ fn store_with_session(request_id: Option<String>) -> (Store, AutomationRow, Stri
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     store.insert_agent_session(&session).unwrap();
     (store, automation, session.id)

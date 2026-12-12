@@ -48,7 +48,10 @@ fn fake_agent() -> PathBuf {
     path
 }
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "single-test binary configures probe allowlist env before spawning any threads"
+)]
 fn allow_probing(program: &Path) {
     // SAFETY: this binary holds one test, and it calls this before it starts a service, a bridge or any thread.
     unsafe { std::env::set_var(PROBE_ALLOW, program) };
@@ -333,7 +336,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
     let held = state.chat.get(&session).expect("the transcript is held");
     assert!(held.items().iter().any(|item| matches!(
         &item.body,
-        ChatItemBody::UserMessage { text } if text == "say hello"
+        ChatItemBody::UserMessage { text, .. } if text == "say hello"
     )));
     assert!(
         text_of(held.items(), "Hello, world").is_some(),
@@ -494,6 +497,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
         text: "again".to_owned(),
         force: false,
         attachments: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -516,6 +520,8 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
         effort: None,
         fast: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

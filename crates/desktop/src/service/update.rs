@@ -1330,6 +1330,8 @@ pub(crate) mod fixtures {
             retained: false,
             released: false,
             archived: false,
+            unlisted: false,
+            side_question_of: None,
             resume: None,
             delegation: None,
             notes: Vec::new(),
@@ -1452,6 +1454,8 @@ pub(crate) mod fixtures {
             effort: None,
             fast: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         }
     }
 

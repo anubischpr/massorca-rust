@@ -222,7 +222,8 @@ fn a_chat_session_streams_a_snapshot_then_batches_with_an_append_and_pages_its_h
         assert!(
             snapshot.items.iter().any(|item| item.body
                 == ChatItemBody::UserMessage {
-                    text: "hello chat".to_owned()
+                    text: "hello chat".to_owned(),
+                    reply_to: None,
                 }
                 && item.turn.as_deref() == Some(turn.id.as_str())),
             "the prompt is in the transcript: {snapshot:?}"

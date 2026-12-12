@@ -1212,6 +1212,7 @@ fn chat_transcript() -> crate::model::chat_transcript::ChatTranscript {
                 1,
                 ChatItemBody::UserMessage {
                     text: "Fix the parser.".to_owned(),
+                    reply_to: None,
                 },
             ),
             item(
@@ -1459,6 +1460,7 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
                 1,
                 ChatItemBody::UserMessage {
                     text: "Check @agent:claude on @file:src/lib.rs with /boost".to_owned(),
+                    reply_to: None,
                 },
             ),
             item(

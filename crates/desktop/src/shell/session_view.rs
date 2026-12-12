@@ -1155,6 +1155,7 @@ impl Shell {
             text,
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1208,6 +1209,7 @@ impl Shell {
             text,
             request_id: None,
             attachments: Vec::new(),
+            reply_to: None,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();

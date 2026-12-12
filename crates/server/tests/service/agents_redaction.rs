@@ -73,6 +73,8 @@ fn seed(store: &Store) -> (String, String) {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     let (marked, plain) = (row(true), row(false));
     store.insert_agent_session(&marked).expect("marked session");

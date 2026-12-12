@@ -286,6 +286,8 @@ impl Agents {
             effort: params.effort,
             fast: params.fast,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         };
         let started = match self.start_chat_session_as(start_params.clone(), Some(&parent), grant) {
             Err(error) if error.code == codes::AGENT_CHAT_UNSUPPORTED => {
@@ -605,7 +607,7 @@ impl Agents {
             )
         } else {
             let text = bring_back_prompt(&child, &child_workspace.name, merge_commit.as_deref());
-            match self.send_prompt(&parent.id, &text, false, false, &[]) {
+            match self.send_prompt(&parent.id, &text, false, false, &[], None) {
                 Ok(_) => (true, None),
                 Err(error) => (
                     false,
@@ -1357,6 +1359,7 @@ impl Agents {
             // The service writes it and it holds no secret, so a parent run that holds vault secrets still takes it.
             host_admin: true,
             attachments_json: "[]".to_owned(),
+            reply_to_json: None,
         });
         match stored {
             Ok(row) => {
@@ -1589,6 +1592,8 @@ then report"
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         }
     }
 
@@ -2066,6 +2071,8 @@ then report"
                     fast: None,
                     account: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -2209,6 +2216,8 @@ then report"
                     effort: None,
                     fast: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Provide,
             )
@@ -2298,6 +2307,8 @@ then report"
                     effort: None,
                     fast: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Provide,
             )
@@ -2849,6 +2860,8 @@ then report"
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         let (program, args) = if cfg!(windows) {
             (
@@ -3085,6 +3098,8 @@ then report"
                     fast: None,
                     account: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -3513,6 +3528,8 @@ then report"
                     fast: None,
                     account: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Withhold("test"),
             )

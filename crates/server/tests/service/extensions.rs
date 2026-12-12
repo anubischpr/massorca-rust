@@ -317,6 +317,8 @@ fn resumable_session(store: &Store, kind: &str) -> String {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     store.insert_agent_session(&session).expect("session");
     session.id

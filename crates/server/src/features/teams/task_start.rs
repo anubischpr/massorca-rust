@@ -854,6 +854,8 @@ fn spawn_actor(
             fast: None,
             effort,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         },
         grant,
     )
@@ -997,6 +999,8 @@ fn start_room_session(
         fast: None,
         effort,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     };
     if prefer_chat {
         start_agent_session(agents, params, grant)
@@ -1598,6 +1602,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         store.insert_agent_session(&session).expect("session");
         session.id

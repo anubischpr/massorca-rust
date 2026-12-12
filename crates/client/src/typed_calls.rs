@@ -629,6 +629,7 @@ impl Client {
         let params = AgentListParams {
             workspace: workspace.map(str::to_owned),
             include_archived: false,
+            include_unlisted: false,
         };
         self.call(agents::LIST, &params).await
     }

@@ -1153,6 +1153,8 @@ impl Agents {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: params.unlisted,
+            side_question_of: params.side_question_of,
         };
         let chat_run = match &started {
             Started::Terminal(_) => None,
@@ -1880,7 +1882,7 @@ impl Agents {
         text: &str,
         force: bool,
     ) -> Result<PromptReceipt, AgentError> {
-        self.send_prompt(selector, text, force, true, &[])
+        self.send_prompt(selector, text, force, true, &[], None)
     }
 
     /// `agent.prompt` with files of the session's workspace (decision 0172). Each file is named in the text: a terminal run
@@ -1893,7 +1895,19 @@ impl Agents {
         force: bool,
         attachments: &[String],
     ) -> Result<PromptReceipt, AgentError> {
-        self.send_prompt(selector, text, force, true, attachments)
+        self.send_prompt(selector, text, force, true, attachments, None)
+    }
+
+    /// `agent.prompt` with workspace file attachments and optional referential `reply_to` metadata.
+    pub fn prompt_with_reply(
+        &self,
+        selector: &str,
+        text: &str,
+        force: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<PromptReceipt, AgentError> {
+        self.send_prompt(selector, text, force, true, attachments, reply_to)
     }
 
     /// The files a prompt names, resolved inside the workspace `workspace_id` and checked for the kind of run it goes to: a
@@ -1923,7 +1937,7 @@ impl Agents {
         text: &str,
         force: bool,
     ) -> Result<PromptReceipt, AgentError> {
-        self.send_prompt(selector, text, force, false, &[])
+        self.send_prompt(selector, text, force, false, &[], None)
     }
 
     /// The typing [`Agents::prompt`] does. `lift_queue_pauses` says the person sent it, which lifts the session's queue
@@ -1935,10 +1949,12 @@ impl Agents {
         force: bool,
         lift_queue_pauses: bool,
         attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
         launch::check_prompt(text)?;
         let row = self.resolve(selector)?;
-        let receipt = self.type_prompt(&row, text, force, lift_queue_pauses, attachments)?;
+        let receipt =
+            self.type_prompt(&row, text, force, lift_queue_pauses, attachments, reply_to)?;
         // Only the person's prompts are announced: a system prompt, such as a delegated child's report, is not work.
         if lift_queue_pauses {
             self.announce_prompt(&row.id, text);
@@ -1955,6 +1971,7 @@ impl Agents {
         force: bool,
         lift_queue_pauses: bool,
         attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
         let chat = self.run_type_of(&row.id)? == RunType::Chat;
         let files = self.attachments_in(&row.workspace_id, attachments, chat)?;
@@ -1964,7 +1981,7 @@ impl Agents {
             if !force && let Some(child) = self.writing_child(&lock(&self.inner.status), row) {
                 return Err(child_writing(&row.id, &child));
             }
-            return self.chat_prompt(row, text, &files, force, lift_queue_pauses);
+            return self.chat_prompt(row, text, &files, force, lift_queue_pauses, reply_to);
         }
         // The readiness check and the copy of the input rules happen under the status lock. The write does not: it can
         // wait for the agent to read, and the agent's own hook reports need the lock to return.
@@ -2771,6 +2788,8 @@ impl Agents {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         let starts_as_admin = matches!(grant, SecretGrant::Provide);
         let run_type = if imported.reference_only {
@@ -3954,6 +3973,8 @@ fn record(
         retained: row.retained,
         released: row.released_at.is_some(),
         archived,
+        unlisted: row.unlisted,
+        side_question_of: row.side_question_of,
         mode_source: row.mode.source.as_deref().map(mode_source_of),
         pending_permission_mode: row.pending_permission_mode,
         resume: Some(resume),
@@ -4647,6 +4668,8 @@ pub(crate) mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&stale).unwrap();
         agents
@@ -4863,6 +4886,8 @@ pub(crate) mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&session).unwrap();
         lock(&agents.inner.status).insert(
@@ -4907,6 +4932,8 @@ pub(crate) mod tests {
             effort: None,
             fast: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         }
     }
 
@@ -5321,6 +5348,8 @@ pub(crate) mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&session).unwrap();
         let project = agents
@@ -5576,6 +5605,8 @@ pub(crate) mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         let end = RunExit {
@@ -5657,6 +5688,8 @@ pub(crate) mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
 
@@ -5699,6 +5732,8 @@ mod release_tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         }
     }
 
@@ -5868,6 +5903,8 @@ mod release_tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         let _ = agents
@@ -6202,6 +6239,8 @@ mod extension_runtime_tests {
                 pending_permission_mode: None,
                 retained: false,
                 released_at: None,
+                unlisted: false,
+                side_question_of: None,
             })
             .unwrap();
         let decl = crate::built_ins()
@@ -6313,6 +6352,8 @@ mod extension_runtime_tests {
                     pending_permission_mode: None,
                     retained: false,
                     released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 &massorca_core_store::SessionOrigin::default(),
                 Some("run-1"),
@@ -6692,6 +6733,8 @@ mod extension_runtime_tests {
                     fast: None,
                     account: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -6824,6 +6867,8 @@ mod extension_runtime_tests {
                     fast: None,
                     account: None,
                     trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
                 },
                 SecretGrant::Withhold("test"),
             )
@@ -6896,6 +6941,8 @@ mod extension_runtime_tests {
                 pending_permission_mode: None,
                 retained: false,
                 released_at: None,
+                unlisted: false,
+                side_question_of: None,
             };
             agents.store().insert_agent_session(&row).unwrap();
             std::fs::create_dir_all(paths::run_dir(profile.path(), id)).unwrap();

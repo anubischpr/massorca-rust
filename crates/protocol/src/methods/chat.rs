@@ -242,12 +242,26 @@ pub struct ChatItem {
     pub body: ChatItemBody,
 }
 
+/// Reference to an earlier transcript item attached to a user reply or quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReplyRef {
+    pub item_id: String,
+    pub speaker: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_excerpt: bool,
+}
+
 /// What an item is, tagged by `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatItemBody {
     /// A prompt the person sent (`agent.chat.start`, `agent.prompt` or a delivered queue item).
-    UserMessage { text: String },
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<ChatReplyRef>,
+    },
     /// Text the agent wrote. It grows by `append` updates while `state` is `running`.
     AssistantMessage { text: String, state: MessageState },
     /// The agent's reasoning, when the CLI shares it.

@@ -29,6 +29,7 @@ pub enum WorkTabKind {
     Browser,
     Markdown,
     MobileEmulator,
+    SideQuestion,
 }
 
 impl WorkTabKind {
@@ -46,6 +47,7 @@ impl WorkTabKind {
             Self::Browser => "New browser tab",
             Self::Markdown => "New Markdown",
             Self::MobileEmulator => "New mobile emulator",
+            Self::SideQuestion => "Side question",
         }
     }
 
@@ -55,6 +57,7 @@ impl WorkTabKind {
             Self::Browser => IconName::Globe,
             Self::Markdown => IconName::FileText,
             Self::MobileEmulator => IconName::Smartphone,
+            Self::SideQuestion => IconName::MessageSquare,
         }
     }
 }

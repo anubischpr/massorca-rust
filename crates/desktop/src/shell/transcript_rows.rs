@@ -41,7 +41,7 @@ pub(super) fn transcript_rows(
 fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
-        wire::ChatItemBody::UserMessage { text } => TranscriptRow::UserMessage {
+        wire::ChatItemBody::UserMessage { text, .. } => TranscriptRow::UserMessage {
             id,
             text: text.clone().into(),
         },
@@ -359,6 +359,7 @@ mod tests {
                         1,
                         wire::ChatItemBody::UserMessage {
                             text: "set it up".to_owned(),
+                            reply_to: None,
                         },
                     ),
                     100,
@@ -392,6 +393,7 @@ mod tests {
                     1,
                     wire::ChatItemBody::UserMessage {
                         text: "later".to_owned(),
+                        reply_to: None,
                     },
                 ),
                 100,
@@ -413,6 +415,7 @@ mod tests {
                     1,
                     wire::ChatItemBody::UserMessage {
                         text: "Fix it.".to_owned(),
+                        reply_to: None,
                     },
                 ),
                 item(
@@ -459,6 +462,7 @@ mod tests {
                 9,
                 wire::ChatItemBody::UserMessage {
                     text: "later".to_owned(),
+                    reply_to: None,
                 },
             )],
             Some(turn("t1", 2, wire::TurnState::Running)),

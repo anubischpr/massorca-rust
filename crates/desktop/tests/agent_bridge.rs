@@ -1340,6 +1340,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
         text: "again".to_owned(),
         force: false,
         attachments: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -1362,6 +1363,8 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
         effort: None,
         fast: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

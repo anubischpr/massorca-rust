@@ -340,6 +340,8 @@ fn exited_session(home: &Path, workspace: &str) -> String {
         pending_permission_mode: None,
         retained: false,
         released_at: None,
+        unlisted: false,
+        side_question_of: None,
     };
     store.insert_agent_session(&row).expect("the session");
     row.id
@@ -608,6 +610,8 @@ async fn agent_forget_rejects_live_session_without_stop_if_running_and_deletes_w
             fast: None,
             account: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         })
         .await
         .expect("start live terminal session");

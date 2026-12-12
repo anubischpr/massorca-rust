@@ -359,7 +359,7 @@ impl Agents {
 
     /// Opens a turn with the person's `text` in the journal, then writes it to the run.
     fn send_chat_text(&self, session: &str, run: &ChatRun, text: &str) -> Result<(), AgentError> {
-        self.send_chat_prompt(session, run, text, &[], true)
+        self.send_chat_prompt(session, run, text, &[], true, None)
             .map(drop)
     }
 
@@ -374,10 +374,26 @@ impl Agents {
         text: &str,
         files: &[Attachment],
         force: bool,
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<usize, AgentError> {
         let typed = attachments::with_mentions(text, run.mention.as_deref(), files);
+        let wire_text = match reply_to {
+            Some(reply) if reply.is_excerpt && !reply.preview.trim().is_empty() => {
+                format!(
+                    "[Quoting {} (ref {}): \"{}\"]\n\n{typed}",
+                    reply.speaker,
+                    reply.item_id,
+                    reply.preview.trim()
+                )
+            }
+            Some(reply) => format!(
+                "[Replying to {} (ref {})]\n\n{typed}",
+                reply.speaker, reply.item_id
+            ),
+            None => typed.clone(),
+        };
         // The mentions may take the text over the prompt limit, as on a terminal run (decision 0172).
-        crate::launch::check_prompt(&typed)?;
+        crate::launch::check_prompt(&wire_text)?;
         // The images are read, and the dialect checked, before the journal takes the prompt: a refusal opens no turn.
         let images = Self::prompt_images(run, files)?;
         let mut refused = false;
@@ -385,10 +401,10 @@ impl Agents {
         let mut bytes = Vec::new();
         self.change_journal(session, |writer| {
             if !writer.busy() {
-                writer.start_turn(&typed)?;
+                writer.start_turn_with_reply(&typed, reply_to.cloned())?;
             } else if force {
                 // Shown at once; its turn ends with the running one (decision 0101, D7).
-                writer.hold_turn(&typed)?;
+                writer.hold_turn_with_reply(&typed, reply_to.cloned())?;
             } else {
                 refused = true;
                 return Ok(());
@@ -396,9 +412,9 @@ impl Agents {
             // Only a prompt the journal took is encoded: an adapter that holds prompts keeps no trace of a refused one.
             let mut adapter = lock(&run.adapter);
             let message = if images.is_empty() {
-                Some(adapter.encode_prompt(&typed))
+                Some(adapter.encode_prompt(&wire_text))
             } else {
-                adapter.encode_prompt_with_images(&typed, &images)
+                adapter.encode_prompt_with_images(&wire_text, &images)
             };
             match message {
                 Some(message) => bytes = message,
@@ -459,6 +475,7 @@ impl Agents {
         files: &[Attachment],
         force: bool,
         lift_queue_pauses: bool,
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
         // A bring-back merging into the workspace holds it, force or not (0055).
         self.refuse_while_merging(&row.workspace_id)?;
@@ -475,7 +492,7 @@ impl Agents {
                 ),
             ));
         }
-        let bytes = self.send_chat_prompt(&row.id, &run, text, files, force)?;
+        let bytes = self.send_chat_prompt(&row.id, &run, text, files, force, reply_to)?;
         if lift_queue_pauses {
             self.lift_pauses(&row.id);
         }
@@ -501,12 +518,13 @@ impl Agents {
         text: &str,
         files: &[Attachment],
         force: bool,
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<(), AgentError> {
         let run = self
             .chat_run(session)
             .filter(|run| !run.pipe.has_exited())
             .ok_or_else(|| not_live(session))?;
-        self.send_chat_prompt(session, &run, text, files, force)
+        self.send_chat_prompt(session, &run, text, files, force, reply_to)
             .map(drop)
     }
 
@@ -1431,6 +1449,8 @@ mod tests {
                 pending_permission_mode: None,
                 retained: false,
                 released_at: None,
+                unlisted: false,
+                side_question_of: None,
             };
             let run_id = new_id();
             agents

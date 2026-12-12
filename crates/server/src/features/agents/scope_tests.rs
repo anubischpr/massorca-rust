@@ -98,6 +98,8 @@ fn fixture() -> Fixture {
                 pending_permission_mode: None,
                 retained: false,
                 released_at: None,
+                unlisted: false,
+                side_question_of: None,
             })
             .unwrap();
     }
@@ -316,6 +318,8 @@ fn a_run_pick_is_refused_for_a_worktree_parent_and_allowed_for_a_folder_parent()
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         })
         .unwrap();
     let run = run_principal();

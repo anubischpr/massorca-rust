@@ -290,6 +290,8 @@ fn start_params(
         effort,
         account: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

@@ -101,6 +101,7 @@ mod tests {
     fn text_that_only_mentions_the_path_records_nothing() {
         let user = ChatItemBody::UserMessage {
             text: format!("please write {PATH}"),
+            reply_to: None,
         };
         let assistant = ChatItemBody::AssistantMessage {
             text: format!("I wrote {PATH}"),

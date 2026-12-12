@@ -101,6 +101,8 @@ fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
             fast: None,
             effort: None,
             trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
         },
     };
     assert_wire(
@@ -245,6 +247,7 @@ fn subscribe_and_history_params_omit_absent_cursors() {
                 1,
                 ChatItemBody::UserMessage {
                     text: "hi".to_owned(),
+                    reply_to: None,
                 },
             )],
             has_older: false,

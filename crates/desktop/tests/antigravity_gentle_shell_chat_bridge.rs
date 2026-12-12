@@ -410,6 +410,7 @@ async fn verify_antigravity(fake: &Path, root: &Path) {
             text: "long task".to_owned(),
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         })
         .await
         .expect("second prompt accepted");
@@ -468,6 +469,7 @@ async fn verify_antigravity(fake: &Path, root: &Path) {
             text: "after resume".to_owned(),
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         })
         .await
         .expect("resumed prompt");
@@ -628,6 +630,7 @@ async fn verify_gentle_shell(fake: &Path, root: &Path) {
             text: "long task".to_owned(),
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         })
         .await
         .expect("second prompt accepted");
@@ -686,6 +689,7 @@ async fn verify_gentle_shell(fake: &Path, root: &Path) {
             text: "continue".to_owned(),
             force: false,
             attachments: Vec::new(),
+            reply_to: None,
         })
         .await
         .expect("gs resumed prompt");
@@ -739,5 +743,7 @@ fn base_start_params() -> AgentStartParams {
         fast: None,
         account: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }

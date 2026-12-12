@@ -51,6 +51,19 @@ impl Agents {
         host_admin: bool,
         attachments: &[String],
     ) -> Result<QueuedPrompt, AgentError> {
+        self.queue_add_with_reply(selector, text, request_id, host_admin, attachments, None)
+    }
+
+    /// [`Agents::queue_add_with_attachments`] with optional referential `reply_to` metadata.
+    pub fn queue_add_with_reply(
+        &self,
+        selector: &str,
+        text: &str,
+        request_id: Option<&str>,
+        host_admin: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<QueuedPrompt, AgentError> {
         launch::check_prompt(text)?;
         let row = self.resolve(selector)?;
         // A chat session reports its activity through its journal, whatever its kind declares (decision 0101).
@@ -93,6 +106,15 @@ impl Agents {
         // The files are checked now and again when the prompt is typed (decision 0172).
         self.attachments_in(&row.workspace_id, attachments, chat)?;
         let attachments_json = attachments_json(attachments)?;
+        let reply_to_json = reply_to
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| {
+                AgentError::new(
+                    codes::AGENT_PROMPT_INVALID,
+                    format!("reply reference could not be serialized: {error}"),
+                )
+            })?;
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: row.id.clone(),
@@ -101,6 +123,7 @@ impl Agents {
             at: now_ms(),
             host_admin,
             attachments_json,
+            reply_to_json,
         })?;
         self.notify(Change::Queue(row.id.clone()));
         let shown = self.queued_item(&mut live, &row.id, &stored.id)?;
@@ -286,6 +309,7 @@ enum Target {
         text: String,
         files: Vec<Attachment>,
         force: bool,
+        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
     },
 }
 
@@ -496,6 +520,10 @@ impl Agents {
                 text: item.text.clone(),
                 files,
                 force,
+                reply_to: item
+                    .reply_to_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok()),
             },
         })
     }
@@ -551,9 +579,12 @@ impl Agents {
                     TerminalError::Exited | TerminalError::NotFound => not_live(&delivery.session),
                     other => AgentError::from(other),
                 }),
-            Target::Chat { text, files, force } => {
-                self.deliver_chat_text(&delivery.session, text, files, *force)
-            }
+            Target::Chat {
+                text,
+                files,
+                force,
+                reply_to,
+            } => self.deliver_chat_text(&delivery.session, text, files, *force, reply_to.as_ref()),
         };
         self.finish_delivery(&delivery.session, &delivery.item, written.clone(), true);
         // A queued prompt is the person's, so it reaches the prompt listener like a typed one (decision 0118).
@@ -861,6 +892,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         row.id
@@ -909,6 +942,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
 
@@ -947,6 +982,7 @@ mod tests {
                     at: now_ms(),
                     host_admin: false,
                     attachments_json: "[]".to_owned(),
+                    reply_to_json: None,
                 })
                 .unwrap();
         }
@@ -1219,6 +1255,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         let kept = agents
@@ -1231,6 +1269,7 @@ mod tests {
                 at: now_ms(),
                 host_admin: false,
                 attachments_json: "[]".to_owned(),
+                reply_to_json: None,
             })
             .unwrap();
 
@@ -1266,6 +1305,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         row.id
@@ -1363,6 +1404,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         row.id

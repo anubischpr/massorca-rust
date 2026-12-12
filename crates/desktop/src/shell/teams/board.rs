@@ -2555,6 +2555,7 @@ mod tests {
                             at_ms: 2,
                             body: ChatItemBody::UserMessage {
                                 text: "Review src/lib.rs".into(),
+                                reply_to: None,
                             },
                         },
                         ChatItem {

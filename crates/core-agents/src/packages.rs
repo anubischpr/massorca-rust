@@ -258,6 +258,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         agents.store().insert_agent_session(&row).unwrap();
         row

@@ -265,22 +265,40 @@ impl<'a> JournalWriter<'a> {
     /// Opens a turn for the person's `text`: a running turn item, then the `user_message` that opened it. Returns the
     /// turn id. A turn still open is ended `unverifiable` first: nothing says how it ended.
     pub(crate) fn start_turn(&mut self, text: &str) -> Result<String, StoreError> {
+        self.start_turn_with_reply(text, None)
+    }
+
+    /// Opens a turn for the person's `text` with optional referential `reply_to` metadata.
+    pub(crate) fn start_turn_with_reply(
+        &mut self,
+        text: &str,
+        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<String, StoreError> {
         if self.state.turn_running() {
             self.end_turn(TurnState::Unverifiable, None)?;
         }
-        self.open_new_turn(text, false)
+        self.open_new_turn(text, false, reply_to)
     }
 
     /// Opens a turn for a prompt handed to the CLI while a turn runs (decision 0101, D7): its turn item and its
     /// `user_message` show at once, and the turn ends with the running one. Without a running turn it is an ordinary
     /// turn.
-    pub(crate) fn hold_turn(&mut self, text: &str) -> Result<String, StoreError> {
+    pub(crate) fn hold_turn_with_reply(
+        &mut self,
+        text: &str,
+        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<String, StoreError> {
         let held = self.state.open_turn.is_some();
-        self.open_new_turn(text, held)
+        self.open_new_turn(text, held, reply_to)
     }
 
     /// Adds a running turn item and the `user_message` that opened it; `held` keeps it beside the open turn.
-    fn open_new_turn(&mut self, text: &str, held: bool) -> Result<String, StoreError> {
+    fn open_new_turn(
+        &mut self,
+        text: &str,
+        held: bool,
+        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+    ) -> Result<String, StoreError> {
         let turn_id = uuid::Uuid::now_v7().to_string();
         let user_id = uuid::Uuid::now_v7().to_string();
         let turn = ChatItemBody::Turn(Turn {
@@ -297,6 +315,7 @@ impl<'a> JournalWriter<'a> {
             None,
             &ChatItemBody::UserMessage {
                 text: text.to_owned(),
+                reply_to,
             },
         )?;
         if held {
@@ -714,6 +733,8 @@ mod tests {
             pending_permission_mode: None,
             retained: false,
             released_at: None,
+            unlisted: false,
+            side_question_of: None,
         };
         store
             .insert_agent_session_with_origin(&row, &SessionOrigin::default(), Some("run"))

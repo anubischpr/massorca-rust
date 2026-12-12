@@ -97,7 +97,10 @@ fn script() -> Vec<Value> {
     ]
 }
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "single-test binary configures process env before spawning any threads"
+)]
 fn set_process_env(vars: &[(&str, &Path)]) {
     for (name, value) in vars {
         // SAFETY: this binary holds one test, and it calls this before it starts a service, a bridge or any thread.
@@ -257,6 +260,8 @@ fn base_agent_start_params() -> AgentStartParams {
         fast: None,
         account: None,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

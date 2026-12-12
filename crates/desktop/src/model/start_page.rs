@@ -244,6 +244,8 @@ pub fn start_params(
         fast: options.fast,
         effort: options.effort,
         trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
     }
 }
 

@@ -227,7 +227,7 @@ pub(super) fn build_transcript_entries(
     let mut entries = Vec::new();
     for item in items {
         match &item.body {
-            ChatItemBody::UserMessage { text } if !text.trim().is_empty() => {
+            ChatItemBody::UserMessage { text, .. } if !text.trim().is_empty() => {
                 entries.push(DetailTranscriptEntry {
                     label: "Prompt".to_owned(),
                     body: text.trim().to_owned(),
@@ -1119,6 +1119,7 @@ impl Shell {
                         text,
                         force: false,
                         attachments: Vec::new(),
+                        reply_to: None,
                     })
                     .await
                     .err()
@@ -1238,6 +1239,7 @@ mod tests {
                             1,
                             ChatItemBody::UserMessage {
                                 text: "Check endpoints".into(),
+                                reply_to: None,
                             },
                         ),
                         chat_item(
