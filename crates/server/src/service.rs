@@ -30,6 +30,7 @@ use massorca_profile::{Profile, RootAccess, ensure_dir, local_socket_name, secur
 use massorca_protocol::PeerInfo;
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_AGENT_CHANGED, TOPIC_AGENT_QUEUE_CHANGED,
+    TOPIC_WORKSPACE_SWARM_CHANGED,
 };
 use massorca_protocol::methods::service::ServiceInfo;
 use tokio::sync::broadcast;
@@ -751,6 +752,14 @@ fn agent_listener(
                 });
                 return;
             }
+            // A Workspace Swarm change is announced under its coordinator session id.
+            Change::SwarmChanged(coordinator_session_id) => {
+                events.publish(ChangeEvent {
+                    topic: TOPIC_WORKSPACE_SWARM_CHANGED.to_owned(),
+                    id: coordinator_session_id.clone(),
+                });
+                return;
+            }
         };
         events.publish(ChangeEvent {
             topic: TOPIC_AGENT_CHANGED.to_owned(),
@@ -929,6 +938,23 @@ mod agent_queue_event_tests {
             assert!(
                 watcher.try_recv().is_err(),
                 "no watcher receives a queue change"
+            );
+
+            listener(Change::SwarmChanged("coord-1".to_owned()));
+            let swarm_event = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+                .await
+                .expect("the swarm event arrives")
+                .expect("the bus is open");
+            assert_eq!(
+                swarm_event,
+                ChangeEvent {
+                    topic: super::TOPIC_WORKSPACE_SWARM_CHANGED.to_owned(),
+                    id: "coord-1".to_owned(),
+                }
+            );
+            assert!(
+                watcher.try_recv().is_err(),
+                "no watcher receives a swarm change"
             );
         });
     }

@@ -16,7 +16,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use massorca_core_agents::{Agents, KindDecl};
 use massorca_core_store::{BotRow, Store};
 use massorca_protocol::methods::agents::{
-    AgentDelegateParams, AgentKind, AutoRouteCandidate, AutoRouteDecision, PackageState,
+    AgentDelegateParams, AgentKind, AgentModel, AutoRouteCandidate, AutoRouteDecision, PackageState,
 };
 use massorca_protocol::methods::usage::{
     AccountUsage, HOST_ACCOUNT, UsageState, UsageWindow, WindowKind,
@@ -537,10 +537,16 @@ pub(super) fn route_agent_delegate_smart_with_role(
         &loads,
     )?;
     let reservation = KindReservation::acquire(&decision.chosen_kind);
+    let winner_account = candidates
+        .iter()
+        .find(|c| c.kind == decision.chosen_kind)
+        .and_then(|c| c.account.as_deref());
     let profile = TaskProfile::assess(&params.prompt, role, params.read_only);
     let (model, effort) = match agents.declared_kind(&decision.chosen_kind) {
-        Ok(decl) => select_model_and_effort(
+        Ok(decl) => select_model_and_effort_for_agents(
+            agents,
             &decl,
+            winner_account,
             profile,
             params.model.as_deref(),
             params.effort.as_deref(),
@@ -603,8 +609,19 @@ pub(super) fn route_swarm_worker(
             batch_loads,
         )
     {
+        let winner_account = candidates
+            .iter()
+            .find(|c| c.kind == winner.kind)
+            .and_then(|c| c.account.as_deref());
         let (model, effort) = match agents.declared_kind(&winner.kind) {
-            Ok(decl) => select_model_and_effort(&decl, profile, None, None),
+            Ok(decl) => select_model_and_effort_for_agents(
+                agents,
+                &decl,
+                winner_account,
+                profile,
+                None,
+                None,
+            ),
             Err(_) => (None, None),
         };
         return Ok(SwarmWorkerSelection {
@@ -615,7 +632,14 @@ pub(super) fn route_swarm_worker(
         });
     }
     let (model, effort) = match agents.declared_kind(fallback_kind) {
-        Ok(decl) => select_model_and_effort(&decl, profile, fallback_model, fallback_effort),
+        Ok(decl) => select_model_and_effort_for_agents(
+            agents,
+            &decl,
+            None,
+            profile,
+            fallback_model,
+            fallback_effort,
+        ),
         Err(_) => (
             fallback_model.map(str::to_owned),
             fallback_effort.map(str::to_owned),
@@ -729,20 +753,83 @@ pub(super) fn decision_note(decision: &AutoRouteDecision) -> String {
     )
 }
 
+/// Selects `(model, effort)` for an explicit `kind` when either `explicit_model` or `explicit_effort` is `None`,
+/// assessing the prompt with [`TaskProfile::assess`] and combining live-discovered models with declared choices.
+pub(super) fn select_options_for_kind(
+    agents: &Agents,
+    kind: &str,
+    prompt: &str,
+    role: Option<&str>,
+    read_only: bool,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if explicit_model.is_some() && explicit_effort.is_some() {
+        return (
+            explicit_model.map(str::to_owned),
+            explicit_effort.map(str::to_owned),
+        );
+    }
+    let profile = TaskProfile::assess(prompt, role, read_only);
+    match agents.declared_kind(kind) {
+        Ok(decl) => select_model_and_effort_for_agents(
+            agents,
+            &decl,
+            None,
+            profile,
+            explicit_model,
+            explicit_effort,
+        ),
+        Err(_) => (
+            explicit_model.map(str::to_owned),
+            explicit_effort.map(str::to_owned),
+        ),
+    }
+}
+
+/// Selects a valid `(model, effort)` pair for `decl` matching `profile`, combining live-discovered models from
+/// [`Agents::agent_models`] with `decl.model.choices` and preserving any caller-supplied explicit values.
+pub(super) fn select_model_and_effort_for_agents(
+    agents: &Agents,
+    decl: &KindDecl,
+    account: Option<&str>,
+    profile: TaskProfile,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let listed = agents
+        .agent_models(&decl.id, account, false)
+        .ok()
+        .map(|view| view.models)
+        .unwrap_or_default();
+    select_model_and_effort_with_listed(decl, &listed, profile, explicit_model, explicit_effort)
+}
+
 /// Selects a valid `(model, effort)` pair for `decl` matching `profile`, preserving any caller-supplied explicit values.
+#[cfg(test)]
 pub(super) fn select_model_and_effort(
     decl: &KindDecl,
     profile: TaskProfile,
     explicit_model: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    select_model_and_effort_with_listed(decl, &[], profile, explicit_model, explicit_effort)
+}
+
+pub(super) fn select_model_and_effort_with_listed(
+    decl: &KindDecl,
+    listed: &[AgentModel],
+    profile: TaskProfile,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
     let model = match explicit_model {
         Some(m) => Some(m.to_owned()),
-        None => choose_model_for_tier(decl, profile.tier()),
+        None => choose_model_for_tier(decl, listed, profile.tier()),
     };
     let effort = match explicit_effort {
         Some(e) => Some(e.to_owned()),
-        None => choose_effort_for_profile(decl, model.as_deref(), profile),
+        None => choose_effort_for_profile(decl, listed, model.as_deref(), profile),
     };
     if decl
         .option_args(model.as_deref(), effort.as_deref())
@@ -753,26 +840,40 @@ pub(super) fn select_model_and_effort(
     if decl.option_args(model.as_deref(), None).is_ok() {
         return (model, None);
     }
+    if decl.option_args(None, effort.as_deref()).is_ok() {
+        return (None, effort);
+    }
     (None, None)
+}
+
+fn has_model_token(id: &str, label: &str, keywords: &[&str]) -> bool {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_label = label.to_ascii_lowercase();
+    lower_id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .chain(lower_label.split(|c: char| !c.is_ascii_alphanumeric()))
+        .any(|token| !token.is_empty() && keywords.contains(&token))
 }
 
 fn is_lightweight_model(id: &str, label: &str, efforts: Option<&[String]>) -> bool {
     if efforts.is_some_and(|list| list.is_empty()) {
         return true;
     }
-    let key = format!("{} {}", id.to_ascii_lowercase(), label.to_ascii_lowercase());
-    [
-        "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast",
-    ]
-    .iter()
-    .any(|kw| key.contains(kw))
+    has_model_token(
+        id,
+        label,
+        &[
+            "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast",
+        ],
+    )
 }
 
 fn is_heavy_model(id: &str, label: &str) -> bool {
-    let key = format!("{} {}", id.to_ascii_lowercase(), label.to_ascii_lowercase());
-    ["opus", "astra", "ultra", "pro", "fable"]
-        .iter()
-        .any(|kw| key.contains(kw))
+    has_model_token(
+        id,
+        label,
+        &["opus", "astra", "ultra", "pro", "fable", "max"],
+    )
 }
 
 fn choose_model_from_choices<T>(
@@ -880,8 +981,24 @@ fn select_model_and_effort_for_view(
     (model, effort)
 }
 
-fn choose_model_for_tier(decl: &KindDecl, tier: TaskTier) -> Option<String> {
+fn choose_model_for_tier(decl: &KindDecl, listed: &[AgentModel], tier: TaskTier) -> Option<String> {
     let model_decl = decl.model.as_ref()?;
+    if !listed.is_empty() {
+        let standalone: Vec<&AgentModel> = listed
+            .iter()
+            .filter(|m| m.variants.is_empty() && decl.option_args(Some(&m.id), None).is_ok())
+            .collect();
+        if let Some(chosen) = choose_model_from_choices(
+            &standalone,
+            tier,
+            |c| c.id.as_str(),
+            |c| c.label.as_str(),
+            |c| c.default,
+            |c| c.efforts.as_deref(),
+        ) {
+            return Some(chosen.id.clone());
+        }
+    }
     choose_model_from_choices(
         &model_decl.choices,
         tier,
@@ -895,23 +1012,26 @@ fn choose_model_for_tier(decl: &KindDecl, tier: TaskTier) -> Option<String> {
 
 fn choose_effort_for_profile(
     decl: &KindDecl,
+    listed: &[AgentModel],
     selected_model: Option<&str>,
     profile: TaskProfile,
 ) -> Option<String> {
     let effort_decl = decl.effort.as_ref()?;
-    let model_efforts = selected_model.and_then(|model_id| {
+    let listed_choice =
+        selected_model.and_then(|model_id| listed.iter().find(|m| m.id == model_id));
+    let declared_choice = selected_model.and_then(|model_id| {
         decl.model
             .as_ref()
             .and_then(|m| m.choices.iter().find(|c| c.id == model_id))
-            .and_then(|c| c.efforts.as_deref())
     });
+    let model_efforts = listed_choice
+        .and_then(|m| m.efforts.as_deref())
+        .or_else(|| declared_choice.and_then(|c| c.efforts.as_deref()));
+    let default_effort = listed_choice
+        .and_then(|m| m.default_effort.as_deref())
+        .or(effort_decl.default.as_deref());
     let allowed_levels: Vec<&str> = effort_decl.levels.iter().map(|l| l.id.as_str()).collect();
-    pick_effort_from_levels(
-        &allowed_levels,
-        model_efforts,
-        effort_decl.default.as_deref(),
-        profile,
-    )
+    pick_effort_from_levels(&allowed_levels, model_efforts, default_effort, profile)
 }
 
 fn enrich_decision_reason(

@@ -88,6 +88,7 @@ pub(super) struct WorkPanelSwarmState {
     inspecting_member: BTreeMap<String, String>,
     watching_sessions: BTreeSet<String>,
     dismissed_missions: BTreeSet<String>,
+    seen_board_seq: BTreeMap<String, i64>,
 }
 
 impl WorkPanelSwarmState {
@@ -142,7 +143,80 @@ impl Shell {
         self.side_questions
             .selection
             .select_swarm(workspace, mission_id);
+        self.mark_swarm_board_seen_if_active(mission_id, cx);
         cx.notify();
+    }
+
+    /// Returns why `mission_id`'s Swarm tab cannot be closed manually yet, or `None` when it can be closed.
+    pub(super) fn swarm_tab_close_reason(&self, mission_id: &str, cx: &App) -> Option<String> {
+        let state = self.store.read(cx).state();
+        let snapshot = state
+            .workspace_swarms
+            .values()
+            .find(|snap| snap.mission.id == mission_id)?;
+        let active_workers = snapshot
+            .members
+            .iter()
+            .filter(|member| {
+                !matches!(
+                    member.role,
+                    WorkspaceSwarmMemberRole::Monitor | WorkspaceSwarmMemberRole::Coordinator
+                ) && matches!(
+                    member.state,
+                    WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Waiting
+                )
+            })
+            .count();
+        let seen_seq = self
+            .work_panel_swarm
+            .seen_board_seq
+            .get(mission_id)
+            .copied()
+            .unwrap_or(0);
+        let has_unread_board = snapshot.head_seq > seen_seq;
+        match (active_workers, has_unread_board) {
+            (0, false) => None,
+            (0, true) => Some(
+                "Cannot close while unread Swarm Board messages remain — open the Board tab to review."
+                    .to_owned(),
+            ),
+            (1, true) => Some(
+                "Cannot close while 1 active worker and unread Swarm Board messages remain."
+                    .to_owned(),
+            ),
+            (n, true) => Some(format!(
+                "Cannot close while {n} active workers and unread Swarm Board messages remain."
+            )),
+            (1, false) => {
+                Some("Cannot close while 1 active worker is still running.".to_owned())
+            }
+            (n, false) => Some(format!(
+                "Cannot close while {n} active workers are still running."
+            )),
+        }
+    }
+
+    fn mark_swarm_board_seen_if_active(&mut self, mission_id: &str, cx: &App) {
+        if self.work_panel_swarm.tab_for(mission_id) != WorkspaceSwarmPanelTab::Board {
+            return;
+        }
+        let head_seq = self
+            .store
+            .read(cx)
+            .state()
+            .workspace_swarms
+            .values()
+            .find(|snap| snap.mission.id == mission_id)
+            .map(|snap| snap.head_seq)
+            .unwrap_or(0);
+        let entry = self
+            .work_panel_swarm
+            .seen_board_seq
+            .entry(mission_id.to_owned())
+            .or_insert(0);
+        if head_seq > *entry {
+            *entry = head_seq;
+        }
     }
 
     /// Dismisses a Workspace Swarm tab from `workspace`'s Work panel strip without cancelling the mission.
@@ -152,6 +226,9 @@ impl Shell {
         mission_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.swarm_tab_close_reason(mission_id, cx).is_some() {
+            return;
+        }
         self.work_panel_swarm
             .dismissed_missions
             .insert(mission_id.to_owned());
@@ -163,15 +240,29 @@ impl Shell {
     /// Prunes stale dismissed mission IDs when Workspace Swarm snapshots update, leaving `WorkPanel`
     /// closed until the user clicks the Swarm link in the session view.
     pub(super) fn sync_workspace_swarms(&mut self, cx: &mut Context<Self>) {
-        let state = self.store.read(cx).state();
-        let active_mission_ids: BTreeSet<String> = state
-            .workspace_swarms
-            .values()
-            .map(|snap| snap.mission.id.clone())
-            .collect();
+        let active_mission_ids: BTreeSet<String> = {
+            let state = self.store.read(cx).state();
+            state
+                .workspace_swarms
+                .values()
+                .map(|snap| snap.mission.id.clone())
+                .collect()
+        };
         self.work_panel_swarm
             .dismissed_missions
             .retain(|id| active_mission_ids.contains(id));
+        self.work_panel_swarm
+            .seen_board_seq
+            .retain(|id, _| active_mission_ids.contains(id));
+        if let Some(workspace) = self.model.current_workspace().map(str::to_owned)
+            && let Some(mission_id) = self
+                .side_questions
+                .selection
+                .selected_swarm(&workspace)
+                .map(str::to_owned)
+        {
+            self.mark_swarm_board_seen_if_active(&mission_id, cx);
+        }
     }
 
     /// Opens `Region::WorkPanel` and selects `mission_id`'s `Swarm` tab for `workspace_id`.
@@ -185,6 +276,7 @@ impl Shell {
         self.side_questions
             .selection
             .select_swarm(workspace_id, mission_id);
+        self.mark_swarm_board_seen_if_active(mission_id, cx);
         self.model.show_region(Region::WorkPanel);
         cx.notify();
     }
@@ -295,6 +387,7 @@ impl Shell {
             let next = WorkspaceSwarmPanelTab::from_index(index);
             let _ = shell_tab.update(cx, |shell, cx| {
                 shell.work_panel_swarm.set_tab(&mission_key, next);
+                shell.mark_swarm_board_seen_if_active(&mission_key, cx);
                 cx.notify();
             });
         });
@@ -2153,8 +2246,46 @@ mod tests {
         draw(probe_cx);
         assert!(probe_cx.debug_bounds("workspace-swarm-overview").is_some());
 
+        // Active non-monitor workers prevent closing the Swarm tab with a clear tooltip reason.
+        rig.shell.update(probe_cx, |shell, cx| {
+            assert!(shell.swarm_tab_close_reason("m1", cx).is_some());
+            shell.close_workspace_swarm_tab("w1", "m1", cx);
+            let state = shell.store.read(cx).state();
+            assert_eq!(shell.workspace_swarm_tabs(state, "w1").len(), 1);
+        });
+
+        // Once workers finish and unread board messages are present, closing stays blocked until Board is viewed.
+        let mut finished_with_unread = sample_snapshot(8);
+        for member in &mut finished_with_unread.members {
+            if !matches!(
+                member.role,
+                WorkspaceSwarmMemberRole::Monitor | WorkspaceSwarmMemberRole::Coordinator
+            ) {
+                member.state = WorkspaceSwarmMemberState::Done;
+            }
+        }
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(finished_with_unread),
+            })
+            .expect("swarm");
+        probe_cx.run_until_parked();
+
+        rig.shell.read_with(probe_cx, |shell, cx| {
+            let reason = shell
+                .swarm_tab_close_reason("m1", cx)
+                .expect("unread board blocks close");
+            assert!(reason.contains("unread Swarm Board"), "{reason}");
+        });
+
+        // Viewing the Board tab marks messages as seen; closing then dismisses the tab cleanly.
+        click(probe_cx, "segment-label-1");
+        draw(probe_cx);
+
         // Closing the Swarm tab in the strip hides it without removing store snapshot; re-selecting restores it.
         rig.shell.update(probe_cx, |shell, cx| {
+            assert_eq!(shell.swarm_tab_close_reason("m1", cx), None);
             let state = shell.store.read(cx).state();
             assert_eq!(shell.workspace_swarm_tabs(state, "w1").len(), 1);
             shell.close_workspace_swarm_tab("w1", "m1", cx);

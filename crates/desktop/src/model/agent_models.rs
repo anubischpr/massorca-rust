@@ -125,13 +125,24 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
                     })
                     .collect(),
             };
-            // The level the listing names for the model comes first; the kind's default level, then the first, follow.
+            // The level the listing names for the model comes first; the kind's default level, then a sensible
+            // non-"off" fallback, then the first, follow.
             let position = |id: &str| efforts.iter().position(|effort| effort.id == id);
             let default_effort = choice
                 .default_effort
                 .as_deref()
                 .and_then(position)
                 .or_else(|| default_level.and_then(position))
+                .or_else(|| {
+                    efforts
+                        .first()
+                        .filter(|effort| effort.id == "off")
+                        .and_then(|_| {
+                            position("medium")
+                                .or_else(|| position("high"))
+                                .or_else(|| efforts.iter().position(|effort| effort.id != "off"))
+                        })
+                })
                 .unwrap_or(0);
             DeclaredModel {
                 id: choice.id.clone(),
@@ -258,6 +269,9 @@ pub fn listing_reasons(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<Str
 pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> AgentKind {
     let mut kind = kind.clone();
     if let (Some(model), Some(listing)) = (kind.model.as_mut(), listing) {
+        if listing.models.is_empty() && listing.error.is_some() {
+            return kind;
+        }
         let declared = std::mem::take(&mut model.choices);
         model.choices = listing
             .models

@@ -344,9 +344,9 @@ impl Agents {
             })?;
         }
         if let Some(text) = prompt {
-            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None)?;
+            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None, false)?;
         } else if let Some(wire) = wire_prompt {
-            self.send_chat_prompt(session, run, wire, None, &[], true, None)?;
+            self.send_chat_prompt(session, run, wire, None, &[], true, None, false)?;
         }
         Ok(())
     }
@@ -381,6 +381,7 @@ impl Agents {
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        internal: bool,
     ) -> Result<usize, AgentError> {
         let typed = attachments::with_mentions(display_text, run.mention.as_deref(), files);
         let wire_base = match wire_override {
@@ -412,10 +413,18 @@ impl Agents {
         let mut bytes = Vec::new();
         self.change_journal(session, |writer| {
             if !writer.busy() {
-                writer.start_turn_with_reply(&typed, reply_to.cloned())?;
+                if internal {
+                    writer.start_internal_turn()?;
+                } else {
+                    writer.start_turn_with_reply(&typed, reply_to.cloned())?;
+                }
             } else if force {
-                // Shown at once; its turn ends with the running one (decision 0101, D7).
-                writer.hold_turn_with_reply(&typed, reply_to.cloned())?;
+                if internal {
+                    writer.hold_internal_turn()?;
+                } else {
+                    // Shown at once; its turn ends with the running one (decision 0101, D7).
+                    writer.hold_turn_with_reply(&typed, reply_to.cloned())?;
+                }
             } else {
                 refused = true;
                 return Ok(());
@@ -516,6 +525,7 @@ impl Agents {
             files,
             force,
             reply_to,
+            false,
         )?;
         if lift_queue_pauses {
             self.lift_pauses(&row.id);
@@ -536,6 +546,10 @@ impl Agents {
 
     /// Sends a queued prompt to a chat session's run (decision 0084): as a prompt is, through the busy gate unless the
     /// person forced it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards chat delivery flags alongside internal wakeup visibility"
+    )]
     pub(super) fn deliver_chat_text(
         &self,
         session: &str,
@@ -544,6 +558,7 @@ impl Agents {
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        internal: bool,
     ) -> Result<(), AgentError> {
         let run = self
             .chat_run(session)
@@ -557,6 +572,7 @@ impl Agents {
             files,
             force,
             reply_to,
+            internal,
         )
         .map(drop)
     }
@@ -920,12 +936,18 @@ impl Agents {
         };
         let mut sends = Vec::new();
         let mut learned = None;
+        let mut learned_options = Vec::new();
         let mut mode_outcomes = Vec::new();
         let applied = self.change_journal(session, |writer| {
             for op in ops {
                 match op {
                     JournalOp::Send { bytes } => sends.push(bytes),
                     JournalOp::LearnRef { agent_ref } => learned = Some(agent_ref),
+                    JournalOp::LearnOptions {
+                        model,
+                        effort,
+                        overwrite,
+                    } => learned_options.push((model, effort, overwrite)),
                     JournalOp::ModeConfirmed { mode } => mode_outcomes.push(Ok(mode)),
                     JournalOp::ModeRefused { mode, reason } => {
                         mode_outcomes.push(Err((mode, reason)))
@@ -942,6 +964,11 @@ impl Agents {
             && let Err(error) = self.learn_chat_ref(session, agent_ref)
         {
             tracing::warn!(session = %session, code = error.code, "a chat run's conversation id could not be kept");
+        }
+        for (model, effort, overwrite) in learned_options {
+            if let Err(error) = self.learn_chat_options(session, model, effort, overwrite) {
+                tracing::warn!(session = %session, code = error.code, "a chat run's options could not be kept");
+            }
         }
         for outcome in mode_outcomes {
             match outcome {
@@ -1060,6 +1087,54 @@ impl Agents {
             .set_agent_session_ref_if_unset(session, &kept)?;
         drop(live);
         if changed && let Ok(shown) = self.show(session) {
+            self.notify(Change::Updated(Box::new(shown)));
+        }
+        Ok(())
+    }
+
+    /// Updates a chat session's recorded model/effort when the CLI reports them (`get_state` or live change events).
+    fn learn_chat_options(
+        &self,
+        session: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        overwrite: bool,
+    ) -> Result<(), AgentError> {
+        let live = lock(&self.inner.status);
+        let Some(row) = self.store().get_agent_session(session)? else {
+            return Ok(());
+        };
+        let decl = self.declared_kind(&row.kind)?;
+        let origin = self
+            .store()
+            .agent_session_origin(session)?
+            .unwrap_or_default();
+        let next_model = match (model.as_deref(), origin.model.as_deref(), overwrite) {
+            (Some(m), None, _) | (Some(m), Some(_), true)
+                if decl.option_args(Some(m), None).is_ok() =>
+            {
+                Some(m.to_owned())
+            }
+            _ => origin.model.clone(),
+        };
+        let next_effort = match (effort.as_deref(), origin.effort.as_deref(), overwrite) {
+            (Some(e), None, _) | (Some(e), Some(_), true)
+                if decl.option_args(next_model.as_deref(), Some(e)).is_ok() =>
+            {
+                Some(e.to_owned())
+            }
+            _ => origin.effort.clone(),
+        };
+        if next_model == origin.model && next_effort == origin.effort {
+            return Ok(());
+        }
+        self.store().set_agent_session_options(
+            session,
+            next_model.as_deref(),
+            next_effort.as_deref(),
+        )?;
+        drop(live);
+        if let Ok(shown) = self.show(session) {
             self.notify(Change::Updated(Box::new(shown)));
         }
         Ok(())

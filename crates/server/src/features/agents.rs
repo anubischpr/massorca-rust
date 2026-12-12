@@ -950,7 +950,29 @@ async fn delegate(
             ErrorBody::new(codes::INTERNAL, format!("the agents task failed: {error}"))
         })??
     } else {
-        on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?
+        on_agents(&ctx, move |agents| {
+            if (params.model.is_none() || params.effort.is_none())
+                && let Some(kind) = params.kind.as_deref()
+            {
+                let (model, effort) = super::agent_routing::select_options_for_kind(
+                    agents,
+                    kind,
+                    &params.prompt,
+                    None,
+                    params.read_only,
+                    params.model.as_deref(),
+                    params.effort.as_deref(),
+                );
+                if params.model.is_none() {
+                    params.model = model;
+                }
+                if params.effort.is_none() {
+                    params.effort = effort;
+                }
+            }
+            agents.delegate(params, grant)
+        })
+        .await?
     };
     delegated.session = for_caller(&ctx, delegated.session);
     Ok(delegated)

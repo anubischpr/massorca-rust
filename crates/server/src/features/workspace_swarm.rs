@@ -329,6 +329,17 @@ pub(crate) fn sync_member_from_session(state: &AppState, session: &AgentSession)
             now_ms(),
         );
     }
+    let missing_model = member.model.is_none() && session.meta.model.is_some();
+    let missing_effort = member.effort.is_none() && session.meta.effort.is_some();
+    if missing_model || missing_effort {
+        let _ = state.store.update_workspace_swarm_member_options(
+            &mission.id,
+            &member.name,
+            session.meta.model.as_deref().or(member.model.as_deref()),
+            session.meta.effort.as_deref().or(member.effort.as_deref()),
+            now_ms(),
+        );
+    }
     Some(mission.coordinator_session_id)
 }
 
@@ -526,13 +537,31 @@ async fn add_handler(
                 unlisted: true,
             };
 
-            if explicit_kind.is_some() {
-                let delegated = agents
-                    .delegate(base_params, grant)
-                    .map_err(ErrorBody::from)?;
+            if let Some(kind) = explicit_kind.as_deref() {
+                let mut params = base_params;
+                if params.model.is_none() || params.effort.is_none() {
+                    let (model, effort) = agent_routing::select_options_for_kind(
+                        &agents,
+                        kind,
+                        &params.prompt,
+                        Some(role_str),
+                        params.read_only,
+                        params.model.as_deref(),
+                        params.effort.as_deref(),
+                    );
+                    if params.model.is_none() {
+                        params.model = model;
+                    }
+                    if params.effort.is_none() {
+                        params.effort = effort;
+                    }
+                }
+                let fallback_model = params.model.clone();
+                let fallback_effort = params.effort.clone();
+                let delegated = agents.delegate(params, grant).map_err(ErrorBody::from)?;
                 let kind_out = delegated.session.kind.clone();
-                let model_out = delegated.session.meta.model.clone().or(explicit_model);
-                let effort_out = delegated.session.meta.effort.clone().or(explicit_effort);
+                let model_out = delegated.session.meta.model.clone().or(fallback_model);
+                let effort_out = delegated.session.meta.effort.clone().or(fallback_effort);
                 return Ok((delegated, kind_out, model_out, effort_out));
             }
 
@@ -702,7 +731,7 @@ async fn post_handler(
     })
     .await?;
 
-    if !wake_targets.is_empty() {
+    if mission.status == "active" && !wake_targets.is_empty() {
         let agents = ctx.state.agents.clone();
         let seq = posted.seq;
         let sender = posted.sender.clone();
@@ -1024,6 +1053,13 @@ async fn close_handler(
         }
     })
     .await?;
+
+    let coord_id = mission.coordinator_session_id.clone();
+    let _ = on_agents(&ctx, move |agents| {
+        let _ = agents.purge_swarm_wakeups(&coord_id);
+        Ok(())
+    })
+    .await;
 
     workspace_swarm_registry().sleep(&mission.coordinator_session_id);
     ctx.state.swarm_wakeup.notify_one();

@@ -397,3 +397,50 @@ fn bypass_modes_auto_approve_dialogs_while_non_bypass_stays_pending() {
         }] if approval.state == ApprovalState::Pending
     ));
 }
+
+#[test]
+fn get_state_and_thinking_level_changed_learn_model_and_effort() {
+    let mut adapter = GentleShellAdapter::new();
+    let opening = parse_line(adapter.opening());
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "id": opening["id"],
+                "type": "response",
+                "command": "get_state",
+                "success": true,
+                "data": {
+                    "sessionId": "gs-sess-10",
+                    "thinkingLevel": "high",
+                    "model": { "provider": "nan", "id": "glm5.3" }
+                }
+            })
+            .to_string()
+        ),
+        vec![
+            JournalOp::LearnRef {
+                agent_ref: "gs-sess-10".to_owned()
+            },
+            JournalOp::LearnOptions {
+                model: Some("nan/glm5.3".to_owned()),
+                effort: Some("high".to_owned()),
+                overwrite: false,
+            }
+        ]
+    );
+
+    assert_eq!(
+        adapter.translate(
+            &json!({
+                "type": "thinking_level_changed",
+                "thinkingLevel": "xhigh"
+            })
+            .to_string()
+        ),
+        vec![JournalOp::LearnOptions {
+            model: None,
+            effort: Some("xhigh".to_owned()),
+            overwrite: true,
+        }]
+    );
+}

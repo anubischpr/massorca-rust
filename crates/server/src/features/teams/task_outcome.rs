@@ -109,7 +109,9 @@ async fn react(state: &Arc<AppState>, change: Change) {
             }
             return;
         }
-        Change::Account(_) | Change::Models(_) | Change::Queue(_) => return,
+        Change::Account(_) | Change::Models(_) | Change::Queue(_) | Change::SwarmChanged(_) => {
+            return;
+        }
     };
     let route_session = session_id.clone();
     let linked = blocking_state(state, move |store, agents| {

@@ -142,6 +142,8 @@ pub enum Change {
     /// A chat session's journal changed (decision 0101). Not a session change, so watchers do not get it; the chat streams
     /// of the session do.
     Chat(Box<crate::chat::ChatChanged>),
+    /// A Workspace Swarm mission or board changed for the named coordinator session.
+    SwarmChanged(String),
 }
 
 /// Receives every [`Change`]. Called under the status lock, so it must not block or call back into [`Agents`].

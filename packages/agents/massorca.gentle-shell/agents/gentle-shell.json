@@ -66,6 +66,7 @@
       { "id": "high", "label": "High" },
       { "id": "xhigh", "label": "Extra high" },
       { "id": "max", "label": "Max" }
-    ]
+    ],
+    "default": "medium"
   }
 }

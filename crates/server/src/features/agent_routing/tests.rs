@@ -525,3 +525,137 @@ fn active_loads_include_working_sessions_reservations_and_mission_siblings_not_i
     let loads_after = compute_active_loads(&agents, &store, "coord-1");
     assert_eq!(loads_after.get("codex").copied(), None);
 }
+
+#[test]
+fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_antigravity() {
+    use massorca_protocol::methods::agents::{AgentModel, ModelSource, ModelVariant};
+
+    let gentle: KindDecl = KindDecl::from_json(include_str!(
+        "../../../../core-agents/kinds/gentle-shell.json"
+    ))
+    .expect("gentle-shell kind");
+    let pi_models = vec![
+        AgentModel {
+            id: "nan/deepseek-v4-flash".into(),
+            label: "deepseek-v4-flash".into(),
+            default: false,
+            efforts: None,
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "nan/glm5.3".into(),
+            label: "glm5.3".into(),
+            default: false,
+            efforts: None,
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "nan/deepseek-v4-pro".into(),
+            label: "deepseek-v4-pro".into(),
+            default: false,
+            efforts: None,
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+    ];
+
+    let light = TaskProfile::assess("summarize docs/README.md", Some("worker"), true);
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_models, light, None, None),
+        (
+            Some("nan/deepseek-v4-flash".to_owned()),
+            Some("low".to_owned())
+        )
+    );
+    let balanced = TaskProfile::assess(
+        "implement retry helper in src/retry.rs",
+        Some("worker"),
+        false,
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_models, balanced, None, None),
+        (Some("nan/glm5.3".to_owned()), Some("medium".to_owned()))
+    );
+    let heavy = TaskProfile::assess(
+        "Refactor auth protocol migration and fix race condition in security layer",
+        Some("worker"),
+        false,
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_models, heavy, None, None),
+        (
+            Some("nan/deepseek-v4-pro".to_owned()),
+            Some("xhigh".to_owned())
+        )
+    );
+
+    // Antigravity: grouped variant container row is skipped in favor of standalone models,
+    // and a model with `efforts: Some([])` clears effort to `None`.
+    let agy: KindDecl = KindDecl::from_json(include_str!(
+        "../../../../core-agents/kinds/antigravity.json"
+    ))
+    .expect("antigravity kind");
+    let agy_models = vec![
+        AgentModel {
+            id: "gemini-pro-orchestrator-neon".into(),
+            label: "Orchestrator".into(),
+            default: false,
+            efforts: Some(Vec::new()),
+            source: ModelSource::Discovered,
+            variants: vec![ModelVariant {
+                id: "gemini-pro-orchestrator-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                planner: Some("gemini-4-neon".into()),
+            }],
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gemini-3-flash".into(),
+            label: "Gemini 3 Flash".into(),
+            default: false,
+            efforts: Some(Vec::new()),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gemini-4-carbon".into(),
+            label: "Gemini 4 Carbon".into(),
+            default: false,
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "claude-opus-5-5".into(),
+            label: "Claude Opus 5.5".into(),
+            default: false,
+            efforts: Some(vec!["low".into(), "high".into()]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+    ];
+
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, light, None, None),
+        (Some("gemini-3-flash".to_owned()), None)
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, balanced, None, None),
+        (
+            Some("gemini-4-carbon".to_owned()),
+            Some("medium".to_owned())
+        )
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, heavy, None, None),
+        (Some("claude-opus-5-5".to_owned()), Some("high".to_owned()))
+    );
+}

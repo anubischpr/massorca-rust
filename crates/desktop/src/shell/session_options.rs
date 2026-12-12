@@ -2,10 +2,13 @@
 //! pick asks `agent.set_options` while the service offers `agent-options-live/1`. Without the capability the session
 //! composer has no chip, as before.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use gpui::{App, Context, Entity};
-use massorca_protocol::methods::agents::AgentOptionsSet;
+use massorca_protocol::methods::agents::{
+    AgentKind, AgentOptionsSet, AgentSession, KindModelChoice,
+};
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::model_picker::Choice;
 
@@ -19,6 +22,34 @@ use crate::service::Refusal;
 #[derive(Debug, Default)]
 pub(super) struct LiveOptions {
     calls: HashSet<String>,
+}
+
+fn kind_with_session_model<'a>(kind: &'a AgentKind, record: &AgentSession) -> Cow<'a, AgentKind> {
+    let Some(stored) = record.meta.model.as_deref() else {
+        return Cow::Borrowed(kind);
+    };
+    let Some(model) = &kind.model else {
+        return Cow::Borrowed(kind);
+    };
+    let known = model.choices.iter().any(|choice| {
+        choice.id == stored || choice.variants.iter().any(|variant| variant.id == stored)
+    });
+    if known {
+        return Cow::Borrowed(kind);
+    }
+    let mut patched = kind.clone();
+    if let Some(model) = patched.model.as_mut() {
+        model.choices.push(KindModelChoice {
+            id: stored.to_owned(),
+            label: stored.to_owned(),
+            default: false,
+            efforts: None,
+            fast: false,
+            default_effort: None,
+            variants: Vec::new(),
+        });
+    }
+    Cow::Owned(patched)
 }
 
 impl LiveOptions {
@@ -54,8 +85,20 @@ impl Shell {
                         crate::model::agent_models::listing_reasons(&state.agent_model_listings);
                     let featured =
                         crate::model::agent_models::featured_rows(&state.agent_model_listings);
+                    let patched_kind = kind_with_session_model(kind, record);
+                    let patched_kinds: Vec<AgentKind> = state
+                        .agent_kinds
+                        .iter()
+                        .map(|entry| {
+                            if entry.id == patched_kind.id {
+                                patched_kind.as_ref().clone()
+                            } else {
+                                entry.clone()
+                            }
+                        })
+                        .collect();
                     let agents = picker_agents(
-                        &state.agent_kinds,
+                        &patched_kinds,
                         &choices,
                         &brands,
                         state.agent_fast,
@@ -63,7 +106,8 @@ impl Shell {
                         &state.agent_model_reading,
                         &featured,
                     );
-                    (!agents.is_empty()).then(|| (agents, session_choice(kind, record)))
+                    (!agents.is_empty())
+                        .then(|| (agents, session_choice(patched_kind.as_ref(), record)))
                 }
                 _ => None,
             }
@@ -106,7 +150,8 @@ impl Shell {
                         .agent_kinds
                         .iter()
                         .find(|kind| kind.id == record.kind)?;
-                    options_to_set(kind, record, choice)
+                    let patched_kind = kind_with_session_model(kind, record);
+                    options_to_set(patched_kind.as_ref(), record, choice)
                 })
         };
         let (Some(params), Some(service)) = (params, self.service.clone()) else {

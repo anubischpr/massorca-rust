@@ -277,7 +277,15 @@ impl<'a> JournalWriter<'a> {
         if self.state.turn_running() {
             self.end_turn(TurnState::Unverifiable, None)?;
         }
-        self.open_new_turn(text, false, reply_to)
+        self.open_new_turn(Some(text), false, reply_to)
+    }
+
+    /// Opens an internal wakeup turn without adding a visible `user_message` bubble to the journal.
+    pub(crate) fn start_internal_turn(&mut self) -> Result<String, StoreError> {
+        if self.state.turn_running() {
+            self.end_turn(TurnState::Unverifiable, None)?;
+        }
+        self.open_new_turn(None, false, None)
     }
 
     /// Opens a turn for a prompt handed to the CLI while a turn runs (decision 0101, D7): its turn item and its
@@ -289,35 +297,44 @@ impl<'a> JournalWriter<'a> {
         reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<String, StoreError> {
         let held = self.state.open_turn.is_some();
-        self.open_new_turn(text, held, reply_to)
+        self.open_new_turn(Some(text), held, reply_to)
     }
 
-    /// Adds a running turn item and the `user_message` that opened it; `held` keeps it beside the open turn.
+    /// Holds an internal wakeup turn alongside a running turn without adding a visible `user_message` bubble.
+    pub(crate) fn hold_internal_turn(&mut self) -> Result<String, StoreError> {
+        let held = self.state.open_turn.is_some();
+        self.open_new_turn(None, held, None)
+    }
+
+    /// Adds a running turn item and, when `text` is `Some`, the `user_message` that opened it; `held` keeps it beside
+    /// the open turn.
     fn open_new_turn(
         &mut self,
-        text: &str,
+        text: Option<&str>,
         held: bool,
         reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<String, StoreError> {
         let turn_id = uuid::Uuid::now_v7().to_string();
-        let user_id = uuid::Uuid::now_v7().to_string();
+        let user_id = text.map(|_| uuid::Uuid::now_v7().to_string());
         let turn = ChatItemBody::Turn(Turn {
             state: TurnState::Running,
             outcome: None,
-            user_item: Some(user_id.clone()),
+            user_item: user_id.clone(),
             completed_at_ms: None,
             usage: None,
         });
         self.add(&turn_id, None, None, &turn)?;
-        self.add(
-            &user_id,
-            Some(&turn_id),
-            None,
-            &ChatItemBody::UserMessage {
-                text: text.to_owned(),
-                reply_to,
-            },
-        )?;
+        if let (Some(text), Some(user_id)) = (text, user_id) {
+            self.add(
+                &user_id,
+                Some(&turn_id),
+                None,
+                &ChatItemBody::UserMessage {
+                    text: text.to_owned(),
+                    reply_to,
+                },
+            )?;
+        }
         if held {
             self.state.held_turns.push(turn_id.clone());
         } else {
@@ -573,9 +590,10 @@ impl<'a> JournalWriter<'a> {
             }
             JournalOp::EndTurn { state, outcome } => self.end_turn(state, outcome),
             JournalOp::Usage { usage } => self.set_turn_usage(usage),
-            // Bytes for the run, learned refs, and mode switch outcomes handled outside the journal.
+            // Bytes for the run, learned refs/options, and mode switch outcomes handled outside the journal.
             JournalOp::Send { .. }
             | JournalOp::LearnRef { .. }
+            | JournalOp::LearnOptions { .. }
             | JournalOp::ModeConfirmed { .. }
             | JournalOp::ModeRefused { .. } => Ok(()),
         }

@@ -191,3 +191,38 @@ fn without_live_options_the_session_composer_has_no_chip_and_a_pick_sends_nothin
     pick(&rig, cx, "opus", 0);
     assert!(set_options_call(&mut rig.script).is_none());
 }
+
+#[gpui::test]
+fn gentle_shell_child_session_preserves_model_and_effort_before_discovery(cx: &mut TestAppContext) {
+    let mut gentle = agent_kind("gentle-shell", "Gentle Shell", PackageState::Enabled);
+    gentle.model = Some(KindModel {
+        listing: None,
+        choices: Vec::new(),
+    });
+    gentle.effort = Some(KindEffort {
+        levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(|id| KindEffortLevel {
+                id: id.into(),
+                label: id.into(),
+            })
+            .collect(),
+        default: Some("medium".into()),
+    });
+    let mut session = chat_s1(false);
+    session.kind = "gentle-shell".into();
+    session.meta.model = Some("nan/glm5.3".into());
+    session.meta.effort = Some("high".into());
+
+    let (rig, cx) = session_rig(cx, vec![gentle], vec![session]);
+    rig.updates
+        .send(StoreUpdate::AgentOptionsLiveOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    let (offered, choice) = shown(&rig, cx);
+    assert!(offered);
+    assert_eq!(choice.model.as_ref(), "nan/glm5.3");
+    assert_eq!(choice.effort, Some(4), "index 4 corresponds to high");
+}

@@ -1439,19 +1439,6 @@ impl Agents {
                 return Some(parent.id);
             }
         }
-        let parent_is_chat = self.run_type_of(&parent.id).ok() == Some(RunType::Chat);
-        if !parent_is_chat && self.require_queue_kind(&parent.kind).is_err() {
-            tracing::info!(parent = %parent.id, child = %child.id, "a child finished; its parent's kind has no queue to tell it");
-            return Some(parent.id);
-        }
-        let full = self
-            .store()
-            .list_queued_prompts(&parent.id)
-            .map_or(true, |rows| rows.len() >= MAX_QUEUED_PROMPTS);
-        if full {
-            tracing::warn!(parent = %parent.id, child = %child.id, "a child finished; its parent's queue is full or unreadable, so it is not told");
-            return Some(parent.id);
-        }
         let swarm_member = self
             .store()
             .get_workspace_swarm_member_by_session(&child.id)
@@ -1463,10 +1450,11 @@ impl Agents {
                     .get_workspace_swarm_mission(&member.mission_id)
                     .ok()
                     .flatten()?;
-                (mission.status == "active" && mission.coordinator_session_id == parent.id)
-                    .then_some((mission, member))
+                (mission.coordinator_session_id == parent.id).then_some((mission, member))
             });
-        let (notice_text, is_internal) = if let Some((mission, member)) = swarm_member {
+        let (notice_text, is_internal, notify_coordinator) = if let Some((mission, member)) =
+            swarm_member
+        {
             let new_state = if outcome == "done" { "done" } else { "stopped" };
             let signal = if outcome == "done" { "done" } else { "blocked" };
             let now = now_ms();
@@ -1495,6 +1483,10 @@ impl Agents {
                 r#"["coordinator"]"#,
                 now,
             );
+            self.notify(Change::SwarmChanged(mission.coordinator_session_id.clone()));
+            if mission.status != "active" {
+                return Some(parent.id);
+            }
             let wakeup = match posted {
                 Ok(msg) => format!(
                     "[Swarm Board #{}] {} [{}] ({}) — {outcome}. Inspect via `massorca agent status {} --json` or `massorca swarm read`.",
@@ -1505,10 +1497,26 @@ impl Agents {
                     member.name, signal, child.id, child.id
                 ),
             };
-            (wakeup, true)
+            (wakeup, true, true)
         } else {
-            (child_notice(child, outcome), false)
+            (child_notice(child, outcome), false, true)
         };
+        if !notify_coordinator {
+            return Some(parent.id);
+        }
+        let parent_is_chat = self.run_type_of(&parent.id).ok() == Some(RunType::Chat);
+        if !parent_is_chat && self.require_queue_kind(&parent.kind).is_err() {
+            tracing::info!(parent = %parent.id, child = %child.id, "a child finished; its parent's kind has no queue to tell it");
+            return Some(parent.id);
+        }
+        let full = self
+            .store()
+            .list_queued_prompts(&parent.id)
+            .map_or(true, |rows| rows.len() >= MAX_QUEUED_PROMPTS);
+        if full {
+            tracing::warn!(parent = %parent.id, child = %child.id, "a child finished; its parent's queue is full or unreadable, so it is not told");
+            return Some(parent.id);
+        }
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: parent.id.clone(),
@@ -4215,6 +4223,128 @@ then report"
         assert!(
             agents.queue_list(&parent.id).unwrap().items.is_empty(),
             "parent-stopped child must not enqueue a notice on its parent"
+        );
+    }
+
+    #[test]
+    fn closed_swarm_child_notice_posts_to_board_emits_swarm_changed_without_waking_coordinator() {
+        use crate::Change;
+        use massorca_core_store::{WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow};
+        use std::sync::{Arc, Mutex};
+
+        let (agents, workspace_id, _profile) = service();
+        let changes: Arc<Mutex<Vec<Change>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&changes);
+        agents.set_listener(Box::new(move |change| {
+            seen.lock().unwrap().push(change);
+        }));
+
+        let parent = claude_row(&workspace_id, None);
+        agents.store().insert_agent_session(&parent).unwrap();
+        let worker_child = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&worker_child).unwrap();
+
+        let mission = WorkspaceSwarmMissionRow {
+            id: "m-closed".to_owned(),
+            workspace_id,
+            coordinator_session_id: parent.id.clone(),
+            title: "Swarm".to_owned(),
+            goal: "Test".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            closed_at_ms: None,
+        };
+        agents
+            .store()
+            .init_workspace_swarm_mission(
+                &mission,
+                &WorkspaceSwarmMemberRow {
+                    id: "mc".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    session_id: Some(parent.id.clone()),
+                    kind: Some(parent.kind.clone()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "working".to_owned(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                &WorkspaceSwarmMemberRow {
+                    id: "mm".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "monitor".to_owned(),
+                    role: "monitor".to_owned(),
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "awake".to_owned(),
+                    created_at_ms: 11,
+                    updated_at_ms: 11,
+                },
+            )
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                id: "mw".to_owned(),
+                mission_id: mission.id.clone(),
+                name: "worker-1".to_owned(),
+                role: "worker".to_owned(),
+                session_id: Some(worker_child.id.clone()),
+                kind: Some(worker_child.kind.clone()),
+                model: None,
+                effort: None,
+                task_title: Some("Task".to_owned()),
+                state: "working".to_owned(),
+                created_at_ms: 12,
+                updated_at_ms: 12,
+            })
+            .unwrap();
+        agents
+            .store()
+            .update_workspace_swarm_mission_status(&mission.id, "closed", None, 20, Some(20))
+            .unwrap();
+
+        {
+            let live = lock(&agents.inner.status);
+            assert_eq!(
+                agents.queue_child_notice(&live, &worker_child, "done", "done:closed"),
+                Some(parent.id.clone())
+            );
+        }
+
+        // Coordinator queue remains empty: no visible child_notice and no wakeup!
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+
+        // Member state updated to done, and Board received `[done]` message.
+        let snap = agents
+            .store()
+            .load_workspace_swarm_snapshot(&mission.id)
+            .unwrap()
+            .unwrap();
+        let member = snap
+            .members
+            .iter()
+            .find(|m| m.name == "worker-1")
+            .expect("worker-1");
+        assert_eq!(member.state, "done");
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.sender == "worker-1" && m.signal.as_deref() == Some("done"))
+        );
+        assert!(
+            changes
+                .lock()
+                .unwrap()
+                .contains(&Change::SwarmChanged(parent.id)),
+            "expected Change::SwarmChanged for coordinator"
         );
     }
 }

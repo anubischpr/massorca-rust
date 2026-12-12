@@ -38,9 +38,22 @@ pub fn session_options(kind: &AgentKind, record: &AgentSession) -> SessionOption
     }
     if declared.is_empty() {
         let levels = kind_levels(kind);
-        let effort = pick_effort(&levels, stored_effort, kind_default_level(kind, &levels));
+        let effort = pick_effort(&levels, stored_effort, kind_default_level(kind, &levels))
+            .or_else(|| stored_effort.map(str::to_owned));
         return SessionOptions {
-            model: kind.id.clone(),
+            model: record.meta.model.clone().unwrap_or_else(|| kind.id.clone()),
+            effort,
+            fast,
+        };
+    }
+    if let Some(stored) = record.meta.model.as_deref()
+        && !declared.iter().any(|model| model.id == stored)
+    {
+        let levels = kind_levels(kind);
+        let effort = pick_effort(&levels, stored_effort, kind_default_level(kind, &levels))
+            .or_else(|| stored_effort.map(str::to_owned));
+        return SessionOptions {
+            model: stored.to_owned(),
             effort,
             fast,
         };
@@ -55,7 +68,7 @@ pub fn session_options(kind: &AgentKind, record: &AgentSession) -> SessionOption
     let Some(model) = model else {
         return SessionOptions {
             model: kind.id.clone(),
-            effort: None,
+            effort: stored_effort.map(str::to_owned),
             fast,
         };
     };
@@ -96,7 +109,8 @@ pub fn options_to_set(
         return variant_options_to_set(owner, &current, record, choice);
     }
     let picked_model = if declared.is_empty() {
-        (choice.model.as_ref() == kind.id).then(|| kind.id.clone())?
+        (choice.model.as_ref() == kind.id || choice.model.as_ref() == current.model)
+            .then(|| choice.model.to_string())?
     } else {
         declared
             .iter()
@@ -191,7 +205,7 @@ fn efforts_of(kind: &AgentKind, model: &str) -> Vec<DeclaredEffort> {
             Some(variant) => variant.efforts.clone(),
             None => declared.efforts,
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| kind_levels(kind))
 }
 
 fn kind_levels(kind: &AgentKind) -> Vec<DeclaredEffort> {
@@ -208,10 +222,21 @@ fn kind_levels(kind: &AgentKind) -> Vec<DeclaredEffort> {
 }
 
 fn kind_default_level(kind: &AgentKind, levels: &[DeclaredEffort]) -> usize {
+    let position = |id: &str| levels.iter().position(|level| level.id == id);
     kind.effort
         .as_ref()
         .and_then(|effort| effort.default.as_deref())
-        .and_then(|id| levels.iter().position(|level| level.id == id))
+        .and_then(position)
+        .or_else(|| {
+            levels
+                .first()
+                .filter(|level| level.id == "off")
+                .and_then(|_| {
+                    position("medium")
+                        .or_else(|| position("high"))
+                        .or_else(|| levels.iter().position(|level| level.id != "off"))
+                })
+        })
         .unwrap_or(0)
 }
 
@@ -442,6 +467,58 @@ mod tests {
         assert_eq!(
             applied_note(&applied(later, later, later)).as_deref(),
             Some("Model, effort and Fast apply when the session resumes")
+        );
+    }
+
+    #[test]
+    fn gentle_shell_preserves_meta_effort_across_pi_table_discovery_and_never_defaults_to_off() {
+        let mut kind = agent_kind("gentle-shell", "Gentle Shell", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: Vec::new(),
+        });
+        kind.effort = Some(KindEffort {
+            levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(|id| KindEffortLevel {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .collect(),
+            default: None,
+        });
+
+        let mut child = agent("s-child", "w1", 1);
+        child.kind = "gentle-shell".into();
+        child.meta.model = Some("nan/glm5.3".into());
+        child.meta.effort = Some("high".into());
+
+        // Before pi-table discovery: preserves meta.model and meta.effort.
+        let before = session_options(&kind, &child);
+        assert_eq!(before.model, "nan/glm5.3");
+        assert_eq!(before.effort.as_deref(), Some("high"));
+
+        // When no effort was stored and kind.effort.default is None, default skips "off" -> "medium".
+        let mut unset = child.clone();
+        unset.meta.effort = None;
+        assert_eq!(
+            session_options(&kind, &unset).effort.as_deref(),
+            Some("medium")
+        );
+
+        // After pi-table discovery populates choices: preserves meta.effort and avoids "off".
+        let mut discovered = kind.clone();
+        discovered.model = Some(KindModel {
+            listing: None,
+            choices: vec![choice("nan/glm5.3", false, false)],
+        });
+        assert_eq!(
+            session_options(&discovered, &child).effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            session_options(&discovered, &unset).effort.as_deref(),
+            Some("medium")
         );
     }
 }

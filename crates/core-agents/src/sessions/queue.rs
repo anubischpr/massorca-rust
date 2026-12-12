@@ -517,6 +517,13 @@ impl Agents {
         if head.state != QueuedState::Waiting || head.reason.is_some() {
             return None;
         }
+        if self.is_closed_swarm_wakeup(head) {
+            if self.store().delete_queued_prompt(&head.id).ok() == Some(true) {
+                self.notify(Change::Queue(session.to_owned()));
+            }
+            *stale = true;
+            return None;
+        }
         let row = self.reload(session).ok()?;
         if !resolved.is_for(head, &row.workspace_id) {
             *stale = true;
@@ -688,6 +695,12 @@ impl Agents {
 
     /// Types a delivery's bytes outside the status lock, as a prompt is typed, then records how it ended.
     fn send_delivery(&self, delivery: Delivery, started: &AtomicBool) -> Result<(), AgentError> {
+        if is_swarm_board_wakeup(delivery.internal, &delivery.text)
+            && self.session_has_closed_swarm_mission(&delivery.session)
+        {
+            self.finish_delivery(&delivery.session, &delivery.item, Ok(()), false);
+            return Ok(());
+        }
         // Recorded before the write, so a failure after it is known to have attempted the write.
         started.store(true, Ordering::SeqCst);
         let written = match &delivery.target {
@@ -713,6 +726,7 @@ impl Agents {
                 files,
                 *force,
                 reply_to.as_ref(),
+                delivery.internal,
             ),
         };
         self.finish_delivery(&delivery.session, &delivery.item, written.clone(), true);
@@ -795,6 +809,15 @@ impl Agents {
             let item = self.queue_row(id)?;
             if item.state == QueuedState::Sending {
                 return Err(sending_refusal(id));
+            }
+            if self.is_closed_swarm_wakeup(&item) {
+                if self.store().delete_queued_prompt(&item.id).ok() == Some(true) {
+                    self.notify(Change::Queue(session.clone()));
+                }
+                return Err(AgentError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    "the swarm mission is already closed",
+                ));
             }
             let view = self.view_with(&mut live, self.reload(&session)?)?;
             // A queued prompt's id and files never change, nor a session's workspace, so the check stands.
@@ -882,6 +905,49 @@ impl Agents {
             }
         }
     }
+
+    /// Removes any pending internal Swarm Board wakeups queued for `session`.
+    pub fn purge_swarm_wakeups(&self, session: &str) -> Result<usize, AgentError> {
+        let _live = lock(&self.inner.status);
+        let rows = self.store().list_queued_prompts(session)?;
+        let mut removed = 0usize;
+        for row in rows {
+            if row.state != QueuedState::Sending
+                && is_swarm_board_wakeup(row.internal, &row.text)
+                && self.store().delete_queued_prompt(&row.id)?
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.notify(Change::Queue(session.to_owned()));
+        }
+        Ok(removed)
+    }
+
+    fn is_closed_swarm_wakeup(&self, item: &QueuedPromptRow) -> bool {
+        is_swarm_board_wakeup(item.internal, &item.text)
+            && self.session_has_closed_swarm_mission(&item.session_id)
+    }
+
+    fn session_has_closed_swarm_mission(&self, session: &str) -> bool {
+        let mission = self
+            .store()
+            .get_workspace_swarm_mission_by_coordinator(session)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.store()
+                    .get_workspace_swarm_mission_by_member_session(session)
+                    .ok()
+                    .flatten()
+            });
+        mission.is_some_and(|m| m.status != "active")
+    }
+}
+
+fn is_swarm_board_wakeup(internal: bool, text: &str) -> bool {
+    internal && text.starts_with("[Swarm Board")
 }
 
 /// How many delivered request ids a session remembers (decision 0084).
@@ -1908,6 +1974,28 @@ mod tests {
             vec!["/massorca:swarm explore auth".to_owned()],
             "internal queued prompts must never trigger announce_prompt"
         );
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::UserMessage { text, .. } if text.contains("Child session finished.")
+            )),
+            "internal queued prompts must never append a visible UserMessage bubble"
+        );
+        assert!(
+            encoded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "Child session finished."),
+            "internal queued prompts must still be delivered to adapter stdin"
+        );
 
         // Also verify queue_edit_with_wire updates display text and wire_text cleanly.
         let edited_item = agents
@@ -1942,5 +2030,138 @@ mod tests {
         assert_eq!(stored_edited.wire_text.as_deref(), Some("[Plan]\nfix bug"));
 
         agents.stop_chat_run(&session, true);
+    }
+
+    #[test]
+    fn closed_swarm_wakeups_are_purged_and_discarded_at_delivery() {
+        use massorca_core_store::{
+            AgentSessionRow, RunMode, WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow,
+        };
+
+        let (agents, workspace_id, _profile) = service();
+        let session = new_id();
+        agents
+            .store()
+            .insert_agent_session(&AgentSessionRow {
+                id: session.clone(),
+                kind: "claude".to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .unwrap();
+
+        let mission = WorkspaceSwarmMissionRow {
+            id: "m-purge".to_owned(),
+            workspace_id: workspace_id.clone(),
+            coordinator_session_id: session.clone(),
+            title: "Swarm".to_owned(),
+            goal: "Purge test".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            closed_at_ms: None,
+        };
+        agents
+            .store()
+            .init_workspace_swarm_mission(
+                &mission,
+                &WorkspaceSwarmMemberRow {
+                    id: "mc".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    session_id: Some(session.clone()),
+                    kind: Some("fakechat".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "working".to_owned(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                &WorkspaceSwarmMemberRow {
+                    id: "mm".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "monitor".to_owned(),
+                    role: "monitor".to_owned(),
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "awake".to_owned(),
+                    created_at_ms: 11,
+                    updated_at_ms: 11,
+                },
+            )
+            .unwrap();
+
+        let wakeup = agents
+            .queue_internal_prompt(&session, "[Swarm Board #1] worker-1 [done]", None)
+            .unwrap();
+        let user_prompt = agents
+            .queue_add(&session, "user follow-up", None, false)
+            .unwrap();
+
+        // Purging removes only the Swarm Board wakeup and preserves the user prompt.
+        assert_eq!(agents.purge_swarm_wakeups(&session).unwrap(), 1);
+        let remaining = agents.queue_list(&session).unwrap().items;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, user_prompt.id);
+        agents
+            .store()
+            .delete_queued_prompt(&user_prompt.id)
+            .unwrap();
+
+        // If a Swarm Board wakeup arrives while the mission is closed, prepare_drain discards it.
+        let late = agents
+            .queue_internal_prompt(&session, "[Swarm Board #2] late notice", None)
+            .unwrap();
+        assert_ne!(late.id, wakeup.id);
+        agents
+            .store()
+            .update_workspace_swarm_mission_status(&mission.id, "closed", None, 20, Some(20))
+            .unwrap();
+
+        let resolved = super::ResolvedFiles {
+            item: late.id.clone(),
+            attachments_json: "[]".to_owned(),
+            workspace_id: workspace_id.clone(),
+            files: Ok(Vec::new()),
+        };
+        let mut stale = false;
+        assert!(
+            agents
+                .prepare_drain_with(&session, &resolved, &mut stale)
+                .is_none()
+        );
+        assert!(
+            stale,
+            "closed swarm wakeup should be discarded and marked stale"
+        );
+        assert!(
+            agents
+                .store()
+                .get_queued_prompt(&late.id)
+                .unwrap()
+                .is_none()
+        );
     }
 }

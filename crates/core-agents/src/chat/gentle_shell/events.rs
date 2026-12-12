@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::{GentleShellAdapter, ToolEntry, notice, text_of};
 use crate::chat::adapter::JournalOp;
 use crate::chat::claude::{bounded, bounded_name};
+use crate::kind::valid_option_value;
 
 /// Pi session events that carry no journal items.
 const SKIPPED_EVENTS: &[&str] = &[
@@ -18,7 +19,6 @@ const SKIPPED_EVENTS: &[&str] = &[
     "queue_update",
     "entry_appended",
     "session_info_changed",
-    "thinking_level_changed",
     "bash_execution_update",
     "summarization_retry_scheduled",
     "summarization_retry_attempt_start",
@@ -96,6 +96,21 @@ impl GentleShellAdapter {
             "tool_execution_update" => self.tool_update(record),
             "tool_execution_end" => self.tool_end(record),
             "agent_settled" => self.agent_settled(record),
+            "thinking_level_changed" => {
+                let effort = text_of(&record["thinkingLevel"])
+                    .or_else(|| text_of(&record["thinking_level"]))
+                    .or_else(|| text_of(&record["level"]))
+                    .filter(|level| valid_option_value(level))
+                    .map(str::to_owned);
+                match effort {
+                    Some(effort) => vec![JournalOp::LearnOptions {
+                        model: None,
+                        effort: Some(effort),
+                        overwrite: true,
+                    }],
+                    None => Vec::new(),
+                }
+            }
             "compaction_start" => vec![notice(NoticeLevel::Info, "Compacting the conversation.")],
             "compaction_end" => {
                 if record["aborted"].as_bool() == Some(true) {

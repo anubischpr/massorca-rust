@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::adapter::{ApprovalAnswer, ChatAdapter, JournalOp, PromptImage};
 use super::claude::bounded;
-use crate::kind::PermissionModeDecl;
+use crate::kind::{PermissionModeDecl, valid_option_value};
 
 /// The name a kind's `chat.adapter` gives this dialect.
 pub const ADAPTER_NAME: &str = "gentle-shell-rpc";
@@ -117,13 +117,27 @@ impl GentleShellAdapter {
                 {
                     self.active_mode = Some(mode.to_owned());
                 }
+                let mut ops = Vec::new();
                 if let Some(agent_ref) = text_of(&record["data"]["sessionId"])
                     .or_else(|| text_of(&record["data"]["sessionFile"]))
                 {
-                    return vec![JournalOp::LearnRef {
+                    ops.push(JournalOp::LearnRef {
                         agent_ref: agent_ref.to_owned(),
-                    }];
+                    });
                 }
+                let model = state_model(&record["data"]["model"]);
+                let effort = text_of(&record["data"]["thinkingLevel"])
+                    .or_else(|| text_of(&record["data"]["thinking_level"]))
+                    .filter(|level| valid_option_value(level))
+                    .map(str::to_owned);
+                if model.is_some() || effort.is_some() {
+                    ops.push(JournalOp::LearnOptions {
+                        model,
+                        effort,
+                        overwrite: false,
+                    });
+                }
+                return ops;
             }
             return Vec::new();
         }
@@ -170,6 +184,18 @@ fn notice(level: NoticeLevel, text: impl Into<String>) -> JournalOp {
 
 fn text_of(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
+}
+
+fn state_model(value: &Value) -> Option<String> {
+    if let Some(id) = text_of(value).filter(|id| valid_option_value(id)) {
+        return Some(id.to_owned());
+    }
+    let id = text_of(&value["id"])?;
+    let candidate = match text_of(&value["provider"]) {
+        Some(provider) if !id.contains('/') => format!("{provider}/{id}"),
+        _ => id.to_owned(),
+    };
+    valid_option_value(&candidate).then_some(candidate)
 }
 
 fn line_of(value: &Value) -> Vec<u8> {

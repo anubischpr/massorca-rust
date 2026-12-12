@@ -35,6 +35,13 @@ pub enum JournalOp {
     /// The CLI named its own conversation id (decision 0173): the session keeps it as its agent ref when it has none, so
     /// a resume finds the conversation. Written after the line's other ops.
     LearnRef { agent_ref: String },
+    /// The CLI reported its active model and/or effort (for example from `get_state` or `thinking_level_changed`).
+    LearnOptions {
+        model: Option<String>,
+        effort: Option<String>,
+        /// When `false`, only populates unset session options; when `true`, replaces the stored value.
+        overwrite: bool,
+    },
     /// Bytes for the run's standard input, written after the line's other ops: the answer to a request the dialect
     /// requires one for and the adapter answers itself (a refusal of a permission request it cannot read). Never an
     /// authorization.
