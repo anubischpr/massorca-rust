@@ -15,7 +15,7 @@ use super::kind_of;
 pub(super) const SEARCH_TIME: Duration = Duration::from_secs(2);
 
 /// Folders neither searched nor returned, by name without ASCII case.
-const SKIPPED_FOLDERS: [&str; 9] = [
+const SKIPPED_FOLDERS: [&str; 10] = [
     "node_modules",
     "target",
     "dist",
@@ -25,6 +25,7 @@ const SKIPPED_FOLDERS: [&str; 9] = [
     "__pycache__",
     ".next",
     ".cache",
+    ".worktrees",
 ];
 
 /// A query lowered for matching without case; `None` when it is blank.
@@ -352,5 +353,37 @@ mod tests {
         assert!(shallow.truncated);
         let whole = search(dir.path(), "hit", Budget::DEFAULT);
         assert_eq!(paths(&whole), ["a/hit.md", "a/b/c/hit.txt"]);
+    }
+
+    #[test]
+    fn skipped_folders_including_worktrees_are_not_searched() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join(".worktrees").join("feat").join("docs"))
+            .expect("create worktrees");
+        std::fs::write(
+            dir.path()
+                .join(".worktrees")
+                .join("feat")
+                .join("docs")
+                .join("Requisitos.pdf"),
+            "wt",
+        )
+        .expect("write worktree pdf");
+        std::fs::create_dir_all(dir.path().join("docs")).expect("create docs");
+        std::fs::write(
+            dir.path()
+                .join("docs")
+                .join("Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"),
+            "root",
+        )
+        .expect("write root pdf");
+
+        let found = search(dir.path(), "requisitos", Budget::DEFAULT);
+        assert_eq!(
+            paths(&found),
+            ["docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"]
+        );
+        let worktree_name = search(dir.path(), "worktrees", Budget::DEFAULT);
+        assert!(worktree_name.matches.is_empty());
     }
 }

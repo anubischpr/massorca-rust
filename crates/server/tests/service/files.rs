@@ -45,6 +45,7 @@ pub(super) fn unlink_directory(link: &Path) {
 fn list_params(workspace: &str, path: Option<&str>) -> FileListParams {
     FileListParams {
         workspace: workspace.to_owned(),
+        project: None,
         path: path.map(str::to_owned),
         limit: None,
     }

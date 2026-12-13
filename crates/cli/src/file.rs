@@ -108,6 +108,7 @@ async fn run_ls(
     let list = client
         .file_list(&FileListParams {
             workspace: rules.selector(&args.workspace.workspace)?,
+            project: None,
             path: args.path,
             limit: args.limit,
         })
@@ -154,6 +155,7 @@ async fn run_search(
     let found = client
         .file_search(&FileSearchParams {
             workspace: rules.selector(&args.workspace.workspace)?,
+            project: None,
             query: args.query,
             limit: args.limit,
         })

@@ -83,7 +83,7 @@ async fn list(ctx: RequestCtx, params: FileListParams) -> Result<FileList, Error
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT) as usize;
-    let dir = workspace_dir(&ctx, params.workspace).await?;
+    let dir = target_dir(&ctx, params.workspace, params.project).await?;
     on_pool(move || {
         let (root, located) = locate(&dir, &spelled, &requested)?;
         let pinned = root
@@ -268,7 +268,7 @@ fn not_a_file(path: &str) -> ErrorBody {
     )
 }
 
-/// `file.search` (decision 0185): the walk starts at the workspace root, opened as `file.list` opens a directory.
+/// `file.search` (decision 0185): the walk starts at the workspace or project root, opened as `file.list` opens a directory.
 async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch, ErrorBody> {
     let query = search::Query::new(&params.query).ok_or_else(|| {
         ErrorBody::new(codes::REQUEST_INVALID_PARAMS, "the search query is empty")
@@ -277,7 +277,7 @@ async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch,
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT) as usize;
-    let dir = workspace_dir(&ctx, params.workspace).await?;
+    let dir = target_dir(&ctx, params.workspace, params.project).await?;
     on_pool(move || {
         let deadline = std::time::Instant::now() + search::SEARCH_TIME;
         let (root, located) = locate(&dir, "", "")?;
@@ -294,6 +294,42 @@ async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch,
         ))
     })
     .await
+}
+
+/// Resolves either a workspace directory or a project root directory for `file.list` / `file.search`.
+async fn target_dir(
+    ctx: &RequestCtx,
+    workspace: String,
+    project: Option<String>,
+) -> Result<PathBuf, ErrorBody> {
+    let has_workspace = !workspace.trim().is_empty();
+    let project = project.filter(|selector| !selector.trim().is_empty());
+    match (has_workspace, project) {
+        (true, Some(_)) => Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "pass either `workspace` or `project`, not both",
+        )),
+        (false, Some(selector)) => project_dir(ctx, selector).await,
+        (true, None) => workspace_dir(ctx, workspace).await,
+        (false, None) => Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "either `workspace` or `project` is required",
+        )),
+    }
+}
+
+/// The root directory of the project `selector` names; a missing directory is refused.
+async fn project_dir(ctx: &RequestCtx, selector: String) -> Result<PathBuf, ErrorBody> {
+    let domain = shared(ctx);
+    let project = workspace_domain::blocking(move || domain.show_project(&selector)).await?;
+    let path = PathBuf::from(&project.path);
+    if !path.is_dir() {
+        return Err(ErrorBody::new(
+            codes::PATH_NOT_FOUND,
+            format!("the directory of project `{}` is missing", project.name),
+        ));
+    }
+    Ok(path)
 }
 
 /// The directory of the workspace `selector` names, a git worktree or a folder; one being removed or missing is refused.

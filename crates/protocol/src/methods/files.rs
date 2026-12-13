@@ -28,7 +28,11 @@ pub const MAX_RANGE_BYTES: u32 = 256 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileListParams {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Optional project selector (id, name, or path) used instead of `workspace` to list the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Workspace-relative, with `/` separators; absent or empty for the workspace root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -136,8 +140,12 @@ impl FileRead {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSearchParams {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
-    /// Matched without case against names and workspace-relative paths; empty or blank is refused.
+    /// Optional project selector (id, name, or path) used instead of `workspace` to search the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Matched without case against names and root-relative paths; empty or blank is refused.
     pub query: String,
     /// Clamped to [`MAX_SEARCH_LIMIT`]; `None` means [`DEFAULT_SEARCH_LIMIT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,10 +199,19 @@ mod tests {
     fn search_keeps_its_wire_shape() {
         let params: FileSearchParams =
             serde_json::from_value(json!({ "workspace": "w", "query": "main" })).unwrap();
+        assert_eq!(params.project, None);
         assert_eq!(params.limit, None);
         assert_eq!(
             serde_json::to_value(&params).unwrap(),
             json!({ "workspace": "w", "query": "main" })
+        );
+        let project_params: FileSearchParams =
+            serde_json::from_value(json!({ "project": "p1", "query": "docs" })).unwrap();
+        assert_eq!(project_params.workspace, "");
+        assert_eq!(project_params.project.as_deref(), Some("p1"));
+        assert_eq!(
+            serde_json::to_value(&project_params).unwrap(),
+            json!({ "project": "p1", "query": "docs" })
         );
         let found = FileSearch {
             matches: vec![FileMatch {

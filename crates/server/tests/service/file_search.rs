@@ -13,6 +13,16 @@ use super::git_fixture::GitService;
 fn params(workspace: &str, query: &str, limit: Option<u32>) -> FileSearchParams {
     FileSearchParams {
         workspace: workspace.to_owned(),
+        project: None,
+        query: query.to_owned(),
+        limit,
+    }
+}
+
+fn project_params(project: &str, query: &str, limit: Option<u32>) -> FileSearchParams {
+    FileSearchParams {
+        workspace: String::new(),
+        project: Some(project.to_owned()),
         query: query.to_owned(),
         limit,
     }
@@ -159,6 +169,7 @@ async fn a_folder_workspace_skips_heavy_folders_and_git_directories_but_searches
         "__pycache__",
         ".next",
         ".cache",
+        ".worktrees",
     ] {
         write(&root.join(heavy).join("main.js"), "x");
     }
@@ -210,5 +221,77 @@ async fn a_link_is_a_match_but_never_followed_inside_or_out() {
     assert_eq!(paths(&found), ["mainlink", "docs/main_guide.md"]);
     assert_eq!(found.matches[0].kind, FileKind::Symlink);
     assert_eq!(paths(&secret.expect("search")), Vec::<&str>::new());
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn a_project_root_search_finds_gitignored_files_absent_from_worktrees_and_skips_worktrees() {
+    let service = GitService::start().await;
+    let repo_root = service.home.path().join("repo");
+    write(&repo_root.join(".gitignore"), "*.pdf\n");
+    write(
+        &repo_root
+            .join("docs")
+            .join("Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"),
+        "%PDF-1.4\n",
+    );
+    write(
+        &repo_root
+            .join(".worktrees")
+            .join("wt-1")
+            .join("docs")
+            .join("Requisitos_copy.pdf"),
+        "%PDF-1.4\n",
+    );
+
+    // Worktree search does not see gitignored files that only exist in the project root.
+    let worktree_found = search(&service, &params("feature", "requisitos", None))
+        .await
+        .expect("worktree search");
+    assert_eq!(paths(&worktree_found), Vec::<&str>::new());
+
+    // Project-root search finds the gitignored PDF while skipping `.worktrees`.
+    let project_found = search(
+        &service,
+        &project_params(&service.workspace.project_id, "requisitos", None),
+    )
+    .await
+    .expect("project search");
+    assert_eq!(
+        paths(&project_found),
+        ["docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"]
+    );
+
+    // Passing both workspace and project, or neither, is refused.
+    assert_eq!(
+        search(
+            &service,
+            &FileSearchParams {
+                workspace: "feature".to_owned(),
+                project: Some(service.workspace.project_id.clone()),
+                query: "requisitos".to_owned(),
+                limit: None,
+            },
+        )
+        .await
+        .err()
+        .as_deref(),
+        Some(codes::REQUEST_INVALID_PARAMS)
+    );
+    assert_eq!(
+        search(
+            &service,
+            &FileSearchParams {
+                workspace: String::new(),
+                project: None,
+                query: "requisitos".to_owned(),
+                limit: None,
+            },
+        )
+        .await
+        .err()
+        .as_deref(),
+        Some(codes::REQUEST_INVALID_PARAMS)
+    );
     service.stop().await;
 }

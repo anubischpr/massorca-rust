@@ -347,3 +347,82 @@ fn closing_mention_menu_before_debounce_cancels_file_search(cx: &mut TestAppCont
         "closing the menu before 150ms must cancel the pending file.search: {searches:?}"
     );
 }
+
+#[gpui::test]
+fn home_start_composer_searches_project_root_even_without_workspaces_and_handles_project_prefix(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx);
+    // Replace store with a project that has NO workspaces so `first_workspace_of` would be None.
+    rig._updates
+        .send(StoreUpdate::Resync {
+            projects: vec![project("p-peru", "perulaunch")],
+            workspaces: Vec::new(),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, _| {
+        shell.home_project = Some(crate::model::workspace_flow::ProjectChoice::Project(
+            "p-peru".to_owned(),
+        ));
+    });
+    draw(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    let pdf_path = "docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf";
+    cx.simulate_input("@perulaunch/docs/Requisitos");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    let mut project_searches = Vec::new();
+    while let Some(cmd) = rig.script.next() {
+        if let BridgeCommand::Files(FileCommand::Search { params, reply }) = cmd {
+            assert!(
+                params.workspace.is_empty(),
+                "HomeStart must search the project root rather than a worktree"
+            );
+            assert_eq!(params.project.as_deref(), Some("p-peru"));
+            project_searches.push(params.query.clone());
+            let q = params.query.to_lowercase();
+            let matches = [pdf_path]
+                .into_iter()
+                .filter(|path| path.to_lowercase().contains(&q))
+                .map(|path| FileMatch {
+                    path: path.to_owned(),
+                    path_lossy: false,
+                    kind: FileKind::File,
+                })
+                .collect();
+            let _ = reply.send(Ok(FileSearch {
+                matches,
+                truncated: false,
+            }));
+        }
+    }
+    assert_eq!(project_searches, vec!["docs/requisitos".to_owned()]);
+    cx.run_until_parked();
+    draw(cx);
+
+    let row = cx
+        .debug_bounds("composer-mention-row-0")
+        .expect("project file suggestion row")
+        .center();
+    cx.simulate_click(row, Modifiers::none());
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        let c = composer.read(cx);
+        let chips = c.mention_chips();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].kind, MentionKind::File);
+        assert_eq!(chips[0].key, pdf_path);
+        assert_eq!(c.composed_draft(cx), format!("@file:{pdf_path}"));
+    });
+}

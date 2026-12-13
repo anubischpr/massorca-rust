@@ -111,6 +111,7 @@ async fn a_host_without_files_refuses_list_and_read_before_sending() {
     let listed = client
         .file_list(&FileListParams {
             workspace: "w".to_owned(),
+            project: None,
             path: None,
             limit: None,
         })
@@ -126,6 +127,7 @@ async fn a_host_without_files_refuses_list_and_read_before_sending() {
     let searched = client
         .file_search(&FileSearchParams {
             workspace: "w".to_owned(),
+            project: None,
             query: "main".to_owned(),
             limit: None,
         })

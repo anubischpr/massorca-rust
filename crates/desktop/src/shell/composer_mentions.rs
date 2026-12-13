@@ -14,7 +14,6 @@ use super::Shell;
 use super::rail::agent_kind;
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::home_choice;
-use crate::model::start_page::first_workspace_of;
 use crate::model::workspace_flow::ProjectChoice;
 
 const MAX_AGENT_MENTIONS: usize = 4;
@@ -103,11 +102,45 @@ pub(super) enum ComposerMentionTarget {
     HomeStart,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MentionFileTarget {
+    Workspace(String),
+    Project { id: String, name: String },
+}
+
+impl MentionFileTarget {
+    fn workspace_id(&self) -> Option<&str> {
+        match self {
+            Self::Workspace(ws) => Some(ws.as_str()),
+            Self::Project { .. } => None,
+        }
+    }
+
+    fn strip_project_prefix<'a>(&self, needle: &'a str) -> &'a str {
+        let Self::Project { name, .. } = self else {
+            return needle;
+        };
+        let lower_name = name.trim().to_lowercase();
+        if lower_name.is_empty() {
+            return needle;
+        }
+        let normalized = needle.trim_start_matches("./");
+        if let Some(rest) = normalized
+            .strip_prefix(&lower_name)
+            .and_then(|s| s.strip_prefix('/'))
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+        needle
+    }
+}
+
 struct MentionFetchContext {
     entity_id: EntityId,
     seq: u64,
     query_id: u64,
-    workspace_id: String,
+    file_target: MentionFileTarget,
     exclude_session: Option<String>,
     query: String,
 }
@@ -167,17 +200,22 @@ impl Shell {
             return;
         }
 
-        let workspace_id = self.mention_workspace(target, cx);
+        let file_target = self.mention_file_target(target, cx);
         let exclude_session = match target {
             ComposerMentionTarget::Session(session_id) => Some(session_id.clone()),
             _ => None,
         };
 
-        let (scope, needle) = parse_query_scope(&query);
+        let (scope, raw_needle) = parse_query_scope(&query);
+        let effective_needle = file_target
+            .as_ref()
+            .map_or(raw_needle.as_str(), |t| t.strip_project_prefix(&raw_needle))
+            .to_owned();
         let (initial, fetch_kind) = {
             let state = self.store.read(cx).state();
-            let git_status = workspace_id
-                .as_deref()
+            let git_status = file_target
+                .as_ref()
+                .and_then(MentionFileTarget::workspace_id)
                 .and_then(|ws| state.git.get(ws))
                 .and_then(|git| git.status.as_ref())
                 .and_then(|res| res.as_ref().ok());
@@ -193,12 +231,12 @@ impl Shell {
             let fetch = if wants_files
                 && self.service.is_some()
                 && state.connection.is_connected()
-                && workspace_id.is_some()
+                && file_target.is_some()
             {
-                if needle.is_empty() && state.files_offered {
+                if effective_needle.is_empty() && state.files_offered {
                     Some(FileFetch::List)
-                } else if !needle.is_empty() && state.file_search_offered {
-                    Some(FileFetch::Search(needle))
+                } else if !effective_needle.is_empty() && state.file_search_offered {
+                    Some(FileFetch::Search(effective_needle))
                 } else {
                     None
                 }
@@ -213,8 +251,8 @@ impl Shell {
             composer.set_mention_loading(fetch_kind.is_some(), cx);
         });
 
-        let (Some(service), Some(ws), Some(fetch)) =
-            (self.service.clone(), workspace_id, fetch_kind)
+        let (Some(service), Some(file_target), Some(fetch)) =
+            (self.service.clone(), file_target, fetch_kind)
         else {
             return;
         };
@@ -231,10 +269,15 @@ impl Shell {
                     return;
                 }
             }
+            let (workspace, project) = match &file_target {
+                MentionFileTarget::Workspace(ws) => (ws.clone(), None),
+                MentionFileTarget::Project { id, .. } => (String::new(), Some(id.clone())),
+            };
             let paths: Vec<String> = match fetch {
                 FileFetch::List => service
                     .file_list(FileListParams {
-                        workspace: ws.clone(),
+                        workspace,
+                        project,
                         path: None,
                         limit: Some(12),
                     })
@@ -243,7 +286,8 @@ impl Shell {
                     .unwrap_or_default(),
                 FileFetch::Search(q) => service
                     .file_search(FileSearchParams {
-                        workspace: ws.clone(),
+                        workspace,
+                        project,
                         query: q,
                         limit: Some(12),
                     })
@@ -255,7 +299,7 @@ impl Shell {
                 entity_id,
                 seq,
                 query_id: asked,
-                workspace_id: ws,
+                file_target,
                 exclude_session,
                 query,
             };
@@ -285,18 +329,32 @@ impl Shell {
         }
         let items = {
             let state = self.store.read(cx).state();
-            let git_status = state
-                .git
-                .get(&ctx.workspace_id)
+            let git_status = ctx
+                .file_target
+                .workspace_id()
+                .and_then(|ws| state.git.get(ws))
                 .and_then(|git| git.status.as_ref())
                 .and_then(|res| res.as_ref().ok());
-            build_mention_suggestions(
+            let effective_query = match parse_query_scope(&ctx.query) {
+                (ScopedKind::File, needle) => {
+                    format!("file:{}", ctx.file_target.strip_project_prefix(&needle))
+                }
+                (ScopedKind::All, needle) => {
+                    ctx.file_target.strip_project_prefix(&needle).to_owned()
+                }
+                _ => ctx.query.clone(),
+            };
+            build_mention_suggestions_with_origin(
                 &state.agent_kinds,
                 &state.agents,
                 git_status,
                 service_files,
+                match ctx.file_target {
+                    MentionFileTarget::Workspace(_) => "Workspace file",
+                    MentionFileTarget::Project { .. } => "Project file",
+                },
                 ctx.exclude_session.as_deref(),
-                &ctx.query,
+                &effective_query,
             )
         };
         composer.update(cx, |composer, cx| {
@@ -305,19 +363,32 @@ impl Shell {
         });
     }
 
-    fn mention_workspace(&self, target: &ComposerMentionTarget, cx: &gpui::App) -> Option<String> {
+    fn mention_file_target(
+        &self,
+        target: &ComposerMentionTarget,
+        cx: &gpui::App,
+    ) -> Option<MentionFileTarget> {
         let state = self.store.read(cx).state();
         match target {
-            ComposerMentionTarget::Workspace(ws) => Some(ws.clone()),
+            ComposerMentionTarget::Workspace(ws) => Some(MentionFileTarget::Workspace(ws.clone())),
             ComposerMentionTarget::Session(session_id) => state
                 .agents
                 .iter()
                 .find(|session| session.id == *session_id)
-                .map(|session| session.workspace_id.clone()),
+                .map(|session| MentionFileTarget::Workspace(session.workspace_id.clone())),
             ComposerMentionTarget::HomeStart => {
                 match home_choice(&state.projects, self.home_project.as_ref()) {
                     Some(ProjectChoice::Project(project_id)) => {
-                        first_workspace_of(state, &project_id)
+                        let name = state
+                            .projects
+                            .iter()
+                            .find(|project| project.id == project_id)
+                            .map(|project| project.name.clone())
+                            .unwrap_or_default();
+                        Some(MentionFileTarget::Project {
+                            id: project_id,
+                            name,
+                        })
                     }
                     _ => None,
                 }
@@ -351,12 +422,32 @@ pub(super) fn build_slash_command_suggestions(query: &str) -> Vec<MentionItem> {
         .collect()
 }
 
-/// Builds typed `@` mention suggestions across agents, workspace files, and past/active sessions.
+/// Builds typed `@` mention suggestions across agents, workspace/project files, and past/active sessions.
 pub(super) fn build_mention_suggestions(
     kinds: &[AgentKind],
     sessions: &[AgentSession],
     git_status: Option<&GitStatus>,
     service_files: &[String],
+    exclude_session: Option<&str>,
+    query: &str,
+) -> Vec<MentionItem> {
+    build_mention_suggestions_with_origin(
+        kinds,
+        sessions,
+        git_status,
+        service_files,
+        "Workspace file",
+        exclude_session,
+        query,
+    )
+}
+
+fn build_mention_suggestions_with_origin(
+    kinds: &[AgentKind],
+    sessions: &[AgentSession],
+    git_status: Option<&GitStatus>,
+    service_files: &[String],
+    file_origin: &'static str,
     exclude_session: Option<&str>,
     query: &str,
 ) -> Vec<MentionItem> {
@@ -396,7 +487,7 @@ pub(super) fn build_mention_suggestions(
         let mut file_candidates: Vec<(&str, &'static str)> = Vec::new();
         for path in service_files {
             if seen_files.insert(path.as_str()) {
-                file_candidates.push((path.as_str(), "Workspace file"));
+                file_candidates.push((path.as_str(), file_origin));
             }
         }
         if let Some(status) = git_status {
