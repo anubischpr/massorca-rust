@@ -160,6 +160,37 @@ fn settled(session: &str, request_id: &str) -> AgentError {
     )
 }
 
+/// Derives `(MASSORCA_HOME, MASSORCA_PROFILE)` from a `Profile::dir()` path (`<home>/profiles/<name>`).
+fn profile_env_from_dir(profile_dir: &Path) -> Option<(String, String)> {
+    let profile = profile_dir.file_name()?.to_str()?.to_owned();
+    let profiles_dir = profile_dir.parent()?;
+    if profiles_dir.file_name()?.to_str()? != "profiles" {
+        return None;
+    }
+    let home = profiles_dir.parent()?;
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    Some((home.to_string_lossy().into_owned(), profile))
+}
+
+/// Injects `MASSORCA_HOME` and `MASSORCA_PROFILE` derived from `profile_dir` into a chat `PipeSpec`,
+/// overwriting any case-insensitive match and ensuring `remove_env` never strips them.
+fn inject_profile_env(
+    profile_dir: &Path,
+    env: &mut Vec<(String, massorca_core_terminal::EnvValue)>,
+    remove_env: &mut Vec<String>,
+) {
+    let Some((home, profile)) = profile_env_from_dir(profile_dir) else {
+        return;
+    };
+    for (key, value) in [("MASSORCA_HOME", home), ("MASSORCA_PROFILE", profile)] {
+        remove_env.retain(|stripped| !stripped.eq_ignore_ascii_case(key));
+        env.retain(|(existing_key, _)| !existing_key.eq_ignore_ascii_case(key));
+        env.push((key.to_owned(), massorca_core_terminal::EnvValue::new(value)));
+    }
+}
+
 /// The stored form of a chat session's activity (source `output`: the run's structured output).
 fn stored_activity(activity: ChatActivity) -> StoredActivity {
     let (state, outcome) = match activity {
@@ -292,12 +323,14 @@ impl Agents {
                 env.push((key, val));
             }
         }
+        let mut remove_env = plan.remove_env;
+        inject_profile_env(self.profile_dir(), &mut env, &mut remove_env);
         let spec = PipeSpec {
             program: plan.program,
             args: adapter.launch_args(plan.args),
             cwd: cwd.into(),
             env,
-            remove_env: plan.remove_env,
+            remove_env,
         };
         let run_id = uuid::Uuid::now_v7().to_string();
         let (on_line, on_exit) = {
@@ -3264,5 +3297,236 @@ mod tests {
         );
 
         agents.stop_chat_run(&started.id, true);
+    }
+
+    #[test]
+    fn spawn_chat_run_injects_massorca_home_and_profile_from_profile_dir() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let profile_dir = home.join("profiles").join("teamwork");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+
+        // 1. Helper unit checks: case-insensitive overwrite and remove_env preservation.
+        assert_eq!(
+            super::profile_env_from_dir(std::path::Path::new("/tmp/plain-dir")),
+            None
+        );
+        let mut env = vec![
+            (
+                "massorca_home".to_owned(),
+                massorca_core_terminal::EnvValue::new("/stale/home".to_owned()),
+            ),
+            (
+                "MASSORCA_PROFILE".to_owned(),
+                massorca_core_terminal::EnvValue::new("stale".to_owned()),
+            ),
+        ];
+        let mut remove_env = vec![
+            "MASSORCA_HOME".to_owned(),
+            "massorca_profile".to_owned(),
+            "CLAUDECODE".to_owned(),
+        ];
+        super::inject_profile_env(&profile_dir, &mut env, &mut remove_env);
+        assert_eq!(remove_env, vec!["CLAUDECODE"]);
+        assert_eq!(
+            env.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("MASSORCA_HOME"))
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("MASSORCA_HOME", home.to_string_lossy().as_ref())]
+        );
+        assert_eq!(
+            env.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("MASSORCA_PROFILE"))
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("MASSORCA_PROFILE", "teamwork")]
+        );
+
+        // 2. End-to-end spawn_chat_run subprocess inherits derived MASSORCA_HOME and MASSORCA_PROFILE.
+        let store = massorca_core_store::Store::open_in_memory().unwrap();
+        let ws_dir = temp.path().join("work");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws_path = ws_dir.to_string_lossy().into_owned();
+        let project_id = new_id();
+        store
+            .insert_project(&massorca_core_store::ProjectRow {
+                id: project_id.clone(),
+                kind: massorca_core_store::ProjectKind::Folder,
+                path: ws_path.clone(),
+                path_key: ws_path.clone(),
+                name: "app".to_owned(),
+                workspaces_root: temp.path().join("ws").to_string_lossy().into_owned(),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        let workspace_id = new_id();
+        store
+            .insert_workspace(&massorca_core_store::WorkspaceRow {
+                in_place: false,
+                id: workspace_id.clone(),
+                project_id,
+                kind: massorca_core_store::WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: ws_path.clone(),
+                path_key: ws_path.clone(),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: massorca_core_store::WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        let terminals = massorca_core_terminal::TerminalManager::new(
+            massorca_core_terminal::ManagerConfig::new(
+                massorca_core_terminal::shell::EnvSnapshot::current(),
+                "test",
+            ),
+        );
+        let agents = super::super::Agents::new(super::super::AgentsConfig {
+            store: store.clone(),
+            terminals: massorca_core_terminal::TerminalBackend::Embedded(terminals.clone()),
+            workspaces: Arc::new(massorca_core_workspace::Workspaces::new(
+                store,
+                massorca_core_git::Git::with_binary("git"),
+                temp.path().join("ws"),
+            )),
+            profile_dir: profile_dir.clone(),
+            massorca_bin: PathBuf::from("massorca"),
+            conversations_default: temp.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(crate::packages::BuiltInPackages),
+            vendor_env: None,
+            vendor_search: crate::resolve::VendorSearch::fixed(crate::resolve::SearchEnv::current()),
+            kind_settings: Some(crate::KindSettingsStore::in_memory()),
+        });
+
+        let env_log = temp.path().join("chat-env.txt");
+        #[cfg(windows)]
+        let (program, args) = {
+            let ps = temp.path().join("dump-env.ps1");
+            let log_ps = env_log.display().to_string().replace('\'', "''");
+            std::fs::write(
+                &ps,
+                format!(
+                    "$lines = @(\"HOME=$env:MASSORCA_HOME\", \"PROFILE=$env:MASSORCA_PROFILE\", \"SESSION=$env:MASSORCA_AGENT_SESSION\", \"TOKEN=$env:MASSORCA_AGENT_TOKEN\"); [IO.File]::WriteAllLines('{log_ps}', $lines)"
+                ),
+            )
+            .unwrap();
+            (
+                PathBuf::from("powershell.exe"),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-ExecutionPolicy".to_owned(),
+                    "Bypass".to_owned(),
+                    "-File".to_owned(),
+                    ps.to_string_lossy().into_owned(),
+                ],
+            )
+        };
+        #[cfg(not(windows))]
+        let (program, args) = {
+            let sh = temp.path().join("dump-env.sh");
+            let log_sh = env_log.display().to_string().replace('\'', "'\\''");
+            std::fs::write(
+                &sh,
+                format!(
+                    "#!/bin/sh\nprintf 'HOME=%s\\nPROFILE=%s\\nSESSION=%s\\nTOKEN=%s\\n' \"$MASSORCA_HOME\" \"$MASSORCA_PROFILE\" \"$MASSORCA_AGENT_SESSION\" \"$MASSORCA_AGENT_TOKEN\" > '{log_sh}'\n"
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh, perms).unwrap();
+            (sh, Vec::new())
+        };
+
+        let session_id = new_id();
+        let mut plan_env = std::collections::BTreeMap::new();
+        plan_env.insert(
+            "MASSORCA_AGENT_SESSION".to_owned(),
+            massorca_core_terminal::EnvValue::new(session_id.clone()),
+        );
+        plan_env.insert(
+            "MASSORCA_AGENT_TOKEN".to_owned(),
+            massorca_core_terminal::EnvValue::new("tok-chat-1".to_owned()),
+        );
+        plan_env.insert(
+            "MASSORCA_HOME".to_owned(),
+            massorca_core_terminal::EnvValue::new("/wrong/home".to_owned()),
+        );
+        let plan = crate::launch::LaunchPlan {
+            program,
+            args,
+            env: plan_env,
+            remove_env: vec!["MASSORCA_HOME".to_owned(), "MASSORCA_PROFILE".to_owned()],
+            files: Vec::new(),
+            agent_ref: None,
+            pending_prompt: None,
+            holds_secrets: false,
+            mcp_servers: Vec::new(),
+            subagents: Vec::new(),
+        };
+        struct PassthroughAdapter;
+        impl crate::chat::ChatAdapter for PassthroughAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+            fn encode_prompt(&mut self, _text: &str) -> Vec<u8> {
+                Vec::new()
+            }
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+            fn forget_request(&mut self, _request_id: &str) {}
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let run = agents
+            .spawn_chat_run(super::ChatLaunch {
+                session: &session_id,
+                token: "tok-chat-1".to_owned(),
+                plan,
+                workspace_id: &workspace_id,
+                cwd: &ws_path,
+                adapter: Box::new(PassthroughAdapter),
+                mention: None,
+            })
+            .unwrap();
+        run.pipe.discard();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !env_log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let dumped = std::fs::read_to_string(&env_log).unwrap();
+        assert!(
+            dumped.contains(&format!("HOME={}", home.to_string_lossy())),
+            "{dumped}"
+        );
+        assert!(dumped.contains("PROFILE=teamwork"), "{dumped}");
+        assert!(
+            dumped.contains(&format!("SESSION={session_id}")),
+            "{dumped}"
+        );
+        assert!(dumped.contains("TOKEN=tok-chat-1"), "{dumped}");
+        terminals.shutdown();
     }
 }
