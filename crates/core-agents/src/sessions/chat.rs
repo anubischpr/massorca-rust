@@ -17,9 +17,10 @@ use massorca_protocol::methods::agents::{
     Activity, AgentSession, AgentStartParams, Execution, PromptReceipt, ReceiptKind,
 };
 use massorca_protocol::methods::chat::{
-    ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams, ChatCursor,
-    ChatEvent, ChatHistoryPage, ChatHistoryParams, ChatInterrupted, ChatItem, ChatItemBody,
-    ChatSnapshot, DEFAULT_PAGE_ITEMS, KindChat, MAX_PAGE_ITEMS, NoticeLevel, RunType, TurnState,
+    ApprovalDecision, ApprovalScope, ApprovalState, ChatAnnotationComment,
+    ChatApprovalAnswerParams, ChatCursor, ChatEvent, ChatHistoryPage, ChatHistoryParams,
+    ChatInterrupted, ChatItem, ChatItemBody, ChatSnapshot, DEFAULT_PAGE_ITEMS, KindChat,
+    MAX_PAGE_ITEMS, NoticeLevel, RunType, TurnState,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 
@@ -344,9 +345,9 @@ impl Agents {
             })?;
         }
         if let Some(text) = prompt {
-            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None, false)?;
+            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None, &[], false)?;
         } else if let Some(wire) = wire_prompt {
-            self.send_chat_prompt(session, run, wire, None, &[], true, None, false)?;
+            self.send_chat_prompt(session, run, wire, None, &[], true, None, &[], false)?;
         }
         Ok(())
     }
@@ -381,6 +382,7 @@ impl Agents {
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[ChatAnnotationComment],
         internal: bool,
     ) -> Result<usize, AgentError> {
         let typed = attachments::with_mentions(display_text, run.mention.as_deref(), files);
@@ -406,6 +408,9 @@ impl Agents {
         // The mentions may take the text over the prompt limit, as on a terminal run (decision 0172).
         crate::launch::check_prompt(&typed)?;
         crate::launch::check_prompt(&wire_text)?;
+        if let Err(error) = ChatAnnotationComment::validate_annotations(annotations) {
+            return Err(AgentError::new(codes::REQUEST_INVALID_PARAMS, error));
+        }
         // The images are read, and the dialect checked, before the journal takes the prompt: a refusal opens no turn.
         let images = Self::prompt_images(run, files)?;
         let mut refused = false;
@@ -416,14 +421,22 @@ impl Agents {
                 if internal {
                     writer.start_internal_turn()?;
                 } else {
-                    writer.start_turn_with_reply(&typed, reply_to.cloned())?;
+                    writer.start_turn_with_reply_and_annotations(
+                        &typed,
+                        reply_to.cloned(),
+                        annotations.to_vec(),
+                    )?;
                 }
             } else if force {
                 if internal {
                     writer.hold_internal_turn()?;
                 } else {
                     // Shown at once; its turn ends with the running one (decision 0101, D7).
-                    writer.hold_turn_with_reply(&typed, reply_to.cloned())?;
+                    writer.hold_turn_with_reply_and_annotations(
+                        &typed,
+                        reply_to.cloned(),
+                        annotations.to_vec(),
+                    )?;
                 }
             } else {
                 refused = true;
@@ -501,6 +514,7 @@ impl Agents {
         force: bool,
         lift_queue_pauses: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[ChatAnnotationComment],
     ) -> Result<PromptReceipt, AgentError> {
         // A bring-back merging into the workspace holds it, force or not (0055).
         self.refuse_while_merging(&row.workspace_id)?;
@@ -525,6 +539,7 @@ impl Agents {
             files,
             force,
             reply_to,
+            annotations,
             false,
         )?;
         if lift_queue_pauses {
@@ -558,6 +573,7 @@ impl Agents {
         files: &[Attachment],
         force: bool,
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[ChatAnnotationComment],
         internal: bool,
     ) -> Result<(), AgentError> {
         let run = self
@@ -572,6 +588,7 @@ impl Agents {
             files,
             force,
             reply_to,
+            annotations,
             internal,
         )
         .map(drop)
@@ -2488,5 +2505,184 @@ mod tests {
         // Calling interrupt again once no turn or background task is running is a no-op.
         let again = agents.chat_interrupt(&session_id).unwrap();
         assert!(!again.interrupted);
+    }
+
+    #[test]
+    fn prompt_with_annotations_records_them_on_user_message_while_sending_wire_prompt() {
+        use std::sync::{Arc, Mutex};
+
+        use massorca_protocol::codes;
+        use massorca_protocol::methods::chat::{ChatAnnotationComment, ChatHistoryParams};
+
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let session_id = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: "claude".to_owned(),
+            workspace_id,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        let run = agents.spawn_test_chat_run(
+            &session_id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        agents.begin_chat(&session_id, &run, None, None).unwrap();
+
+        let ann = ChatAnnotationComment {
+            label: "Modo IA".to_owned(),
+            selector: "#modo-ia".to_owned(),
+            page_url: "https://example.test/app".to_owned(),
+            page_title: Some("Example".to_owned()),
+            comment: "Make pill compact".to_owned(),
+            preview_png_base64: Some("AQID".to_owned()),
+            preview_width: Some(96),
+            preview_height: Some(32),
+        };
+        agents
+            .prompt_with_wire_reply_and_annotations(
+                &session_id,
+                "Make pill compact",
+                Some("[Browser Element Annotations]\nMake pill compact"),
+                false,
+                &[],
+                None,
+                std::slice::from_ref(&ann),
+            )
+            .unwrap();
+
+        assert_eq!(
+            *encoded.lock().unwrap(),
+            vec!["[Browser Element Annotations]\nMake pill compact".to_owned()]
+        );
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        let stored_anns = history
+            .items
+            .iter()
+            .find_map(|item| match &item.body {
+                ChatItemBody::UserMessage {
+                    text, annotations, ..
+                } if text == "Make pill compact" => Some(annotations.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(stored_anns, vec![ann]);
+
+        // Oversized preview (> 256 KiB) is refused before altering the journal or stdin.
+        let oversized = ChatAnnotationComment {
+            label: "Big".to_owned(),
+            selector: "#big".to_owned(),
+            page_url: "https://example.test".to_owned(),
+            page_title: None,
+            comment: "Too big".to_owned(),
+            preview_png_base64: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                vec![1u8; massorca_protocol::methods::chat::MAX_ANNOTATION_PREVIEW_BYTES + 1],
+            )),
+            preview_width: None,
+            preview_height: None,
+        };
+        let err = agents
+            .prompt_with_wire_reply_and_annotations(
+                &session_id,
+                "Rejected",
+                None,
+                true,
+                &[],
+                None,
+                &[oversized],
+            )
+            .unwrap_err();
+        assert_eq!(err.code, codes::REQUEST_INVALID_PARAMS);
+
+        agents.stop_chat_run(&session_id, true);
     }
 }

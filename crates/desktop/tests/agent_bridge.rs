@@ -1343,6 +1343,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
         attachments: Vec::new(),
         reply_to: None,
         wire_prompt: None,
+        annotations: Vec::new(),
     }
 }
 

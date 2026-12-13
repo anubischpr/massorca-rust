@@ -103,6 +103,7 @@ mod tests {
         let user = ChatItemBody::UserMessage {
             text: format!("please write {PATH}"),
             reply_to: None,
+            annotations: Vec::new(),
         };
         let assistant = ChatItemBody::AssistantMessage {
             text: format!("I wrote {PATH}"),

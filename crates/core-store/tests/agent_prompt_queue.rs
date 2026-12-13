@@ -60,6 +60,7 @@ fn queue(store: &Store, session: &str, text: &str, request_id: Option<&str>) -> 
             reply_to_json: None,
             wire_text: None,
             internal: false,
+            annotations_json: None,
         })
         .unwrap()
 }
@@ -129,6 +130,7 @@ fn a_request_id_is_unique_within_its_session_only() {
         reply_to_json: None,
         wire_text: None,
         internal: false,
+        annotations_json: None,
     });
     assert_conflict(
         again.map(|_| ()),
@@ -153,6 +155,7 @@ fn a_request_id_is_unique_within_its_session_only() {
         reply_to_json: None,
         wire_text: None,
         internal: false,
+        annotations_json: None,
     });
     assert!(
         elsewhere.is_ok(),
@@ -299,6 +302,7 @@ fn a_prompt_must_belong_to_a_session() {
         reply_to_json: None,
         wire_text: None,
         internal: false,
+        annotations_json: None,
     });
     assert!(
         matches!(orphan, Err(StoreError::Constraint { .. })),
@@ -321,6 +325,7 @@ fn a_queued_prompt_keeps_whether_its_caller_held_host_admin() {
             reply_to_json: None,
             wire_text: None,
             internal: false,
+            annotations_json: None,
         })
         .unwrap();
 
@@ -385,6 +390,7 @@ fn a_queued_prompt_keeps_the_attachments_it_was_queued_with() {
             reply_to_json: None,
             wire_text: None,
             internal: false,
+            annotations_json: None,
         })
         .unwrap();
     let plain = queue(&store, &session, "plain", None);
@@ -401,4 +407,38 @@ fn a_queued_prompt_keeps_the_attachments_it_was_queued_with() {
         .unwrap()
         .expect("the prompt is stored");
     assert_eq!(found.attachments_json, attached.attachments_json);
+}
+
+#[test]
+fn a_queued_prompt_persists_annotations_json_and_wire_text() {
+    let (store, session) = store_with_session();
+    let annotations = r##"[{"label":"Modo IA","selector":"#modo-ia","page_url":"https://example.test","comment":"Align"}]"##;
+    let stored = store
+        .insert_queued_prompt(&NewQueuedPrompt {
+            id: new_id(),
+            session_id: session.clone(),
+            text: "Align button".to_owned(),
+            request_id: Some("req-ann-1".to_owned()),
+            at: 42,
+            host_admin: true,
+            attachments_json: "[]".to_owned(),
+            reply_to_json: None,
+            wire_text: Some("[Browser Element Annotations]\nAlign button".to_owned()),
+            internal: false,
+            annotations_json: Some(annotations.to_owned()),
+        })
+        .unwrap();
+
+    assert_eq!(stored.annotations_json.as_deref(), Some(annotations));
+    assert_eq!(
+        stored.wire_text.as_deref(),
+        Some("[Browser Element Annotations]\nAlign button")
+    );
+    let listed = store.list_queued_prompts(&session).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].annotations_json.as_deref(), Some(annotations));
+    assert_eq!(
+        listed[0].wire_text.as_deref(),
+        Some("[Browser Element Annotations]\nAlign button")
+    );
 }

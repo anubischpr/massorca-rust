@@ -10,8 +10,9 @@ use std::collections::{BTreeSet, HashMap};
 use massorca_core_store::{ChatItemRow, NewChatItem, Store, StoreError, now_ms};
 use massorca_protocol::methods::agents::{MAX_RESULT_BYTES, Outcome};
 use massorca_protocol::methods::chat::{
-    Approval, ApprovalScope, ApprovalState, ChatBatch, ChatCursor, ChatItem, ChatItemBody,
-    ChatUpdate, MessageState, ResetReason, SubagentStatus, TokenUsage, ToolStatus, Turn, TurnState,
+    Approval, ApprovalScope, ApprovalState, ChatAnnotationComment, ChatBatch, ChatCursor, ChatItem,
+    ChatItemBody, ChatReplyRef, ChatUpdate, MessageState, ResetReason, SubagentStatus, TokenUsage,
+    ToolStatus, Turn, TurnState,
 };
 use serde_json::Value;
 
@@ -265,19 +266,20 @@ impl<'a> JournalWriter<'a> {
     /// Opens a turn for the person's `text`: a running turn item, then the `user_message` that opened it. Returns the
     /// turn id. A turn still open is ended `unverifiable` first: nothing says how it ended.
     pub(crate) fn start_turn(&mut self, text: &str) -> Result<String, StoreError> {
-        self.start_turn_with_reply(text, None)
+        self.start_turn_with_reply_and_annotations(text, None, Vec::new())
     }
 
-    /// Opens a turn for the person's `text` with optional referential `reply_to` metadata.
-    pub(crate) fn start_turn_with_reply(
+    /// Opens a turn for the person's `text` with optional referential `reply_to` metadata and browser `annotations`.
+    pub(crate) fn start_turn_with_reply_and_annotations(
         &mut self,
         text: &str,
-        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+        reply_to: Option<ChatReplyRef>,
+        annotations: Vec<ChatAnnotationComment>,
     ) -> Result<String, StoreError> {
         if self.state.turn_running() {
             self.end_turn(TurnState::Unverifiable, None)?;
         }
-        self.open_new_turn(Some(text), false, reply_to)
+        self.open_new_turn(Some(text), false, reply_to, annotations)
     }
 
     /// Opens an internal wakeup turn without adding a visible `user_message` bubble to the journal.
@@ -285,25 +287,24 @@ impl<'a> JournalWriter<'a> {
         if self.state.turn_running() {
             self.end_turn(TurnState::Unverifiable, None)?;
         }
-        self.open_new_turn(None, false, None)
+        self.open_new_turn(None, false, None, Vec::new())
     }
 
-    /// Opens a turn for a prompt handed to the CLI while a turn runs (decision 0101, D7): its turn item and its
-    /// `user_message` show at once, and the turn ends with the running one. Without a running turn it is an ordinary
-    /// turn.
-    pub(crate) fn hold_turn_with_reply(
+    /// Opens a held turn for the person's `text` with optional `reply_to` metadata and browser `annotations`.
+    pub(crate) fn hold_turn_with_reply_and_annotations(
         &mut self,
         text: &str,
-        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+        reply_to: Option<ChatReplyRef>,
+        annotations: Vec<ChatAnnotationComment>,
     ) -> Result<String, StoreError> {
         let held = self.state.open_turn.is_some();
-        self.open_new_turn(Some(text), held, reply_to)
+        self.open_new_turn(Some(text), held, reply_to, annotations)
     }
 
     /// Holds an internal wakeup turn alongside a running turn without adding a visible `user_message` bubble.
     pub(crate) fn hold_internal_turn(&mut self) -> Result<String, StoreError> {
         let held = self.state.open_turn.is_some();
-        self.open_new_turn(None, held, None)
+        self.open_new_turn(None, held, None, Vec::new())
     }
 
     /// Adds a running turn item and, when `text` is `Some`, the `user_message` that opened it; `held` keeps it beside
@@ -312,7 +313,8 @@ impl<'a> JournalWriter<'a> {
         &mut self,
         text: Option<&str>,
         held: bool,
-        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+        reply_to: Option<ChatReplyRef>,
+        annotations: Vec<ChatAnnotationComment>,
     ) -> Result<String, StoreError> {
         let turn_id = uuid::Uuid::now_v7().to_string();
         let user_id = text.map(|_| uuid::Uuid::now_v7().to_string());
@@ -332,6 +334,7 @@ impl<'a> JournalWriter<'a> {
                 &ChatItemBody::UserMessage {
                     text: text.to_owned(),
                     reply_to,
+                    annotations,
                 },
             )?;
         }
@@ -955,7 +958,9 @@ mod tests {
             })
             .unwrap();
         // Open a held turn, and also attach open items directly to a second running turn via store reopen.
-        let held_turn = writer.hold_turn_with_reply("follow up", None).unwrap();
+        let held_turn = writer
+            .hold_turn_with_reply_and_annotations("follow up", None, Vec::new())
+            .unwrap();
         writer.finish();
 
         // Simulate a held turn that also had running items persisted in SQLite.
@@ -1094,7 +1099,9 @@ mod tests {
         // Interrupting a reopened journal with held turns marks held calls Interrupted and messages Completed.
         let mut writer = JournalWriter::new(&store, &session, &mut state);
         writer.start_turn("second").unwrap();
-        let held_two = writer.hold_turn_with_reply("queued", None).unwrap();
+        let held_two = writer
+            .hold_turn_with_reply_and_annotations("queued", None, Vec::new())
+            .unwrap();
         writer.finish();
         store
             .add_chat_item(
@@ -1551,5 +1558,59 @@ mod tests {
             panic!("expected ToolUse");
         };
         assert_eq!(after_interrupt.status, ToolStatus::Interrupted);
+    }
+
+    #[test]
+    fn start_and_hold_turn_persist_user_message_annotations_in_journal() {
+        let (store, session) = chat_session();
+        let mut state = JournalState::open(&store, &session).unwrap();
+        let first_ann = ChatAnnotationComment {
+            label: "Modo IA".to_owned(),
+            selector: "#modo-ia".to_owned(),
+            page_url: "https://example.test/1".to_owned(),
+            page_title: Some("Page 1".to_owned()),
+            comment: "Adjust padding".to_owned(),
+            preview_png_base64: Some("AQID".to_owned()),
+            preview_width: Some(100),
+            preview_height: Some(36),
+        };
+        let second_ann = ChatAnnotationComment {
+            label: "Submit".to_owned(),
+            selector: "button.submit".to_owned(),
+            page_url: "https://example.test/2".to_owned(),
+            page_title: None,
+            comment: "Rename".to_owned(),
+            preview_png_base64: None,
+            preview_width: None,
+            preview_height: None,
+        };
+
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer
+            .start_turn_with_reply_and_annotations("first", None, vec![first_ann.clone()])
+            .unwrap();
+        writer
+            .hold_turn_with_reply_and_annotations("second", None, vec![second_ann.clone()])
+            .unwrap();
+        writer.finish();
+
+        let page = newest_page(&store, &session, &state.epoch, 10).unwrap();
+        let messages: Vec<_> = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                ChatItemBody::UserMessage {
+                    text, annotations, ..
+                } => Some((text, annotations)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                ("first".to_owned(), vec![first_ann]),
+                ("second".to_owned(), vec![second_ann]),
+            ]
+        );
     }
 }

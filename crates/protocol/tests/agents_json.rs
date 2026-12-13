@@ -906,6 +906,8 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             request_id: None,
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
+            annotations: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "later" }),
     );
@@ -916,6 +918,8 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             request_id: Some("req-1".to_owned()),
             attachments: Vec::new(),
             reply_to: None,
+            wire_prompt: None,
+            annotations: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "later", "request_id": "req-1" }),
     );
@@ -928,6 +932,8 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
                 path: "notes/a.txt".to_owned(),
             }],
             reply_to: None,
+            wire_prompt: None,
+            annotations: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "later", "attachments": [{ "path": "notes/a.txt" }] }),
     );
@@ -939,6 +945,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             attachments: Vec::new(),
             reply_to: None,
             wire_prompt: None,
+            annotations: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "look", "force": false }),
     );
@@ -952,6 +959,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             }],
             reply_to: None,
             wire_prompt: None,
+            annotations: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "look", "force": true, "attachments": [{ "path": "shots/a.png" }] }),
     );
@@ -1817,5 +1825,73 @@ fn delegate_auto_and_routing_roundtrip_and_stay_backwards_compatible() {
     assert_eq!(
         serde_json::from_value::<AgentDelegated>(encoded_with).unwrap(),
         with_routing
+    );
+}
+
+#[test]
+fn prompt_and_queue_params_preserve_annotations_and_wire_prompt() {
+    let ann = massorca_protocol::methods::chat::ChatAnnotationComment {
+        label: "Modo IA".to_owned(),
+        selector: "#modo-ia".to_owned(),
+        page_url: "https://example.test".to_owned(),
+        page_title: Some("App".to_owned()),
+        comment: "Make bigger".to_owned(),
+        preview_png_base64: Some("AQID".to_owned()),
+        preview_width: Some(80),
+        preview_height: Some(32),
+    };
+    assert_wire(
+        &AgentPromptParams {
+            session: "s-1".to_owned(),
+            text: "Update button".to_owned(),
+            force: false,
+            attachments: Vec::new(),
+            reply_to: None,
+            wire_prompt: Some("[Browser Element Annotations]\nUpdate button".to_owned()),
+            annotations: vec![ann.clone()],
+        },
+        &json!({
+            "session": "s-1",
+            "text": "Update button",
+            "force": false,
+            "wire_prompt": "[Browser Element Annotations]\nUpdate button",
+            "annotations": [{
+                "label": "Modo IA",
+                "selector": "#modo-ia",
+                "page_url": "https://example.test",
+                "page_title": "App",
+                "comment": "Make bigger",
+                "preview_png_base64": "AQID",
+                "preview_width": 80,
+                "preview_height": 32
+            }]
+        }),
+    );
+    assert_wire(
+        &AgentQueueParams {
+            session: "s-1".to_owned(),
+            text: "Update button".to_owned(),
+            request_id: Some("req-ann".to_owned()),
+            attachments: Vec::new(),
+            reply_to: None,
+            wire_prompt: Some("[Browser Element Annotations]\nUpdate button".to_owned()),
+            annotations: vec![ann],
+        },
+        &json!({
+            "session": "s-1",
+            "text": "Update button",
+            "request_id": "req-ann",
+            "wire_prompt": "[Browser Element Annotations]\nUpdate button",
+            "annotations": [{
+                "label": "Modo IA",
+                "selector": "#modo-ia",
+                "page_url": "https://example.test",
+                "page_title": "App",
+                "comment": "Make bigger",
+                "preview_png_base64": "AQID",
+                "preview_width": 80,
+                "preview_height": 32
+            }]
+        }),
     );
 }

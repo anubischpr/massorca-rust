@@ -768,13 +768,14 @@ async fn prompt(ctx: RequestCtx, params: AgentPromptParams) -> Result<PromptRece
         .or_else(|| intercepted.as_ref().map(|cmd| cmd.prompt.clone()));
     let is_monitored = intercepted.as_ref().is_some_and(is_monitored_command);
     let (receipt, resolved_id) = on_agents(&ctx, move |agents| {
-        let receipt = agents.prompt_with_wire_and_reply(
+        let receipt = agents.prompt_with_wire_reply_and_annotations(
             &params.session,
             &params.text,
             wire_text.as_deref(),
             params.force,
             &files,
             params.reply_to.as_ref(),
+            &params.annotations,
         )?;
         let resolved_id = if is_monitored {
             agents.show(&params.session).ok().map(|session| session.id)
@@ -803,9 +804,12 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
     let host_admin = is_host_admin(&ctx);
     let files = attachment_paths(params.attachments);
     let intercepted = workspace_commands::intercept_prompt(&params.text);
-    let wire_text = intercepted.as_ref().map(|cmd| cmd.prompt.clone());
+    let wire_text = params
+        .wire_prompt
+        .clone()
+        .or_else(|| intercepted.as_ref().map(|cmd| cmd.prompt.clone()));
     let queued = on_agents(&ctx, move |agents| {
-        agents.queue_add_with_wire_and_reply(
+        agents.queue_add_with_wire_reply_and_annotations(
             &params.session,
             &params.text,
             wire_text.as_deref(),
@@ -813,6 +817,7 @@ async fn queue(ctx: RequestCtx, params: AgentQueueParams) -> Result<QueuedPrompt
             host_admin,
             &files,
             params.reply_to.as_ref(),
+            &params.annotations,
         )
     })
     .await?;

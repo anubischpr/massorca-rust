@@ -1424,6 +1424,7 @@ mod tests {
         let coord_msg = serde_json::to_string(&ChatItemBody::UserMessage {
             text: "/massorca:swarm ship feature".to_owned(),
             reply_to: None,
+            annotations: Vec::new(),
         })
         .unwrap();
         store

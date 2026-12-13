@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::methods::chat::{ChatReplyRef, KindChat, RunType};
+use crate::methods::chat::{ChatAnnotationComment, ChatReplyRef, KindChat, RunType};
 use crate::methods::terminals::{TerminalExit, TerminalState};
 use crate::methods::workspaces::{WorkspaceKind, WorkspaceRemoved};
 
@@ -151,6 +151,11 @@ pub struct AgentQueueParams {
     pub attachments: Vec<PromptAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ChatReplyRef>,
+    /// Internal prompt text sent to the agent CLI while keeping `text` clean in the user queue/transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<ChatAnnotationComment>,
 }
 
 /// Params of `agent.queue.edit`. Only a waiting or failed prompt can be edited.
@@ -707,6 +712,8 @@ pub struct AgentPromptParams {
     /// Internal prompt text sent to the agent CLI while keeping `text` clean in the user transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<ChatAnnotationComment>,
 }
 
 /// What `agent.prompt` can honestly say about a delivery (0054).

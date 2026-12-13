@@ -8,6 +8,8 @@
 //!
 //! Every enum here has an `Unknown` variant for values from a newer peer; fields are only ever added (0002).
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::codes;
@@ -43,6 +45,9 @@ pub const MAX_PAGE_ITEMS: u32 = 200;
 /// Most bytes of a summary or patch an item carries (`input_summary`, `output_summary`, `patch`); longer text is cut on
 /// a character boundary and the item says `truncated`.
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+/// Most decoded bytes of a browser element annotation PNG preview (`256 KiB`).
+pub const MAX_ANNOTATION_PREVIEW_BYTES: usize = 256 * 1024;
+const MAX_ANNOTATION_PREVIEW_BASE64_LEN: usize = MAX_ANNOTATION_PREVIEW_BYTES.div_ceil(3) * 4;
 
 /// How a session's run talks to the service. Absent on a session record means `terminal`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +257,69 @@ pub struct ChatReplyRef {
     pub is_excerpt: bool,
 }
 
+/// Structured browser element annotation comment attached to a user prompt and stored on `UserMessage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAnnotationComment {
+    pub label: String,
+    pub selector: String,
+    pub page_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_png_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_height: Option<u32>,
+}
+
+impl ChatAnnotationComment {
+    /// Encodes raw PNG preview bytes into base64 when within [`MAX_ANNOTATION_PREVIEW_BYTES`].
+    pub fn encode_preview_png(bytes: &[u8]) -> Result<String, String> {
+        if bytes.len() > MAX_ANNOTATION_PREVIEW_BYTES {
+            return Err(format!(
+                "annotation preview exceeds {MAX_ANNOTATION_PREVIEW_BYTES} bytes"
+            ));
+        }
+        Ok(BASE64_STANDARD.encode(bytes))
+    }
+
+    /// Validates that `preview_png_base64`, when present, is non-empty valid base64 decoding to at most
+    /// [`MAX_ANNOTATION_PREVIEW_BYTES`].
+    pub fn validate_preview(&self) -> Result<(), String> {
+        let Some(raw) = self.preview_png_base64.as_deref() else {
+            return Ok(());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("annotation preview_png_base64 cannot be empty".to_owned());
+        }
+        if trimmed.len() > MAX_ANNOTATION_PREVIEW_BASE64_LEN {
+            return Err(format!(
+                "annotation preview exceeds {MAX_ANNOTATION_PREVIEW_BYTES} bytes"
+            ));
+        }
+        let decoded = BASE64_STANDARD
+            .decode(trimmed)
+            .map_err(|_| "annotation preview_png_base64 is not valid base64".to_owned())?;
+        if decoded.len() > MAX_ANNOTATION_PREVIEW_BYTES {
+            return Err(format!(
+                "annotation preview exceeds {MAX_ANNOTATION_PREVIEW_BYTES} bytes"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates every annotation in `annotations`.
+    pub fn validate_annotations(annotations: &[Self]) -> Result<(), String> {
+        for annotation in annotations {
+            annotation.validate_preview()?;
+        }
+        Ok(())
+    }
+}
+
 /// What an item is, tagged by `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -261,6 +329,8 @@ pub enum ChatItemBody {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<ChatReplyRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        annotations: Vec<ChatAnnotationComment>,
     },
     /// Text the agent wrote. It grows by `append` updates while `state` is `running`.
     AssistantMessage { text: String, state: MessageState },

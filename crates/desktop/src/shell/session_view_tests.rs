@@ -1213,6 +1213,7 @@ fn chat_transcript() -> crate::model::chat_transcript::ChatTranscript {
                 ChatItemBody::UserMessage {
                     text: "Fix the parser.".to_owned(),
                     reply_to: None,
+                    annotations: Vec::new(),
                 },
             ),
             item(
@@ -1461,6 +1462,7 @@ fn chat_session_transcript_supports_selection_copy_reply_banner_and_side_questio
                 ChatItemBody::UserMessage {
                     text: "Check @agent:claude on @file:src/lib.rs with /boost".to_owned(),
                     reply_to: None,
+                    annotations: Vec::new(),
                 },
             ),
             item(
@@ -1793,6 +1795,7 @@ fn sent_user_message_quote_card_jumps_and_highlights_referenced_row(cx: &mut Tes
                         preview: "Root cause identified in parser.".to_owned(),
                         is_excerpt: false,
                     }),
+                    annotations: Vec::new(),
                 },
                 ..crate::service::fixtures::base_chat_item()
             },
@@ -1989,6 +1992,7 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
                         ChatItemBody::UserMessage {
                             text: "Fallback to OTP".to_owned(),
                             reply_to: None,
+                            annotations: Vec::new(),
                         },
                     ),
                 ],

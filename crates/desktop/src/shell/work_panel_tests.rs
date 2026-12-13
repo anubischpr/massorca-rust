@@ -957,6 +957,7 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
                         body: ChatItemBody::UserMessage {
                             text: "Explain the state machine".to_owned(),
                             reply_to: None,
+                            annotations: Vec::new(),
                         },
                         ..crate::service::fixtures::base_chat_item()
                     },
@@ -1104,6 +1105,7 @@ fn side_question_tab_coexists_with_terminal_streams_prompts_and_forgets_on_close
                         body: ChatItemBody::UserMessage {
                             text: "What triggers idle -> running?".to_owned(),
                             reply_to: None,
+                            annotations: Vec::new(),
                         },
                         ..crate::service::fixtures::base_chat_item()
                     },

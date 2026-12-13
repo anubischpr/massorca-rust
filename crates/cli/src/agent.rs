@@ -672,6 +672,7 @@ pub async fn execute(
                         .collect(),
                     reply_to: None,
                     wire_prompt: None,
+                    annotations: Vec::new(),
                 })
                 .await?;
             let lines = [format!("handed to the terminal: {} bytes", receipt.bytes)];
@@ -930,6 +931,8 @@ async fn queue_command(
                     request_id: None,
                     attachments: Vec::new(),
                     reply_to: None,
+                    wire_prompt: None,
+                    annotations: Vec::new(),
                 })
                 .await?;
             output.success(&queued, &agent_text::queued_lines(&queued));

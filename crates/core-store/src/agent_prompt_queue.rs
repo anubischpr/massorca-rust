@@ -71,6 +71,8 @@ pub struct QueuedPromptRow {
     pub wire_text: Option<String>,
     /// Whether this queued row is an internal coordination/wakeup prompt rather than user input.
     pub internal: bool,
+    /// Serialized `Vec<ChatAnnotationComment>` JSON when the prompt carries browser element annotations.
+    pub annotations_json: Option<String>,
 }
 
 /// A prompt to queue. Its position is the next one of its session.
@@ -92,9 +94,11 @@ pub struct NewQueuedPrompt {
     pub wire_text: Option<String>,
     /// Whether this queued row is an internal coordination/wakeup prompt rather than user input.
     pub internal: bool,
+    /// Serialized `Vec<ChatAnnotationComment>` JSON when the prompt carries browser element annotations.
+    pub annotations_json: Option<String>,
 }
 
-const SELECT_QUEUED: &str = "SELECT id, session_id, position, text, request_id, state, reason, created_at_ms, updated_at_ms, host_admin, attachments_json, reply_to_json, wire_text, internal FROM agent_prompt_queue";
+const SELECT_QUEUED: &str = "SELECT id, session_id, position, text, request_id, state, reason, created_at_ms, updated_at_ms, host_admin, attachments_json, reply_to_json, wire_text, internal, annotations_json FROM agent_prompt_queue";
 
 fn queued_from_row(row: &Row<'_>) -> rusqlite::Result<QueuedPromptRow> {
     Ok(QueuedPromptRow {
@@ -112,6 +116,7 @@ fn queued_from_row(row: &Row<'_>) -> rusqlite::Result<QueuedPromptRow> {
         reply_to_json: row.get("reply_to_json")?,
         wire_text: row.get("wire_text")?,
         internal: row.get("internal")?,
+        annotations_json: row.get("annotations_json")?,
     })
 }
 
@@ -123,8 +128,8 @@ impl Store {
         new: &NewQueuedPrompt,
     ) -> Result<QueuedPromptRow, StoreError> {
         self.lock().execute(
-            "INSERT INTO agent_prompt_queue (id, session_id, position, text, request_id, state, reason, created_at_ms, updated_at_ms, host_admin, attachments_json, reply_to_json, wire_text, internal) SELECT ?1, ?2, COALESCE(MAX(position), 0) + 1, ?3, ?4, 'waiting', NULL, ?5, ?5, ?6, ?7, ?8, ?9, ?10 FROM agent_prompt_queue WHERE session_id = ?2",
-            params![new.id, new.session_id, new.text, new.request_id, new.at, new.host_admin, new.attachments_json, new.reply_to_json, new.wire_text, new.internal],
+            "INSERT INTO agent_prompt_queue (id, session_id, position, text, request_id, state, reason, created_at_ms, updated_at_ms, host_admin, attachments_json, reply_to_json, wire_text, internal, annotations_json) SELECT ?1, ?2, COALESCE(MAX(position), 0) + 1, ?3, ?4, 'waiting', NULL, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM agent_prompt_queue WHERE session_id = ?2",
+            params![new.id, new.session_id, new.text, new.request_id, new.at, new.host_admin, new.attachments_json, new.reply_to_json, new.wire_text, new.internal, new.annotations_json],
         )?;
         self.get_queued_prompt(&new.id)?
             .ok_or_else(|| StoreError::Constraint {
@@ -377,10 +382,17 @@ mod tests {
                 reply_to_json: None,
                 wire_text: Some("[Protocol]\nexplore auth".to_owned()),
                 internal: false,
+                annotations_json: Some(r#"[{"label":"Modo IA","selector":"button","page_url":"https://app.test","comment":"Fix"}]"#.to_owned()),
             })
             .unwrap();
         assert_eq!(row.text, "/massorca:swarm explore auth");
         assert_eq!(row.wire_text.as_deref(), Some("[Protocol]\nexplore auth"));
+        assert_eq!(
+            row.annotations_json.as_deref(),
+            Some(
+                r#"[{"label":"Modo IA","selector":"button","page_url":"https://app.test","comment":"Fix"}]"#
+            )
+        );
         assert!(!row.internal);
 
         let internal = store
@@ -395,6 +407,7 @@ mod tests {
                 reply_to_json: None,
                 wire_text: None,
                 internal: true,
+                annotations_json: None,
             })
             .unwrap();
         assert!(internal.internal);

@@ -1272,6 +1272,7 @@ impl Shell {
             attachments: Vec::new(),
             reply_to,
             wire_prompt,
+            annotations: Vec::new(),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1326,6 +1327,8 @@ impl Shell {
             request_id: None,
             attachments: Vec::new(),
             reply_to,
+            wire_prompt: None,
+            annotations: Vec::new(),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1553,6 +1556,8 @@ impl Shell {
                         request_id: None,
                         attachments: Vec::new(),
                         reply_to: None,
+                        wire_prompt: None,
+                        annotations: Vec::new(),
                     })
                     .await
                     .map(|_| ())
@@ -1565,6 +1570,7 @@ impl Shell {
                         attachments: Vec::new(),
                         reply_to: None,
                         wire_prompt: None,
+                        annotations: Vec::new(),
                     })
                     .await
                     .map(|_| ())

@@ -2556,6 +2556,7 @@ mod tests {
                             body: ChatItemBody::UserMessage {
                                 text: "Review src/lib.rs".into(),
                                 reply_to: None,
+                                annotations: Vec::new(),
                             },
                         },
                         ChatItem {

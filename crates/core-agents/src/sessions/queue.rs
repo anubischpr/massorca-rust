@@ -16,7 +16,7 @@ use massorca_protocol::methods::agents::{
     QUEUE_REASON_ASKING, QUEUE_REASON_BEHIND_FAILED, QUEUE_REASON_BUSY, QUEUE_REASON_CHILD_WRITING,
     QUEUE_REASON_PAUSED_STOPPED, QueueState, QueuedPrompt,
 };
-use massorca_protocol::methods::chat::RunType;
+use massorca_protocol::methods::chat::{ChatAnnotationComment, ChatReplyRef, RunType};
 
 use super::{AgentError, Agents, Change, LiveRun, LiveRuns, input_refusal, lock, not_live};
 use crate::attachments::{self, Attachment};
@@ -89,11 +89,43 @@ impl Agents {
         request_id: Option<&str>,
         host_admin: bool,
         attachments: &[String],
-        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        reply_to: Option<&ChatReplyRef>,
+    ) -> Result<QueuedPrompt, AgentError> {
+        self.queue_add_with_wire_reply_and_annotations(
+            selector,
+            display_text,
+            wire_text,
+            request_id,
+            host_admin,
+            attachments,
+            reply_to,
+            &[],
+        )
+    }
+
+    /// [`Agents::queue_add_with_wire_and_reply`] with structured browser annotation comments persisted in SQLite
+    /// and delivered onto `UserMessage`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside queue metadata and annotations"
+    )]
+    pub fn queue_add_with_wire_reply_and_annotations(
+        &self,
+        selector: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        request_id: Option<&str>,
+        host_admin: bool,
+        attachments: &[String],
+        reply_to: Option<&ChatReplyRef>,
+        annotations: &[ChatAnnotationComment],
     ) -> Result<QueuedPrompt, AgentError> {
         launch::check_prompt(display_text)?;
         if let Some(wire) = wire_text {
             launch::check_prompt(wire)?;
+        }
+        if let Err(error) = ChatAnnotationComment::validate_annotations(annotations) {
+            return Err(AgentError::new(codes::REQUEST_INVALID_PARAMS, error));
         }
         let row = self.resolve(selector)?;
         // A chat session reports its activity through its journal, whatever its kind declares (decision 0101).
@@ -145,6 +177,16 @@ impl Agents {
                     format!("reply reference could not be serialized: {error}"),
                 )
             })?;
+        let annotations_json = if annotations.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(annotations).map_err(|error| {
+                AgentError::new(
+                    codes::AGENT_PROMPT_INVALID,
+                    format!("annotations could not be serialized: {error}"),
+                )
+            })?)
+        };
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: row.id.clone(),
@@ -156,6 +198,7 @@ impl Agents {
             reply_to_json,
             wire_text: wire_text.map(str::to_owned),
             internal: false,
+            annotations_json,
         })?;
         self.notify(Change::Queue(row.id.clone()));
         let shown = self.queued_item(&mut live, &row.id, &stored.id)?;
@@ -221,6 +264,7 @@ impl Agents {
             reply_to_json: None,
             wire_text: None,
             internal: true,
+            annotations_json: None,
         })?;
         self.notify(Change::Queue(row.id.clone()));
         let shown = self.queued_item(&mut live, &row.id, &stored.id)?;
@@ -427,7 +471,8 @@ enum Target {
         wire_text: Option<String>,
         files: Vec<Attachment>,
         force: bool,
-        reply_to: Option<massorca_protocol::methods::chat::ChatReplyRef>,
+        reply_to: Option<ChatReplyRef>,
+        annotations: Vec<ChatAnnotationComment>,
     },
 }
 
@@ -652,6 +697,11 @@ impl Agents {
                     .reply_to_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok()),
+                annotations: item
+                    .annotations_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_default(),
             },
         })
     }
@@ -719,6 +769,7 @@ impl Agents {
                 files,
                 force,
                 reply_to,
+                annotations,
             } => self.deliver_chat_text(
                 &delivery.session,
                 text,
@@ -726,6 +777,7 @@ impl Agents {
                 files,
                 *force,
                 reply_to.as_ref(),
+                annotations,
                 delivery.internal,
             ),
         };
@@ -1181,6 +1233,7 @@ mod tests {
                     reply_to_json: None,
                     wire_text: None,
                     internal: false,
+                    annotations_json: None,
                 })
                 .unwrap();
         }
@@ -1470,6 +1523,7 @@ mod tests {
                 reply_to_json: None,
                 wire_text: None,
                 internal: false,
+                annotations_json: None,
             })
             .unwrap();
 
@@ -1964,6 +2018,7 @@ mod tests {
                 files: Vec::new(),
                 force: true,
                 reply_to: None,
+                annotations: Vec::new(),
             },
         };
         agents
@@ -2011,6 +2066,7 @@ mod tests {
                 reply_to_json: None,
                 wire_text: None,
                 internal: false,
+                annotations_json: None,
             })
             .unwrap();
         let edited = agents
@@ -2028,6 +2084,184 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored_edited.wire_text.as_deref(), Some("[Plan]\nfix bug"));
+
+        agents.stop_chat_run(&session, true);
+    }
+
+    #[test]
+    fn queued_annotations_and_wire_prompt_persist_and_deliver_to_user_message() {
+        use massorca_protocol::methods::chat::{
+            ChatAnnotationComment, ChatHistoryParams, ChatItemBody,
+        };
+
+        let (agents, workspace, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+            fn forget_request(&mut self, _request_id: &str) {}
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let session = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let run = agents.spawn_test_chat_run(
+            &session,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        let row = AgentSessionRow {
+            id: session.clone(),
+            kind: "claude".to_owned(),
+            workspace_id: workspace,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state = crate::chat::journal::JournalState::open(agents.store(), &session).unwrap();
+            journals.insert(session.clone(), state);
+        }
+
+        let ann = ChatAnnotationComment {
+            label: "Modo IA".to_owned(),
+            selector: "#modo-ia".to_owned(),
+            page_url: "https://example.test".to_owned(),
+            page_title: Some("App".to_owned()),
+            comment: "Fix spacing".to_owned(),
+            preview_png_base64: Some("AQID".to_owned()),
+            preview_width: Some(64),
+            preview_height: Some(24),
+        };
+        let queued_ann = agents
+            .queue_add_with_wire_reply_and_annotations(
+                &session,
+                "Fix spacing",
+                Some("[Browser Element Annotations]\nFix spacing"),
+                None,
+                true,
+                &[],
+                None,
+                std::slice::from_ref(&ann),
+            )
+            .unwrap();
+        assert_eq!(queued_ann.text, "Fix spacing");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let history = agents
+                .chat_history(&ChatHistoryParams {
+                    session: session.clone(),
+                    before: None,
+                    limit: None,
+                })
+                .unwrap();
+            if let Some(found) = history.items.iter().find_map(|item| match &item.body {
+                ChatItemBody::UserMessage {
+                    text, annotations, ..
+                } if text == "Fix spacing" => Some(annotations.clone()),
+                _ => None,
+            }) {
+                assert_eq!(found, vec![ann.clone()]);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for annotated queued prompt delivery"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            *encoded.lock().unwrap(),
+            vec!["[Browser Element Annotations]\nFix spacing".to_owned()]
+        );
+
+        // Also verify oversized annotation preview (> 256 KiB) is refused before inserting into queue.
+        let oversized = ChatAnnotationComment {
+            preview_png_base64: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                vec![1u8; massorca_protocol::methods::chat::MAX_ANNOTATION_PREVIEW_BYTES + 1],
+            )),
+            ..ann
+        };
+        let err = agents
+            .queue_add_with_wire_reply_and_annotations(
+                &session,
+                "Too large",
+                None,
+                None,
+                true,
+                &[],
+                None,
+                &[oversized],
+            )
+            .unwrap_err();
+        assert_eq!(err.code, codes::REQUEST_INVALID_PARAMS);
 
         agents.stop_chat_run(&session, true);
     }

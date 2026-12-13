@@ -104,7 +104,7 @@ fn transcript_rows_inner(
             wire::ChatItemBody::AssistantMessage { .. } => {
                 later_prose_or_turn = true;
             }
-            wire::ChatItemBody::UserMessage { text, reply_to } => {
+            wire::ChatItemBody::UserMessage { text, reply_to, .. } => {
                 later_prose_or_turn = true;
                 latest_user = Some((index, text.as_str(), reply_to.is_some()));
             }
@@ -790,7 +790,7 @@ fn apply_recommended_hint(options: &mut [QuestionOption], hint: Option<&str>) {
 fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
-        wire::ChatItemBody::UserMessage { text, reply_to } => TranscriptRow::UserMessage {
+        wire::ChatItemBody::UserMessage { text, reply_to, .. } => TranscriptRow::UserMessage {
             id,
             text: text.clone().into(),
             reply_to: reply_to.as_ref().map(|reply| TranscriptReplyRef {
@@ -1124,6 +1124,7 @@ mod tests {
                         wire::ChatItemBody::UserMessage {
                             text: "set it up".to_owned(),
                             reply_to: None,
+                            annotations: Vec::new(),
                         },
                     ),
                     100,
@@ -1158,6 +1159,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "later".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
                 100,
@@ -1180,6 +1182,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Fix it.".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
                 item(
@@ -1227,6 +1230,7 @@ mod tests {
                 wire::ChatItemBody::UserMessage {
                     text: "later".to_owned(),
                     reply_to: None,
+                    annotations: Vec::new(),
                 },
             )],
             Some(turn("t1", 2, wire::TurnState::Running)),
@@ -1586,6 +1590,7 @@ mod tests {
                             preview: "Original paragraph".to_owned(),
                             is_excerpt: false,
                         }),
+                        annotations: Vec::new(),
                     },
                 ),
                 item(
@@ -1599,6 +1604,7 @@ mod tests {
                             preview: "selected excerpt".to_owned(),
                             is_excerpt: true,
                         }),
+                        annotations: Vec::new(),
                     },
                 ),
             ],
@@ -1744,6 +1750,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Now run again".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
                 item(
@@ -1912,6 +1919,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Fallback to OTP\n\nNote: log telemetry".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
             ],
@@ -1953,6 +1961,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Canary".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
                 item(
@@ -1961,6 +1970,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Also check metrics".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
             ],
@@ -1996,6 +2006,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Let's start".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
             ],
@@ -2027,6 +2038,7 @@ mod tests {
                             preview: "Deploy strategy?".to_owned(),
                             is_excerpt: true,
                         }),
+                        annotations: Vec::new(),
                     },
                 ),
             ],
@@ -2065,6 +2077,7 @@ mod tests {
                     wire::ChatItemBody::UserMessage {
                         text: "Blue/green".to_owned(),
                         reply_to: None,
+                        annotations: Vec::new(),
                     },
                 ),
             ],

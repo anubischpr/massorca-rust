@@ -1121,6 +1121,7 @@ impl Shell {
                         attachments: Vec::new(),
                         reply_to: None,
                         wire_prompt: None,
+                        annotations: Vec::new(),
                     })
                     .await
                     .err()
@@ -1241,6 +1242,7 @@ mod tests {
                             ChatItemBody::UserMessage {
                                 text: "Check endpoints".into(),
                                 reply_to: None,
+                                annotations: Vec::new(),
                             },
                         ),
                         chat_item(

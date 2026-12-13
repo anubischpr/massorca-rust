@@ -267,6 +267,7 @@ mod tests {
             ChatItemBody::UserMessage {
                 text: text.to_owned(),
                 reply_to: None,
+                annotations: Vec::new(),
             },
         )
     }

@@ -1546,6 +1546,7 @@ impl Agents {
             reply_to_json: None,
             wire_text: None,
             internal: is_internal,
+            annotations_json: None,
         });
         match stored {
             Ok(row) => {

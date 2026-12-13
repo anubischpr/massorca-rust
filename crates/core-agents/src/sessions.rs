@@ -1935,6 +1935,32 @@ impl Agents {
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
     ) -> Result<PromptReceipt, AgentError> {
+        self.prompt_with_wire_reply_and_annotations(
+            selector,
+            display_text,
+            wire_text,
+            force,
+            attachments,
+            reply_to,
+            &[],
+        )
+    }
+
+    /// [`Self::prompt_with_wire_and_reply`] with structured browser annotation comments persisted on `UserMessage`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries separate display_text and optional wire_text alongside prompt metadata"
+    )]
+    pub fn prompt_with_wire_reply_and_annotations(
+        &self,
+        selector: &str,
+        display_text: &str,
+        wire_text: Option<&str>,
+        force: bool,
+        attachments: &[String],
+        reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[massorca_protocol::methods::chat::ChatAnnotationComment],
+    ) -> Result<PromptReceipt, AgentError> {
         self.send_prompt_with_wire(
             selector,
             display_text,
@@ -1943,6 +1969,7 @@ impl Agents {
             true,
             attachments,
             reply_to,
+            annotations,
         )
     }
 
@@ -1995,6 +2022,7 @@ impl Agents {
             lift_queue_pauses,
             attachments,
             reply_to,
+            &[],
         )
     }
 
@@ -2013,10 +2041,18 @@ impl Agents {
         lift_queue_pauses: bool,
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[massorca_protocol::methods::chat::ChatAnnotationComment],
     ) -> Result<PromptReceipt, AgentError> {
         launch::check_prompt(display_text)?;
         if let Some(wire) = wire_text {
             launch::check_prompt(wire)?;
+        }
+        if let Err(error) =
+            massorca_protocol::methods::chat::ChatAnnotationComment::validate_annotations(
+                annotations,
+            )
+        {
+            return Err(AgentError::new(codes::REQUEST_INVALID_PARAMS, error));
         }
         let row = self.resolve(selector)?;
         let receipt = self.type_prompt(
@@ -2027,6 +2063,7 @@ impl Agents {
             lift_queue_pauses,
             attachments,
             reply_to,
+            annotations,
         )?;
         // Only the person's prompts are announced, and always with clean `display_text` (decision 0118).
         if lift_queue_pauses {
@@ -2050,6 +2087,7 @@ impl Agents {
         lift_queue_pauses: bool,
         attachments: &[String],
         reply_to: Option<&massorca_protocol::methods::chat::ChatReplyRef>,
+        annotations: &[massorca_protocol::methods::chat::ChatAnnotationComment],
     ) -> Result<PromptReceipt, AgentError> {
         let chat = self.run_type_of(&row.id)? == RunType::Chat;
         let files = self.attachments_in(&row.workspace_id, attachments, chat)?;
@@ -2067,6 +2105,7 @@ impl Agents {
                 force,
                 lift_queue_pauses,
                 reply_to,
+                annotations,
             );
         }
         // The readiness check and the copy of the input rules happen under the status lock. The write does not: it can

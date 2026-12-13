@@ -10,11 +10,11 @@ use massorca_protocol::methods::agents::{
 };
 use massorca_protocol::methods::chat::{
     self, AgentChatStartParams, Approval, ApprovalDecision, ApprovalScope, ApprovalState,
-    ApprovalSuggestion, ChatApprovalAnswerParams, ChatBatch, ChatCursor, ChatEvent,
-    ChatHistoryPage, ChatHistoryParams, ChatInterrupted, ChatItem, ChatItemBody, ChatSnapshot,
-    ChatSubscribeParams, ChatUnsupportedReason, ChatUpdate, DiffStatus, EndReason, KindChat,
-    MessageState, NoticeLevel, PlanEntry, PlanStatus, ResetReason, RunType, SubagentStatus,
-    TokenUsage, ToolStatus, ToolUse, Turn, TurnState,
+    ApprovalSuggestion, ChatAnnotationComment, ChatApprovalAnswerParams, ChatBatch, ChatCursor,
+    ChatEvent, ChatHistoryPage, ChatHistoryParams, ChatInterrupted, ChatItem, ChatItemBody,
+    ChatSnapshot, ChatSubscribeParams, ChatUnsupportedReason, ChatUpdate, DiffStatus, EndReason,
+    KindChat, MessageState, NoticeLevel, PlanEntry, PlanStatus, ResetReason, RunType,
+    SubagentStatus, TokenUsage, ToolStatus, ToolUse, Turn, TurnState,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -249,6 +249,7 @@ fn subscribe_and_history_params_omit_absent_cursors() {
                 ChatItemBody::UserMessage {
                     text: "hi".to_owned(),
                     reply_to: None,
+                    annotations: Vec::new(),
                 },
             )],
             has_older: false,
@@ -748,4 +749,99 @@ fn an_approval_lists_what_always_writes_and_an_answer_may_name_the_seq_it_saw() 
         &json!({ "session": "s-1", "request_id": "req-1", "decision": "allow", "scope": "always", "seq": 12 }),
     );
     assert_eq!(chat::APPROVAL_CHANGED, "agent.approval_changed");
+}
+
+#[test]
+fn user_message_annotation_comments_round_trip_and_validate_preview_bounds() {
+    let preview =
+        ChatAnnotationComment::encode_preview_png(&[0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+    let comment = ChatAnnotationComment {
+        label: "Modo IA".to_owned(),
+        selector: "#modo-ia".to_owned(),
+        page_url: "https://example.test/app".to_owned(),
+        page_title: Some("Example App".to_owned()),
+        comment: "Center this button".to_owned(),
+        preview_png_base64: Some(preview.clone()),
+        preview_width: Some(120),
+        preview_height: Some(40),
+    };
+    comment.validate_preview().unwrap();
+
+    assert_wire(
+        &ChatItemBody::UserMessage {
+            text: "Please check".to_owned(),
+            reply_to: None,
+            annotations: vec![comment.clone()],
+        },
+        &json!({
+            "type": "user_message",
+            "text": "Please check",
+            "annotations": [{
+                "label": "Modo IA",
+                "selector": "#modo-ia",
+                "page_url": "https://example.test/app",
+                "page_title": "Example App",
+                "comment": "Center this button",
+                "preview_png_base64": preview,
+                "preview_width": 120,
+                "preview_height": 40
+            }]
+        }),
+    );
+
+    let minimal = ChatAnnotationComment {
+        label: "Save".to_owned(),
+        selector: "button.save".to_owned(),
+        page_url: "https://example.test".to_owned(),
+        page_title: None,
+        comment: "Fix padding".to_owned(),
+        preview_png_base64: None,
+        preview_width: None,
+        preview_height: None,
+    };
+    assert_wire(
+        &minimal,
+        &json!({
+            "label": "Save",
+            "selector": "button.save",
+            "page_url": "https://example.test",
+            "comment": "Fix padding"
+        }),
+    );
+
+    let max_ok = vec![7u8; chat::MAX_ANNOTATION_PREVIEW_BYTES];
+    let encoded_max = ChatAnnotationComment::encode_preview_png(&max_ok).unwrap();
+    ChatAnnotationComment {
+        preview_png_base64: Some(encoded_max),
+        ..minimal.clone()
+    }
+    .validate_preview()
+    .unwrap();
+
+    let too_large = vec![7u8; chat::MAX_ANNOTATION_PREVIEW_BYTES + 1];
+    assert!(ChatAnnotationComment::encode_preview_png(&too_large).is_err());
+
+    let oversized_raw = base64_encode_bytes(&too_large);
+    assert!(
+        ChatAnnotationComment {
+            preview_png_base64: Some(oversized_raw),
+            ..minimal.clone()
+        }
+        .validate_preview()
+        .is_err()
+    );
+
+    assert!(
+        ChatAnnotationComment {
+            preview_png_base64: Some("not-valid-base64!!!".to_owned()),
+            ..minimal
+        }
+        .validate_preview()
+        .is_err()
+    );
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
