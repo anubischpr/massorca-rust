@@ -13,7 +13,18 @@ use crate::store::Store;
 pub struct OrchestrationRunRow {
     pub id: String,
     pub title: String,
+    pub project_id: Option<String>,
+    pub base_workspace_id: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestrationBindingRow {
+    pub id: String,
+    pub run_id: String,
+    pub terminal_id: Option<String>,
+    pub session_id: Option<String>,
+    pub bound_at: i64,
 }
 
 /// `status` is one of `pending`, `ready`, `dispatched`, `completed`, `failed`, `blocked`; a CHECK refuses others.
@@ -51,15 +62,17 @@ pub enum OrchestrationResetScope {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrationChange {
-    /// A new Run, bound to `terminal` when one is given.
+    /// A new Run, bound to `terminal` and/or `session_id` when given.
     CreateRun {
         run: OrchestrationRunRow,
         terminal: Option<String>,
+        session_id: Option<String>,
     },
-    /// Binds `terminal` to the existing Run `run_id`, replacing its earlier binding.
+    /// Binds `terminal` and/or `session_id` to the existing Run `run_id`, replacing earlier bindings.
     UseRun {
         run_id: String,
-        terminal: String,
+        terminal: Option<String>,
+        session_id: Option<String>,
     },
     CreateTask(OrchestrationTaskRow),
     UpdateTaskStatus {
@@ -79,7 +92,8 @@ pub enum OrchestrationOutcome {
     TaskNotFound(String),
 }
 
-const SELECT_RUN: &str = "SELECT id, title, created_at FROM orchestration_runs";
+const SELECT_RUN: &str =
+    "SELECT id, title, project_id, base_workspace_id, created_at FROM orchestration_runs";
 const SELECT_TASK: &str =
     "SELECT id, run_id, title, body, status, created_at, updated_at FROM orchestration_tasks";
 const SELECT_REQUEST: &str = "SELECT request_id, method, run_id, subject_id, params_hash, detail, created_at FROM orchestration_requests";
@@ -88,7 +102,19 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationRunRow> {
     Ok(OrchestrationRunRow {
         id: row.get("id")?,
         title: row.get("title")?,
+        project_id: row.get("project_id")?,
+        base_workspace_id: row.get("base_workspace_id")?,
         created_at: row.get("created_at")?,
+    })
+}
+
+fn binding_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationBindingRow> {
+    Ok(OrchestrationBindingRow {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        terminal_id: row.get("terminal_id")?,
+        session_id: row.get("session_id")?,
+        bound_at: row.get("bound_at")?,
     })
 }
 
@@ -200,8 +226,26 @@ impl Store {
         terminal: &str,
     ) -> Result<Option<OrchestrationRunRow>, StoreError> {
         self.query_optional(
-            "SELECT r.id, r.title, r.created_at FROM orchestration_bindings b JOIN orchestration_runs r ON r.id = b.run_id WHERE b.terminal_id = ?1",
+            "SELECT r.id, r.title, r.project_id, r.base_workspace_id, r.created_at \
+             FROM orchestration_bindings b \
+             JOIN orchestration_runs r ON r.id = b.run_id \
+             WHERE b.terminal_id = ?1",
             [terminal],
+            run_from_row,
+        )
+    }
+
+    /// The Run `session_id` is bound to.
+    pub fn orchestration_bound_run_by_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<OrchestrationRunRow>, StoreError> {
+        self.query_optional(
+            "SELECT r.id, r.title, r.project_id, r.base_workspace_id, r.created_at \
+             FROM orchestration_bindings b \
+             JOIN orchestration_runs r ON r.id = b.run_id \
+             WHERE b.session_id = ?1",
+            [session_id],
             run_from_row,
         )
     }
@@ -209,9 +253,26 @@ impl Store {
     /// The terminals bound to `run`, in the order they were bound.
     pub fn orchestration_run_terminals(&self, run: &str) -> Result<Vec<String>, StoreError> {
         self.query_all(
-            "SELECT terminal_id FROM orchestration_bindings WHERE run_id = ?1 ORDER BY bound_at, terminal_id",
+            "SELECT terminal_id FROM orchestration_bindings \
+             WHERE run_id = ?1 AND terminal_id IS NOT NULL \
+             ORDER BY bound_at, terminal_id",
             [run],
             |row| row.get("terminal_id"),
+        )
+    }
+
+    /// Every binding (terminal and/or session) on `run`, in the order they were bound.
+    pub fn orchestration_run_bindings(
+        &self,
+        run: &str,
+    ) -> Result<Vec<OrchestrationBindingRow>, StoreError> {
+        self.query_all(
+            "SELECT id, run_id, terminal_id, session_id, bound_at \
+             FROM orchestration_bindings \
+             WHERE run_id = ?1 \
+             ORDER BY bound_at, id",
+            [run],
+            binding_from_row,
         )
     }
 
@@ -248,15 +309,34 @@ fn run_exists(transaction: &Transaction<'_>, run: &str) -> Result<bool, StoreErr
         .is_some())
 }
 
-fn bind(
+fn bind_terminal(
     transaction: &Transaction<'_>,
     terminal: &str,
     run: &str,
     now: i64,
 ) -> Result<(), StoreError> {
+    let id = format!("term:{terminal}");
     transaction.execute(
-        "INSERT INTO orchestration_bindings (terminal_id, run_id, bound_at) VALUES (?1, ?2, ?3) ON CONFLICT(terminal_id) DO UPDATE SET run_id = excluded.run_id, bound_at = excluded.bound_at",
-        params![terminal, run, now],
+        "INSERT INTO orchestration_bindings (id, run_id, terminal_id, session_id, bound_at) \
+         VALUES (?1, ?2, ?3, NULL, ?4) \
+         ON CONFLICT(terminal_id) DO UPDATE SET run_id = excluded.run_id, bound_at = excluded.bound_at",
+        params![id, run, terminal, now],
+    )?;
+    Ok(())
+}
+
+fn bind_session(
+    transaction: &Transaction<'_>,
+    session_id: &str,
+    run: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    let id = format!("sess:{session_id}");
+    transaction.execute(
+        "INSERT INTO orchestration_bindings (id, run_id, terminal_id, session_id, bound_at) \
+         VALUES (?1, ?2, NULL, ?3, ?4) \
+         ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, bound_at = excluded.bound_at",
+        params![id, run, session_id, now],
     )?;
     Ok(())
 }
@@ -267,13 +347,27 @@ fn apply(
     now: i64,
 ) -> Result<Result<Applied, OrchestrationOutcome>, StoreError> {
     let applied = match change {
-        OrchestrationChange::CreateRun { run, terminal } => {
+        OrchestrationChange::CreateRun {
+            run,
+            terminal,
+            session_id,
+        } => {
             transaction.execute(
-                "INSERT INTO orchestration_runs (id, title, created_at) VALUES (?1, ?2, ?3)",
-                params![run.id, run.title, run.created_at],
+                "INSERT INTO orchestration_runs (id, title, project_id, base_workspace_id, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    run.id,
+                    run.title,
+                    run.project_id,
+                    run.base_workspace_id,
+                    run.created_at
+                ],
             )?;
             if let Some(terminal) = &terminal {
-                bind(transaction, terminal, &run.id, now)?;
+                bind_terminal(transaction, terminal, &run.id, now)?;
+            }
+            if let Some(session_id) = &session_id {
+                bind_session(transaction, session_id, &run.id, now)?;
             }
             (
                 Some(run.id.clone()),
@@ -281,12 +375,23 @@ fn apply(
                 terminal.unwrap_or_default(),
             )
         }
-        OrchestrationChange::UseRun { run_id, terminal } => {
+        OrchestrationChange::UseRun {
+            run_id,
+            terminal,
+            session_id,
+        } => {
             if !run_exists(transaction, &run_id)? {
                 return Ok(Err(OrchestrationOutcome::RunNotFound(run_id)));
             }
-            bind(transaction, &terminal, &run_id, now)?;
-            (Some(run_id), Some(terminal), String::new())
+            if let Some(terminal) = &terminal {
+                bind_terminal(transaction, terminal, &run_id, now)?;
+            }
+            if let Some(session_id) = &session_id {
+                bind_session(transaction, session_id, &run_id, now)?;
+            }
+            let subject = terminal.clone().or(session_id);
+            let detail = terminal.unwrap_or_default();
+            (Some(run_id), subject, detail)
         }
         OrchestrationChange::CreateTask(task) => {
             if !run_exists(transaction, &task.run_id)? {
@@ -345,4 +450,141 @@ fn reset(
     Ok(format!(
         r#"{{"scope":"{word}","runs":{runs},"tasks":{tasks},"messages":0}}"#
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projects::{ProjectKind, ProjectRow};
+    use crate::workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
+
+    #[test]
+    fn session_bindings_and_scope_columns_persist_and_rebind() {
+        let store = Store::open_in_memory().expect("store");
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-a".to_owned(),
+                kind: ProjectKind::Folder,
+                path: "/tmp/a".to_owned(),
+                path_key: "/tmp/a".to_owned(),
+                name: "Proj A".to_owned(),
+                workspaces_root: "/tmp/a".to_owned(),
+                added_at: 1,
+                base_ref: None,
+                icon: None,
+            })
+            .expect("project");
+        store
+            .insert_workspace(&WorkspaceRow {
+                id: "ws-a".to_owned(),
+                project_id: "proj-a".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: "/tmp/a".to_owned(),
+                path_key: "/tmp/a".to_owned(),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: 1,
+                comment: None,
+                name_generated: false,
+                in_place: false,
+            })
+            .expect("workspace");
+
+        let run_one = OrchestrationRunRow {
+            id: "run-1".to_owned(),
+            title: "coord".to_owned(),
+            project_id: Some("proj-a".to_owned()),
+            base_workspace_id: Some("ws-a".to_owned()),
+            created_at: 100,
+        };
+        let outcome = store
+            .apply_orchestration_change(
+                "req-1",
+                "orchestration.run_create",
+                "",
+                OrchestrationChange::CreateRun {
+                    run: run_one.clone(),
+                    terminal: None,
+                    session_id: Some("sess-1".to_owned()),
+                },
+                100,
+            )
+            .expect("create run");
+        assert!(matches!(outcome, OrchestrationOutcome::Applied(_)));
+        assert_eq!(
+            store
+                .orchestration_bound_run_by_session("sess-1")
+                .expect("by session"),
+            Some(run_one.clone())
+        );
+        assert_eq!(
+            store
+                .orchestration_run_terminals("run-1")
+                .expect("terminals"),
+            Vec::<String>::new()
+        );
+        let bindings = store.orchestration_run_bindings("run-1").expect("bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].session_id.as_deref(), Some("sess-1"));
+        assert_eq!(bindings[0].terminal_id, None);
+
+        let run_two = OrchestrationRunRow {
+            id: "run-2".to_owned(),
+            title: "second".to_owned(),
+            project_id: Some("proj-a".to_owned()),
+            base_workspace_id: Some("ws-a".to_owned()),
+            created_at: 200,
+        };
+        store
+            .apply_orchestration_change(
+                "req-2",
+                "orchestration.run_create",
+                "",
+                OrchestrationChange::CreateRun {
+                    run: run_two.clone(),
+                    terminal: Some("term-1".to_owned()),
+                    session_id: None,
+                },
+                200,
+            )
+            .expect("create run 2");
+
+        // Rebind sess-1 to run-2; term-1 stays bound to run-2 too.
+        store
+            .apply_orchestration_change(
+                "req-3",
+                "orchestration.run_use",
+                "",
+                OrchestrationChange::UseRun {
+                    run_id: "run-2".to_owned(),
+                    terminal: None,
+                    session_id: Some("sess-1".to_owned()),
+                },
+                300,
+            )
+            .expect("use run");
+        assert_eq!(
+            store
+                .orchestration_bound_run_by_session("sess-1")
+                .expect("by session"),
+            Some(run_two)
+        );
+        assert_eq!(
+            store
+                .orchestration_run_bindings("run-1")
+                .expect("run 1 bindings"),
+            Vec::<OrchestrationBindingRow>::new()
+        );
+        assert_eq!(
+            store
+                .orchestration_run_bindings("run-2")
+                .expect("run 2 bindings")
+                .len(),
+            2
+        );
+    }
 }
