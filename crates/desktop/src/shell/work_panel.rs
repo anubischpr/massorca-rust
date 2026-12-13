@@ -2786,6 +2786,49 @@ impl Shell {
                 }
                 self.publish_browser_tabs_snapshot(cx);
             }
+            BrowserIpcMessage::PreviewRequest {
+                request_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                #[cfg(target_os = "windows")]
+                let data_url = self.browser.views.get(tab_id).and_then(|view| {
+                    let sync = view.host_sync.borrow();
+                    if !sync.mounted {
+                        return None;
+                    }
+                    let logical = sync.last_logical_bounds?;
+                    let bounds = ElementBounds {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                        width: width.round() as i32,
+                        height: height.round() as i32,
+                    };
+                    let preview = capture_windows_element_preview(
+                        window,
+                        logical,
+                        sync.last_scale_factor.unwrap_or(1.0),
+                        bounds,
+                    )?;
+                    Some(
+                        crate::model::browser_navigation::encode_element_preview_data_url(&preview),
+                    )
+                });
+                #[cfg(not(target_os = "windows"))]
+                let data_url: Option<String> = {
+                    let _ = (x, y, width, height);
+                    None
+                };
+                if let Some(view) = self.browser.views.get(tab_id) {
+                    let script = super::webview_host::script_deliver_preview(
+                        &request_id,
+                        data_url.as_deref(),
+                    );
+                    view.host_sync.borrow_mut().eval_script(&script);
+                }
+            }
         }
         cx.notify();
     }

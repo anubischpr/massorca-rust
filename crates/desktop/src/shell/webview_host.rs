@@ -281,6 +281,8 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
   var selectedEl = null;
   var prevCursor = null;
   var pinCount = 0;
+  var previewRequestSeq = 0;
+  var pendingPreviewRequests = {};
 
   function ensureOverlay() {
     if (overlayHost && overlayHost.isConnected && shadow) return;
@@ -476,6 +478,33 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     return raw;
   }
 
+  var SVG_INNER_TAGS = {
+    path: 1, g: 1, circle: 1, ellipse: 1, rect: 1, polygon: 1, polyline: 1,
+    line: 1, use: 1, text: 1, tspan: 1, textpath: 1, defs: 1, symbol: 1,
+    clippath: 1, mask: 1, pattern: 1, lineargradient: 1, radialgradient: 1,
+    stop: 1, filter: 1, image: 1, switch: 1, foreignobject: 1, title: 1, desc: 1
+  };
+  var SVG_NON_PAINT_TAGS = {
+    defs: 1, symbol: 1, lineargradient: 1, radialgradient: 1,
+    clippath: 1, mask: 1, pattern: 1, filter: 1, stop: 1
+  };
+  var SVG_OPTIONAL_NONE_PROPS = {
+    transform: 1, 'transform-origin': 1, 'clip-path': 1, mask: 1, filter: 1
+  };
+
+  function normalizePickedElement(el) {
+    if (!el || el.nodeType !== 1) return el;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag === 'svg') return el;
+    var isSvgChild = !!SVG_INNER_TAGS[tag] ||
+      (el.namespaceURI === 'http://www.w3.org/2000/svg' && tag !== 'svg');
+    if (isSvgChild) {
+      var ownerSvg = (el.closest && el.closest('svg')) || el.ownerSVGElement;
+      if (ownerSvg) return ownerSvg;
+    }
+    return el;
+  }
+
   function effectiveBackground(el) {
     var cur = el;
     while (cur && cur.nodeType === 1) {
@@ -493,12 +522,28 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
   function inlineSvgStyles(orig, clone, budget) {
     if (!orig || !clone || budget.left <= 0) return;
     budget.left -= 1;
+    var tag = (orig.tagName || '').toLowerCase();
+    var isNonPaint = !!SVG_NON_PAINT_TAGS[tag];
     try {
       var cs = window.getComputedStyle(orig);
-      var props = ['fill', 'stroke', 'stroke-width', 'opacity', 'color', 'font-family', 'font-size', 'font-weight', 'visibility', 'display'];
+      var props = [
+        'fill', 'fill-opacity', 'fill-rule', 'clip-rule', 'clip-path', 'mask', 'filter',
+        'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin',
+        'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
+        'stop-color', 'stop-opacity', 'opacity', 'color', 'transform', 'transform-origin',
+        'vector-effect', 'paint-order', 'font-family', 'font-size', 'font-weight',
+        'font-style', 'text-anchor', 'dominant-baseline', 'visibility', 'display', 'overflow'
+      ];
       for (var i = 0; i < props.length; i++) {
-        var val = cs.getPropertyValue(props[i]);
-        if (val) clone.style.setProperty(props[i], val);
+        var prop = props[i];
+        if (isNonPaint && (prop === 'fill' || prop === 'fill-opacity' || prop === 'stroke' || prop === 'stroke-width' || prop === 'stroke-opacity')) {
+          continue;
+        }
+        var val = cs.getPropertyValue(prop);
+        if (!val) continue;
+        if (SVG_OPTIONAL_NONE_PROPS[prop] && val === 'none') continue;
+        if (prop === 'display' && val === 'none' && isNonPaint) continue;
+        clone.style.setProperty(prop, val);
       }
     } catch (_) {}
     var oc = orig.children || [];
@@ -508,13 +553,132 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     }
   }
 
+  function extractFragmentId(ref) {
+    if (!ref) return null;
+    var s = String(ref).trim();
+    var hashIdx = s.indexOf('#');
+    if (hashIdx === -1) return null;
+    if (hashIdx > 0) {
+      var prefix = s.slice(0, hashIdx);
+      var base = (window.location.href || '').split('#')[0];
+      if (prefix !== base) return null;
+    }
+    var id = s.slice(hashIdx + 1).trim();
+    return id || null;
+  }
+
+  function collectUrlRefIds(text, out) {
+    if (!text || text.indexOf('url(') === -1) return;
+    var re = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      var id = extractFragmentId(m[2]);
+      if (id) out.push(id);
+    }
+  }
+
+  function resolveSvgReferences(origSvg, cloneSvg) {
+    cloneSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    cloneSvg.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+    var doc = origSvg.ownerDocument || document;
+    var existingIds = {};
+    if (cloneSvg.id) existingIds[cloneSvg.id] = true;
+    var idNodes = cloneSvg.querySelectorAll ? cloneSvg.querySelectorAll('[id]') : [];
+    for (var i = 0; i < idNodes.length; i++) {
+      if (idNodes[i].id) existingIds[idNodes[i].id] = true;
+    }
+
+    var defsEl = cloneSvg.querySelector ? cloneSvg.querySelector('defs') : null;
+    function ensureDefs() {
+      if (!defsEl) {
+        defsEl = doc.createElementNS('http://www.w3.org/2000/svg', 'defs');
+        cloneSvg.insertBefore(defsEl, cloneSvg.firstChild);
+      }
+      return defsEl;
+    }
+
+    var urlAttrs = ['fill', 'stroke', 'clip-path', 'mask', 'filter', 'marker-start', 'marker-mid', 'marker-end'];
+    var queue = [cloneSvg];
+    var imported = 0;
+
+    while (queue.length > 0 && imported < 32) {
+      var root = queue.shift();
+      var nodes = [root];
+      if (root.querySelectorAll) {
+        var descendants = root.querySelectorAll('*');
+        for (var d = 0; d < descendants.length; d++) nodes.push(descendants[d]);
+      }
+      for (var n = 0; n < nodes.length && imported < 32; n++) {
+        var node = nodes[n];
+        var nTag = (node.tagName || '').toLowerCase();
+        var refIds = [];
+
+        if (nTag === 'use') {
+          var hrefVal = node.getAttribute('href') ||
+            (node.getAttributeNS ? node.getAttributeNS('http://www.w3.org/1999/xlink', 'href') : '') ||
+            node.getAttribute('xlink:href');
+          var useId = extractFragmentId(hrefVal);
+          if (useId) {
+            node.setAttribute('href', '#' + useId);
+            if (node.hasAttribute('xlink:href')) {
+              node.setAttribute('xlink:href', '#' + useId);
+            }
+            refIds.push(useId);
+          }
+        }
+
+        for (var a = 0; a < urlAttrs.length; a++) {
+          var attrVal = node.getAttribute && node.getAttribute(urlAttrs[a]);
+          if (attrVal) collectUrlRefIds(attrVal, refIds);
+        }
+        if (node.style && node.style.cssText) {
+          collectUrlRefIds(node.style.cssText, refIds);
+        }
+
+        for (var r = 0; r < refIds.length && imported < 32; r++) {
+          var id = refIds[r];
+          if (!id || existingIds[id]) continue;
+          existingIds[id] = true;
+          var targetOrig = doc.getElementById ? doc.getElementById(id) : null;
+          if (!targetOrig || (targetOrig.closest && targetOrig.closest('[data-massorca-ui]'))) continue;
+          var targetClone = targetOrig.cloneNode(true);
+          inlineSvgStyles(targetOrig, targetClone, { left: 128 });
+          if (targetClone.style && targetClone.style.display === 'none') {
+            targetClone.style.removeProperty('display');
+          }
+          ensureDefs().appendChild(targetClone);
+          queue.push(targetClone);
+          imported += 1;
+        }
+      }
+    }
+  }
+
+  function extractCssUrl(cssValue) {
+    if (!cssValue || cssValue === 'none') return null;
+    var m = String(cssValue).match(/url\(\s*(['"]?)(.*?)\1\s*\)/i);
+    return m && m[2] ? m[2] : null;
+  }
+
+  function hasNonDataCssUrl(cssValue) {
+    if (!cssValue || cssValue === 'none') return false;
+    var re = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
+    var m;
+    while ((m = re.exec(String(cssValue))) !== null) {
+      var u = (m[2] || '').trim();
+      if (u && u.indexOf('data:') !== 0) return true;
+    }
+    return false;
+  }
+
   function inlineHtmlStyles(orig, clone, budget) {
     if (!orig || !clone || budget.left <= 0) return;
     budget.left -= 1;
     try {
       var cs = window.getComputedStyle(orig);
       var props = [
-        'color', 'background-color', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+        'color', 'background-color', 'background-size', 'background-position', 'background-repeat',
+        'box-shadow', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
         'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
         'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
         'border-radius', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
@@ -525,6 +689,10 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
       for (var i = 0; i < props.length; i++) {
         var val = cs.getPropertyValue(props[i]);
         if (val) clone.style.setProperty(props[i], val);
+      }
+      var bgImg = cs.getPropertyValue('background-image');
+      if (bgImg && bgImg !== 'none' && !hasNonDataCssUrl(bgImg)) {
+        clone.style.setProperty('background-image', bgImg);
       }
       clone.style.setProperty('margin', '0');
     } catch (_) {}
@@ -548,6 +716,50 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
       width: Math.max(24, Math.round(w * scale)),
       height: Math.max(20, Math.round(h * scale))
     };
+  }
+
+  function fitSvgDims(srcW, srcH, maxW, maxH) {
+    var w = Math.max(1, srcW);
+    var h = Math.max(1, srcH);
+    var maxFit = Math.min(maxW / w, maxH / h);
+    var scale = Math.min(maxFit, 1);
+    if (w < 48 || h < 48) {
+      var minUp = Math.max(48 / Math.max(w, h), 1);
+      var targetScale = Math.min(maxFit, Math.max(4, minUp));
+      scale = Math.max(scale, targetScale);
+    }
+    return {
+      width: Math.max(24, Math.round(w * scale)),
+      height: Math.max(20, Math.round(h * scale))
+    };
+  }
+
+  function isCanvasUniformColor(canvas, ctx) {
+    try {
+      var w = canvas.width;
+      var h = canvas.height;
+      if (w <= 0 || h <= 0) return true;
+      var data = ctx.getImageData(0, 0, w, h).data;
+      if (!data || data.length < 4) return true;
+      var r0 = data[0];
+      var g0 = data[1];
+      var b0 = data[2];
+      var a0 = data[3];
+      for (var i = 4; i < data.length; i += 4) {
+        if (
+          Math.abs(data[i] - r0) > 2 ||
+          Math.abs(data[i + 1] - g0) > 2 ||
+          Math.abs(data[i + 2] - b0) > 2 ||
+          Math.abs(data[i + 3] - a0) > 2
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      // SecurityError on tainted canvas or readback failure -> treat as blank/unusable.
+      return true;
+    }
   }
 
   function drawImageUrlToPng(url, outW, outH, bgColor) {
@@ -576,10 +788,13 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
             ctx.fillRect(0, 0, cw, ch);
             var innerW = cw - pad * 2;
             var innerH = ch - pad * 2;
-            var ratio = Math.min(innerW / Math.max(1, img.naturalWidth || outW), innerH / Math.max(1, img.naturalHeight || outH), 1);
-            var dw = Math.max(1, Math.round((img.naturalWidth || outW) * ratio));
-            var dh = Math.max(1, Math.round((img.naturalHeight || outH) * ratio));
+            var natW = img.naturalWidth || outW;
+            var natH = img.naturalHeight || outH;
+            var ratio = Math.min(innerW / Math.max(1, natW), innerH / Math.max(1, natH), 1);
+            var dw = Math.max(1, Math.round(natW * ratio));
+            var dh = Math.max(1, Math.round(natH * ratio));
             ctx.drawImage(img, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh);
+            if (isCanvasUniformColor(canvas, ctx)) return finish(null);
             var png = canvas.toDataURL('image/png');
             if (png && png.indexOf('data:image/png;base64,') === 0) {
               finish({ dataUrl: png, width: cw, height: ch });
@@ -602,43 +817,102 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     });
   }
 
-  function renderFallbackCanvasPreview(el, dims, bgColor) {
+  function drawMaskImageToPng(maskUrl, maskColor, outW, outH, bgColor) {
+    return new Promise(function(resolve) {
+      var settled = false;
+      function finish(val) {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      }
+      var timer = setTimeout(function() { finish(null); }, 220);
+      try {
+        var img = new Image();
+        img.onload = function() {
+          clearTimeout(timer);
+          try {
+            var pad = 6;
+            var cw = Math.min(280, outW + pad * 2);
+            var ch = Math.min(140, outH + pad * 2);
+            var canvas = document.createElement('canvas');
+            canvas.width = cw;
+            canvas.height = ch;
+            var ctx = canvas.getContext('2d');
+            if (!ctx) return finish(null);
+            var innerW = cw - pad * 2;
+            var innerH = ch - pad * 2;
+            var natW = img.naturalWidth || outW;
+            var natH = img.naturalHeight || outH;
+            var ratio = Math.min(innerW / Math.max(1, natW), innerH / Math.max(1, natH));
+            var dw = Math.max(1, Math.round(natW * ratio));
+            var dh = Math.max(1, Math.round(natH * ratio));
+            ctx.drawImage(img, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh);
+            ctx.globalCompositeOperation = 'source-in';
+            ctx.fillStyle = maskColor || '#f4f4f5';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.globalCompositeOperation = 'destination-over';
+            ctx.fillStyle = bgColor || '#ffffff';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.globalCompositeOperation = 'source-over';
+            if (isCanvasUniformColor(canvas, ctx)) return finish(null);
+            var png = canvas.toDataURL('image/png');
+            if (png && png.indexOf('data:image/png;base64,') === 0) {
+              finish({ dataUrl: png, width: cw, height: ch });
+            } else {
+              finish(null);
+            }
+          } catch (_) {
+            finish(null);
+          }
+        };
+        img.onerror = function() {
+          clearTimeout(timer);
+          finish(null);
+        };
+        img.src = maskUrl;
+      } catch (_) {
+        clearTimeout(timer);
+        finish(null);
+      }
+    });
+  }
+
+  function drawDirectElementToPng(target, outW, outH, bgColor) {
     try {
-      var cw = Math.max(120, Math.min(264, dims.width + 16));
-      var ch = Math.max(44, Math.min(112, dims.height + 16));
+      var pad = 6;
+      var dims = fitCanvasDims(outW, outH, 268, 128);
+      var cw = Math.min(280, dims.width + pad * 2);
+      var ch = Math.min(140, dims.height + pad * 2);
       var canvas = document.createElement('canvas');
       canvas.width = cw;
       canvas.height = ch;
       var ctx = canvas.getContext('2d');
       if (!ctx) return null;
-      var cs = window.getComputedStyle(el);
-      var fill = (cs && cs.backgroundColor && cs.backgroundColor !== 'transparent' && cs.backgroundColor !== 'rgba(0, 0, 0, 0)')
-        ? cs.backgroundColor
-        : (bgColor || '#18181b');
-      var ink = (cs && cs.color) ? cs.color : '#f4f4f5';
-      ctx.fillStyle = fill;
+      ctx.fillStyle = bgColor || '#ffffff';
       ctx.fillRect(0, 0, cw, ch);
-      ctx.strokeStyle = 'rgba(128, 128, 128, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(0.5, 0.5, cw - 1, ch - 1);
-      ctx.fillStyle = ink;
-      var fontSize = Math.max(12, Math.min(18, parseInt(cs && cs.fontSize, 10) || 14));
-      ctx.font = '600 ' + fontSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      var text = friendlyElementName(el);
-      ctx.fillText(text, cw / 2, ch / 2, cw - 20);
+      var innerW = cw - pad * 2;
+      var innerH = ch - pad * 2;
+      var natW = target.naturalWidth || target.width || outW;
+      var natH = target.naturalHeight || target.height || outH;
+      var ratio = Math.min(innerW / Math.max(1, natW), innerH / Math.max(1, natH), 1);
+      var dw = Math.max(1, Math.round(natW * ratio));
+      var dh = Math.max(1, Math.round(natH * ratio));
+      ctx.drawImage(target, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh);
+      if (isCanvasUniformColor(canvas, ctx)) return null;
       var png = canvas.toDataURL('image/png');
       if (png && png.indexOf('data:image/png;base64,') === 0) {
         return { dataUrl: png, width: cw, height: ch };
       }
-    } catch (_) {}
+    } catch (_) {
+      // SecurityError on tainted cross-origin media -> return null for native fallback.
+    }
     return null;
   }
 
   function captureElementPreview(el) {
     return new Promise(function(resolve) {
       try {
+        el = normalizePickedElement(el);
         var rect = el.getBoundingClientRect();
         var srcW = Math.max(1, Math.round(rect.width));
         var srcH = Math.max(1, Math.round(rect.height));
@@ -659,63 +933,99 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
             var sRect = svgTarget.getBoundingClientRect();
             var sw = Math.max(1, Math.round(sRect.width || srcW));
             var sh = Math.max(1, Math.round(sRect.height || srcH));
+            var sDims = fitSvgDims(sw, sh, 268, 128);
             var cloneSvg = svgTarget.cloneNode(true);
-            cloneSvg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-            cloneSvg.setAttribute('width', String(sw));
-            cloneSvg.setAttribute('height', String(sh));
             if (!cloneSvg.getAttribute('viewBox')) {
               cloneSvg.setAttribute('viewBox', '0 0 ' + sw + ' ' + sh);
             }
-            inlineSvgStyles(svgTarget, cloneSvg, { left: 96 });
+            inlineSvgStyles(svgTarget, cloneSvg, { left: 512 });
+            resolveSvgReferences(svgTarget, cloneSvg);
+            cloneSvg.style.removeProperty('width');
+            cloneSvg.style.removeProperty('height');
+            cloneSvg.style.removeProperty('max-width');
+            cloneSvg.style.removeProperty('max-height');
+            cloneSvg.style.removeProperty('min-width');
+            cloneSvg.style.removeProperty('min-height');
+            cloneSvg.setAttribute('width', String(sDims.width));
+            cloneSvg.setAttribute('height', String(sDims.height));
             var xml = new XMLSerializer().serializeToString(cloneSvg);
             var svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
-            var sDims = fitCanvasDims(sw, sh, 268, 128);
-            drawImageUrlToPng(svgUrl, sDims.width, sDims.height, bg).then(function(res) {
-              resolve(res || renderFallbackCanvasPreview(el, dims, bg));
-            });
+            drawImageUrlToPng(svgUrl, sDims.width, sDims.height, bg).then(resolve);
             return;
-          } catch (_) {}
+          } catch (_) {
+            resolve(null);
+            return;
+          }
         }
 
-        // 2. Direct <canvas> or <img>.
-        if (tag === 'canvas' || (tag === 'img' && el.complete && el.naturalWidth > 0)) {
-          try {
-            var pad = 6;
-            var cw = Math.min(280, dims.width + pad * 2);
-            var ch = Math.min(140, dims.height + pad * 2);
-            var canvas = document.createElement('canvas');
-            canvas.width = cw;
-            canvas.height = ch;
-            var ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.fillStyle = bg;
-              ctx.fillRect(0, 0, cw, ch);
-              ctx.drawImage(el, pad, pad, cw - pad * 2, ch - pad * 2);
-              var png = canvas.toDataURL('image/png');
-              if (png && png.indexOf('data:image/png;base64,') === 0) {
-                resolve({ dataUrl: png, width: cw, height: ch });
+        // 2. Direct <canvas>, <img>, <picture>, or container wrapping a primary <img>.
+        if (tag === 'canvas') {
+          resolve(drawDirectElementToPng(el, srcW, srcH, bg));
+          return;
+        }
+        var imgTarget = tag === 'img' ? el : null;
+        if (!imgTarget && tag === 'picture' && el.querySelector) {
+          imgTarget = el.querySelector('img');
+        }
+        if (!imgTarget && el.querySelectorAll) {
+          var imgs = el.querySelectorAll('img');
+          if (imgs.length === 1 && !cleanLabel(el.innerText, 40)) {
+            imgTarget = imgs[0];
+          }
+        }
+        if (imgTarget) {
+          if (imgTarget.complete && imgTarget.naturalWidth > 0) {
+            var iRect = imgTarget.getBoundingClientRect();
+            var iw = Math.max(1, Math.round(iRect.width || imgTarget.naturalWidth || srcW));
+            var ih = Math.max(1, Math.round(iRect.height || imgTarget.naturalHeight || srcH));
+            resolve(drawDirectElementToPng(imgTarget, iw, ih, bg));
+          } else {
+            resolve(null);
+          }
+          return;
+        }
+
+        // 3. CSS mask-image / background-image icons without text content.
+        try {
+          var elStyle = window.getComputedStyle(el);
+          var maskUrl = extractCssUrl(
+            elStyle.getPropertyValue('mask-image') ||
+            elStyle.getPropertyValue('-webkit-mask-image')
+          );
+          if (maskUrl && !cleanLabel(el.innerText, 40)) {
+            var maskColor = (elStyle.backgroundColor && elStyle.backgroundColor !== 'transparent' && elStyle.backgroundColor !== 'rgba(0, 0, 0, 0)')
+              ? elStyle.backgroundColor
+              : (elStyle.color || '#f4f4f5');
+            var mDims = fitSvgDims(srcW, srcH, 268, 128);
+            drawMaskImageToPng(maskUrl, maskColor, mDims.width, mDims.height, bg).then(resolve);
+            return;
+          }
+          var bgUrl = extractCssUrl(elStyle.getPropertyValue('background-image'));
+          if (bgUrl && !cleanLabel(el.innerText, 40)) {
+            var isSvgBg = bgUrl.indexOf('data:image/svg+xml') === 0 || /\.svg(?:$|[?#])/i.test(bgUrl);
+            var bDims = isSvgBg ? fitSvgDims(srcW, srcH, 268, 128) : dims;
+            drawImageUrlToPng(bgUrl, bDims.width, bDims.height, bg).then(resolve);
+            return;
+          }
+        } catch (_) {}
+
+        // 4. General HTML element via SVG foreignObject with inlined computed styles.
+        try {
+          var clone = el.cloneNode(true);
+          // External <img> or non-data background URLs taint or fail inside foreignObject; defer to native capture.
+          if (clone.querySelectorAll) {
+            var nestedImgs = clone.querySelectorAll('img');
+            for (var k = 0; k < nestedImgs.length; k++) {
+              var src = nestedImgs[k].getAttribute('src') || '';
+              if (src && src.indexOf('data:') !== 0) {
+                resolve(null);
                 return;
               }
             }
-          } catch (_) {}
-        }
-
-        // 3. General HTML element via SVG foreignObject with inlined computed styles.
-        try {
-          var clone = el.cloneNode(true);
+          }
           inlineHtmlStyles(el, clone, { left: 64 });
           clone.style.width = srcW + 'px';
           clone.style.height = srcH + 'px';
-          // Remove cross-origin <img> tags inside foreignObject so canvas doesn't taint.
-          if (clone.querySelectorAll) {
-            var imgs = clone.querySelectorAll('img');
-            for (var k = 0; k < imgs.length; k++) {
-              var src = imgs[k].getAttribute('src') || '';
-              if (src && src.indexOf('data:') !== 0) {
-                imgs[k].removeAttribute('src');
-              }
-            }
-          }
           var wrapper = document.createElement('div');
           wrapper.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
           wrapper.style.cssText = 'margin:0;padding:0;width:' + srcW + 'px;height:' + srcH + 'px;overflow:hidden;background:' + bg + ';';
@@ -724,16 +1034,115 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
           var foSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + srcW + '" height="' + srcH + '">' +
             '<foreignObject width="100%" height="100%">' + bodyXml + '</foreignObject></svg>';
           var foUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(foSvg);
-          drawImageUrlToPng(foUrl, dims.width, dims.height, bg).then(function(res) {
-            resolve(res || renderFallbackCanvasPreview(el, dims, bg));
-          });
+          drawImageUrlToPng(foUrl, dims.width, dims.height, bg).then(resolve);
           return;
         } catch (_) {}
 
-        resolve(renderFallbackCanvasPreview(el, dims, bg));
+        resolve(null);
       } catch (_) {
         resolve(null);
       }
+    });
+  }
+
+  function cancelPendingPreviews() {
+    var keys = Object.keys(pendingPreviewRequests);
+    for (var i = 0; i < keys.length; i++) {
+      var pending = pendingPreviewRequests[keys[i]];
+      delete pendingPreviewRequests[keys[i]];
+      if (pending && pending.cancel) pending.cancel();
+    }
+  }
+
+  function deliverPreview(requestId, dataUrl) {
+    var entry = pendingPreviewRequests[requestId];
+    if (!entry) return;
+    delete pendingPreviewRequests[requestId];
+    if (entry.timer) clearTimeout(entry.timer);
+    var validUrl = typeof dataUrl === 'string' && dataUrl.indexOf('data:image/png;base64,') === 0
+      ? dataUrl
+      : null;
+    entry.finish(validUrl);
+  }
+
+  function requestNativePreview(el, rect, onRestore) {
+    return new Promise(function(resolve) {
+      if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+        resolve(null);
+        return;
+      }
+      if (!rect || rect.width <= 1 || rect.height <= 1) {
+        resolve(null);
+        return;
+      }
+      previewRequestSeq += 1;
+      var reqId = 'prv-' + previewRequestSeq;
+      var settled = false;
+      var prevBoxDisplay = hoverBox ? hoverBox.style.display : '';
+      var prevBadgeDisplay = hoverBadge ? hoverBadge.style.display : '';
+      var prevCardDisplay = cardEl ? cardEl.style.display : '';
+
+      function restoreOverlay() {
+        if (!pickerActive || selectedEl !== el) return;
+        if (hoverBox) hoverBox.style.display = prevBoxDisplay || 'block';
+        if (hoverBadge) hoverBadge.style.display = prevBadgeDisplay || 'block';
+        if (cardEl) cardEl.style.display = prevCardDisplay || 'block';
+        if (typeof onRestore === 'function') onRestore();
+      }
+
+      function finish(dataUrl) {
+        if (settled) return;
+        settled = true;
+        restoreOverlay();
+        if (!dataUrl) {
+          resolve(null);
+          return;
+        }
+        var dims = fitCanvasDims(Math.max(1, Math.round(rect.width)), Math.max(1, Math.round(rect.height)), 280, 140);
+        resolve({ dataUrl: dataUrl, width: dims.width, height: dims.height });
+      }
+
+      var timer = setTimeout(function() {
+        delete pendingPreviewRequests[reqId];
+        finish(null);
+      }, 450);
+
+      pendingPreviewRequests[reqId] = {
+        finish: finish,
+        timer: timer,
+        cancel: function() {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        }
+      };
+
+      if (hoverBox) hoverBox.style.display = 'none';
+      if (hoverBadge) hoverBadge.style.display = 'none';
+      if (cardEl) cardEl.style.display = 'none';
+
+      var raf = typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window)
+        : function(cb) { return setTimeout(cb, 16); };
+      raf(function() {
+        setTimeout(function() {
+          if (settled || !pickerActive || selectedEl !== el) {
+            delete pendingPreviewRequests[reqId];
+            clearTimeout(timer);
+            finish(null);
+            return;
+          }
+          post({
+            type: 'preview_request',
+            request_id: reqId,
+            x: rect.left,
+            y: rect.top,
+            width: rect.width,
+            height: rect.height
+          });
+        }, 0);
+      });
     });
   }
 
@@ -757,12 +1166,13 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
 
   function openCommentCard(el) {
     ensureOverlay();
+    cancelPendingPreviews();
+    el = normalizePickedElement(el);
     selectedEl = el;
     positionHighlight(el, true);
     var r = el.getBoundingClientRect();
     var displayName = friendlyElementName(el);
     var capturedPreview = null;
-    var previewPromise = captureElementPreview(el);
 
     cardEl.innerHTML = '';
     var head = document.createElement('div');
@@ -780,10 +1190,28 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
 
     var previewWrap = document.createElement('div');
     previewWrap.className = 'mo-card-preview';
+
+    var input = document.createElement('textarea');
+    input.className = 'mo-input';
+    input.rows = 2;
+    input.placeholder = 'Add a comment for the agent...';
+
+    var previewPromise = captureElementPreview(el).then(function(res) {
+      if (res) return res;
+      return requestNativePreview(el, el.getBoundingClientRect(), function() {
+        if (input && input.isConnected) input.focus();
+      });
+    });
     previewPromise.then(function(res) {
       capturedPreview = res;
       if (res && res.dataUrl && previewWrap.isConnected) {
         var previewImg = document.createElement('img');
+        previewImg.onload = function() {
+          if (capturedPreview === res && previewImg.naturalWidth > 0 && previewImg.naturalHeight > 0) {
+            res.width = previewImg.naturalWidth;
+            res.height = previewImg.naturalHeight;
+          }
+        };
         previewImg.src = res.dataUrl;
         previewImg.alt = displayName;
         previewWrap.innerHTML = '';
@@ -791,11 +1219,6 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
         previewWrap.style.display = 'flex';
       }
     });
-
-    var input = document.createElement('textarea');
-    input.className = 'mo-input';
-    input.rows = 2;
-    input.placeholder = 'Add a comment for the agent...';
 
     var foot = document.createElement('div');
     foot.className = 'mo-card-foot';
@@ -881,7 +1304,7 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
       } else {
         var race = Promise.race([
           previewPromise,
-          new Promise(function(res) { setTimeout(function() { res(null); }, 250); })
+          new Promise(function(res) { setTimeout(function() { res(null); }, 400); })
         ]);
         race.then(doneWithPreview);
       }
@@ -907,7 +1330,9 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
 
   function onMouseMove(e) {
     if (!pickerActive || selectedEl || isOwnEvent(e)) return;
-    var el = document.elementFromPoint(e.clientX, e.clientY);
+    var rawEl = document.elementFromPoint(e.clientX, e.clientY);
+    if (!rawEl || rawEl === overlayHost || (overlayHost && overlayHost.contains(rawEl))) return;
+    var el = normalizePickedElement(rawEl);
     if (!el || el === overlayHost || (overlayHost && overlayHost.contains(el))) return;
     hoveredEl = el;
     positionHighlight(el, false);
@@ -925,8 +1350,9 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    var el = document.elementFromPoint(e.clientX, e.clientY) || hoveredEl;
-    if (!el || el === overlayHost) return;
+    var rawEl = document.elementFromPoint(e.clientX, e.clientY) || hoveredEl;
+    var el = normalizePickedElement(rawEl);
+    if (!el || el === overlayHost || (overlayHost && overlayHost.contains(el))) return;
     openCommentCard(el);
   }
 
@@ -969,6 +1395,7 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
       window.addEventListener('scroll', onViewportChange, true);
       window.addEventListener('resize', onViewportChange, true);
     } else {
+      cancelPendingPreviews();
       document.removeEventListener('mousemove', onMouseMove, true);
       document.removeEventListener('mousedown', blockPointer, true);
       document.removeEventListener('pointerdown', blockPointer, true);
@@ -1255,7 +1682,8 @@ pub(super) const BROWSER_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     clearFind: clearFind,
     reloadIgnoringCache: reloadIgnoringCache,
     runAgentEval: runAgentEval,
-    runAgentInspect: runAgentInspect
+    runAgentInspect: runAgentInspect,
+    deliverPreview: deliverPreview
   };
 })();"#;
 
@@ -1302,4 +1730,50 @@ pub(super) fn script_agent_inspect(request_id: &str, selector: Option<&str>) -> 
         None => "null".to_owned(),
     };
     format!("{BROWSER_BRIDGE_INIT_SCRIPT}\nwindow.__massorcaBrowser.runAgentInspect({req}, {sel});")
+}
+
+/// Builds a self-bootstrapping JS snippet that delivers a native host-captured preview PNG back to
+/// the floating comment card in the WebView.
+pub(super) fn script_deliver_preview(request_id: &str, data_url: Option<&str>) -> String {
+    let req = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_owned());
+    let url = match data_url {
+        Some(data) => serde_json::to_string(data).unwrap_or_else(|_| "null".to_owned()),
+        None => "null".to_owned(),
+    };
+    format!("{BROWSER_BRIDGE_INIT_SCRIPT}\nwindow.__massorcaBrowser.deliverPreview({req}, {url});")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_script_includes_svg_normalization_style_inlining_and_blank_canvas_guards() {
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("function normalizePickedElement(el)"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("el.closest('svg')"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("function resolveSvgReferences("));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("fill-rule"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("clip-rule"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("stop-color"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("stop-opacity"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("stroke-linecap"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("function fitSvgDims("));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("function isCanvasUniformColor("));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("mask-image"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("background-image"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("tag === 'picture'"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("type: 'preview_request'"));
+        assert!(BROWSER_BRIDGE_INIT_SCRIPT.contains("deliverPreview: deliverPreview"));
+    }
+
+    #[test]
+    fn script_deliver_preview_formats_png_and_null_payloads() {
+        let with_png = script_deliver_preview("prv-1", Some("data:image/png;base64,AAAA"));
+        assert!(with_png.contains(
+            "window.__massorcaBrowser.deliverPreview(\"prv-1\", \"data:image/png;base64,AAAA\");"
+        ));
+
+        let with_null = script_deliver_preview("prv-2", None);
+        assert!(with_null.contains("window.__massorcaBrowser.deliverPreview(\"prv-2\", null);"));
+    }
 }

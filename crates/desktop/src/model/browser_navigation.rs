@@ -89,6 +89,14 @@ pub enum BrowserIpcMessage {
         #[serde(default)]
         error: Option<String>,
     },
+    /// Requests a native host-window screenshot crop when client-side WebView capture fails.
+    PreviewRequest {
+        request_id: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
 }
 
 /// Decodes and validates a `data:image/png;base64,...` element preview captured by the WebView,
@@ -125,6 +133,14 @@ pub fn decode_element_preview_data_url(data_url: &str) -> Option<ElementPreview>
         return None;
     }
     ElementPreview::from_png(out, resized.width(), resized.height())
+}
+
+/// Encodes a validated [`ElementPreview`] into a `data:image/png;base64,...` URI for WebView delivery.
+pub fn encode_element_preview_data_url(preview: &ElementPreview) -> String {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(preview.bytes())
+    )
 }
 
 /// Parses a raw JSON IPC payload from `window.ipc.postMessage`, ignoring unknown or malformed frames.
@@ -525,6 +541,18 @@ mod tests {
                 title: "gpui".to_owned(),
             })
         );
+        assert_eq!(
+            parse_browser_ipc_message(
+                r#"{"type":"preview_request","request_id":"prv-1","x":14.5,"y":28.25,"width":14,"height":19}"#
+            ),
+            Some(BrowserIpcMessage::PreviewRequest {
+                request_id: "prv-1".to_owned(),
+                x: 14.5,
+                y: 28.25,
+                width: 14.0,
+                height: 19.0,
+            })
+        );
         assert_eq!(parse_browser_ipc_message("not json"), None);
         assert_eq!(parse_browser_ipc_message(r#"{"type":"unknown"}"#), None);
     }
@@ -544,6 +572,11 @@ mod tests {
         assert!(preview.width <= MAX_ELEMENT_PREVIEW_WIDTH);
         assert!(preview.height <= MAX_ELEMENT_PREVIEW_HEIGHT);
         assert!(preview.width > 0 && preview.height > 0);
+
+        let roundtrip_url = encode_element_preview_data_url(&preview);
+        let roundtrip =
+            decode_element_preview_data_url(&roundtrip_url).expect("roundtrips encoded preview");
+        assert_eq!(roundtrip, preview);
 
         assert!(decode_element_preview_data_url("data:text/plain,hello").is_none());
         assert!(decode_element_preview_data_url("data:image/png;base64,not-a-png").is_none());
