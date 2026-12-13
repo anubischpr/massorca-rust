@@ -275,25 +275,35 @@ impl Render for QuestionCardView {
         let can_submit = !locked && (!self.selected.is_empty() || custom_non_empty);
         let other_number = self.question.options.len() + 1;
 
-        let options_list = div().flex().flex_col().gap(px(SPACE_1)).children(
-            self.question
-                .options
-                .iter()
-                .enumerate()
-                .map(|(ix, option)| {
-                    let checked = self.selected.contains(&ix);
-                    let opt_id = id.clone();
-                    let pill_radius = if option.description.is_some() {
-                        DESCRIBED_PILL_RADIUS
-                    } else {
-                        RADIUS_FULL
-                    };
-                    let badge = number_badge(ix + 1, self.question.multi && checked, checked, p);
-                    div()
+        let options_list = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .children(
+                self.question
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, option)| {
+                        let checked = self.selected.contains(&ix);
+                        let opt_id = id.clone();
+                        let opt_label_id = id.clone();
+                        let pill_radius = if option.description.is_some() {
+                            DESCRIBED_PILL_RADIUS
+                        } else {
+                            RADIUS_FULL
+                        };
+                        let badge =
+                            number_badge(ix + 1, self.question.multi && checked, checked, p);
+                        div()
                         .id(ElementId::Name(SharedString::from(format!(
                             "question-opt-{id}-{ix}"
                         ))))
                         .debug_selector(move || format!("question-option-{opt_id}-{ix}"))
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_start()
                         .gap(px(SPACE_2))
@@ -328,12 +338,20 @@ impl Render for QuestionCardView {
                                 .gap(px(2.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
-                                        .items_center()
-                                        .flex_wrap()
+                                        .items_start()
                                         .gap(px(SPACE_2))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .flex_shrink(1.0)
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "question-option-label-{opt_label_id}-{ix}"
+                                                    )
+                                                })
                                                 .text_style(if checked {
                                                     TYPE_BODY_STRONG
                                                 } else {
@@ -347,33 +365,38 @@ impl Render for QuestionCardView {
                                                 .child(option.label.clone()),
                                         )
                                         .when(option.recommended, |row| {
-                                            row.child(
+                                            row.child(div().flex_none().child(
                                                 Badge::text("Recommended").tone(BadgeTone::Info),
-                                            )
+                                            ))
                                         }),
                                 )
                                 .when_some(option.description.clone(), |col, description| {
                                     col.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_style(TYPE_CAPTION)
                                             .text_color(p.text.secondary)
                                             .child(description),
                                     )
                                 }),
                         )
-                }),
-        );
+                    }),
+            );
 
         let skip_id = id.clone();
         let skip_sel = id.clone();
         let submit_id = id.clone();
         let submit_sel = id.clone();
         let custom_id = id.clone();
+        let prompt_sel = id.clone();
         let toggle_id = id.clone();
         let toggle_sel = id.clone();
         let card_id = id.clone();
 
         let bottom_row = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(SPACE_2))
@@ -466,6 +489,8 @@ impl Render for QuestionCardView {
             );
 
         let header_row = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_start()
             .justify_between()
@@ -502,17 +527,23 @@ impl Render for QuestionCardView {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(SPACE_2))
+                            .flex_col()
+                            .gap(px(SPACE_1))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .debug_selector(move || format!("question-prompt-{prompt_sel}"))
                                     .text_style(TYPE_BODY_STRONG)
                                     .text_color(p.text.primary)
                                     .child(self.question.prompt.clone()),
                             )
-                            .when(self.question.multi, |row| {
-                                row.child(Badge::text("Multi-select").tone(BadgeTone::Neutral))
+                            .when(self.question.multi, |col| {
+                                col.child(
+                                    div().flex().child(
+                                        Badge::text("Multi-select").tone(BadgeTone::Neutral),
+                                    ),
+                                )
                             }),
                     ),
             )
@@ -547,6 +578,9 @@ impl Render for QuestionCardView {
 
         div()
             .debug_selector(move || format!("question-card-{card_id}"))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(SPACE_2))
@@ -561,6 +595,8 @@ impl Render for QuestionCardView {
                 card.when_some(self.question.context.clone(), |card, context| {
                     card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pl(px(24.0))
                             .text_style(TYPE_CAPTION)
                             .text_color(p.text.secondary)
@@ -574,6 +610,8 @@ impl Render for QuestionCardView {
                 .when_some(self.host_unreachable.clone(), |card, host| {
                     card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .pl(px(12.0))
                             .text_style(TYPE_CAPTION)
                             .text_color(p.text.secondary)
@@ -627,6 +665,9 @@ fn answered_card(id: &SharedString, question: &QuestionRow, p: Palette) -> AnyEl
     let card_id = id.clone();
     div()
         .debug_selector(move || format!("question-card-answered-{card_id}"))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(SPACE_1))
@@ -638,6 +679,8 @@ fn answered_card(id: &SharedString, question: &QuestionRow, p: Palette) -> AnyEl
         .border_color(p.border.subtle)
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_2))
@@ -655,6 +698,7 @@ fn answered_card(id: &SharedString, question: &QuestionRow, p: Palette) -> AnyEl
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_style(TYPE_BODY_SM)
@@ -665,6 +709,8 @@ fn answered_card(id: &SharedString, question: &QuestionRow, p: Palette) -> AnyEl
         .when_some(question.answer_summary.clone(), |card, summary| {
             card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .pl(px(SPACE_3))
                     .text_style(TYPE_CAPTION)
                     .text_color(p.text.secondary)

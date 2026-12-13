@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     Context, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, SharedString,
-    TestAppContext, VisualTestContext, Window, point, px,
+    TestAppContext, VisualTestContext, Window, div, point, px,
 };
 
 use super::*;
@@ -23,6 +23,7 @@ struct Host {
     host: Option<SharedString>,
     jump_to: Option<(u64, SharedString)>,
     agent_descriptions: Vec<(String, String)>,
+    max_width: Option<f32>,
     asked: Rc<RefCell<Vec<TranscriptAction>>>,
     /// How many times the list said its first row is in view.
     reached: Rc<Cell<u32>>,
@@ -32,12 +33,17 @@ impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let asked = self.asked.clone();
         let reached = self.reached.clone();
-        TranscriptView::new("transcript", self.rows.clone())
+        let view = TranscriptView::new("transcript", self.rows.clone())
             .host_unreachable(self.host.clone())
             .agent_descriptions(self.agent_descriptions.clone())
             .jump_to(self.jump_to.clone())
             .on_action(move |action, _, _| asked.borrow_mut().push(action))
-            .on_reach_top(move |_, _| reached.set(reached.get() + 1))
+            .on_reach_top(move |_, _| reached.set(reached.get() + 1));
+        if let Some(width) = self.max_width {
+            div().w(px(width)).h_full().child(view).into_any_element()
+        } else {
+            view.into_any_element()
+        }
     }
 }
 
@@ -61,6 +67,7 @@ fn open(
         host,
         jump_to: None,
         agent_descriptions: Vec::new(),
+        max_width: None,
         asked: sink,
         reached: Rc::default(),
     });
@@ -928,6 +935,7 @@ fn prose_renders_agent_pills_with_icons_and_descriptions_while_preserving_inline
             "gentle-shell".to_owned(),
             "Custom Gentle Shell catalog description.".to_owned(),
         )],
+        max_width: None,
         asked: asked.clone(),
         reached: Rc::default(),
     });
@@ -1260,4 +1268,69 @@ fn question_card_custom_field_submits_on_enter_preserves_note_on_recommended_and
     click(cx, "button:question-submit-q3");
     click(cx, "button:question-skip-q3");
     assert!(asked.borrow().is_empty());
+}
+
+#[gpui::test]
+fn question_card_wraps_long_prompt_and_option_labels_inside_bounds(cx: &mut TestAppContext) {
+    let row = TranscriptRow::Question {
+        id: "qwrap".into(),
+        question: QuestionRow {
+            question_id: "qwrap".into(),
+            prompt: "¿Qué debe ocurrir cuando un socio ya ha completado una validación biométrica en otra empresa de PeruLaunch?".into(),
+            context: Some("El sistema actual identifica las validaciones por documento y permite compartir evidencia entre expedientes sujetos a aceptación de Camerfirma.".into()),
+            multi: false,
+            options: vec![
+                QuestionOption {
+                    label: "Reutilizar la validación biométrica existente mientras siga vigente para todos los expedientes asociados".into(),
+                    description: Some("Evita capturas repetidas y costes adicionales, siempre que el documento coincida.".into()),
+                    recommended: true,
+                },
+                QuestionOption {
+                    label: "Exigir una nueva validación por cada constitución".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            state: QuestionState::Pending,
+            answer_summary: None,
+        },
+    };
+    let asked: Asked = Rc::default();
+    let sink = asked.clone();
+    let (_view, cx) = cx.add_window_view(|_, _| Host {
+        rows: Rc::new(vec![row]),
+        host: None,
+        jump_to: None,
+        agent_descriptions: Vec::new(),
+        max_width: Some(420.0),
+        asked: sink,
+        reached: Rc::default(),
+    });
+    draw(cx);
+
+    let card_bounds = cx
+        .debug_bounds("question-card-qwrap")
+        .expect("question card bounds");
+    let toggle_bounds = cx
+        .debug_bounds("question-toggle-qwrap")
+        .expect("question toggle bounds");
+    let prompt_bounds = cx
+        .debug_bounds("question-prompt-qwrap")
+        .expect("question prompt bounds");
+    let option_label_bounds = cx
+        .debug_bounds("question-option-label-qwrap-0")
+        .expect("question option label bounds");
+
+    assert!(
+        prompt_bounds.right() <= toggle_bounds.left(),
+        "prompt {prompt_bounds:?} overlaps toggle {toggle_bounds:?}"
+    );
+    assert!(
+        prompt_bounds.right() <= card_bounds.right(),
+        "prompt {prompt_bounds:?} overflows card {card_bounds:?}"
+    );
+    assert!(
+        option_label_bounds.right() <= card_bounds.right(),
+        "option label {option_label_bounds:?} overflows card {card_bounds:?}"
+    );
 }
