@@ -194,6 +194,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::orchestration::OrchestrationCommand,
     },
+    /// Starts, inspects, pauses, resumes, approves gates, and rotates Teamwork runs (`teamwork/1`).
+    Teamwork {
+        #[command(subcommand)]
+        command: crate::teamwork::TeamworkCommand,
+    },
     /// Creates, edits, lists, shows, removes, enables and disables scheduled automations (decision 0123).
     Automations {
         #[command(subcommand)]

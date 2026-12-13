@@ -261,6 +261,12 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
                 &target, autostart, command, output,
             ))
         }
+        Commands::Teamwork { command } => {
+            let target = globals.target()?;
+            block_on(crate::teamwork::execute(
+                &target, autostart, command, output,
+            ))
+        }
         Commands::Automations { command } => {
             let target = globals.target()?;
             block_on(crate::automations::execute(

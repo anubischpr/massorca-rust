@@ -181,6 +181,7 @@ fn gate_m2_parallel_worktrees_plan_lock_rotation_circuit_breaker_and_cmd_shim() 
         "gate-m2",
         "--mode",
         "teamwork",
+        "--no-auto-dispatch",
         "--workspace",
         &base_ws_id,
     ]);
@@ -867,6 +868,7 @@ fn dispatch_refuses_paused_run_and_completed_or_dispatched_task() {
             "dispatch-guards",
             "--mode",
             "teamwork",
+            "--no-auto-dispatch",
             "--workspace",
             &base_ws_id,
         ],

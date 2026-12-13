@@ -52,6 +52,7 @@ pub mod swarm;
 pub mod target;
 pub mod task;
 pub mod team;
+pub mod teamwork;
 pub mod terminal;
 pub mod terminal_attach;
 pub mod terminal_wait;
