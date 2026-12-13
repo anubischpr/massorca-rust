@@ -555,7 +555,9 @@ fn git_ink(git: GitStatus, p: &Palette) -> Color {
 /// closed the folder, or made the file the open one by the time the owner hears of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileTreeEvent {
-    /// A file was opened: Enter, a click, or a content match.
+    /// A file was previewed on single click.
+    Previewed(SharedString),
+    /// A file was opened: Enter, double click, or a content match.
     Opened(SharedString),
     /// A folder was opened or closed.
     Toggled { path: SharedString, expanded: bool },
@@ -717,10 +719,25 @@ impl FileTreeView {
         cx.notify();
     }
 
-    /// A click focuses the row and then acts on it, as Enter does.
-    fn click(&mut self, path: &SharedString, cx: &mut Context<Self>) {
+    /// Single-clicking a file previews it; double-clicking opens it. Folders toggle on click.
+    fn click(&mut self, path: &SharedString, click_count: usize, cx: &mut Context<Self>) {
         self.state.focus_path(path);
-        self.activate(cx);
+        let is_dir = self
+            .state
+            .visible()
+            .iter()
+            .any(|row| &row.path == path && row.is_dir);
+        if is_dir {
+            self.activate(cx);
+            return;
+        }
+        self.state.open_path(path);
+        if click_count >= 2 {
+            cx.emit(FileTreeEvent::Opened(path.clone()));
+        } else {
+            cx.emit(FileTreeEvent::Previewed(path.clone()));
+        }
+        cx.notify();
     }
 
     fn open_match(&mut self, path: &SharedString, cx: &mut Context<Self>) {
@@ -960,8 +977,9 @@ fn render_row(context: &RowContext, index: usize, row: &VisibleRow) -> AnyElemen
         .active(move |s| s.bg(fills.pressed))
         .cursor_pointer()
         .tooltip(tooltip_view(Tooltip::new(row.path.clone())))
-        .on_click(move |_, _, cx| {
-            click_entity.update(cx, |tree, cx| tree.click(&click_path, cx));
+        .on_click(move |event, _, cx| {
+            let count = event.click_count();
+            click_entity.update(cx, |tree, cx| tree.click(&click_path, count, cx));
         })
         .on_mouse_down(MouseButton::Right, move |_, _, cx| {
             menu_entity.update(cx, |tree, cx| tree.context_menu(&menu_path, cx));
@@ -1377,18 +1395,38 @@ mod element_tests {
     }
 
     #[gpui::test]
-    fn a_click_on_a_file_opens_it(cx: &mut TestAppContext) {
+    fn a_single_click_previews_and_double_click_opens_a_file(cx: &mut TestAppContext) {
         let (view, events, cx) = tree(cx, files());
         let readme = centre(cx, "file-row-2");
         cx.simulate_click(readme, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
             *events.borrow(),
-            vec![FileTreeEvent::Opened("README.md".into())]
+            vec![FileTreeEvent::Previewed("README.md".into())]
         );
         assert_eq!(
             view.read_with(cx, |tree, _| tree.state().active().cloned()),
             Some("README.md".into())
+        );
+
+        events.borrow_mut().clear();
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: readme,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: readme,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![FileTreeEvent::Opened("README.md".into())]
         );
     }
 

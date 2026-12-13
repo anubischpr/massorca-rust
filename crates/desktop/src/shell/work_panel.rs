@@ -903,7 +903,8 @@ impl Shell {
                         let mut work_tab = WorkTab::new(WorkTabKind::File, tab.title.clone())
                             .path(tab.rel_path.clone())
                             .dirty(tab.dirty)
-                            .loading(tab.loading);
+                            .loading(tab.loading)
+                            .ephemeral(tab.ephemeral);
                         if let Some(reason) = self.editor_tab_dirty_close_reason(&tab.tab_id) {
                             work_tab = work_tab.close_disabled_reason(reason);
                         }
@@ -1679,6 +1680,12 @@ impl Shell {
                 }
                 None => {}
             },
+            WorkTabsAction::Pin(index) => {
+                if let Some(WorkStripTab::File(tab)) = strip.tabs.get(index) {
+                    let id = tab.tab_id.clone();
+                    self.pin_editor_tab(&id, cx);
+                }
+            }
             WorkTabsAction::Close(index) => match strip.tabs.get(index) {
                 Some(WorkStripTab::Terminal(tab)) => {
                     let attach_not_found = self

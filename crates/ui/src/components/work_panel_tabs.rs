@@ -77,6 +77,7 @@ pub struct WorkTab {
     title: SharedString,
     dirty: bool,
     loading: bool,
+    ephemeral: bool,
     path: Option<SharedString>,
     pub close_disabled_reason: Option<SharedString>,
 }
@@ -88,6 +89,7 @@ impl WorkTab {
             title: title.into(),
             dirty: false,
             loading: false,
+            ephemeral: false,
             path: None,
             close_disabled_reason: None,
         }
@@ -102,6 +104,12 @@ impl WorkTab {
     /// The label shows at once while the body loads.
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
+        self
+    }
+
+    /// Preview tab: renders its title in italic until pinned.
+    pub fn ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
         self
     }
 
@@ -130,6 +138,8 @@ impl WorkTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkTabsAction {
     Select(usize),
+    /// Double-clicking an ephemeral preview tab pins it.
+    Pin(usize),
     Close(usize),
     /// The "+" button: the caller opens its menu of kinds.
     Add,
@@ -366,7 +376,13 @@ fn tab_element(
             }
         })
         .child(Icon::new(tab.kind.icon()).size(IconSize::Small).color(ink))
-        .child(div().min_w_0().truncate().child(tab.title.clone()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(tab.ephemeral, |el| el.italic())
+                .child(tab.title.clone()),
+        )
         .when(tab.dirty, |el| {
             el.child(
                 div()
@@ -378,8 +394,13 @@ fn tab_element(
         })
         .child(close);
     if let Some(handler) = handler.clone() {
-        element = element
-            .on_click(move |_, window, cx| handler(WorkTabsAction::Select(index), window, cx));
+        element = element.on_click(move |event, window, cx| {
+            if event.click_count() >= 2 {
+                handler(WorkTabsAction::Pin(index), window, cx);
+            } else {
+                handler(WorkTabsAction::Select(index), window, cx);
+            }
+        });
     }
     element.into_any_element()
 }
@@ -599,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn file_tab_kind_is_excluded_from_all_and_supports_dirty_and_path() {
+    fn file_tab_kind_is_excluded_from_all_and_supports_dirty_ephemeral_and_path() {
         assert!(
             !WorkTabKind::ALL.contains(&WorkTabKind::File),
             "File tabs open from clicking a file, not the '+' menu"
@@ -608,8 +629,59 @@ mod tests {
         assert_eq!(WorkTabKind::File.icon(), IconName::File);
         let tab = WorkTab::new(WorkTabKind::File, "main.rs")
             .path("src/main.rs")
+            .ephemeral(true)
             .dirty(true);
+        assert!(tab.ephemeral);
         assert_eq!(tab.accessible_name(), "main.rs, unsaved changes");
+    }
+
+    #[gpui::test]
+    fn double_clicking_a_tab_emits_pin_action(cx: &mut gpui::TestAppContext) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+
+        struct EphemeralHarness {
+            seen: Rc<RefCell<Vec<WorkTabsAction>>>,
+        }
+
+        impl Render for EphemeralHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.seen.clone();
+                div().child(
+                    WorkPanelTabs::new(
+                        "work-ephemeral",
+                        vec![
+                            WorkTab::new(WorkTabKind::File, "README.md")
+                                .path("README.md")
+                                .ephemeral(true),
+                        ],
+                    )
+                    .selected(0)
+                    .on_action(move |action, _, _| seen.borrow_mut().push(action)),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| EphemeralHarness { seen: seen.clone() });
+        cx.run_until_parked();
+
+        let tab = cx
+            .debug_bounds("work-tab-0")
+            .expect("ephemeral tab is drawn")
+            .center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: tab,
+            modifiers: gpui::Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: tab,
+            modifiers: gpui::Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 2,
+        });
+        assert_eq!(*seen.borrow(), vec![WorkTabsAction::Pin(0)]);
     }
 
     #[gpui::test]

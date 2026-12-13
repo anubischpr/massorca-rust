@@ -453,6 +453,9 @@ impl Shell {
                     shell.load_files_dir(path.as_ref(), cx);
                 }
             }
+            FileTreeEvent::Previewed(path) => {
+                shell.preview_project_file(path.as_ref(), cx);
+            }
             FileTreeEvent::Opened(path) => {
                 shell.open_project_file(path.as_ref(), cx);
             }
@@ -738,14 +741,25 @@ impl Shell {
         }
     }
 
-    /// Handles activating a file in the Files tab: opens its diff if it has git changes, otherwise opens
-    /// it directly in a lightweight Work Panel code editor tab (focusing an existing tab when already open).
-    pub(super) fn open_project_file(&mut self, path: &str, cx: &mut Context<Self>) {
+    /// Handles single-clicking a file in the Files tab: opens its diff if it has git changes,
+    /// otherwise previews it in an ephemeral Work Panel code editor tab.
+    pub(super) fn preview_project_file(&mut self, path: &str, cx: &mut Context<Self>) {
         self.source_control.files.selected_file = Some(path.to_owned());
         if let Some(file) = self.git_open_file_for_path(path, cx) {
             self.open_file(file, cx);
             return;
         }
+        if let Some(workspace) = self.project_sidebar_workspace(cx) {
+            self.preview_file_in_work_panel(&workspace, path, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Handles activating a file in the Files tab via double-click or Enter: opens or promotes
+    /// it to a pinned Work Panel code editor tab.
+    pub(super) fn open_project_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.source_control.files.selected_file = Some(path.to_owned());
         if let Some(workspace) = self.project_sidebar_workspace(cx) {
             self.open_file_in_work_panel(&workspace, path, cx);
             return;

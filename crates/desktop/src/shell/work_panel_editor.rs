@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, SharedString, Subscription, Task, WeakEntity, div, px,
+    Animation, AnimationExt, AnyElement, App, Context, Div, Entity, SharedString, Subscription,
+    Task, WeakEntity, div, px,
 };
 use massorca_protocol::methods::files::{
     DEFAULT_COMPLETE_MAX_TOKENS, FileComplete, FileCompleteParams, FileRead, FileReadParams,
@@ -18,11 +19,17 @@ use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::code_editor::{CodeEditor, CodeEditorEvent, CodeLanguage};
 use massorca_ui::components::empty_state::EmptyState;
 use massorca_ui::components::icon_button::IconButton;
-use massorca_ui::tokens::{SIZE_TOOLBAR, SPACE_1, SPACE_2, SPACE_3, TYPE_CAPTION, TYPE_MONO_SM};
+use massorca_ui::components::markdown_preview::MarkdownPreview;
+use massorca_ui::icon::{Icon, IconSize};
+use massorca_ui::tokens::{
+    Color, DURATION_MODERATE, EASE_STANDARD, RADIUS_FULL, SIZE_CONTROL_COMPACT, SIZE_TOOLBAR,
+    SPACE_1, SPACE_2, SPACE_3, TYPE_CAPTION, TYPE_LABEL, TYPE_MONO_SM,
+};
 use massorca_ui::{ActiveTheme, IconName, TextStyled};
 
 use super::Shell;
-use crate::model::editor_tab::{EditorTabModel, EditorTabsModel, OpenEditorOutcome};
+use crate::model::editor_tab::{EditorTabModel, EditorTabsModel, MarkdownMode, OpenEditorOutcome};
+use crate::model::morph::ease;
 use crate::model::regions::Region;
 use crate::service::Refusal;
 
@@ -33,6 +40,7 @@ const AUTOCOMPLETE_DEBOUNCE: Duration = Duration::from_millis(350);
 #[derive(Debug)]
 pub(super) struct EditorTabView {
     pub(super) editor: Entity<CodeEditor>,
+    pub(super) preview: Option<Entity<MarkdownPreview>>,
     _events: Subscription,
     _debounce: Option<Task<()>>,
 }
@@ -62,15 +70,40 @@ impl Shell {
         }
     }
 
-    /// Opens `rel_path` in a Work Panel code editor tab for `workspace_id`, focusing the existing tab
-    /// if the file is already open rather than creating a duplicate. Returns the tab id.
+    /// Opens `rel_path` in a Work Panel code editor tab for `workspace_id`, focusing (and pinning
+    /// if ephemeral) the existing tab if already open rather than creating a duplicate. Returns the tab id.
     pub(super) fn open_file_in_work_panel(
         &mut self,
         workspace_id: &str,
         rel_path: &str,
         cx: &mut Context<Self>,
     ) -> String {
-        let outcome = self.editors.model.open_or_focus(workspace_id, rel_path);
+        self.open_file_in_work_panel_with_mode(workspace_id, rel_path, false, cx)
+    }
+
+    /// Previews `rel_path` in an ephemeral Work Panel tab for `workspace_id`, focusing an existing
+    /// tab if already open or reusing the workspace's clean ephemeral slot. Returns the tab id.
+    pub(super) fn preview_file_in_work_panel(
+        &mut self,
+        workspace_id: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.open_file_in_work_panel_with_mode(workspace_id, rel_path, true, cx)
+    }
+
+    fn open_file_in_work_panel_with_mode(
+        &mut self,
+        workspace_id: &str,
+        rel_path: &str,
+        ephemeral: bool,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let outcome = if ephemeral {
+            self.editors.model.open_ephemeral(workspace_id, rel_path)
+        } else {
+            self.editors.model.open_or_focus(workspace_id, rel_path)
+        };
         let tab_id = outcome.tab_id().to_owned();
         self.browser.selected_by_workspace.remove(workspace_id);
         self.side_questions
@@ -78,31 +111,97 @@ impl Shell {
             .select_file(workspace_id, &tab_id);
         self.model.show_region(Region::WorkPanel);
 
-        if matches!(outcome, OpenEditorOutcome::CreatedNew(_)) {
-            let language = self
-                .editors
-                .model
-                .find(&tab_id)
-                .map(|tab| CodeLanguage::from_hint(&tab.language))
-                .unwrap_or_else(|| CodeLanguage::from_path(rel_path));
-            let editor_id = SharedString::from(format!("code-editor-{tab_id}"));
-            let editor = cx.new(|cx| CodeEditor::new(editor_id, language, cx));
-            let sub_tab_id = tab_id.clone();
-            let sub = cx.subscribe(&editor, move |shell, _, event: &CodeEditorEvent, cx| {
-                shell.on_editor_event(&sub_tab_id, event, cx);
-            });
-            self.editors.views.insert(
-                tab_id.clone(),
-                EditorTabView {
-                    editor,
-                    _events: sub,
-                    _debounce: None,
-                },
-            );
-            self.fetch_editor_tab_content(&tab_id, cx);
+        match outcome {
+            OpenEditorOutcome::FocusedExisting(_) => {}
+            OpenEditorOutcome::ReplacedEphemeral(_) => {
+                let (language, autocomplete_enabled) = self
+                    .editors
+                    .model
+                    .find(&tab_id)
+                    .map(|tab| {
+                        (
+                            CodeLanguage::from_hint(&tab.language),
+                            tab.autocomplete_enabled,
+                        )
+                    })
+                    .unwrap_or_else(|| (CodeLanguage::from_path(rel_path), true));
+                if let Some(view) = self.editors.views.get_mut(&tab_id) {
+                    view._debounce = None;
+                    view.preview = None;
+                    view.editor.update(cx, |ed, cx| {
+                        ed.set_language(language, cx);
+                        ed.set_read_only(false, cx);
+                        ed.set_markdown_live_preview(false, cx);
+                        ed.set_content("", cx);
+                        ed.set_autocomplete_state(autocomplete_enabled, false, None, None, cx);
+                        ed.reset_scroll();
+                    });
+                }
+                self.fetch_editor_tab_content(&tab_id, cx);
+            }
+            OpenEditorOutcome::CreatedNew(_) => {
+                let language = self
+                    .editors
+                    .model
+                    .find(&tab_id)
+                    .map(|tab| CodeLanguage::from_hint(&tab.language))
+                    .unwrap_or_else(|| CodeLanguage::from_path(rel_path));
+                let editor_id = SharedString::from(format!("code-editor-{tab_id}"));
+                let editor = cx.new(|cx| CodeEditor::new(editor_id, language, cx));
+                let sub_tab_id = tab_id.clone();
+                let sub = cx.subscribe(&editor, move |shell, _, event: &CodeEditorEvent, cx| {
+                    shell.on_editor_event(&sub_tab_id, event, cx);
+                });
+                self.editors.views.insert(
+                    tab_id.clone(),
+                    EditorTabView {
+                        editor,
+                        preview: None,
+                        _events: sub,
+                        _debounce: None,
+                    },
+                );
+                self.fetch_editor_tab_content(&tab_id, cx);
+            }
         }
         cx.notify();
         tab_id
+    }
+
+    /// Promotes an ephemeral preview editor tab to a pinned tab.
+    pub(super) fn pin_editor_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if self.editors.model.pin(tab_id) {
+            cx.notify();
+        }
+    }
+
+    /// Cycles the Markdown display mode (`Source -> Preview -> Live Edit -> Source`) for `tab_id`.
+    pub(super) fn cycle_markdown_mode(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.editors.model.find_mut(tab_id) else {
+            return;
+        };
+        if !tab.is_markdown() || tab.loading || tab.binary || tab.too_large {
+            return;
+        }
+        let next_mode = tab.cycle_markdown_mode();
+        if let Some(view) = self.editors.views.get_mut(tab_id) {
+            let live_edit = next_mode == MarkdownMode::LiveEdit;
+            view.editor.update(cx, |ed, cx| {
+                ed.set_markdown_live_preview(live_edit, cx);
+            });
+            if next_mode == MarkdownMode::Preview {
+                let text = view.editor.read(cx).text().to_owned();
+                if let Some(preview) = view.preview.clone() {
+                    preview.update(cx, |p, cx| p.set_content(&text, cx));
+                } else {
+                    let preview_id = SharedString::from(format!("md-preview-{tab_id}"));
+                    let preview =
+                        cx.new(|cx| MarkdownPreview::new(preview_id, cx).with_text(&text, cx));
+                    view.preview = Some(preview);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Reloads the file contents from disk via `file.read`, discarding unsaved in-memory edits.
@@ -171,6 +270,8 @@ impl Shell {
                     tab.too_large = true;
                     tab.binary = false;
                     tab.error = None;
+                    tab.markdown_mode = MarkdownMode::Source;
+                    tab.prev_markdown_mode = None;
                     if let Some(view) = self.editors.views.get(tab_id) {
                         view.editor.update(cx, |ed, cx| ed.set_read_only(true, cx));
                     }
@@ -178,6 +279,8 @@ impl Shell {
                     tab.binary = true;
                     tab.too_large = false;
                     tab.error = None;
+                    tab.markdown_mode = MarkdownMode::Source;
+                    tab.prev_markdown_mode = None;
                     if let Some(view) = self.editors.views.get(tab_id) {
                         view.editor.update(cx, |ed, cx| ed.set_read_only(true, cx));
                     }
@@ -187,12 +290,18 @@ impl Shell {
                     tab.error = None;
                     tab.dirty = false;
                     let lang = CodeLanguage::from_hint(&tab.language);
+                    let live_edit = tab.markdown_mode == MarkdownMode::LiveEdit;
                     if let Some(view) = self.editors.views.get(tab_id) {
+                        let preview = view.preview.clone();
                         view.editor.update(cx, |ed, cx| {
                             ed.set_language(lang, cx);
                             ed.set_read_only(false, cx);
+                            ed.set_markdown_live_preview(live_edit, cx);
                             ed.set_content(&text, cx);
                         });
+                        if let Some(preview) = preview {
+                            preview.update(cx, |p, cx| p.set_content(&text, cx));
+                        }
                     }
                 } else {
                     tab.binary = true;
@@ -212,14 +321,24 @@ impl Shell {
                 if let Some(tab) = self.editors.model.find_mut(tab_id) {
                     tab.dirty = *dirty;
                     tab.error = None;
+                    if *dirty {
+                        tab.pin();
+                    }
                     // Invalidate any in-flight completion reply for older buffer contents.
                     tab.bump_completion_gen();
                     tab.autocomplete_loading = false;
                 }
                 if let Some(view) = self.editors.views.get_mut(tab_id) {
                     view._debounce = None;
+                    if let Some(preview) = view.preview.clone() {
+                        let text = view.editor.read(cx).text().to_owned();
+                        preview.update(cx, |p, cx| p.set_content(&text, cx));
+                    }
                 }
                 cx.notify();
+            }
+            CodeEditorEvent::Interacted => {
+                self.pin_editor_tab(tab_id, cx);
             }
             CodeEditorEvent::SaveRequested => {
                 self.save_editor_tab(tab_id, cx);
@@ -500,9 +619,11 @@ impl Shell {
         let reload_id = tab.tab_id.clone();
         let discard_shell = shell.clone();
         let discard_id = tab.tab_id.clone();
-        let complete_shell = shell;
+        let complete_shell = shell.clone();
         let complete_id = tab.tab_id.clone();
         let can_edit = !tab.loading && !tab.binary && !tab.too_large;
+        let show_markdown_mode = can_edit && tab.is_markdown();
+        let markdown_pill = show_markdown_mode.then(|| render_markdown_mode_pill(tab, shell, cx));
 
         let toolbar = div()
             .debug_selector(|| "work-editor-toolbar".to_owned())
@@ -545,6 +666,7 @@ impl Shell {
                     .flex_none()
                     .items_center()
                     .gap(px(SPACE_1))
+                    .children(markdown_pill)
                     .when(can_edit, |el| {
                         el.child(
                             IconButton::new(
@@ -650,7 +772,7 @@ impl Shell {
                 )
                 .into_any_element()
         } else if let Some(view) = self.editors.views.get(tab_id) {
-            view.editor.clone().into_any_element()
+            render_editor_viewport(tab, view, cx)
         } else {
             div().flex_1().into_any_element()
         };
@@ -672,6 +794,231 @@ impl Shell {
         }
         column.child(body).into_any_element()
     }
+}
+
+fn markdown_mode_visual(mode: MarkdownMode) -> (IconName, &'static str, &'static str) {
+    match mode {
+        MarkdownMode::Source => (
+            IconName::Code,
+            "Source",
+            "Source mode — click to switch to Preview",
+        ),
+        MarkdownMode::Preview => (
+            IconName::Eye,
+            "Preview",
+            "Preview mode — click to switch to Live Edit",
+        ),
+        MarkdownMode::LiveEdit => (
+            IconName::Pencil,
+            "Live Edit",
+            "Live Edit mode — click to switch to Source",
+        ),
+    }
+}
+
+fn pill_content(icon: IconName, label: &'static str, ink: Color) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .child(Icon::new(icon).size(IconSize::XSmall).color(ink))
+        .child(div().whitespace_nowrap().child(label))
+}
+
+fn render_markdown_mode_pill(
+    tab: &EditorTabModel,
+    shell: WeakEntity<Shell>,
+    cx: &App,
+) -> AnyElement {
+    let p = cx.theme().palette;
+    let mode = tab.markdown_mode;
+    let (icon, label, tip) = markdown_mode_visual(mode);
+    let active = mode != MarkdownMode::Source;
+    let bg = if active {
+        p.accent.subtle_canvas
+    } else {
+        p.surface.raised
+    };
+    let border = if active {
+        p.accent.r#default
+    } else {
+        p.border.default
+    };
+    let ink = if active {
+        p.accent.fg
+    } else {
+        p.text.secondary
+    };
+    let hover_bg = p.fill.hover_raised;
+    let hover_ink = if active { p.accent.fg } else { p.text.primary };
+
+    let inner: AnyElement = if tab.markdown_morph_gen > 0 && !cx.reduce_motion() {
+        let morph_gen = tab.markdown_morph_gen;
+        let in_id = SharedString::from(format!("editor-md-pill-in-{}-{morph_gen}", tab.tab_id));
+        let incoming = pill_content(icon, label, ink).with_animation(
+            in_id,
+            Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+            |el, delta| el.opacity(delta),
+        );
+        if let Some(prev) = tab.prev_markdown_mode {
+            let (prev_icon, prev_label, _) = markdown_mode_visual(prev);
+            let out_id =
+                SharedString::from(format!("editor-md-pill-out-{}-{morph_gen}", tab.tab_id));
+            let outgoing = pill_content(prev_icon, prev_label, ink)
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .with_animation(
+                    out_id,
+                    Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+                    |el, delta| el.opacity(1.0 - delta),
+                );
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .child(outgoing)
+                .child(incoming)
+                .into_any_element()
+        } else {
+            incoming.into_any_element()
+        }
+    } else {
+        pill_content(icon, label, ink).into_any_element()
+    };
+
+    let tab_id = tab.tab_id.clone();
+    div()
+        .id(SharedString::from(format!("editor-md-mode-{}", tab.tab_id)))
+        .debug_selector(|| "editor-markdown-mode-button".to_owned())
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(SIZE_CONTROL_COMPACT))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_FULL))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_style(TYPE_LABEL)
+        .text_color(ink)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
+        .active(move |s| s.bg(p.fill.pressed_raised))
+        .tooltip_show_delay(massorca_ui::tokens::DURATION_TOOLTIP_DELAY)
+        .tooltip(super::tooltip::tooltip(tip))
+        .on_click(move |_, _, cx| {
+            let id = tab_id.clone();
+            let _ = shell.update(cx, |shell, cx| shell.cycle_markdown_mode(&id, cx));
+        })
+        .child(inner)
+        .into_any_element()
+}
+
+fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) -> AnyElement {
+    let incoming_inner = if tab.markdown_mode == MarkdownMode::Preview {
+        if let Some(preview) = &view.preview {
+            div()
+                .debug_selector(|| "work-editor-markdown-preview".to_owned())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(preview.clone())
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(view.editor.clone())
+        }
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .child(view.editor.clone())
+    };
+
+    if tab.markdown_morph_gen == 0 || cx.reduce_motion() {
+        return incoming_inner.into_any_element();
+    }
+
+    let morph_gen = tab.markdown_morph_gen;
+    let in_id = SharedString::from(format!("editor-md-view-in-{}-{morph_gen}", tab.tab_id));
+    let incoming = incoming_inner.with_animation(
+        in_id,
+        Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+        |el, delta| el.opacity(delta),
+    );
+
+    let out_id = SharedString::from(format!("editor-md-view-out-{}-{morph_gen}", tab.tab_id));
+    let outgoing: Option<AnyElement> = if tab.markdown_mode == MarkdownMode::Preview
+        && matches!(
+            tab.prev_markdown_mode,
+            Some(MarkdownMode::Source | MarkdownMode::LiveEdit)
+        ) {
+        let outgoing_editor = view.editor.clone();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    out_id,
+                    Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+                    move |el, delta| {
+                        if delta < 1.0 {
+                            el.opacity(1.0 - delta).child(outgoing_editor.clone())
+                        } else {
+                            el
+                        }
+                    },
+                )
+                .into_any_element(),
+        )
+    } else if tab.markdown_mode != MarkdownMode::Preview
+        && tab.prev_markdown_mode == Some(MarkdownMode::Preview)
+    {
+        view.preview.clone().map(|outgoing_preview| {
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    out_id,
+                    Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+                    move |el, delta| {
+                        if delta < 1.0 {
+                            el.opacity(1.0 - delta).child(outgoing_preview.clone())
+                        } else {
+                            el
+                        }
+                    },
+                )
+                .into_any_element()
+        })
+    } else {
+        None
+    };
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .size_full()
+        .children(outgoing)
+        .child(incoming)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -997,6 +1344,275 @@ mod tests {
             assert!(
                 view.editor.read(cx).is_dirty(),
                 "mid-save edits must keep CodeEditor dirty after earlier save completes"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn ephemeral_preview_reuses_slot_resets_state_and_auto_pins_on_interact_edit_and_tab_pin(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        rig.shell
+            .update(cx, |shell, _| shell.model.open_workspace("w1"));
+        cx.run_until_parked();
+        while rig.script.next().is_some() {}
+
+        // 1. Preview README.md -> creates ephemeral tab.
+        let tab_id = rig.shell.update(cx, |shell, cx| {
+            shell.preview_file_in_work_panel("w1", "README.md", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("previewing a file must send file.read");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "README.md".into(),
+            size: 10,
+            offset: 0,
+            content_base64: Some(STANDARD.encode("# Hello\n")),
+            binary: false,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+
+        // Mutate per-file state (markdown preview mode, mtime, error) before replacing slot.
+        rig.shell.update(cx, |shell, cx| {
+            shell.cycle_markdown_mode(&tab_id, cx);
+            let tab = shell.editors.model.find_mut(&tab_id).unwrap();
+            assert!(tab.ephemeral);
+            tab.mtime = Some(42_000);
+            tab.error = Some("transient warning".into());
+            assert!(shell.editors.views[&tab_id].preview.is_some());
+        });
+
+        // 2. Preview src/next.rs -> reuses same ephemeral tab_id with full state reset.
+        let reused_id = rig.shell.update(cx, |shell, cx| {
+            shell.preview_file_in_work_panel("w1", "src/next.rs", cx)
+        });
+        assert_eq!(reused_id, tab_id);
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { params, reply })) = rig.script.next() else {
+            panic!("replacing ephemeral slot must send file.read");
+        };
+        assert_eq!(params.path, "src/next.rs");
+
+        rig.shell.read_with(cx, |shell, _| {
+            let tab = shell.editors.model.find(&tab_id).unwrap();
+            assert!(tab.ephemeral);
+            assert_eq!(tab.rel_path, "src/next.rs");
+            assert_eq!(tab.mtime, None);
+            assert!(!tab.binary);
+            assert!(!tab.too_large);
+            assert_eq!(tab.error, None);
+            assert_eq!(tab.markdown_mode, super::MarkdownMode::Source);
+            assert!(shell.editors.views[&tab_id].preview.is_none());
+        });
+
+        let _ = reply.send(Ok(FileRead {
+            path: "src/next.rs".into(),
+            size: 12,
+            offset: 0,
+            content_base64: Some(STANDARD.encode("fn next() {}")),
+            binary: false,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+
+        // 3. Interacting with CodeEditor auto-pins the ephemeral tab.
+        rig.shell.update(cx, |shell, cx| {
+            shell.on_editor_event(&tab_id, &super::CodeEditorEvent::Interacted, cx);
+        });
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(!shell.editors.model.find(&tab_id).unwrap().ephemeral);
+        });
+
+        // 4. Next preview opens a new ephemeral slot; dirty edit auto-pins it.
+        let second_id = rig.shell.update(cx, |shell, cx| {
+            shell.preview_file_in_work_panel("w1", "src/edit_me.rs", cx)
+        });
+        assert_ne!(second_id, tab_id);
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for second ephemeral tab");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "src/edit_me.rs".into(),
+            size: 10,
+            offset: 0,
+            content_base64: Some(STANDARD.encode("let x = 1;")),
+            binary: false,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.on_editor_event(
+                &second_id,
+                &super::CodeEditorEvent::Changed {
+                    revision: 2,
+                    dirty: true,
+                },
+                cx,
+            );
+        });
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(!shell.editors.model.find(&second_id).unwrap().ephemeral);
+        });
+
+        // 5. Third preview opens ephemeral; double-clicking its Work Panel tab pins it.
+        let third_id = rig.shell.update(cx, |shell, cx| {
+            shell.preview_file_in_work_panel("w1", "src/pin_me.rs", cx)
+        });
+        cx.run_until_parked();
+        while rig.script.next().is_some() {}
+        draw(cx);
+        let tab_center = cx
+            .debug_bounds("work-tab-2")
+            .expect("work-tab-2 is drawn in Work Panel strip")
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position: tab_center,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: tab_center,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(!shell.editors.model.find(&third_id).unwrap().ephemeral);
+        });
+    }
+
+    #[gpui::test]
+    fn markdown_toolbar_pill_cycles_source_preview_live_edit_and_syncs_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        rig.shell
+            .update(cx, |shell, _| shell.model.open_workspace("w1"));
+        cx.run_until_parked();
+        while rig.script.next().is_some() {}
+
+        // Non-markdown file does not display the Markdown mode pill.
+        let rust_id = rig.shell.update(cx, |shell, cx| {
+            shell.open_file_in_work_panel("w1", "src/lib.rs", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for lib.rs");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "src/lib.rs".into(),
+            size: 8,
+            offset: 0,
+            content_base64: Some(STANDARD.encode("fn a() {}")),
+            binary: false,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("editor-markdown-mode-button").is_none());
+        rig.shell
+            .update(cx, |shell, cx| shell.close_editor_tab(&rust_id, cx));
+
+        // MDX / Markdown file shows the morphing pill and cycles Source -> Preview -> Live Edit -> Source.
+        let md_id = rig.shell.update(cx, |shell, cx| {
+            shell.open_file_in_work_panel("w1", "docs/README.mdx", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for README.mdx");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "docs/README.mdx".into(),
+            size: 16,
+            offset: 0,
+            content_base64: Some(STANDARD.encode("# Title\n\nBody\n")),
+            binary: false,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(cx.debug_bounds("editor-markdown-mode-button").is_some());
+        rig.shell.read_with(cx, |shell, cx| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert_eq!(tab.markdown_mode, super::MarkdownMode::Source);
+            let editor = &shell.editors.views[&md_id].editor;
+            assert!(!editor.read(cx).markdown_live_preview());
+        });
+
+        // 1st click: Source -> Preview.
+        click(cx, "editor-markdown-mode-button");
+        draw(cx);
+        assert!(cx.debug_bounds("work-editor-markdown-preview").is_some());
+        rig.shell.read_with(cx, |shell, cx| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert_eq!(tab.markdown_mode, super::MarkdownMode::Preview);
+            let view = &shell.editors.views[&md_id];
+            assert!(!view.editor.read(cx).markdown_live_preview());
+            let preview = view.preview.as_ref().expect("preview mounted");
+            assert_eq!(preview.read(cx).content(), "# Title\n\nBody\n");
+        });
+
+        // Editing CodeEditor buffer keeps MarkdownPreview synced live.
+        rig.shell.update(cx, |shell, cx| {
+            let view = &shell.editors.views[&md_id];
+            view.editor
+                .update(cx, |ed, cx| ed.set_content("# Updated\n", cx));
+            shell.on_editor_event(
+                &md_id,
+                &super::CodeEditorEvent::Changed {
+                    revision: 2,
+                    dirty: true,
+                },
+                cx,
+            );
+        });
+        rig.shell.read_with(cx, |shell, cx| {
+            let preview = shell.editors.views[&md_id].preview.as_ref().unwrap();
+            assert_eq!(preview.read(cx).content(), "# Updated\n");
+        });
+
+        // 2nd click: Preview -> Live Edit (also verify reduced motion swaps cleanly).
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click(cx, "editor-markdown-mode-button");
+        draw(cx);
+        assert!(cx.debug_bounds("work-editor-markdown-preview").is_none());
+        rig.shell.read_with(cx, |shell, cx| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert_eq!(tab.markdown_mode, super::MarkdownMode::LiveEdit);
+            assert!(
+                shell.editors.views[&md_id]
+                    .editor
+                    .read(cx)
+                    .markdown_live_preview()
+            );
+        });
+
+        // 3rd click: Live Edit -> Source.
+        click(cx, "editor-markdown-mode-button");
+        draw(cx);
+        rig.shell.read_with(cx, |shell, cx| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert_eq!(tab.markdown_mode, super::MarkdownMode::Source);
+            assert!(
+                !shell.editors.views[&md_id]
+                    .editor
+                    .read(cx)
+                    .markdown_live_preview()
             );
         });
     }

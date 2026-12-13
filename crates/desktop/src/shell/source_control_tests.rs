@@ -601,7 +601,7 @@ fn project_sidebar_works_when_a_session_is_open_without_selected_workspace(
     cx: &mut TestAppContext,
 ) {
     let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
-    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.simulate_resize(size(px(1600.), px(900.)));
     let mut s1 = agent("s1", "w1", 10);
     s1.title = Some("Fix login".into());
     let mut s2 = agent("s2", "w1", 20);
@@ -757,7 +757,7 @@ fn project_sidebar_works_when_a_session_is_open_without_selected_workspace(
 #[gpui::test]
 fn files_tab_lists_expands_searches_and_opens_changed_file_diff(cx: &mut TestAppContext) {
     let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
-    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.simulate_resize(size(px(1600.), px(900.)));
     rig.updates
         .send(StoreUpdate::FilesOffered(true))
         .expect("store listens");
@@ -1016,7 +1016,7 @@ fn checks_tab_surfaces_live_failures_and_navigates_on_click(cx: &mut TestAppCont
 #[gpui::test]
 fn partially_staged_file_has_distinct_stage_and_unstage_buttons(cx: &mut TestAppContext) {
     let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
-    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.simulate_resize(size(px(1600.), px(900.)));
     let mut partial = entry("src/lib.rs");
     partial.staged = Some(ChangeKind::Modified);
     partial.unstaged = Some(ChangeKind::Modified);
@@ -1056,4 +1056,156 @@ fn partially_staged_file_has_distinct_stage_and_unstage_buttons(cx: &mut TestApp
     assert_eq!(params.paths, ["src/lib.rs"]);
     let _ = reply.send(Ok(()));
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn files_tab_single_click_previews_double_click_pins_and_edit_button_pins_modified_file(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use massorca_protocol::methods::files::FileRead;
+
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    rig.updates
+        .send(StoreUpdate::FilesOffered(true))
+        .expect("store listens");
+    let mut changed = entry("dirty.rs");
+    changed.unstaged = Some(ChangeKind::Modified);
+    rig.updates
+        .send(StoreUpdate::Git(GitUpdate::Status {
+            workspace: "w1".into(),
+            result: Ok(status(vec![changed])),
+        }))
+        .expect("store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.open_workspace("w1");
+        shell.model.toggle_region(Region::ProjectSidebar);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Files(FileCommand::List { reply, .. }) = cmd {
+            let _ = reply.send(Ok(FileList {
+                path: String::new(),
+                entries: vec![
+                    FileEntry {
+                        name: "a.rs".into(),
+                        name_lossy: false,
+                        kind: FileKind::File,
+                        size: Some(10),
+                        modified_ms: None,
+                    },
+                    FileEntry {
+                        name: "b.rs".into(),
+                        name_lossy: false,
+                        kind: FileKind::File,
+                        size: Some(10),
+                        modified_ms: None,
+                    },
+                    FileEntry {
+                        name: "dirty.rs".into(),
+                        name_lossy: false,
+                        kind: FileKind::File,
+                        size: Some(10),
+                        modified_ms: None,
+                    },
+                ],
+                truncated: false,
+            }));
+        }
+    }
+    cx.run_until_parked();
+    draw(cx);
+
+    // 0=a.rs, 1=b.rs, 2=dirty.rs. Single click a.rs -> ephemeral tab.
+    click(cx, "file-row-0");
+    cx.run_until_parked();
+    let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+        panic!("expected file.read for a.rs");
+    };
+    let _ = reply.send(Ok(FileRead {
+        path: "a.rs".into(),
+        size: 8,
+        offset: 0,
+        content_base64: None,
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "a.rs");
+        assert!(tabs[0].ephemeral);
+    });
+
+    // Single click b.rs -> replaces ephemeral slot.
+    click(cx, "file-row-1");
+    cx.run_until_parked();
+    let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+        panic!("expected file.read for b.rs");
+    };
+    let _ = reply.send(Ok(FileRead {
+        path: "b.rs".into(),
+        size: 8,
+        offset: 0,
+        content_base64: None,
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "b.rs");
+        assert!(tabs[0].ephemeral);
+    });
+
+    // Double click b.rs -> promotes to pinned.
+    let row_b = cx.debug_bounds("file-row-1").unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position: row_b,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position: row_b,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert!(!tabs[0].ephemeral);
+    });
+
+    // Single click modified dirty.rs -> opens diff; clicking Edit button opens pinned tab.
+    click(cx, "file-row-2");
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.source_control.files.selected_file.as_deref(),
+            Some("dirty.rs")
+        );
+        assert!(shell.source_control.open.is_some());
+    });
+    while rig.script.next().is_some() {}
+    draw(cx);
+    click(cx, "button:files-edit");
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 2);
+        let dirty_tab = tabs.iter().find(|t| t.rel_path == "dirty.rs").unwrap();
+        assert!(!dirty_tab.ephemeral);
+    });
 }
