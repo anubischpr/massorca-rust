@@ -1183,4 +1183,78 @@ mod tests {
         assert_eq!(kind_only.refresh_params(), None);
         assert_eq!(placeholder(UsageStatus::Unavailable).refresh_params(), None);
     }
+
+    #[test]
+    fn merging_a_recovered_refresh_clears_error_state_and_updates_checked_time_for_all_providers() {
+        let six_min_ago = NOW - 6 * 60_000;
+        let errored = |kind: &str, id: &str, windows: Vec<UsageWindow>| {
+            let mut row = account(kind, id, UsageState::Error);
+            row.error = Some("the vendor's usage endpoint could not be reached".into());
+            row.windows = windows;
+            row.windows_read_at_ms = Some(six_min_ago);
+            row.fetched_at_ms = Some(NOW - 60_000);
+            row
+        };
+        let ok = |kind: &str, id: &str, windows: Vec<UsageWindow>| {
+            let mut row = account(kind, id, UsageState::Ok);
+            row.windows = windows;
+            row.windows_read_at_ms = Some(NOW);
+            row.fetched_at_ms = Some(NOW);
+            row
+        };
+
+        let held = UsageList::on(vec![
+            errored(
+                "antigravity",
+                HOST_ACCOUNT,
+                vec![UsageWindow {
+                    name: Some("Gemini Models".into()),
+                    ..weekly(Some(3.0))
+                }],
+            ),
+            errored("claude", "a-1", vec![session(Some(20.0), None)]),
+            errored("codex", "a-2", vec![session(Some(30.0), None)]),
+            errored(
+                "gentle-shell",
+                HOST_ACCOUNT,
+                vec![gateway_monthly("GLM-4.6", 40.0)],
+            ),
+        ]);
+        let before = rings(true, true, Some(&held), NOW);
+        assert_eq!(before.len(), 4);
+        for item in &before {
+            assert!(matches!(item.status, UsageStatus::Failed { last: Some(_) }));
+            assert!(item.error.is_some());
+            assert_eq!(item.read_text, "6 min ago");
+        }
+
+        let refreshed = UsageList::on(vec![
+            ok(
+                "antigravity",
+                HOST_ACCOUNT,
+                vec![UsageWindow {
+                    name: Some("Gemini Models".into()),
+                    ..weekly(Some(3.0))
+                }],
+            ),
+            ok("claude", "a-1", vec![session(Some(20.0), None)]),
+            ok("codex", "a-2", vec![session(Some(30.0), None)]),
+            ok(
+                "gentle-shell",
+                HOST_ACCOUNT,
+                vec![gateway_monthly("GLM-4.6", 40.0)],
+            ),
+        ]);
+        let merged = merge_refreshed(Some(held), refreshed).expect("merged list");
+        let after = rings(true, true, Some(&merged), NOW);
+        assert_eq!(after.len(), 4);
+        for item in &after {
+            assert!(
+                matches!(item.status, UsageStatus::Percent(_)),
+                "recovered ring must clear Failed status: {item:?}"
+            );
+            assert_eq!(item.error, None, "recovered ring must clear error");
+            assert_eq!(item.read_text, "just now");
+        }
+    }
 }

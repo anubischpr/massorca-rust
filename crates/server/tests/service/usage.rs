@@ -234,7 +234,7 @@ async fn a_signed_out_account_is_never_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
+async fn a_failed_read_backs_off_but_a_manual_refresh_retries_immediately() {
     let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
@@ -251,15 +251,25 @@ async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
     assert_eq!(
         next - fetched,
         2 * MINUTE_MS,
-        "one failure doubles the minute"
+        "one failure doubles the minute for background sweeps"
     );
-    // Wait past the 5 s refresh gap, so only the backoff can hold the next refresh back.
-    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+    // Sleep briefly so the retry timestamp advances strictly past `fetched`, still well inside the 2-min backoff.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let again = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    let retried_at = again.accounts[0]
+        .fetched_at_ms
+        .expect("a refreshed fetch time");
+    assert!(
+        retried_at > fetched,
+        "an explicit manual refresh retries a failed account without waiting out the backoff: {retried_at} vs {fetched}"
+    );
     assert_eq!(
-        again.accounts[0].fetched_at_ms,
-        Some(fetched),
-        "no read inside the backoff, even past the refresh gap"
+        again.accounts[0]
+            .next_fetch_at_ms
+            .expect("a backed-off next fetch")
+            - retried_at,
+        4 * MINUTE_MS,
+        "the second failure doubles the background backoff again"
     );
     stop(running).await;
 }

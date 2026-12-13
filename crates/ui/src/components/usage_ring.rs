@@ -535,13 +535,14 @@ impl RenderOnce for UsageRing {
 }
 
 fn corner_dot_element(dot: CornerDot, palette: &Palette) -> Div {
-    let color = match dot {
-        CornerDot::Warn => palette.usage.ring_warn,
-        CornerDot::Limit => palette.usage.ring_limit,
-        CornerDot::Danger => palette.status.danger_solid,
+    let (color, selector) = match dot {
+        CornerDot::Warn => (palette.usage.ring_warn, "usage-dot-warn"),
+        CornerDot::Limit => (palette.usage.ring_limit, "usage-dot-limit"),
+        CornerDot::Danger => (palette.status.danger_solid, "usage-dot-danger"),
     };
     let (left, top) = dot_origin();
     div()
+        .debug_selector(move || selector.to_owned())
         .absolute()
         .left(px(left))
         .top(px(top))

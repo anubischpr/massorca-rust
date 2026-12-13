@@ -425,3 +425,113 @@ async fn a_codex_answer_without_a_plan_type_falls_back_to_the_logs() {
     );
     stop(running).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_and_codex_recover_immediately_on_manual_refresh_after_network_outage() {
+    let _serial = serial().await;
+    let claude_ok = claude_answer();
+    let codex_ok = json!({
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": { "used_percent": 25.0, "limit_window_seconds": 18_000, "reset_at": 1_795_964_400 },
+            "secondary_window": { "used_percent": 15.0, "limit_window_seconds": 604_800, "reset_at": 1_796_000_000 }
+        }
+    })
+    .to_string();
+    let claude_vendor = FakeVendor::start(reply("200 OK", &claude_ok));
+    let codex_vendor = FakeVendor::start(reply("200 OK", &codex_ok));
+    let _claude_fake = test_hooks::override_origin("claude", &claude_vendor.origin);
+    let _codex_fake = test_hooks::override_origin("codex", &codex_vendor.origin);
+
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    write_claude_credential(home.path());
+    let codex_file = json!({ "tokens": {
+        "access_token": CODEX_TOKEN, "refresh_token": "fake-refresh", "account_id": CODEX_ACCOUNT_ID
+    } });
+    write_credential(
+        home.path(),
+        "codex",
+        CODEX,
+        "auth.json",
+        &codex_file.to_string(),
+    );
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
+    insert_account_in(home.path(), "codex", CODEX, 2, "signed_in");
+
+    // 1. Initial healthy read succeeds for both accounts.
+    let initial = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    assert_eq!(initial.accounts.len(), 2);
+    for account in &initial.accounts {
+        assert_eq!(account.state, UsageState::Ok, "{account:?}");
+        assert_eq!(account.error, None);
+    }
+
+    // 2. Network outage: both endpoints fail with HTTP 503 after the 5s gap -> Error with kept windows & backoff.
+    claude_vendor.answer(reply("503 Service Unavailable", "{}"));
+    codex_vendor.answer(reply("503 Service Unavailable", "{}"));
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let outage = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    assert_eq!(outage.accounts.len(), 2);
+    for account in &outage.accounts {
+        assert_eq!(account.state, UsageState::Error, "{account:?}");
+        assert!(account.error.is_some());
+        assert!(!account.windows.is_empty(), "last good windows are kept");
+        let fetched = account.fetched_at_ms.expect("fetch time");
+        let next = account.next_fetch_at_ms.expect("backoff time");
+        assert_eq!(next - fetched, 2 * 60_000, "backed off for 2 min");
+    }
+
+    // 3. Internet returns: an immediate manual refresh (zero wait, inside both 5s gap and 2-min backoff)
+    // fetches fresh readings, clears errors, and updates windows_read_at_ms for both Claude and Codex.
+    let claude_fresh = json!({
+        "five_hour": { "utilization": 10.0, "resets_at": "2026-11-29T15:00:00+00:00" },
+        "seven_day": { "utilization": 20.0, "resets_at": 1_795_964_400 }
+    })
+    .to_string();
+    let codex_fresh = json!({
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": { "used_percent": 30.0, "limit_window_seconds": 18_000, "reset_at": 1_795_964_400 },
+            "secondary_window": { "used_percent": 18.0, "limit_window_seconds": 604_800, "reset_at": 1_796_000_000 }
+        }
+    })
+    .to_string();
+    claude_vendor.answer(reply("200 OK", &claude_fresh));
+    codex_vendor.answer(reply("200 OK", &codex_fresh));
+
+    let claude_after = call(
+        &client,
+        usage::REFRESH,
+        &UsageParams {
+            kind: Some("claude".to_owned()),
+            account: Some(CLAUDE.to_owned()),
+        },
+    )
+    .await;
+    let claude = &claude_after.accounts[0];
+    assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
+    assert_eq!(claude.error, None);
+    assert_eq!(claude.windows[0].used_percent, Some(10.0));
+    assert!(claude.windows_read_at_ms > outage.accounts[0].windows_read_at_ms);
+
+    let codex_after = call(
+        &client,
+        usage::REFRESH,
+        &UsageParams {
+            kind: Some("codex".to_owned()),
+            account: Some(CODEX.to_owned()),
+        },
+    )
+    .await;
+    let codex = &codex_after.accounts[0];
+    assert_eq!(codex.state, UsageState::Ok, "{codex:?}");
+    assert_eq!(codex.error, None);
+    assert_eq!(codex.windows[0].used_percent, Some(30.0));
+    assert!(codex.windows_read_at_ms > outage.accounts[1].windows_read_at_ms);
+
+    assert_eq!(claude_vendor.requests_with(CLAUDE_TOKEN).len(), 3);
+    assert_eq!(codex_vendor.requests_with(CODEX_TOKEN).len(), 3);
+    stop(running).await;
+}

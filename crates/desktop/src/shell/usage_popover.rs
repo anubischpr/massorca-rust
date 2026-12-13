@@ -593,6 +593,7 @@ fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl In
 /// The error row (A102, A103): an octagon-alert glyph at 12 px and the caveat, in the danger text colour.
 fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
     div()
+        .debug_selector(|| "usage-error".to_owned())
         .flex()
         .items_start()
         .gap(px(SPACE_1))

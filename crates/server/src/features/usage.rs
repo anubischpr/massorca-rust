@@ -22,7 +22,7 @@ use massorca_protocol::methods::usage::{
     UsageSource, UsageState, UsageWindow,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::context::{AppState, Registries, RequestCtx};
@@ -77,8 +77,9 @@ struct Entry {
     failures: u32,
     /// What is known of the account's sign-in from its reads (see [`recovery`]).
     auth: AuthMarks,
-    /// A host-level row's read is running: no other fetch starts one until its result is stored (decision 0158).
-    in_flight: bool,
+    /// A host-level row's read is running: holds its completion signal until its result is stored, so no other fetch
+    /// starts a duplicate read and an explicit `usage.refresh` can await it (decision 0158).
+    in_flight: Option<watch::Receiver<bool>>,
 }
 
 /// One read of an account: the windows a reader found, with the fields only a vendor endpoint reports.
@@ -200,7 +201,7 @@ impl UsageBook {
                 usage: pending.clone(),
                 failures: 0,
                 auth: AuthMarks::default(),
-                in_flight: false,
+                in_flight: None,
             },
         );
         drop(entries);
@@ -224,7 +225,7 @@ impl UsageBook {
                 usage,
                 failures: 0,
                 auth: AuthMarks::default(),
-                in_flight: false,
+                in_flight: None,
             },
         );
         changed
@@ -248,17 +249,34 @@ impl UsageBook {
     }
 
     /// Marks a host-level row's read as in flight, from its start until its result is stored: a fetch meanwhile is
-    /// skipped, so no second agy run starts for the row (decision 0158).
-    fn begin_fetch(&self, row: &AgentAccountRow) {
+    /// skipped, so no second agy run starts for the row (decision 0158). Returns the completion sender signalled once
+    /// the read's result is stored.
+    fn begin_fetch(&self, row: &AgentAccountRow) -> watch::Sender<bool> {
         let key = (row.kind.clone(), row.id.clone());
+        let (tx, rx) = watch::channel(false);
         let mut entries = self.entries();
         let entry = entries.entry(key).or_insert_with(|| Entry {
             usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
             failures: 0,
             auth: AuthMarks::default(),
-            in_flight: false,
+            in_flight: None,
         });
-        entry.in_flight = true;
+        entry.in_flight = Some(rx);
+        tx
+    }
+
+    /// Returns a clone of the completion receiver if a host-level read for `key` is currently in flight.
+    fn in_flight_watch(&self, key: &Key) -> Option<watch::Receiver<bool>> {
+        self.entries()
+            .get(key)
+            .and_then(|entry| entry.in_flight.clone())
+    }
+
+    /// Whether `key` is currently stored in `UsageState::Error`.
+    fn is_in_error(&self, key: &Key) -> bool {
+        self.entries()
+            .get(key)
+            .is_some_and(|entry| entry.usage.state == UsageState::Error)
     }
 
     /// Drops the kept readings past their limit at `now`, returning the ids of the accounts whose shown reading changed.
@@ -321,12 +339,16 @@ impl UsageBook {
         self.skips_fetch_for(key, now, gap, false)
     }
 
-    /// [`UsageBook::skips_fetch`] for a fetch the person asked for when `asked`: a host-level row in error or waiting for
-    /// an update is read again past its interval, without waiting out its backoff, so a refresh shows a fixed agent at
-    /// once (decision 0158, amendment of 2026-12-01).
+    /// [`UsageBook::skips_fetch`] for a fetch the person asked for when `asked`:
+    /// - Any row (account or host) in [`UsageState::Error`] retries immediately on an explicit manual refresh
+    ///   (unless a host read is already in flight), bypassing both exponential failure backoff and the recent-fetch
+    ///   cooldown so clicking "Refresh usage" after a network outage recovers right away.
+    /// - A host-level row parked in [`UsageState::UpdateRequired`] retries past its interval without waiting out its
+    ///   backoff (decision 0158, amendment of 2026-12-01).
+    /// - Background sweeps (`asked == false`) always honor both the gap and exponential backoff.
     fn skips_fetch_for(&self, key: &Key, now: i64, gap: i64, asked: bool) -> bool {
         self.entries().get(key).is_some_and(|entry| {
-            if entry.in_flight {
+            if entry.in_flight.is_some() {
                 return true;
             }
             let usage = &entry.usage;
@@ -334,10 +356,11 @@ impl UsageBook {
             if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() && !host_row {
                 return false;
             }
+            if asked && usage.state == UsageState::Error {
+                return false;
+            }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
-            let retried = asked
-                && host_row
-                && matches!(usage.state, UsageState::Error | UsageState::UpdateRequired);
+            let retried = asked && host_row && usage.state == UsageState::UpdateRequired;
             let backing_off = !retried
                 && entry.failures > 0
                 && usage.next_fetch_at_ms.is_some_and(|next| now < next);
@@ -365,13 +388,13 @@ impl UsageBook {
             usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
             failures: 0,
             auth: AuthMarks::default(),
-            in_flight: false,
+            in_flight: None,
         });
         if let Some(marks) = marks {
             entry.auth = marks;
         }
         // A stored result, good or failed, ends the read that was in flight.
-        entry.in_flight = false;
+        entry.in_flight = None;
         let before = shown(&entry.usage);
         let usage = &mut entry.usage;
         usage.label.clone_from(&row.label);
@@ -568,9 +591,15 @@ async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, Error
 }
 
 async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageList, ErrorBody> {
-    for row in selected(state, params).await? {
-        fetch_for(state, &row, MIN_GAP_MS, true).await;
+    let rows = selected(state, params).await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for row in rows {
+        let state = Arc::clone(state);
+        tasks.spawn(async move {
+            fetch_for(&state, &row, MIN_GAP_MS, true).await;
+        });
     }
+    while tasks.join_next().await.is_some() {}
     list(state, params).await
 }
 
@@ -664,22 +693,41 @@ async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked
     }
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
-    let _held = gate.lock().await;
+    let held = gate.lock().await;
     if state
         .usage
         .skips_fetch_for(&key, now_ms(), gap_of(row, gap), asked)
     {
+        let pending = if asked {
+            state.usage.in_flight_watch(&key)
+        } else {
+            None
+        };
+        drop(held);
+        if let Some(mut rx) = pending {
+            let _ = rx.wait_for(|&done| done).await;
+        }
         return;
     }
     if let Some(reader) = host::reader_of(row) {
-        return start_host_fetch(state, row, reader);
+        let mut rx = start_host_fetch(state, row, reader);
+        drop(held);
+        if asked {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+        return;
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
     let kind = row.kind.clone();
     let account = row.id.clone();
     let agents = state.agents.clone();
     let work = state.activity.enter();
-    let marks = state.usage.marks(&key);
+    let mut marks = state.usage.marks(&key);
+    if asked && state.usage.is_in_error(&key) {
+        // Allow an explicit manual refresh after an error to retry a previously failed delegated CLI refresh,
+        // while still keeping `refused` so an already-rejected token is never sent again.
+        marks.refreshed = None;
+    }
     let (outcome, marks) = tokio::task::spawn_blocking(move || {
         let _work = work;
         let Some(home) = home else {
@@ -723,15 +771,17 @@ async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked
     }
 }
 
-/// Starts the read of a host-level row on its own task, marked in flight until its result is stored: the request or sweep
-/// that started it does not wait for the agent, and none starts a second read meanwhile. A host row has no credential to
-/// refresh, so it never waits for a sign-in (decision 0158).
+/// Starts the read of a host-level row on its own task, marked in flight until its result is stored: a background sweep
+/// does not wait for the agent, an explicit `usage.refresh` awaits the returned completion signal so the caller gets
+/// the updated reading, and no duplicate read starts meanwhile. A host row has no credential to refresh, so it never
+/// waits for a sign-in (decision 0158).
 fn start_host_fetch(
     state: &Arc<AppState>,
     row: &AgentAccountRow,
     reader: &'static host::HostReader,
-) {
-    state.usage.begin_fetch(row);
+) -> watch::Receiver<bool> {
+    let done_tx = state.usage.begin_fetch(row);
+    let done_rx = done_tx.subscribe();
     let profile_dir = state.profile.dir().to_path_buf();
     let agents = state.agents.clone();
     // A key the vendor refused is remembered by its fingerprint only, and not sent again until it changes.
@@ -753,7 +803,9 @@ fn start_host_fetch(
         {
             publish(&state, format!("{}/{}", row.kind, row.id));
         }
+        let _ = done_tx.send(true);
     });
+    done_rx
 }
 
 /// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` with how its run ended. Only
@@ -1429,22 +1481,79 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_reads_a_failed_or_parked_host_row_again_past_its_interval_without_its_backoff() {
-        for outcome in [
+    fn a_refresh_reads_a_parked_update_required_host_row_past_its_interval_without_its_backoff() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::UpdateRequired), READ_AT);
+        let later = READ_AT + INTERVAL_MS;
+        // The background refresher waits out the backoff; a refresh the person asks for reads again past the interval.
+        assert!(book.skips_fetch(&host_key(), later, INTERVAL_MS));
+        assert!(!book.skips_fetch_for(&host_key(), later, INTERVAL_MS, true));
+        // Within the interval even a refresh is answered from the cache: the agent is not started again.
+        assert!(book.skips_fetch_for(&host_key(), READ_AT + TICK_MS, INTERVAL_MS, true));
+    }
+
+    #[test]
+    fn a_manual_refresh_retries_any_failed_row_immediately_while_background_sweeps_back_off() {
+        let book = UsageBook::default();
+        let account_row = row("signed_in");
+        let host = host_row("signed_in");
+        book.record(
+            &account_row,
+            endpoint_failed(Err(LOGS_FAILED.to_owned())),
+            READ_AT,
+        );
+        book.record(
+            &host,
             host::outcome(HostRead::Failed("the CLI's version could not be read")),
-            Outcome::Parked(UsageState::UpdateRequired),
-        ] {
-            let book = UsageBook::default();
-            let host = host_row("signed_in");
-            // One failed read already backs off for two intervals.
-            book.record(&host, outcome, READ_AT);
-            let later = READ_AT + INTERVAL_MS;
-            // The background refresher waits out the backoff; a refresh the person asks for reads again.
-            assert!(book.skips_fetch(&host_key(), later, INTERVAL_MS));
-            assert!(!book.skips_fetch_for(&host_key(), later, INTERVAL_MS, true));
-            // Within the interval even a refresh is answered from the cache: the agent is not started again.
-            assert!(book.skips_fetch_for(&host_key(), READ_AT + TICK_MS, INTERVAL_MS, true));
+            READ_AT,
+        );
+
+        // Immediately after failure (inside both MIN_GAP_MS / INTERVAL_MS and backoff):
+        // background sweeps stay backed off, while explicit manual refreshes retry immediately.
+        let right_after = READ_AT + 1_000;
+        assert!(book.skips_fetch(&key(), right_after, MIN_GAP_MS));
+        assert!(book.skips_fetch(&host_key(), right_after, INTERVAL_MS));
+        assert!(!book.skips_fetch_for(&key(), right_after, MIN_GAP_MS, true));
+        assert!(!book.skips_fetch_for(&host_key(), right_after, INTERVAL_MS, true));
+
+        // Still inside multi-minute backoff, background sweeps wait while manual refreshes retry.
+        let inside_backoff = READ_AT + INTERVAL_MS;
+        assert!(book.skips_fetch(&key(), inside_backoff, MIN_GAP_MS));
+        assert!(book.skips_fetch(&host_key(), inside_backoff, INTERVAL_MS));
+        assert!(!book.skips_fetch_for(&key(), inside_backoff, MIN_GAP_MS, true));
+        assert!(!book.skips_fetch_for(&host_key(), inside_backoff, INTERVAL_MS, true));
+
+        // Even for a failed host row, an already in-flight read still prevents a duplicate spawn.
+        let _done = book.begin_fetch(&host);
+        assert!(book.skips_fetch_for(&host_key(), inside_backoff, INTERVAL_MS, true));
+    }
+
+    #[test]
+    fn background_recovery_after_backoff_clears_error_and_resets_cadence() {
+        let book = UsageBook::default();
+        let account_row = row("signed_in");
+        book.record(&account_row, official(20.0), READ_AT);
+        // Simulate consecutive offline failures pushing backoff to its cap.
+        let mut t = READ_AT + INTERVAL_MS;
+        for step in 1..=4 {
+            book.record(&account_row, endpoint_failed(Ok(None)), t);
+            let shown = book.snapshot(&account_row, t);
+            assert_eq!(shown.state, UsageState::Error);
+            assert!(shown.error.is_some());
+            assert_eq!(shown.next_fetch_at_ms, Some(t + wait_ms(step)));
+            t += wait_ms(step);
         }
+        // Once the capped backoff elapses, the background sweep considers it due and recovers cleanly.
+        assert!(book.due(&key(), t));
+        assert!(!book.skips_fetch(&key(), t, 0));
+        book.record(&account_row, official(25.0), t);
+        let recovered = book.snapshot(&account_row, t);
+        assert_eq!(recovered.state, UsageState::Ok);
+        assert_eq!(recovered.error, None);
+        assert_eq!(recovered.windows[0].used_percent, Some(25.0));
+        assert_eq!(recovered.windows_read_at_ms, Some(t));
+        assert_eq!(recovered.next_fetch_at_ms, Some(t + INTERVAL_MS));
     }
 
     #[test]
@@ -1459,7 +1568,7 @@ mod tests {
     fn a_host_read_in_flight_skips_every_other_fetch_until_its_result_is_stored() {
         let book = UsageBook::default();
         let host = host_row("signed_in");
-        book.begin_fetch(&host);
+        let _done = book.begin_fetch(&host);
         // Concurrent refreshes during one read all find it in flight: none starts another agy run.
         for _ in 0..3 {
             assert!(book.skips_fetch(&host_key(), READ_AT, gap_of(&host, MIN_GAP_MS)));

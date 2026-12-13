@@ -474,3 +474,64 @@ fn tab_and_shift_tab_move_between_refresh_and_the_footer_link(cx: &mut TestAppCo
         "Tab from Refresh reaches the footer link"
     );
 }
+
+#[gpui::test]
+fn refreshing_an_errored_ring_clears_the_error_dot_and_banner_on_recovery(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let six_min_ago = now_ms() - 6 * 60_000;
+    let mut errored = reading("antigravity", "host", "Antigravity", 3.0);
+    errored.state = UsageState::Error;
+    errored.error = Some("Antigravity usage is not available: the CLI timed out.".into());
+    errored.windows_read_at_ms = Some(six_min_ago);
+    errored.windows[0].name = Some("Gemini Models".into());
+
+    offer_usage(&rig, cx, true, Some(UsageList::on(vec![errored])));
+    assert!(
+        cx.debug_bounds("usage-dot-danger").is_some(),
+        "an errored ring draws the red danger dot"
+    );
+    open_first_popover(cx);
+    assert!(
+        cx.debug_bounds("usage-error").is_some(),
+        "the popover shows the error banner while in error state"
+    );
+
+    // Click Refresh usage -> dispatches usage.refresh for antigravity/host.
+    click(cx, "icon-button:usage-refresh-0");
+    let Some(Command::UsageRefresh { params, reply }) = rig.script.next() else {
+        panic!("a usage.refresh call was expected");
+    };
+    assert_eq!(
+        params,
+        UsageParams {
+            kind: Some("antigravity".into()),
+            account: Some("host".into()),
+        }
+    );
+
+    // Service recovers and returns UsageState::Ok with fresh windows_read_at_ms and error: None.
+    let mut recovered = reading("antigravity", "host", "Antigravity", 3.0);
+    recovered.fetched_at_ms = Some(now_ms());
+    recovered.windows_read_at_ms = Some(now_ms());
+    recovered.windows[0].name = Some("Gemini Models".into());
+    let answer = UsageList::on(vec![recovered]);
+    rig.updates
+        .send(StoreUpdate::UsageRefreshed(answer.clone()))
+        .expect("the store listens");
+    assert!(reply.send(Ok(answer)).is_ok(), "the refresh awaits reply");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("usage-error").is_none(),
+        "the error banner clears immediately after a successful manual refresh"
+    );
+    assert!(
+        cx.debug_bounds("usage-dot-danger").is_none(),
+        "the red danger dot clears immediately after a successful manual refresh"
+    );
+    let read_text = rig.shell.read_with(cx, |shell, _| {
+        shell.model().snapshot().usage[0].read_text.clone()
+    });
+    assert_eq!(read_text, "just now");
+}
