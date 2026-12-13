@@ -14,9 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Subcommand, ValueEnum};
 use massorca_client::ClientError;
 use massorca_protocol::methods::orchestration::{
-    RequestShowParams, ResetParams, ResetScope, RunCreateParams, RunCurrentParams, RunRef,
-    RunSelector, RunTaskCreateParams, RunTaskListParams, RunTaskStatus, RunTaskUpdateParams,
-    RunUseParams,
+    ArtifactKind, ArtifactListParams, ArtifactReadParams, ArtifactWriteParams, AskParams,
+    GateCreateParams, GateListParams, GateResolveParams, GateStatus, GateType, IntegrityMode,
+    MessageAckParams, MessageKind, MessageListParams, MessageSendParams, MilestoneCreateParams,
+    MilestoneListParams, MilestoneStatus, MilestoneUpdateParams, OrchestrationMode,
+    OrchestrationRole, PauseReason, RequestShowParams, ResetParams, ResetScope, RunCreateParams,
+    RunCurrentParams, RunPhase, RunPhaseParams, RunRef, RunSelector, RunTaskCreateParams,
+    RunTaskListParams, RunTaskStatus, RunTaskUpdateParams, RunUseParams, WorkerDoneParams,
 };
 use massorca_protocol::{capabilities, codes};
 use serde_json::{Value, json};
@@ -49,12 +53,42 @@ pub enum OrchestrationCommand {
         /// Run id.
         run: String,
     },
+    /// Transitions a Teamwork Run's lifecycle phase.
+    RunPhase(RunPhaseArgs),
+    /// Creates a milestone in the bound Run, or the Run `--run` names.
+    MilestoneCreate(MilestoneCreateArgs),
+    /// Lists the milestones of the bound Run, or the Run `--run` names.
+    MilestoneList(MilestoneListArgs),
+    /// Updates a milestone's status or checkpoint ref.
+    MilestoneUpdate(MilestoneUpdateArgs),
     /// Creates a pending task in the bound Run, or the Run `--run` names.
     TaskCreate(TaskCreateArgs),
     /// Lists the tasks of the bound Run, or the Run `--run` names, oldest first.
     TaskList(TaskListArgs),
     /// Changes the status of a task.
     TaskUpdate(TaskUpdateArgs),
+    /// Sends a message to a dispatch, role, or group selector (`@all`, `@idle`, `@role:...`, `@kind:...`, `@worktree:...`).
+    MessageSend(MessageSendArgs),
+    /// Lists inbox messages for a Run.
+    MessageList(MessageListArgs),
+    /// Marks inbox messages as read.
+    MessageAck(MessageAckArgs),
+    /// Reports that a dispatched worker finished or failed.
+    WorkerDone(WorkerDoneArgs),
+    /// Opens an interactive `ask` decision gate and blocks until resolved or timed out.
+    Ask(AskArgs),
+    /// Creates a Teamwork decision gate.
+    GateCreate(GateCreateArgs),
+    /// Lists decision gates for a Run.
+    GateList(GateListArgs),
+    /// Resolves a pending decision gate.
+    GateResolve(GateResolveArgs),
+    /// Writes or updates a structured Run artifact.
+    ArtifactWrite(ArtifactWriteArgs),
+    /// Reads a structured Run artifact by id or by kind + name.
+    ArtifactRead(ArtifactReadArgs),
+    /// Lists structured Run artifacts.
+    ArtifactList(ArtifactListArgs),
     /// Shows whether an earlier mutation, by its request id, took effect.
     RequestShow {
         /// The request id the mutation carried.
@@ -86,6 +120,65 @@ pub struct RunCreateArgs {
     /// Workspace id, name, or path for scoping the Run.
     #[arg(long, value_name = "WORKSPACE")]
     pub workspace: Option<String>,
+    /// Orchestration mode (`manual` or `teamwork`).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub mode: Option<ModeArg>,
+    /// Integrity mode (`fast`, `balanced`, or `strict`).
+    #[arg(long, value_enum, value_name = "INTEGRITY")]
+    pub integrity_mode: Option<IntegrityArg>,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct RunPhaseArgs {
+    /// Target Run phase.
+    #[arg(long, value_enum, value_name = "PHASE")]
+    pub phase: PhaseArg,
+    /// Optional pause reason when transitioning to `paused`.
+    #[arg(long, value_enum, value_name = "REASON")]
+    pub pause_reason: Option<PauseReasonArg>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct MilestoneCreateArgs {
+    /// Milestone title.
+    pub title: String,
+    /// Milestone goal description.
+    #[arg(long, value_name = "TEXT")]
+    pub goal: Option<String>,
+    /// Optional milestone sequence number.
+    #[arg(long, value_name = "N")]
+    pub seq: Option<u32>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct MilestoneListArgs {
+    /// Filter by milestone status.
+    #[arg(long, value_enum, value_name = "STATUS")]
+    pub status: Option<MilestoneStatusArg>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
+pub struct MilestoneUpdateArgs {
+    /// Milestone id.
+    pub milestone: String,
+    /// New milestone status.
+    #[arg(long, value_enum, value_name = "STATUS")]
+    pub status: Option<MilestoneStatusArg>,
+    /// Optional git checkpoint ref.
+    #[arg(long, value_name = "REF")]
+    pub checkpoint_ref: Option<String>,
     #[command(flatten)]
     pub request: RequestArgs,
 }
@@ -112,6 +205,24 @@ pub struct TaskCreateArgs {
     /// More detail for whoever works on it.
     #[arg(long, value_name = "TEXT")]
     pub body: Option<String>,
+    /// Milestone id.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
+    /// Role assigned to this task.
+    #[arg(long, value_enum, value_name = "ROLE")]
+    pub role: Option<RoleArg>,
+    /// Task id this task depends on (repeatable).
+    #[arg(long = "depends-on", value_name = "TASK_ID")]
+    pub depends_on: Vec<String>,
+    /// File path or glob owned by this task (repeatable).
+    #[arg(long = "owned-path", value_name = "PATH")]
+    pub owned_path: Vec<String>,
+    /// Maximum automatic retry attempts before circuit-breaking.
+    #[arg(long, value_name = "N")]
+    pub max_attempts: Option<u32>,
+    /// Scheduling priority (higher runs sooner).
+    #[arg(long, value_name = "N")]
+    pub priority: Option<i32>,
     #[command(flatten)]
     pub run: RunArg,
     #[command(flatten)]
@@ -123,6 +234,9 @@ pub struct TaskListArgs {
     /// Only the tasks in this status.
     #[arg(long, value_enum, value_name = "STATUS")]
     pub status: Option<StatusArg>,
+    /// Only the tasks in this milestone.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
     #[command(flatten)]
     pub run: RunArg,
 }
@@ -139,8 +253,225 @@ pub struct TaskUpdateArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct MessageSendArgs {
+    /// Recipient (`<dispatch_id>`, `orchestrator`, `user`, `@all`, `@idle`, `@role:<role>`, `@kind:<kind>`, `@worktree:<id>`).
+    #[arg(long, value_name = "RECIPIENT")]
+    pub to: String,
+    /// Message body.
+    #[arg(long, value_name = "TEXT")]
+    pub body: String,
+    /// Message kind.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: Option<MessageKindArg>,
+    /// Sender role.
+    #[arg(long, value_enum, value_name = "ROLE")]
+    pub sender_role: Option<RoleArg>,
+    /// Optional sender dispatch id.
+    #[arg(long, value_name = "DISPATCH_ID")]
+    pub sender_dispatch: Option<String>,
+    /// Optional linked task id.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Optional linked dispatch id.
+    #[arg(long, value_name = "DISPATCH_ID")]
+    pub dispatch: Option<String>,
+    /// Optional parent message id.
+    #[arg(long, value_name = "MESSAGE_ID")]
+    pub reply_to: Option<String>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct MessageListArgs {
+    /// Filter by recipient.
+    #[arg(long, value_name = "RECIPIENT")]
+    pub recipient: Option<String>,
+    /// Only messages with `seq > since_seq`.
+    #[arg(long, value_name = "SEQ")]
+    pub since_seq: Option<i64>,
+    /// Only unread messages.
+    #[arg(long)]
+    pub unread_only: bool,
+    /// Maximum messages to return.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
+pub struct MessageAckArgs {
+    /// Recipient whose messages should be acknowledged (when using `--up-to-seq`).
+    #[arg(long, value_name = "RECIPIENT")]
+    pub recipient: Option<String>,
+    /// Specific message ids to acknowledge (repeatable).
+    #[arg(long = "message-id", value_name = "ID")]
+    pub message_ids: Vec<String>,
+    /// Acknowledge messages with `seq <= up_to_seq`.
+    #[arg(long, value_name = "SEQ")]
+    pub up_to_seq: Option<i64>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerDoneArgs {
+    /// Dispatch id (optional when bound via `MASSORCA_AGENT_SESSION`).
+    #[arg(long, value_name = "DISPATCH_ID")]
+    pub dispatch: Option<String>,
+    /// Mark completion as failed instead of succeeded.
+    #[arg(long)]
+    pub failed: bool,
+    /// Completion summary.
+    #[arg(long, value_name = "TEXT")]
+    pub summary: Option<String>,
+    /// Error message when `--failed` is set.
+    #[arg(long, value_name = "TEXT")]
+    pub error: Option<String>,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct AskArgs {
+    /// Question title.
+    pub title: String,
+    /// Optional detailed question body.
+    #[arg(long, value_name = "TEXT")]
+    pub body: Option<String>,
+    /// Allowed answer option (repeatable).
+    #[arg(long = "option", value_name = "OPTION")]
+    pub options: Vec<String>,
+    /// Optional milestone id.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
+    /// Optional task id.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<i64>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct GateCreateArgs {
+    /// Gate type.
+    #[arg(long = "type", value_enum, value_name = "TYPE")]
+    pub gate_type: GateTypeArg,
+    /// Gate title.
+    pub title: String,
+    /// Optional gate body.
+    #[arg(long, value_name = "TEXT")]
+    pub body: Option<String>,
+    /// Allowed decision option (repeatable).
+    #[arg(long = "option", value_name = "OPTION")]
+    pub options: Vec<String>,
+    /// Optional milestone id.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
+    /// Optional task id.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Whether creating this gate should pause the Run.
+    #[arg(long)]
+    pub pause_run: Option<bool>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct GateListArgs {
+    /// Filter by gate status.
+    #[arg(long, value_enum, value_name = "STATUS")]
+    pub status: Option<GateStatusArg>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
+pub struct GateResolveArgs {
+    /// Gate id.
+    pub gate: String,
+    /// Resolution status.
+    #[arg(long, value_enum, value_name = "STATUS")]
+    pub status: GateStatusArg,
+    /// Optional chosen decision text.
+    #[arg(long, value_name = "TEXT")]
+    pub decision: Option<String>,
+    /// Optional resolver label (e.g. `user` or `orchestrator`).
+    #[arg(long, value_name = "WHO")]
+    pub resolved_by: Option<String>,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ArtifactWriteArgs {
+    /// Artifact kind.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: ArtifactKindArg,
+    /// Artifact name.
+    #[arg(long, value_name = "NAME")]
+    pub name: String,
+    /// Artifact content.
+    #[arg(long, value_name = "TEXT")]
+    pub content: String,
+    /// Optional milestone id.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
+    /// Optional task id.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Optional dispatch id.
+    #[arg(long, value_name = "DISPATCH_ID")]
+    pub dispatch: Option<String>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ArtifactReadArgs {
+    /// Artifact id (optional when `--kind` and `--name` are passed).
+    #[arg(long, value_name = "ID")]
+    pub artifact: Option<String>,
+    /// Artifact kind.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: Option<ArtifactKindArg>,
+    /// Artifact name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
+pub struct ArtifactListArgs {
+    /// Filter by artifact kind.
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: Option<ArtifactKindArg>,
+    /// Filter by milestone id.
+    #[arg(long, value_name = "MILESTONE")]
+    pub milestone: Option<String>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
 pub struct ResetArgs {
-    /// The one scope to clear: `all` (Runs with their tasks and bindings), `tasks`, or `messages` (nothing yet).
+    /// The one scope to clear: `all` (Runs with their tasks, milestones, dispatches, messages, gates, artifacts, and bindings), `tasks`, or `messages`.
     #[arg(long, value_enum, value_name = "SCOPE")]
     pub scope: ScopeArg,
     #[command(flatten)]
@@ -190,6 +521,222 @@ impl From<ScopeArg> for ResetScope {
             ScopeArg::All => Self::All,
             ScopeArg::Tasks => Self::Tasks,
             ScopeArg::Messages => Self::Messages,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ModeArg {
+    Manual,
+    Teamwork,
+}
+
+impl From<ModeArg> for OrchestrationMode {
+    fn from(mode: ModeArg) -> Self {
+        match mode {
+            ModeArg::Manual => Self::Manual,
+            ModeArg::Teamwork => Self::Teamwork,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum IntegrityArg {
+    Fast,
+    Balanced,
+    Strict,
+}
+
+impl From<IntegrityArg> for IntegrityMode {
+    fn from(mode: IntegrityArg) -> Self {
+        match mode {
+            IntegrityArg::Fast => Self::Fast,
+            IntegrityArg::Balanced => Self::Balanced,
+            IntegrityArg::Strict => Self::Strict,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PhaseArg {
+    Planning,
+    AwaitingPlanApproval,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<PhaseArg> for RunPhase {
+    fn from(phase: PhaseArg) -> Self {
+        match phase {
+            PhaseArg::Planning => Self::Planning,
+            PhaseArg::AwaitingPlanApproval => Self::AwaitingPlanApproval,
+            PhaseArg::Running => Self::Running,
+            PhaseArg::Paused => Self::Paused,
+            PhaseArg::Completed => Self::Completed,
+            PhaseArg::Failed => Self::Failed,
+            PhaseArg::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PauseReasonArg {
+    User,
+    Quota,
+    Gate,
+    CircuitBreaker,
+}
+
+impl From<PauseReasonArg> for PauseReason {
+    fn from(reason: PauseReasonArg) -> Self {
+        match reason {
+            PauseReasonArg::User => Self::User,
+            PauseReasonArg::Quota => Self::Quota,
+            PauseReasonArg::Gate => Self::Gate,
+            PauseReasonArg::CircuitBreaker => Self::CircuitBreaker,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum MilestoneStatusArg {
+    Pending,
+    Active,
+    Verifying,
+    Completed,
+    Failed,
+    Blocked,
+}
+
+impl From<MilestoneStatusArg> for MilestoneStatus {
+    fn from(status: MilestoneStatusArg) -> Self {
+        match status {
+            MilestoneStatusArg::Pending => Self::Pending,
+            MilestoneStatusArg::Active => Self::Active,
+            MilestoneStatusArg::Verifying => Self::Verifying,
+            MilestoneStatusArg::Completed => Self::Completed,
+            MilestoneStatusArg::Failed => Self::Failed,
+            MilestoneStatusArg::Blocked => Self::Blocked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RoleArg {
+    Orchestrator,
+    Explorer,
+    Worker,
+    Critic,
+    Challenger,
+    Auditor,
+    SuccessAuditor,
+}
+
+impl From<RoleArg> for OrchestrationRole {
+    fn from(role: RoleArg) -> Self {
+        match role {
+            RoleArg::Orchestrator => Self::Orchestrator,
+            RoleArg::Explorer => Self::Explorer,
+            RoleArg::Worker => Self::Worker,
+            RoleArg::Critic => Self::Critic,
+            RoleArg::Challenger => Self::Challenger,
+            RoleArg::Auditor => Self::Auditor,
+            RoleArg::SuccessAuditor => Self::SuccessAuditor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum MessageKindArg {
+    Chat,
+    WorkerDone,
+    Question,
+    Answer,
+    Handoff,
+    System,
+    Alert,
+}
+
+impl From<MessageKindArg> for MessageKind {
+    fn from(kind: MessageKindArg) -> Self {
+        match kind {
+            MessageKindArg::Chat => Self::Chat,
+            MessageKindArg::WorkerDone => Self::WorkerDone,
+            MessageKindArg::Question => Self::Question,
+            MessageKindArg::Answer => Self::Answer,
+            MessageKindArg::Handoff => Self::Handoff,
+            MessageKindArg::System => Self::System,
+            MessageKindArg::Alert => Self::Alert,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GateTypeArg {
+    PlanApproval,
+    Escalation,
+    MergeConflict,
+    Ask,
+    SuccessAudit,
+}
+
+impl From<GateTypeArg> for GateType {
+    fn from(gate_type: GateTypeArg) -> Self {
+        match gate_type {
+            GateTypeArg::PlanApproval => Self::PlanApproval,
+            GateTypeArg::Escalation => Self::Escalation,
+            GateTypeArg::MergeConflict => Self::MergeConflict,
+            GateTypeArg::Ask => Self::Ask,
+            GateTypeArg::SuccessAudit => Self::SuccessAudit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GateStatusArg {
+    Pending,
+    Approved,
+    Rejected,
+    Resolved,
+    Cancelled,
+}
+
+impl From<GateStatusArg> for GateStatus {
+    fn from(status: GateStatusArg) -> Self {
+        match status {
+            GateStatusArg::Pending => Self::Pending,
+            GateStatusArg::Approved => Self::Approved,
+            GateStatusArg::Rejected => Self::Rejected,
+            GateStatusArg::Resolved => Self::Resolved,
+            GateStatusArg::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ArtifactKindArg {
+    Plan,
+    Spec,
+    Handoff,
+    AuditReport,
+    SuccessAudit,
+    DiffSummary,
+    Note,
+}
+
+impl From<ArtifactKindArg> for ArtifactKind {
+    fn from(kind: ArtifactKindArg) -> Self {
+        match kind {
+            ArtifactKindArg::Plan => Self::Plan,
+            ArtifactKindArg::Spec => Self::Spec,
+            ArtifactKindArg::Handoff => Self::Handoff,
+            ArtifactKindArg::AuditReport => Self::AuditReport,
+            ArtifactKindArg::SuccessAudit => Self::SuccessAudit,
+            ArtifactKindArg::DiffSummary => Self::DiffSummary,
+            ArtifactKindArg::Note => Self::Note,
         }
     }
 }
@@ -360,6 +907,9 @@ pub async fn execute(
                 session_id,
                 project: args.project,
                 workspace: args.workspace,
+                mode: args.mode.map(OrchestrationMode::from),
+                integrity_mode: args.integrity_mode.map(IntegrityMode::from),
+                config: None,
                 request_id: Some(request.clone()),
             };
             let created = client
@@ -416,12 +966,77 @@ pub async fn execute(
                 .map_err(call_error)?;
             output.success(&details, &text::run_details(&details));
         }
+        OrchestrationCommand::RunPhase(args) => {
+            let request = request_id(args.request);
+            let params = RunPhaseParams {
+                selector: selector(target, args.run),
+                phase: args.phase.into(),
+                pause_reason: args.pause_reason.map(PauseReason::from),
+                request_id: Some(request.clone()),
+            };
+            let updated = client
+                .orchestration_run_phase(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&updated, &text::run_mutation(&updated, "updated phase of"));
+        }
+        OrchestrationCommand::MilestoneCreate(args) => {
+            let request = request_id(args.request);
+            let params = MilestoneCreateParams {
+                selector: selector(target, args.run),
+                title: args.title,
+                goal: args.goal,
+                seq: args.seq,
+                request_id: Some(request.clone()),
+            };
+            let created = client
+                .orchestration_milestone_create(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&created, &[text::milestone_mutation(&created, "created")]);
+        }
+        OrchestrationCommand::MilestoneList(args) => {
+            let params = MilestoneListParams {
+                selector: selector(target, args.run),
+                status: args.status.map(MilestoneStatus::from),
+            };
+            let list = client
+                .orchestration_milestone_list(&params)
+                .await
+                .map_err(call_error)?;
+            let lines = if list.milestones.is_empty() {
+                vec!["no milestones".to_owned()]
+            } else {
+                list.milestones.iter().map(text::milestone_line).collect()
+            };
+            output.success(&list, &lines);
+        }
+        OrchestrationCommand::MilestoneUpdate(args) => {
+            let request = request_id(args.request);
+            let params = MilestoneUpdateParams {
+                milestone: args.milestone,
+                status: args.status.map(MilestoneStatus::from),
+                checkpoint_ref: args.checkpoint_ref,
+                request_id: Some(request.clone()),
+            };
+            let updated = client
+                .orchestration_milestone_update(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&updated, &[text::milestone_mutation(&updated, "updated")]);
+        }
         OrchestrationCommand::TaskCreate(args) => {
             let request = request_id(args.request);
             let params = RunTaskCreateParams {
                 selector: selector(target, args.run),
                 title: args.title,
                 body: args.body,
+                milestone_id: args.milestone,
+                role: args.role.map(OrchestrationRole::from),
+                depends_on: args.depends_on,
+                owned_paths: args.owned_path,
+                max_attempts: args.max_attempts,
+                priority: args.priority,
                 request_id: Some(request.clone()),
             };
             let created = client
@@ -434,6 +1049,7 @@ pub async fn execute(
             let params = RunTaskListParams {
                 selector: selector(target, args.run),
                 status: args.status.map(RunTaskStatus::from),
+                milestone_id: args.milestone,
             };
             let list = client
                 .orchestration_task_list(&params)
@@ -458,6 +1074,193 @@ pub async fn execute(
                 .await
                 .map_err(|error| mutation_error(error, &request))?;
             output.success(&updated, &[text::task_mutation(&updated, "updated")]);
+        }
+        OrchestrationCommand::MessageSend(args) => {
+            let request = request_id(args.request);
+            let params = MessageSendParams {
+                selector: selector(target, args.run),
+                recipient: args.to,
+                kind: args.kind.map(MessageKind::from),
+                sender_role: args.sender_role.map(OrchestrationRole::from),
+                sender_dispatch_id: args.sender_dispatch,
+                task_id: args.task,
+                dispatch_id: args.dispatch,
+                reply_to_id: args.reply_to,
+                body: args.body,
+                request_id: Some(request.clone()),
+            };
+            let sent = client
+                .orchestration_message_send(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&sent, &text::message_send_lines(&sent));
+        }
+        OrchestrationCommand::MessageList(args) => {
+            let params = MessageListParams {
+                selector: selector(target, args.run),
+                recipient: args.recipient,
+                since_seq: args.since_seq,
+                unread_only: args.unread_only,
+                limit: args.limit,
+            };
+            let list = client
+                .orchestration_message_list(&params)
+                .await
+                .map_err(call_error)?;
+            let lines = if list.messages.is_empty() {
+                vec!["no messages".to_owned()]
+            } else {
+                list.messages.iter().map(text::message_line).collect()
+            };
+            output.success(&list, &lines);
+        }
+        OrchestrationCommand::MessageAck(args) => {
+            let request = request_id(args.request);
+            let params = MessageAckParams {
+                selector: selector(target, args.run),
+                recipient: args.recipient,
+                message_ids: args.message_ids,
+                up_to_seq: args.up_to_seq,
+                request_id: Some(request.clone()),
+            };
+            let acked = client
+                .orchestration_message_ack(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&acked, &text::message_ack_lines(&acked));
+        }
+        OrchestrationCommand::WorkerDone(args) => {
+            let request = request_id(args.request);
+            let session_id = calling_session(target);
+            let params = WorkerDoneParams {
+                dispatch_id: args.dispatch,
+                session_id,
+                success: !args.failed,
+                summary: args.summary,
+                error: args.error,
+                request_id: Some(request.clone()),
+            };
+            let done = client
+                .orchestration_worker_done(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&done, &text::worker_done_lines(&done));
+        }
+        OrchestrationCommand::Ask(args) => {
+            let request = request_id(args.request);
+            let params = AskParams {
+                selector: selector(target, args.run),
+                milestone_id: args.milestone,
+                task_id: args.task,
+                title: args.title,
+                body: args.body,
+                options: args.options,
+                timeout_ms: args.timeout_ms,
+                request_id: Some(request.clone()),
+            };
+            let answered = client
+                .orchestration_ask(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&answered, &text::ask_lines(&answered));
+        }
+        OrchestrationCommand::GateCreate(args) => {
+            let request = request_id(args.request);
+            let params = GateCreateParams {
+                selector: selector(target, args.run),
+                milestone_id: args.milestone,
+                task_id: args.task,
+                gate_type: args.gate_type.into(),
+                title: args.title,
+                body: args.body,
+                options: args.options,
+                pause_run: args.pause_run,
+                request_id: Some(request.clone()),
+            };
+            let created = client
+                .orchestration_gate_create(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&created, &[text::gate_mutation(&created, "created")]);
+        }
+        OrchestrationCommand::GateList(args) => {
+            let params = GateListParams {
+                selector: selector(target, args.run),
+                status: args.status.map(GateStatus::from),
+            };
+            let list = client
+                .orchestration_gate_list(&params)
+                .await
+                .map_err(call_error)?;
+            let lines = if list.gates.is_empty() {
+                vec!["no gates".to_owned()]
+            } else {
+                list.gates.iter().map(text::gate_line).collect()
+            };
+            output.success(&list, &lines);
+        }
+        OrchestrationCommand::GateResolve(args) => {
+            let request = request_id(args.request);
+            let params = GateResolveParams {
+                gate: args.gate,
+                status: args.status.into(),
+                decision: args.decision,
+                resolved_by: args.resolved_by,
+                request_id: Some(request.clone()),
+            };
+            let resolved = client
+                .orchestration_gate_resolve(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&resolved, &[text::gate_mutation(&resolved, "resolved")]);
+        }
+        OrchestrationCommand::ArtifactWrite(args) => {
+            let request = request_id(args.request);
+            let params = ArtifactWriteParams {
+                selector: selector(target, args.run),
+                milestone_id: args.milestone,
+                task_id: args.task,
+                dispatch_id: args.dispatch,
+                kind: args.kind.into(),
+                name: args.name,
+                content: args.content,
+                request_id: Some(request.clone()),
+            };
+            let written = client
+                .orchestration_artifact_write(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&written, &[text::artifact_mutation(&written, "wrote")]);
+        }
+        OrchestrationCommand::ArtifactRead(args) => {
+            let params = ArtifactReadParams {
+                selector: selector(target, args.run),
+                artifact: args.artifact,
+                kind: args.kind.map(ArtifactKind::from),
+                name: args.name,
+            };
+            let artifact = client
+                .orchestration_artifact_read(&params)
+                .await
+                .map_err(call_error)?;
+            output.success(&artifact, &text::artifact_read_lines(&artifact));
+        }
+        OrchestrationCommand::ArtifactList(args) => {
+            let params = ArtifactListParams {
+                selector: selector(target, args.run),
+                kind: args.kind.map(ArtifactKind::from),
+                milestone_id: args.milestone,
+            };
+            let list = client
+                .orchestration_artifact_list(&params)
+                .await
+                .map_err(call_error)?;
+            let lines = if list.artifacts.is_empty() {
+                vec!["no artifacts".to_owned()]
+            } else {
+                list.artifacts.iter().map(text::artifact_line).collect()
+            };
+            output.success(&list, &lines);
         }
         OrchestrationCommand::RequestShow { request_id } => {
             let receipt = client
