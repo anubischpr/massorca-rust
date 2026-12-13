@@ -29,9 +29,12 @@ impl Shell {
 
     /// Runs one remote action for the workspace the panel shows. One call is out at a time.
     pub(super) fn run_sync(&mut self, action: SyncAction, cx: &mut Context<Self>) {
-        let (Some(workspace), Some(handle)) =
-            (self.source_control.workspace.clone(), self.service.clone())
-        else {
+        let workspace = self
+            .source_control
+            .workspace
+            .clone()
+            .or_else(|| self.project_sidebar_workspace(cx));
+        let (Some(workspace), Some(handle)) = (workspace, self.service.clone()) else {
             return;
         };
         if self.source_control.busy {

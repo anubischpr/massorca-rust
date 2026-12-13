@@ -1,9 +1,9 @@
 //! The base-branch dialog of the Project sidebar (WS-04): a text field holds the branch new workspaces
 //! start from, and Save sends `project.set_base`. Blank text clears the base.
 
-use gpui::{App, AppContext, Context, Entity, IntoElement, WeakEntity, Window};
+use gpui::{App, AppContext, Context, Entity, IntoElement, Subscription, WeakEntity, Window};
 use massorca_ui::components::dialog::Dialog;
-use massorca_ui::components::text_field::TextField;
+use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 
 use super::Shell;
 use super::workspace_dialog_views::flow_dialog;
@@ -15,6 +15,7 @@ use crate::service::Refusal;
 pub(super) struct ProjectBase {
     pub(super) flow: ProjectBaseFlow,
     pub(super) field: Entity<TextField>,
+    _field_events: Subscription,
 }
 
 impl Shell {
@@ -42,9 +43,15 @@ impl Shell {
                 .mono()
                 .with_text(&current)
         });
+        let field_events = cx.subscribe(&field, |shell, _, event: &TextFieldEvent, cx| {
+            if matches!(event, TextFieldEvent::Submitted) {
+                shell.confirm_project_base(cx);
+            }
+        });
         self.project_base = Some(ProjectBase {
             flow: ProjectBaseFlow::new(id, name),
             field,
+            _field_events: field_events,
         });
         cx.notify();
     }

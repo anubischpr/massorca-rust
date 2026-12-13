@@ -3,6 +3,7 @@
 
 use gpui::{AnyElement, App, Div, IntoElement, SharedString, WeakEntity, div, prelude::*, px};
 use massorca_protocol::methods::git::diff::DiffTarget;
+use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
@@ -19,8 +20,9 @@ use massorca_ui::tokens::{
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
 use super::Shell;
-use super::sessions_tab::sessions_tab;
-use super::source_control::{OpenFile, ProjectTab};
+use super::sessions_tab::{project_sessions, sessions_tab};
+use super::source_control::{FilesTarget, OpenFile, ProjectTab};
+use crate::model::shell::{AgentState, SessionRow};
 use crate::model::source_control::{ChangeRow, CommitRow, History, Panel, PanelView, panel_view};
 use crate::model::source_control_flow::DiscardTarget;
 use crate::model::source_control_sync::{SyncAction, SyncTone};
@@ -29,36 +31,58 @@ use crate::model::source_control_sync::{SyncAction, SyncTone};
 pub(super) fn project_body(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
     let tab = shell.source_control.tab;
     let select = handle.clone();
-    let tabs = ProjectSidebarTabs::new("project-tabs", core_tabs(changed_files(shell, cx), 0))
-        .selected(tab.index())
-        .on_select(move |index, _, cx| {
-            if let Some(tab) = ProjectTab::at(index) {
-                let _ = select.update(cx, |shell, cx| shell.select_project_tab(tab, cx));
-            }
-        });
+    let tabs = ProjectSidebarTabs::new(
+        "project-tabs",
+        core_tabs(changed_files(shell, cx), failing_checks(shell, cx)),
+    )
+    .selected(tab.index())
+    .on_select(move |index, _, cx| {
+        if let Some(tab) = ProjectTab::at(index) {
+            let _ = select.update(cx, |shell, cx| shell.select_project_tab(tab, cx));
+        }
+    });
     let content = match tab {
+        ProjectTab::Files => files_tab(shell, handle, cx),
         ProjectTab::Sessions => sessions_tab(shell, handle, cx),
         ProjectTab::SourceControl => source_control(shell, handle, cx),
-        other => EmptyState::new("project-tab-empty", other.label())
-            .explanation("Not available yet.")
-            .into_any_element(),
+        ProjectTab::Checks => checks_tab(shell, handle, cx),
     };
     let base = base_branch_control(shell, handle, cx);
     let remove = remove_project_control(shell, handle, cx);
-    div()
+    let has_footer = base.is_some() || remove.is_some();
+    let border = cx.theme().palette.border.subtle;
+    let mut column = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .child(tabs)
-        .child(content)
-        .children(base)
-        .children(remove)
-        .into_any_element()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(content),
+        );
+    if has_footer {
+        column = column.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .border_t_1()
+                .border_color(border)
+                .children(base)
+                .children(remove),
+        );
+    }
+    column.into_any_element()
 }
 
-/// The Remove project button under the tabs, for the project of the selected workspace. It is absent
-/// without `projects/1` and while no workspace is selected.
+/// The Remove project button under the tabs, for the active project. It is absent without
+/// `projects/1` and while no project is active.
 fn remove_project_control(
     shell: &Shell,
     handle: &WeakEntity<Shell>,
@@ -68,10 +92,8 @@ fn remove_project_control(
     if !state.project_edits {
         return None;
     }
-    let project = state
-        .workspace(shell.model.selected_workspace()?)?
-        .project_id
-        .clone();
+    let project_id = shell.project_sidebar_project(cx)?;
+    let project = state.project(&project_id)?.id.clone();
     let handle = handle.clone();
     Some(
         div()
@@ -91,17 +113,15 @@ fn remove_project_control(
     )
 }
 
-/// The project's base branch, as the new workspaces start from it, with the button that changes it. Absent
-/// without `projects/1` and while no workspace is selected.
+/// The project's base branch, as new workspaces start from it, with the button that changes it.
+/// Absent without `projects/1` and while no project is active.
 fn base_branch_control(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> Option<AnyElement> {
     let state = shell.store.read(cx).state();
     if !state.project_edits {
         return None;
     }
-    let project_id = &state
-        .workspace(shell.model.selected_workspace()?)?
-        .project_id;
-    let project = state.project(project_id)?;
+    let project_id = shell.project_sidebar_project(cx)?;
+    let project = state.project(&project_id)?;
     let (id, text) = (
         project.id.clone(),
         match &project.base_ref {
@@ -134,45 +154,694 @@ fn base_branch_control(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> O
 
 /// The number of changed files, for the Source control tab's count.
 fn changed_files(shell: &Shell, cx: &App) -> u32 {
-    let Some(workspace) = shell.model.selected_workspace() else {
+    let Some(workspace) = shell.project_sidebar_workspace(cx) else {
         return 0;
     };
-    match panel_view(shell.store.read(cx).state().git(workspace)) {
+    match panel_view(shell.store.read(cx).state().git(&workspace)) {
         PanelView::Ready(panel) => panel.changed_paths(),
         _ => 0,
     }
 }
 
-/// The Source control tab: the panel of the selected workspace, or the state it is in.
+/// The Files tab: browses and searches the active workspace or project files via `FileTreeView`.
+fn files_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
+    let theme = *cx.theme();
+    let target = shell.project_files_target(cx);
+    let Some(target) = target else {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(SPACE_2))
+            .child(
+                EmptyState::new("project-files-empty", "Files")
+                    .icon(IconName::FolderTree)
+                    .explanation("Open a project or workspace to browse its files."),
+            )
+            .into_any_element();
+    };
+    let state = shell.store.read(cx).state();
+    let target_label = match &target {
+        FilesTarget::Workspace(id) => state
+            .workspace(id)
+            .map(|ws| ws.name.clone())
+            .unwrap_or_else(|| id.clone()),
+        FilesTarget::Project(id) => state
+            .project(id)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| id.clone()),
+    };
+    let can_list =
+        shell.service.is_some() && state.connection.is_connected() && state.files_offered;
+    let has_entries = !shell.source_control.files.entries.is_empty()
+        || shell
+            .source_control
+            .files
+            .search_entries
+            .as_ref()
+            .is_some_and(|entries| !entries.is_empty())
+        || changed_files(shell, cx) > 0;
+
+    let refresh_shell = handle.clone();
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .pt(px(SPACE_2))
+        .flex_none()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_OVERLINE)
+                .text_color(theme.palette.text.tertiary)
+                .child(target_label),
+        )
+        .child(
+            IconButton::new("files-refresh", IconName::RefreshCw, "Refresh files")
+                .size(ButtonSize::Compact)
+                .disabled(!can_list)
+                .on_click(move |_, cx| {
+                    let _ = refresh_shell.update(cx, |shell, cx| shell.refresh_files_tab(cx));
+                }),
+        );
+
+    let Some(tree) = shell
+        .source_control
+        .files
+        .tree
+        .clone()
+        .filter(|_| can_list || has_entries)
+    else {
+        let root = shell.project_files_root(cx);
+        let mut empty = EmptyState::new("project-files-unavailable", "Files")
+            .icon(IconName::FolderTree)
+            .explanation(if shell.service.is_none() {
+                "Connect to the MassOrca service to browse files."
+            } else if !state.connection.is_connected() {
+                "Waiting for the MassOrca service connection."
+            } else {
+                "File browsing is not offered by this service."
+            });
+        if let Some(root) = root {
+            empty = empty.action(
+                Button::new("files-open-folder", "Open folder")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Compact)
+                    .leading_icon(IconName::ExternalLink)
+                    .on_click(move |_, cx| cx.open_with_system(&root)),
+            );
+        }
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(div().p(px(SPACE_2)).child(empty))
+            .into_any_element();
+    };
+
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(div().flex().flex_col().flex_1().min_h_0().child(tree));
+    if shell.source_control.files.truncated {
+        column = column.child(div().flex_none().px(px(SPACE_2)).pb(px(SPACE_1)).child(
+            Banner::new(
+                "files-truncated",
+                BannerVariant::Info,
+                "Only the first files are listed.",
+            ),
+        ));
+    }
+    if let Some(selected_path) = shell.source_control.files.selected_file.clone() {
+        let open_diff = shell.git_open_file_for_path(&selected_path, cx);
+        let has_root = shell.project_files_root(cx).is_some();
+        let copy_shell = handle.clone();
+        let open_shell = handle.clone();
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(
+                Button::new("files-copy-path", "Copy path")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .leading_icon(IconName::Copy)
+                    .on_click(move |_, cx| {
+                        let _ =
+                            copy_shell.update(cx, |shell, cx| shell.copy_selected_file_path(cx));
+                    }),
+            );
+        if has_root {
+            actions = actions.child(
+                Button::new("files-open-external", "Open")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Compact)
+                    .leading_icon(IconName::ExternalLink)
+                    .on_click(move |_, cx| {
+                        let _ = open_shell
+                            .update(cx, |shell, cx| shell.open_selected_file_externally(cx));
+                    }),
+            );
+        }
+        if let Some(file) = open_diff {
+            let diff_shell = handle.clone();
+            actions = actions.child(
+                Button::new("files-view-diff", "View diff")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Compact)
+                    .leading_icon(IconName::GitBranch)
+                    .on_click(move |_, cx| {
+                        let file = file.clone();
+                        let _ = diff_shell.update(cx, |shell, cx| shell.open_file(file, cx));
+                    }),
+            );
+        }
+        column = column.child(
+            div()
+                .debug_selector(|| "files-selected-bar".to_owned())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(SPACE_1))
+                .p(px(SPACE_2))
+                .border_t_1()
+                .border_color(theme.palette.border.subtle)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_MONO_SM)
+                        .text_color(theme.palette.text.secondary)
+                        .child(selected_path),
+                )
+                .child(actions),
+        );
+    }
+    column.into_any_element()
+}
+
+/// Severity of one entry in the Checks tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckStatus {
+    Failing,
+    Warning,
+    Running,
+    Passing,
+    Info,
+}
+
+impl CheckStatus {
+    fn icon(self) -> IconName {
+        match self {
+            Self::Failing => IconName::OctagonAlert,
+            Self::Warning => IconName::TriangleAlert,
+            Self::Running => IconName::LoaderCircle,
+            Self::Passing => IconName::CircleCheck,
+            Self::Info => IconName::Info,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Failing => "Failed",
+            Self::Warning => "Attention",
+            Self::Running => "Running",
+            Self::Passing => "Passing",
+            Self::Info => "Info",
+        }
+    }
+
+    fn badge_tone(self) -> BadgeTone {
+        match self {
+            Self::Failing => BadgeTone::Danger,
+            Self::Warning => BadgeTone::Warning,
+            Self::Running => BadgeTone::Accent,
+            Self::Passing => BadgeTone::Success,
+            Self::Info => BadgeTone::Neutral,
+        }
+    }
+}
+
+/// Action triggered when a check row is clicked.
+#[derive(Clone, Debug)]
+enum CheckAction {
+    RetryGit,
+    OpenSourceControl,
+    OpenSession(String),
+    OpenTerminal { workspace: String, terminal: String },
+}
+
+/// One live check row shown in the Checks tab.
+struct CheckItem {
+    id: String,
+    title: String,
+    detail: Option<String>,
+    status: CheckStatus,
+    action: Option<CheckAction>,
+}
+
+/// Gathers live repository, session, and terminal checks for the active project/workspace.
+fn collect_checks(shell: &Shell, cx: &App) -> Vec<CheckItem> {
+    let mut items = Vec::new();
+    let state = shell.store.read(cx).state();
+
+    if let Some(workspace) = shell.project_sidebar_workspace(cx) {
+        if shell.service.is_some() || state.git(&workspace).is_some() {
+            match panel_view(state.git(&workspace)) {
+                PanelView::Loading => items.push(CheckItem {
+                    id: "git-loading".into(),
+                    title: "Git status".into(),
+                    detail: Some("Checking repository state…".into()),
+                    status: CheckStatus::Running,
+                    action: Some(CheckAction::OpenSourceControl),
+                }),
+                PanelView::NotRepository => items.push(CheckItem {
+                    id: "git-not-repo".into(),
+                    title: "Not a Git repository".into(),
+                    detail: Some("Source control checks need Git.".into()),
+                    status: CheckStatus::Info,
+                    action: Some(CheckAction::OpenSourceControl),
+                }),
+                PanelView::Failed { message } => items.push(CheckItem {
+                    id: "git-failed".into(),
+                    title: "Git status failed".into(),
+                    detail: Some(message),
+                    status: CheckStatus::Failing,
+                    action: Some(CheckAction::RetryGit),
+                }),
+                PanelView::Ready(panel) => {
+                    if let Some(operation) = panel.operation {
+                        items.push(CheckItem {
+                            id: "git-operation".into(),
+                            title: operation.into(),
+                            detail: Some("Resolve in terminal, then return.".into()),
+                            status: CheckStatus::Failing,
+                            action: Some(CheckAction::OpenSourceControl),
+                        });
+                    }
+                    if !panel.conflicted.is_empty() {
+                        let count = panel.conflicted.len();
+                        items.push(CheckItem {
+                            id: "git-conflicts".into(),
+                            title: if count == 1 {
+                                "1 merge conflict".into()
+                            } else {
+                                format!("{count} merge conflicts")
+                            },
+                            detail: Some("Open Source control to inspect conflicted files.".into()),
+                            status: CheckStatus::Failing,
+                            action: Some(CheckAction::OpenSourceControl),
+                        });
+                    }
+                    if let Some(reason) = &panel.degraded {
+                        items.push(CheckItem {
+                            id: "git-watch-degraded".into(),
+                            title: "Live file watch off".into(),
+                            detail: Some(reason.clone()),
+                            status: CheckStatus::Warning,
+                            action: Some(CheckAction::RetryGit),
+                        });
+                    }
+                    if panel.branch.detached {
+                        items.push(CheckItem {
+                            id: "git-detached".into(),
+                            title: "Detached HEAD".into(),
+                            detail: Some("Not currently on a branch.".into()),
+                            status: CheckStatus::Warning,
+                            action: Some(CheckAction::OpenSourceControl),
+                        });
+                    }
+                    if panel.branch.upstream_gone {
+                        items.push(CheckItem {
+                            id: "git-upstream-gone".into(),
+                            title: "Upstream branch is gone".into(),
+                            detail: panel.branch.upstream.clone(),
+                            status: CheckStatus::Warning,
+                            action: Some(CheckAction::OpenSourceControl),
+                        });
+                    }
+                    if panel.operation.is_none() && panel.conflicted.is_empty() {
+                        let changed = panel.changed_paths();
+                        let detail = if changed == 0 {
+                            format!("Clean working tree on {}", panel.branch.name)
+                        } else if changed == 1 {
+                            format!("1 changed file on {}", panel.branch.name)
+                        } else {
+                            format!("{changed} changed files on {}", panel.branch.name)
+                        };
+                        items.push(CheckItem {
+                            id: "git-healthy".into(),
+                            title: "Repository status".into(),
+                            detail: Some(detail),
+                            status: CheckStatus::Passing,
+                            action: Some(CheckAction::OpenSourceControl),
+                        });
+                    }
+                }
+            }
+        }
+
+        for terminal in state
+            .terminals
+            .iter()
+            .filter(|terminal| terminal.workspace_id == workspace)
+        {
+            let name = terminal
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| terminal.shell.clone());
+            match terminal.state {
+                TerminalState::Exited => {
+                    let exit = terminal.exit.as_ref();
+                    let failed = exit.is_some_and(|exit| {
+                        exit.reason == ExitReason::HostLost
+                            || exit.code.is_some_and(|code| code != 0)
+                    });
+                    if failed {
+                        let detail = match exit.and_then(|exit| exit.code) {
+                            Some(code) => format!("Exited with code {code}"),
+                            None => "Terminal exited unexpectedly".into(),
+                        };
+                        items.push(CheckItem {
+                            id: format!("terminal-{}", terminal.id),
+                            title: name,
+                            detail: Some(detail),
+                            status: CheckStatus::Failing,
+                            action: Some(CheckAction::OpenTerminal {
+                                workspace: workspace.clone(),
+                                terminal: terminal.id.clone(),
+                            }),
+                        });
+                    }
+                }
+                TerminalState::Live => {
+                    items.push(CheckItem {
+                        id: format!("terminal-{}", terminal.id),
+                        title: name,
+                        detail: Some("Terminal running".into()),
+                        status: CheckStatus::Running,
+                        action: Some(CheckAction::OpenTerminal {
+                            workspace: workspace.clone(),
+                            terminal: terminal.id.clone(),
+                        }),
+                    });
+                }
+                TerminalState::Unverifiable | TerminalState::Unknown => {}
+            }
+        }
+    }
+
+    if let Some(sessions) = project_sessions(shell, cx) {
+        let mut flat = Vec::new();
+        flatten_sessions(&sessions, &mut flat);
+        let mut saw_session_issue = false;
+        for session in &flat {
+            match session.state {
+                AgentState::Error => {
+                    saw_session_issue = true;
+                    items.push(CheckItem {
+                        id: format!("session-{}", session.id),
+                        title: session.title.clone(),
+                        detail: Some("Session ended with an error".into()),
+                        status: CheckStatus::Failing,
+                        action: Some(CheckAction::OpenSession(session.id.clone())),
+                    });
+                }
+                AgentState::Waiting => {
+                    saw_session_issue = true;
+                    items.push(CheckItem {
+                        id: format!("session-{}", session.id),
+                        title: session.title.clone(),
+                        detail: Some("Waiting for your input".into()),
+                        status: CheckStatus::Warning,
+                        action: Some(CheckAction::OpenSession(session.id.clone())),
+                    });
+                }
+                AgentState::Running => {
+                    saw_session_issue = true;
+                    items.push(CheckItem {
+                        id: format!("session-{}", session.id),
+                        title: session.title.clone(),
+                        detail: Some("Session running".into()),
+                        status: CheckStatus::Running,
+                        action: Some(CheckAction::OpenSession(session.id.clone())),
+                    });
+                }
+                AgentState::Idle | AgentState::Done | AgentState::Unreachable => {}
+            }
+        }
+        if !flat.is_empty() && !saw_session_issue {
+            items.push(CheckItem {
+                id: "sessions-healthy".into(),
+                title: "Agent sessions".into(),
+                detail: Some(format!("{} session(s), no errors", flat.len())),
+                status: CheckStatus::Passing,
+                action: None,
+            });
+        }
+    }
+
+    items
+}
+
+fn flatten_sessions<'a>(sessions: &'a [SessionRow], out: &mut Vec<&'a SessionRow>) {
+    for session in sessions {
+        if session.archived {
+            continue;
+        }
+        out.push(session);
+        flatten_sessions(&session.children, out);
+    }
+}
+
+/// Number of failing checks for the Checks tab badge.
+fn failing_checks(shell: &Shell, cx: &App) -> u32 {
+    let count = collect_checks(shell, cx)
+        .into_iter()
+        .filter(|item| item.status == CheckStatus::Failing)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The Checks tab: live repository, terminal and agent session checks with one-click navigation.
+fn checks_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
+    let theme = *cx.theme();
+    let checks = collect_checks(shell, cx);
+    let failing = checks
+        .iter()
+        .filter(|item| item.status == CheckStatus::Failing)
+        .count();
+    let heading_text = if failing > 0 {
+        format!("{failing} failing")
+    } else if checks.is_empty() {
+        "Checks".to_owned()
+    } else {
+        "All checks healthy".to_owned()
+    };
+    let refresh_shell = handle.clone();
+    let can_refresh = shell.service.is_some() && shell.project_sidebar_workspace(cx).is_some();
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .pt(px(SPACE_2))
+        .flex_none()
+        .child(
+            div()
+                .text_style(TYPE_OVERLINE)
+                .text_color(if failing > 0 {
+                    theme.palette.status.danger_fg
+                } else {
+                    theme.palette.text.tertiary
+                })
+                .child(heading_text),
+        )
+        .child(
+            IconButton::new("checks-refresh", IconName::RefreshCw, "Refresh checks")
+                .size(ButtonSize::Compact)
+                .disabled(!can_refresh)
+                .on_click(move |_, cx| {
+                    let _ = refresh_shell.update(cx, |shell, cx| shell.retry_source_control(cx));
+                }),
+        );
+
+    if checks.is_empty() {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(
+                div().p(px(SPACE_2)).child(
+                    EmptyState::new("project-checks-empty", "Checks")
+                        .icon(IconName::BadgeCheck)
+                        .explanation("Open a workspace or session to view repository, session and terminal checks."),
+                ),
+            )
+            .into_any_element();
+    }
+
+    let list = checks.into_iter().enumerate().fold(
+        div().flex().flex_col().gap(px(SPACE_1)).p(px(SPACE_2)),
+        |column, (index, item)| column.child(check_row(index, item, handle, &theme)),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(ScrollArea::new("checks-scroll").child(list)),
+        )
+        .into_any_element()
+}
+
+fn check_row(
+    index: usize,
+    item: CheckItem,
+    handle: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let icon_color = match item.status {
+        CheckStatus::Failing => p.status.danger_fg,
+        CheckStatus::Warning => p.status.warning_fg,
+        CheckStatus::Running => p.accent.fg,
+        CheckStatus::Passing => p.status.success_fg,
+        CheckStatus::Info => p.text.secondary,
+    };
+    let selector = format!("check-row-{index}");
+    let mut row = div()
+        .id(SharedString::from(format!("check-{}", item.id)))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .py(px(SPACE_2))
+        .rounded(px(massorca_ui::tokens::RADIUS_MD))
+        .child(
+            massorca_ui::Icon::new(item.status.icon())
+                .size(massorca_ui::IconSize::Small)
+                .color(icon_color),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.primary)
+                        .child(item.title),
+                )
+                .children(item.detail.map(|detail| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(detail)
+                })),
+        )
+        .child(
+            div()
+                .flex_none()
+                .child(Badge::text(item.status.label()).tone(item.status.badge_tone())),
+        );
+    if let Some(action) = item.action {
+        let handle = handle.clone();
+        row = row
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.fill.hover_canvas))
+            .active(move |style| style.bg(p.fill.pressed_canvas))
+            .on_click(move |_, _, cx| {
+                let action = action.clone();
+                let _ = handle.update(cx, |shell, cx| match action {
+                    CheckAction::RetryGit => shell.retry_source_control(cx),
+                    CheckAction::OpenSourceControl => {
+                        shell.select_project_tab(ProjectTab::SourceControl, cx);
+                    }
+                    CheckAction::OpenSession(id) => {
+                        shell.close_file(cx);
+                        shell.open_session(&id, cx);
+                        cx.notify();
+                    }
+                    CheckAction::OpenTerminal {
+                        workspace,
+                        terminal,
+                    } => {
+                        shell.open_session_terminal(&workspace, &terminal, cx);
+                    }
+                });
+            });
+    }
+    row.into_any_element()
+}
+
+/// The Source control tab: the panel of the active workspace, or the state it is in.
 fn source_control(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     let sync_offered = shell.store.read(cx).state().git_sync;
-    let Some(workspace) = shell.model.selected_workspace() else {
+    let Some(workspace) = shell.project_sidebar_workspace(cx) else {
         return note(
             "No workspace selected",
-            "Open a workspace to see its changes.",
+            "Open a workspace or session to see its changes.",
             &theme,
         );
     };
-    let body = match panel_view(shell.store.read(cx).state().git(workspace)) {
-        PanelView::Loading => note("Reading the changes", "", &theme),
-        PanelView::NotRepository => EmptyState::new(
-            "source-control-folder",
-            "This folder is not a Git repository.",
+    let git = shell.store.read(cx).state().git(&workspace);
+    let body = if shell.service.is_none() && git.is_none() {
+        note(
+            "Source control",
+            "Connect to the MassOrca service to view Git changes.",
+            &theme,
         )
-        .icon(IconName::GitBranch)
-        .explanation("Source control needs Git. You can keep working in the folder as it is.")
-        .into_any_element(),
-        PanelView::Failed { message } => {
-            ErrorState::new("source-control-failed", "Could not read the changes.")
-                .explanation(message)
-                .on_retry(retry(handle))
-                .into_any_element()
+    } else {
+        match panel_view(git) {
+            PanelView::Loading => note("Reading the changes", "", &theme),
+            PanelView::NotRepository => EmptyState::new(
+                "source-control-folder",
+                "This folder is not a Git repository.",
+            )
+            .icon(IconName::GitBranch)
+            .explanation("Source control needs Git. You can keep working in the folder as it is.")
+            .into_any_element(),
+            PanelView::Failed { message } => {
+                ErrorState::new("source-control-failed", "Could not read the changes.")
+                    .explanation(message)
+                    .on_retry(retry(handle))
+                    .into_any_element()
+            }
+            PanelView::Ready(panel) => panel_body(shell, handle, &panel, &theme, sync_offered),
         }
-        PanelView::Ready(panel) => panel_body(shell, handle, &panel, &theme, sync_offered),
     };
-    ScrollArea::new("source-control-scroll")
-        .child(body)
+    div()
+        .flex_1()
+        .min_h_0()
+        .child(ScrollArea::new("source-control-scroll").child(body))
         .into_any_element()
 }
 
@@ -473,7 +1142,11 @@ fn change_row(row: &ChangeRow, kind: Group, ctx: &Rows) -> AnyElement {
                 .child(row.letter),
         )
         .children(row_actions(row, kind, ctx));
-    item.trailing(trailing).into_any_element()
+    let selector = format!("source-control-row-{kind:?}-{}", row.path);
+    div()
+        .debug_selector(move || selector.clone())
+        .child(item.trailing(trailing))
+        .into_any_element()
 }
 
 /// The diff a row opens: the staged side for the staged group, the working tree otherwise. A conflict
@@ -537,15 +1210,15 @@ fn row_actions(row: &ChangeRow, kind: Group, ctx: &Rows) -> Vec<AnyElement> {
 }
 
 fn stage_button(row: &ChangeRow, staged: bool, ctx: &Rows) -> AnyElement {
-    let (icon, name) = if staged {
-        (IconName::Minus, format!("Unstage {}", row.name))
+    let (icon, name, verb) = if staged {
+        (IconName::Minus, format!("Unstage {}", row.name), "unstage")
     } else {
-        (IconName::Plus, format!("Stage {}", row.name))
+        (IconName::Plus, format!("Stage {}", row.name), "stage")
     };
     let path = row.path.clone();
     let handle = ctx.handle.clone();
     IconButton::new(
-        SharedString::from(format!("source-control-stage-{}", row.path)),
+        SharedString::from(format!("source-control-{verb}-{}", row.path)),
         icon,
         name,
     )

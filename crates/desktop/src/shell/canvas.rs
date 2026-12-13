@@ -204,11 +204,16 @@ fn conversation(
     {
         return service_down_page(notice, shell);
     }
+    // A diff opened from Source control or Files takes the Canvas over the workspace, session or home view.
+    if matches!(
+        model.canvas(),
+        Canvas::Workspace(_) | Canvas::Session(_) | Canvas::Home(Mode::Workspaces)
+    ) && let Some(diff) = pages.diff
+    {
+        return diff;
+    }
     // The start page is laid out from the top, so it is not centred in a box either.
     if let Canvas::Workspace(_) = model.canvas() {
-        if let Some(diff) = pages.diff {
-            return diff;
-        }
         return match pages.start {
             Some(frame) => start_page::start_page(frame, window, cx),
             None => placeholder(
@@ -468,6 +473,8 @@ fn region_column_with_width(
         .w(px(width))
         .min_w(px(region.min_width()))
         .h_full()
+        .min_h_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         // Session summary integrates visually with the chat without a vertical divider.
@@ -499,6 +506,8 @@ fn overlay_panel(
         .bottom_0()
         .right_0()
         .w(px(region.default_width()))
+        .min_h_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .bg(theme.palette.surface.overlay)

@@ -198,7 +198,7 @@ impl RenderOnce for ProjectSidebarTabs {
                 .cursor_pointer()
                 .when(is_selected, |el| el.bg(p.fill.selected_canvas))
                 .when(!is_selected, |el| {
-                    el.hover(move |s| s.bg(p.fill.hover_canvas))
+                    el.hover(move |s| s.bg(p.fill.hover_canvas).text_color(p.text.primary))
                 })
                 .active(move |s| s.bg(p.fill.pressed_canvas))
                 .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
@@ -282,6 +282,65 @@ mod tests {
         let sessions = cx.debug_bounds("tab-1").expect("tab is drawn").center();
         cx.simulate_click(sessions, gpui::Modifiers::none());
         assert_eq!(*chosen.borrow(), vec![1, 1]);
+    }
+
+    #[gpui::test]
+    fn clicking_every_core_tab_and_pressing_space_selects_it(cx: &mut gpui::TestAppContext) {
+        let chosen = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| StatefulTabsHarness {
+            selected: 0,
+            chosen: chosen.clone(),
+        });
+        cx.run_until_parked();
+
+        for (index, selector) in [(1, "tab-1"), (2, "tab-2"), (3, "tab-3"), (0, "tab-0")] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                view.read_with(cx, |harness, _| harness.selected),
+                index,
+                "clicking {selector} selects it"
+            );
+        }
+        assert_eq!(*chosen.borrow(), vec![1, 2, 3, 0]);
+
+        cx.update(|window, cx| window.focus_next(cx));
+        press_key(cx, "right");
+        press_key(cx, "right");
+        press_key(cx, "space");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |harness, _| harness.selected),
+            2,
+            "space activates the focused tab"
+        );
+    }
+
+    /// Hosts the core tabs and updates its selected index whenever `on_select` fires.
+    struct StatefulTabsHarness {
+        selected: usize,
+        chosen: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl gpui::Render for StatefulTabsHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let chosen = self.chosen.clone();
+            let this = cx.entity().downgrade();
+            div().child(
+                ProjectSidebarTabs::new("tabs-stateful", core_tabs(2, 1))
+                    .selected(self.selected)
+                    .on_select(move |index, _, cx| {
+                        chosen.borrow_mut().push(index);
+                        let _ = this.update(cx, |harness, cx| {
+                            harness.selected = index;
+                            cx.notify();
+                        });
+                    }),
+            )
+        }
     }
 
     /// Hosts the core tabs with Files selected and records every selection.

@@ -112,3 +112,45 @@ fn the_remove_action_is_absent_without_the_projects_capability(cx: &mut TestAppC
         "Remove project is drawn without projects/1"
     );
 }
+
+#[gpui::test]
+fn remove_project_works_while_a_session_is_open(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::ProjectEditsOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![
+            crate::service::fixtures::agent("s1", "w1", 10),
+        ]))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s1", cx);
+        shell
+            .model
+            .toggle_region(crate::model::regions::Region::ProjectSidebar);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        rig.shell.read_with(cx, |shell, _| shell
+            .model()
+            .selected_workspace()
+            .map(str::to_owned)),
+        None
+    );
+
+    click(cx, "button:project-remove");
+    draw(cx);
+    assert!(cx.debug_bounds("dialog-action").is_some());
+    click(cx, "dialog-action");
+    let (params, reply) = next_remove(&mut rig);
+    assert_eq!(params.project, "p1");
+    let _ = reply.send(Ok(project("p1", "alpha")));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("dialog-action").is_none());
+}
