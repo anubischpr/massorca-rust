@@ -14,6 +14,8 @@ fn run_row(id: &str) -> OrchestrationRunRow {
     OrchestrationRunRow {
         id: id.to_owned(),
         title: "parser".to_owned(),
+        project_id: None,
+        base_workspace_id: None,
         created_at: AT,
     }
 }
@@ -45,6 +47,7 @@ fn create_run(store: &Store, request: &str, run: &str, terminal: Option<&str>) {
     let change = OrchestrationChange::CreateRun {
         run: run_row(run),
         terminal: terminal.map(str::to_owned),
+        session_id: None,
     };
     let outcome = apply(store, request, "orchestration.run_create", change);
     assert!(
@@ -155,6 +158,7 @@ fn receipts_outlive_every_reset_so_a_retried_reset_clears_nothing_new() {
         OrchestrationChange::CreateRun {
             run: run_row("run-again"),
             terminal: None,
+            session_id: None,
         },
     );
     assert!(
@@ -164,14 +168,14 @@ fn receipts_outlive_every_reset_so_a_retried_reset_clears_nothing_new() {
     assert_eq!(store.orchestration_run("run-again").expect("run"), None);
 }
 
-/// Our step's id, from the migrations folder.
-fn our_step_id() -> String {
+/// A step's id, from the migrations folder.
+fn step_id(suffix: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let name = std::fs::read_dir(dir)
         .expect("the migrations folder")
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .find(|name| name.ends_with("_orchestration_runs.sql"))
-        .expect("the orchestration step");
+        .find(|name| name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing migration ending with {suffix}"));
     name.split('_').next().expect("the id").to_owned()
 }
 
@@ -181,22 +185,97 @@ fn the_step_applies_on_a_store_that_already_has_a_later_step() {
     let path = dir.path().join("store.sqlite");
     drop(Store::open(&path).expect("a fresh store"));
     {
-        // A store from a build that had a later step but not this one.
+        // A store from a build that had a later step but not the orchestration steps.
         let connection = rusqlite::Connection::open(&path).expect("open");
         connection
             .execute_batch(
                 "DROP TABLE orchestration_requests; DROP TABLE orchestration_bindings; DROP TABLE orchestration_tasks; DROP TABLE orchestration_runs; INSERT INTO store_migrations (id, applied_at) VALUES ('9990-209912312359', 0);",
             )
             .expect("strip the step");
-        connection
-            .execute(
-                "DELETE FROM store_migrations WHERE id = ?1",
-                [our_step_id()],
-            )
-            .expect("forget the step");
+        for suffix in [
+            "_orchestration_runs.sql",
+            "_orchestration_scope_and_sessions.sql",
+        ] {
+            connection
+                .execute(
+                    "DELETE FROM store_migrations WHERE id = ?1",
+                    [step_id(suffix)],
+                )
+                .expect("forget the step");
+        }
     }
 
     let store = Store::open(&path).expect("the store reopens");
     create_run(&store, "r1", "run-1", None);
     assert_eq!(store.orchestration_runs().expect("runs").len(), 1);
+}
+
+#[test]
+fn migration_0250_preserves_legacy_runs_and_migrates_terminal_bindings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("store.sqlite");
+    drop(Store::open(&path).expect("a fresh store"));
+    {
+        // Roll the orchestration schema back to pre-0250 (0190 shape) with existing rows.
+        let connection = rusqlite::Connection::open(&path).expect("open");
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP TABLE orchestration_bindings;
+                 DROP TABLE orchestration_tasks;
+                 DROP TABLE orchestration_runs;
+                 CREATE TABLE orchestration_runs (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE orchestration_tasks (
+                     id TEXT PRIMARY KEY,
+                     run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     body TEXT NOT NULL DEFAULT '',
+                     status TEXT NOT NULL DEFAULT 'pending'
+                         CHECK(status IN ('pending','ready','dispatched','completed','failed','blocked')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE orchestration_bindings (
+                     terminal_id TEXT PRIMARY KEY,
+                     run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+                     bound_at INTEGER NOT NULL
+                 );
+                 INSERT INTO orchestration_runs (id, title, created_at) VALUES ('legacy-run', 'wire', 42);
+                 INSERT INTO orchestration_bindings (terminal_id, run_id, bound_at) VALUES ('term-legacy', 'legacy-run', 43);",
+            )
+            .expect("downgrade to 0190");
+        connection
+            .execute(
+                "DELETE FROM store_migrations WHERE id = ?1",
+                [step_id("_orchestration_scope_and_sessions.sql")],
+            )
+            .expect("forget 0250");
+    }
+
+    let store = Store::open(&path).expect("reopen and apply 0250");
+    let run = store
+        .orchestration_run("legacy-run")
+        .expect("query")
+        .expect("legacy run exists");
+    assert_eq!(run.title, "wire");
+    assert_eq!(run.project_id, None);
+    assert_eq!(run.base_workspace_id, None);
+    assert_eq!(
+        store
+            .orchestration_bound_run("term-legacy")
+            .expect("bound run")
+            .map(|r| r.id),
+        Some("legacy-run".to_owned())
+    );
+    let bindings = store
+        .orchestration_run_bindings("legacy-run")
+        .expect("bindings");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].id, "term:term-legacy");
+    assert_eq!(bindings[0].terminal_id.as_deref(), Some("term-legacy"));
+    assert_eq!(bindings[0].session_id, None);
 }
