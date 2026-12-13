@@ -884,6 +884,50 @@ impl Agents {
         requested.unwrap_or_else(|| self.trust_vendor_homes_enabled())
     }
 
+    const TEAMWORK_ENV_KEYS: [&'static str; 4] = [
+        "MASSORCA_RUN_ID",
+        "MASSORCA_TASK_ID",
+        "MASSORCA_DISPATCH_ID",
+        "MASSORCA_ROLE",
+    ];
+
+    /// Starts a flat (`parent_id = None`), terminal-backed Teamwork session (`teamwork/1`, decision 0259).
+    ///
+    /// Caller-supplied `params.env` still undergoes `check_caller_env`, while server-controlled `teamwork_env`
+    /// (`MASSORCA_RUN_ID`, `MASSORCA_TASK_ID`, `MASSORCA_DISPATCH_ID`, `MASSORCA_ROLE`) is merged afterward.
+    /// Vault secrets are withheld whenever the caller is a `Principal::Run` (`self.caller().is_some()`).
+    pub fn start_teamwork_session(
+        &self,
+        params: AgentStartParams,
+        teamwork_env: BTreeMap<String, String>,
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
+        for key in teamwork_env.keys() {
+            if !Self::TEAMWORK_ENV_KEYS.iter().any(|allowed| allowed == key) {
+                return Err(AgentError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!("unexpected teamwork environment variable `{key}`"),
+                ));
+            }
+        }
+        let effective_grant = if self.caller().is_some() {
+            SecretGrant::Withhold(
+                "vault secrets go only to runs the owner's own client starts, not an agent run",
+            )
+        } else {
+            grant
+        };
+        self.start_session_inner(
+            params,
+            None,
+            effective_grant,
+            RunStart::Terminal,
+            None,
+            &[],
+            Some(&teamwork_env),
+        )
+    }
+
     /// Starts a session, delegated from `parent` when one is given (0055); a child of a run holding secrets is marked
     /// as holding them too.
     pub(crate) fn start_session(
@@ -917,6 +961,19 @@ impl Agents {
         fork: Option<&ForkFrom>,
         attachments: &[String],
     ) -> Result<AgentSession, AgentError> {
+        self.start_session_inner(params, parent, grant, run, fork, attachments, None)
+    }
+
+    fn start_session_inner(
+        &self,
+        params: AgentStartParams,
+        parent: Option<&AgentSessionRow>,
+        grant: SecretGrant,
+        run: RunStart,
+        fork: Option<&ForkFrom>,
+        attachments: &[String],
+        teamwork_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<AgentSession, AgentError> {
         let chat = matches!(run, RunStart::Chat(_));
         // A fork's conversation is a copy of its source's, so it holds what the source holds (decision 0168).
         let parent_holds = parent.is_some_and(|parent| parent.holds_secrets)
@@ -942,7 +999,17 @@ impl Agents {
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
         let caller_args = standing.args_with(&params.args);
-        let run_env = standing.env_for(grant, &params.env);
+        let mut run_env = standing.env_for(grant, &params.env);
+        let mut is_orchestrator_teamwork = false;
+        if let Some(extra) = teamwork_env {
+            is_orchestrator_teamwork =
+                extra.get("MASSORCA_ROLE").map(String::as_str) == Some("orchestrator");
+            for (key, value) in extra {
+                if Self::TEAMWORK_ENV_KEYS.iter().any(|allowed| allowed == key) {
+                    run_env.env.insert(key.clone(), value.clone());
+                }
+            }
+        }
         let requested_mode = if parent.is_none() && params.read_only {
             match params.permission_mode.as_deref() {
                 Some(mode) => {
@@ -1012,6 +1079,7 @@ impl Agents {
             None => None,
         };
         if !params.read_only
+            && !is_orchestrator_teamwork
             && keeps_one_writer(workspace.kind)
             && let Some(holder) = self.live_writer(&workspace.id, group.as_deref())?
         {
@@ -7621,5 +7689,174 @@ mod extension_runtime_tests {
         assert_eq!(resumed.permission_mode.as_deref(), Some("read-only"));
         assert_eq!(resumed.pending_permission_mode, None);
         agents.stop(&resumed.id, true).unwrap();
+    }
+
+    #[test]
+    fn start_teamwork_session_is_flat_checks_caller_env_and_injects_teamwork_env() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, ws_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let kinds = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds).unwrap();
+        let env_dump = profile.path().join("tw_env.txt");
+        #[cfg(windows)]
+        let prog = {
+            let dump_ps = env_dump.to_string_lossy().replace('\'', "''");
+            let ps_path = profile.path().join("tw_probe.ps1");
+            std::fs::write(
+                &ps_path,
+                format!(
+                    "Set-Content -NoNewline -LiteralPath '{dump_ps}' ($env:MASSORCA_RUN_ID + '|' + $env:MASSORCA_TASK_ID + '|' + $env:MASSORCA_DISPATCH_ID + '|' + $env:MASSORCA_ROLE)\r\n\
+                     Start-Sleep -Seconds 30\r\n"
+                ),
+            )
+            .unwrap();
+            let cmd = profile.path().join("tw_probe.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            let sh_path = profile.path().join("tw_probe.sh");
+            std::fs::write(
+                &sh_path,
+                format!(
+                    "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$MASSORCA_RUN_ID\" \"$MASSORCA_TASK_ID\" \"$MASSORCA_DISPATCH_ID\" \"$MASSORCA_ROLE\" > \"{}\"\nsleep 30\n",
+                    env_dump.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+        std::fs::write(
+            kinds.join("tw-probe.json"),
+            json!({
+                "id": "tw-probe",
+                "name": "TW Probe",
+                "program": [prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" },
+                "permission_modes": [
+                    { "id": "plan", "label": "Plan", "args": ["--mode", "plan"] },
+                    { "id": "auto", "label": "Auto", "args": ["--mode", "auto"] }
+                ],
+                "default_permission_mode": "auto"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let project_id = agents
+            .store()
+            .get_workspace(&ws_id)
+            .unwrap()
+            .unwrap()
+            .project_id;
+        let scoped = agents.for_caller(Some(Arc::new(crate::RunIdentity {
+            session: "caller-coord".to_owned(),
+            workspace: ws_id.clone(),
+            project: project_id,
+            workspace_only: true,
+        })));
+
+        let mut bad_caller_env = BTreeMap::new();
+        bad_caller_env.insert("MASSORCA_RUN_ID".to_owned(), "spoof".to_owned());
+        let bad = scoped
+            .start_teamwork_session(
+                AgentStartParams {
+                    account: None,
+                    workspace: Some(ws_id.clone()),
+                    kind: "tw-probe".to_owned(),
+                    prompt: None,
+                    args: Vec::new(),
+                    env: bad_caller_env,
+                    read_only: false,
+                    title: None,
+                    cols: None,
+                    rows: None,
+                    request_id: None,
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
+                    wire_prompt: None,
+                },
+                BTreeMap::new(),
+                SecretGrant::Provide,
+            )
+            .unwrap_err();
+        assert_eq!(bad.code, codes::REQUEST_INVALID_PARAMS);
+
+        let mut tw_env = BTreeMap::new();
+        tw_env.insert("MASSORCA_RUN_ID".to_owned(), "run-tw-1".to_owned());
+        tw_env.insert("MASSORCA_TASK_ID".to_owned(), "task-tw-1".to_owned());
+        tw_env.insert("MASSORCA_DISPATCH_ID".to_owned(), "disp-tw-1".to_owned());
+        tw_env.insert("MASSORCA_ROLE".to_owned(), "explorer".to_owned());
+
+        let started = scoped
+            .start_teamwork_session(
+                AgentStartParams {
+                    account: None,
+                    workspace: Some(ws_id),
+                    kind: "tw-probe".to_owned(),
+                    prompt: Some("Read PROMPT.md".to_owned()),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    read_only: true,
+                    title: None,
+                    cols: None,
+                    rows: None,
+                    request_id: None,
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    trust_vendor_home: None,
+                    unlisted: false,
+                    side_question_of: None,
+                    wire_prompt: None,
+                },
+                tw_env,
+                SecretGrant::Provide,
+            )
+            .expect("start_teamwork_session succeeds");
+        assert!(started.parent_id.is_none(), "teamwork session must be flat");
+        assert!(started.read_only);
+        assert_eq!(started.permission_mode.as_deref(), Some("plan"));
+        assert!(started.secrets_withheld.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let dumped = loop {
+            if let Ok(text) = std::fs::read_to_string(&env_dump)
+                && text.contains("run-tw-1")
+            {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for tw_env");
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(dumped, "run-tw-1|task-tw-1|disp-tw-1|explorer");
+        let _ = agents.stop(&started.id, true);
     }
 }
