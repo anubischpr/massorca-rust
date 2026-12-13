@@ -71,11 +71,18 @@ fn transcript_rows_inner(
             wire::ChatItemBody::Turn(turn) if turn.state != wire::TurnState::Running
         )
     });
+    #[derive(Clone)]
+    struct NextUserAnswer {
+        user_index: usize,
+        summary: String,
+        has_reply_to: bool,
+    }
+
     let mut historical = vec![false; items.len()];
-    let mut next_user_answer: Vec<Option<String>> = vec![None; items.len()];
+    let mut next_user_answer: Vec<Option<NextUserAnswer>> = vec![None; items.len()];
     let mut later_prose_or_turn = false;
     let mut later_turn = false;
-    let mut latest_user_text: Option<&str> = None;
+    let mut latest_user: Option<(usize, &str, bool)> = None;
     for (index, item) in items.iter().enumerate().rev() {
         let turn_ended = item
             .turn
@@ -86,16 +93,20 @@ fn transcript_rows_inner(
             wire::ChatItemBody::Turn(_) => later_turn,
             _ => later_prose_or_turn || turn_ended || latest_turn_ended,
         };
-        if let Some(answer) = latest_user_text {
-            next_user_answer[index] = Some(summarize_answer(answer));
+        if let Some((user_index, answer, has_reply_to)) = latest_user {
+            next_user_answer[index] = Some(NextUserAnswer {
+                user_index,
+                summary: summarize_answer(answer),
+                has_reply_to,
+            });
         }
         match &item.body {
             wire::ChatItemBody::AssistantMessage { .. } => {
                 later_prose_or_turn = true;
             }
-            wire::ChatItemBody::UserMessage { text, .. } => {
+            wire::ChatItemBody::UserMessage { text, reply_to } => {
                 later_prose_or_turn = true;
-                latest_user_text = Some(text.as_str());
+                latest_user = Some((index, text.as_str(), reply_to.is_some()));
             }
             wire::ChatItemBody::Turn(_) => {
                 later_prose_or_turn = true;
@@ -106,6 +117,7 @@ fn transcript_rows_inner(
     }
 
     let mut cards = secrets.iter().peekable();
+    let mut consumed_user_answers = vec![false; items.len()];
     let mut rows: Vec<TranscriptRow> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         while let Some(card) = cards.next_if(|card| card.at_ms < item.at_ms) {
@@ -113,13 +125,25 @@ fn transcript_rows_inner(
         }
         let settle = !session_working || historical[index];
         if let wire::ChatItemBody::AssistantMessage { text, .. } = &item.body {
-            rows.extend(assistant_message_rows(
+            let answer = next_user_answer[index].as_ref();
+            let (assistant_rows, has_question) = assistant_message_rows(
                 &item.id,
                 text,
                 settle,
-                next_user_answer[index].as_deref(),
+                answer.map(|next| next.summary.as_str()),
                 tracking,
-            ));
+            );
+            if has_question
+                && let Some(answer) = answer
+                && !answer.has_reply_to
+            {
+                consumed_user_answers[answer.user_index] = true;
+            }
+            rows.extend(assistant_rows);
+        } else if matches!(&item.body, wire::ChatItemBody::UserMessage { .. })
+            && consumed_user_answers[index]
+        {
+            // Already surfaced inside the preceding settled `massorca-question` card.
         } else {
             rows.extend(item_row(item, settle));
         }
@@ -156,16 +180,19 @@ fn assistant_message_rows(
     settle: bool,
     answered_with: Option<&str>,
     tracking: Option<QuestionTracking<'_>>,
-) -> Vec<TranscriptRow> {
+) -> (Vec<TranscriptRow>, bool) {
     let segments = split_massorca_questions(text, settle);
     let has_question = segments
         .iter()
         .any(|seg| matches!(seg, MessageSegment::Question(_)));
     if !has_question {
-        return vec![TranscriptRow::Prose {
-            id: SharedString::from(item_id.to_owned()),
-            text: SharedString::from(text.to_owned()),
-        }];
+        return (
+            vec![TranscriptRow::Prose {
+                id: SharedString::from(item_id.to_owned()),
+                text: SharedString::from(text.to_owned()),
+            }],
+            false,
+        );
     }
 
     let mut rows = Vec::with_capacity(segments.len());
@@ -225,7 +252,7 @@ fn assistant_message_rows(
             }
         }
     }
-    rows
+    (rows, true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1891,11 +1918,165 @@ mod tests {
             None,
         );
         let answered_rows = transcript_rows_for_activity(&answered_transcript, &[], false);
+        assert_eq!(ids(&answered_rows), ["a1", "a1-q-0", "a1-p-1"]);
+        assert!(
+            !answered_rows
+                .iter()
+                .any(|row| matches!(row, TranscriptRow::UserMessage { .. }))
+        );
         assert!(matches!(
             &answered_rows[1],
             TranscriptRow::Question { question, .. }
                 if question.state == QuestionState::Answered
                     && question.answer_summary.as_deref() == Some("Fallback to OTP · Note: log telemetry")
+        ));
+    }
+
+    #[test]
+    fn answered_massorca_question_hides_only_its_direct_reply_not_followups_or_quoted_replies() {
+        let q_md = "```massorca-question\nquestion: Deploy strategy?\n- Canary\n- Blue/green\n```";
+
+        // 1. Direct answer `u1` is suppressed while subsequent user follow-up `u2` still renders.
+        let with_followup = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: q_md.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u1",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Canary".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+                item(
+                    "u2",
+                    3,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Also check metrics".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+            ],
+            None,
+        );
+        let rows = transcript_rows_for_activity(&with_followup, &[], false);
+        assert_eq!(ids(&rows), ["a1-q-0", "u2"]);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Question { question, .. }
+                if question.state == QuestionState::Answered
+                    && question.answer_summary.as_deref() == Some("Canary")
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::UserMessage { text, .. } if text.as_ref() == "Also check metrics"
+        ));
+
+        // 2. Normal assistant prose without a `massorca-question` keeps the following UserMessage.
+        let plain_prose = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Ready when you are.".to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u1",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Let's start".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+            ],
+            None,
+        );
+        let plain_rows = transcript_rows_for_activity(&plain_prose, &[], false);
+        assert_eq!(ids(&plain_rows), ["a1", "u1"]);
+        assert!(matches!(&plain_rows[1], TranscriptRow::UserMessage { .. }));
+
+        // 3. Explicit quoted `reply_to` user message remains visible even when settling a question.
+        let quoted_reply = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: q_md.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u1",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Use Canary first".to_owned(),
+                        reply_to: Some(wire::ChatReplyRef {
+                            item_id: "a1".to_owned(),
+                            speaker: "Assistant".to_owned(),
+                            preview: "Deploy strategy?".to_owned(),
+                            is_excerpt: true,
+                        }),
+                    },
+                ),
+            ],
+            None,
+        );
+        let quoted_rows = transcript_rows_for_activity(&quoted_reply, &[], false);
+        assert_eq!(ids(&quoted_rows), ["a1-q-0", "u1"]);
+        assert!(matches!(
+            &quoted_rows[0],
+            TranscriptRow::Question { question, .. } if question.state == QuestionState::Answered
+        ));
+        assert!(matches!(&quoted_rows[1], TranscriptRow::UserMessage { .. }));
+
+        // 4. Question followed by another assistant prose message still consumes `u1` cleanly.
+        let trailing_assistant = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: q_md.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "a2",
+                    2,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Waiting on your choice.".to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u1",
+                    3,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Blue/green".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+            ],
+            None,
+        );
+        let trailing_rows = transcript_rows_for_activity(&trailing_assistant, &[], false);
+        assert_eq!(ids(&trailing_rows), ["a1-q-0", "a2"]);
+        assert!(matches!(
+            &trailing_rows[0],
+            TranscriptRow::Question { question, .. }
+                if question.state == QuestionState::Answered
+                    && question.answer_summary.as_deref() == Some("Blue/green")
         ));
     }
 

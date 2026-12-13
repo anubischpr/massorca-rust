@@ -2003,6 +2003,15 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
             .is_some()
     );
     assert!(cx.debug_bounds("question-card-grill-1-q-0").is_none());
+    // Prose copy button is present, while the consumed question answer is not duplicated as a separate user bubble.
+    assert!(
+        cx.debug_bounds("icon-button:transcript-copy-grill-1")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("icon-button:transcript-copy-user-reply")
+            .is_none()
+    );
 }
 
 #[gpui::test]
