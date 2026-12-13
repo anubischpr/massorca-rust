@@ -463,6 +463,14 @@ pub(super) struct SwarmWorkerSelection {
     pub(super) tier: TaskTier,
 }
 
+/// Complete smart-routing result for a Teamwork dispatch (`teamwork/1`).
+#[derive(Debug, Clone)]
+pub(crate) struct TeamworkWorkerSelection {
+    pub(crate) kind: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+}
+
 /// An eligible startable kind and the resolved account id `start_session` uses for it (`None` when host/no-account).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KindCandidate {
@@ -847,6 +855,87 @@ pub(super) fn route_swarm_worker(
         model,
         effort,
         tier,
+    })
+}
+
+/// Selects the best installed agent kind, model, and effort for a Teamwork worker (`teamwork/1`, decision 0259),
+/// reusing `decide_for_kinds_with_loads`, `TaskProfile::assess`, active working counts, and `UsageBook` snapshots
+/// (excluding kinds at `>= 90%` utilization).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared teamwork selector across agents, store, task context, usage snapshots, batch loads, and exclusions"
+)]
+pub(crate) fn route_teamwork_worker(
+    agents: &Agents,
+    store: &Store,
+    project_id: Option<&str>,
+    role: &str,
+    brief: &str,
+    read_only: bool,
+    fallback_kind: Option<&str>,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    exclude_kinds: &[&str],
+) -> Result<TeamworkWorkerSelection, ErrorBody> {
+    let profile = TaskProfile::assess(brief, Some(role), read_only);
+    let pool = agents.routable_kinds(project_id).map_err(ErrorBody::from)?;
+    let candidates: Vec<KindCandidate> = pool
+        .into_iter()
+        .filter(|entry| {
+            !exclude_kinds
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&entry.kind))
+        })
+        .map(|entry| KindCandidate {
+            kind: entry.kind,
+            account: entry.account,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(ErrorBody::new(
+            codes::AGENT_NO_ELIGIBLE_AGENT,
+            "no eligible installed agent kind is available for teamwork dispatch",
+        ));
+    }
+    let default = default_kind(store)?;
+    let fallback = fallback_kind.unwrap_or(&default);
+    let mut combined_loads = agents.active_working_kind_counts();
+    for (kind, count) in batch_loads {
+        *combined_loads.entry(kind.clone()).or_insert(0) += *count;
+    }
+    let (winner, _decision) = decide_for_kinds_with_loads(
+        &candidates,
+        fallback,
+        &default,
+        snapshots,
+        now_ms,
+        &combined_loads,
+    )?;
+    let winner_account = candidates
+        .iter()
+        .find(|c| c.kind == winner.kind)
+        .and_then(|c| c.account.as_deref());
+    let (model, effort) = match agents.declared_kind(&winner.kind) {
+        Ok(decl) => select_model_and_effort_for_agents(
+            agents,
+            &decl,
+            winner_account,
+            profile,
+            explicit_model,
+            explicit_effort,
+        ),
+        Err(_) => (
+            explicit_model.map(str::to_owned),
+            explicit_effort.map(str::to_owned),
+        ),
+    };
+    Ok(TeamworkWorkerSelection {
+        kind: winner.kind,
+        model,
+        effort,
     })
 }
 

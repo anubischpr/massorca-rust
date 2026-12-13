@@ -429,6 +429,62 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             ),
         ),
         command(
+            "orchestration.dispatch",
+            "Dispatch a Teamwork agent for a task with file-backed PROMPT.md and worktree/path isolation",
+            "orchestration.dispatch",
+            object(
+                &["task"],
+                json!({
+                    "run": text,
+                    "terminal": text,
+                    "session_id": text,
+                    "task": text,
+                    "role": { "type": "string", "enum": ROLES },
+                    "kind": text,
+                    "model": text,
+                    "effort": text,
+                    "owned_paths": text_array,
+                    "dry_run": boolean,
+                    "preview_preamble": boolean,
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "orchestration.dispatch-list",
+            "List dispatches of an orchestration run",
+            "orchestration.dispatch_list",
+            object(
+                &[],
+                json!({
+                    "run": text,
+                    "terminal": text,
+                    "session_id": text,
+                    "task_id": text,
+                    "status": { "type": "string", "enum": ["starting", "running", "completed", "failed", "cancelled", "lost"] }
+                }),
+            ),
+        ),
+        command(
+            "orchestration.rotate",
+            "Rotate the Teamwork orchestrator with a durable handoff artifact while active workers keep running",
+            "orchestration.rotate",
+            object(
+                &[],
+                json!({
+                    "run": text,
+                    "terminal": text,
+                    "session_id": text,
+                    "summary": text,
+                    "next_steps": text,
+                    "kind": text,
+                    "model": text,
+                    "effort": text,
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
             "orchestration.request-show",
             "Show whether an orchestration mutation with this request id took effect",
             "orchestration.request_show",

@@ -5,9 +5,12 @@
 pub(super) mod commands;
 
 mod artifacts;
+mod dispatch;
 mod gates;
 mod messages;
 mod milestones;
+mod preamble;
+mod rotate;
 mod runs;
 mod tasks;
 
@@ -203,6 +206,27 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         )?,
         methods.register(
             Owner::Core,
+            orchestration::DISPATCH,
+            teamwork,
+            write,
+            dispatch::dispatch,
+        )?,
+        methods.register(
+            Owner::Core,
+            orchestration::DISPATCH_LIST,
+            teamwork,
+            read,
+            dispatch::dispatch_list,
+        )?,
+        methods.register(
+            Owner::Core,
+            orchestration::ROTATE,
+            teamwork,
+            write,
+            rotate::rotate,
+        )?,
+        methods.register(
+            Owner::Core,
             orchestration::REQUEST_SHOW,
             cap1,
             read,
@@ -360,6 +384,13 @@ pub(super) fn apply(
         OrchestrationOutcome::ArtifactNotFound(a) => Err(artifact_not_found(&a)),
         OrchestrationOutcome::MessageNotFound(m) => {
             Err(invalid(format!("no orchestration message `{m}` in run")))
+        }
+        OrchestrationOutcome::CircuitBroken(task) => Err(ErrorBody::new(
+            codes::ORCHESTRATION_CIRCUIT_BROKEN,
+            format!("task `{task}` is circuit-broken"),
+        )),
+        OrchestrationOutcome::InvalidTransition(msg) => {
+            Err(ErrorBody::new(codes::ORCHESTRATION_INVALID_TRANSITION, msg))
         }
     }
 }
@@ -634,8 +665,12 @@ pub(super) async fn check_selector_place_scope(
             require_run_scope(&principal, &method, Some(&ws_id), proj.as_deref())?;
         }
         if let Some(ref sel) = sess_sel {
-            let Ok(session) = host_agents.show(sel) else {
-                return Err(require_run_scope(&principal, &method, None, None).unwrap_err());
+            let session = match host_agents.show(sel) {
+                Ok(session) => session,
+                Err(err) => {
+                    require_run_scope(&principal, &method, None, None)?;
+                    return Err(ErrorBody::from(err));
+                }
             };
             let proj = workspace_project(store, &session.workspace_id)?;
             require_run_scope(

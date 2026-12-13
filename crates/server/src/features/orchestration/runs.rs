@@ -378,8 +378,12 @@ pub(super) async fn run_current(
                 require_run_scope(&principal, method, Some(&ws_id), proj.as_deref())?;
             }
             if let Some(ref sess_sel) = session_param {
-                let Ok(session) = host_agents.show(sess_sel) else {
-                    return Err(require_run_scope(&principal, method, None, None).unwrap_err());
+                let session = match host_agents.show(sess_sel) {
+                    Ok(session) => session,
+                    Err(err) => {
+                        require_run_scope(&principal, method, None, None)?;
+                        return Err(ErrorBody::from(err));
+                    }
                 };
                 let proj = workspace_project(store, &session.workspace_id)?;
                 require_run_scope(

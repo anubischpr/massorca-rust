@@ -79,7 +79,7 @@ pub(super) async fn task_create(
     let max_attempts = params.max_attempts.unwrap_or(CIRCUIT_BREAK_FAILURES).max(1);
     let priority = params.priority.unwrap_or(0);
     let depends_on = params.depends_on;
-    let owned_paths = params.owned_paths;
+    let owned_paths = super::dispatch::normalize_owned_paths(&params.owned_paths)?;
 
     let selector = params.selector;
     let mut hash_obj = serde_json::Map::from_iter([

@@ -1,0 +1,1193 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use massorca_core_store::{
+    OrchestrationChange, OrchestrationDispatchRow, ProjectKind as StoreProjectKind, Store, new_id,
+    now_ms,
+};
+use massorca_core_workspace::RemovalWaivers;
+use massorca_protocol::methods::agents::AgentStartParams;
+use massorca_protocol::methods::events::TOPIC_WORKSPACE_CREATED;
+use massorca_protocol::methods::orchestration::{
+    self, DispatchList, DispatchListParams, DispatchParams, DispatchPreview, DispatchResult,
+    DispatchStatus, OrchestrationRole,
+};
+use massorca_protocol::methods::workspaces::WorkspaceCreateParams;
+use massorca_protocol::{ErrorBody, codes};
+use serde_json::{Value, json};
+
+use crate::context::{AppState, RequestCtx};
+use crate::features::agent_routing;
+use crate::features::teams::{blocking, invalid, optional_text, store_error};
+use crate::features::workspace_domain::{blocking as ws_blocking, for_mutation_in, publish_in};
+use crate::features::workspaces::remove_workspace;
+use crate::permission::require_run_scope;
+
+use super::{
+    apply, check_selector_place_scope, dispatch_view, earlier, params_hash, parse_json_vec,
+    preamble, publish_run_changed, request_id_of, require_receipt_scope, run_view,
+    selected_run_row,
+};
+
+static DISPATCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn short_id(id: &str) -> String {
+    let clean: String = id.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+    let start = clean.len().saturating_sub(10);
+    clean[start..].to_ascii_lowercase()
+}
+
+pub(super) fn run_slug(run_id: &str) -> String {
+    let clean: String = run_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if clean.is_empty() {
+        "run".to_owned()
+    } else {
+        let start = clean.len().saturating_sub(12);
+        clean[start..].to_ascii_lowercase()
+    }
+}
+
+pub(super) fn normalize_owned_paths(raw: &[String]) -> Result<Vec<String>, ErrorBody> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("owned_paths entries must not be empty"));
+        }
+        if trimmed.contains('\0') {
+            return Err(invalid("owned_paths must not contain NUL characters"));
+        }
+        let slash = trimmed.replace('\\', "/");
+        if slash.starts_with('/')
+            || (slash.len() >= 2
+                && slash.as_bytes()[0].is_ascii_alphabetic()
+                && slash.as_bytes()[1] == b':')
+        {
+            return Err(invalid(format!(
+                "owned path `{entry}` must be relative to the workspace"
+            )));
+        }
+        let mut parts = Vec::new();
+        for seg in slash.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(invalid(format!(
+                    "owned path `{entry}` must not contain `..`"
+                )));
+            }
+            parts.push(seg);
+        }
+        let clean = if parts.is_empty() || parts == ["*"] || parts == ["**"] {
+            "*".to_owned()
+        } else {
+            parts.join("/")
+        };
+        if seen.insert(clean.clone()) {
+            normalized.push(clean);
+        }
+    }
+    Ok(normalized)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobAtom {
+    Lit(char),
+    AnyOne,
+    AnySeq,
+}
+
+fn parse_segment_atoms(seg: &str) -> Vec<GlobAtom> {
+    let mut atoms = Vec::with_capacity(seg.len());
+    for ch in seg.chars() {
+        match ch {
+            '*' => {
+                if !matches!(atoms.last(), Some(GlobAtom::AnySeq)) {
+                    atoms.push(GlobAtom::AnySeq);
+                }
+            }
+            '?' => atoms.push(GlobAtom::AnyOne),
+            other => atoms.push(GlobAtom::Lit(other)),
+        }
+    }
+    atoms
+}
+
+fn segment_globs_overlap(seg_a: &str, seg_b: &str) -> bool {
+    if seg_a == seg_b || seg_a == "*" || seg_b == "*" {
+        return true;
+    }
+    let a = parse_segment_atoms(seg_a);
+    let b = parse_segment_atoms(seg_b);
+    let m = a.len();
+    let n = b.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..=m).rev() {
+        for j in (0..=n).rev() {
+            if i == m && j == n {
+                continue;
+            }
+            dp[i][j] = if i < m && a[i] == GlobAtom::AnySeq {
+                dp[i + 1][j] || (j < n && dp[i][j + 1])
+            } else if j < n && b[j] == GlobAtom::AnySeq {
+                dp[i][j + 1] || (i < m && dp[i + 1][j])
+            } else if i < m && j < n {
+                let compat = matches!((a[i], b[j]), (GlobAtom::AnyOne, _) | (_, GlobAtom::AnyOne))
+                    || a[i] == b[j];
+                compat && dp[i + 1][j + 1]
+            } else {
+                false
+            };
+        }
+    }
+    dp[0][0]
+}
+
+fn glob_patterns_overlap_with_case(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if a == "*" || b == "*" {
+        return true;
+    }
+    let a_norm: Cow<'_, str> = if case_insensitive {
+        Cow::Owned(a.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(a)
+    };
+    let b_norm: Cow<'_, str> = if case_insensitive {
+        Cow::Owned(b.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(b)
+    };
+    if a_norm == b_norm {
+        return true;
+    }
+    let segs_a: Vec<&str> = a_norm.split('/').collect();
+    let segs_b: Vec<&str> = b_norm.split('/').collect();
+    let a_is_dir = segs_a
+        .last()
+        .is_some_and(|s| !s.contains('*') && !s.contains('?'));
+    let b_is_dir = segs_b
+        .last()
+        .is_some_and(|s| !s.contains('*') && !s.contains('?'));
+    let m = segs_a.len();
+    let n = segs_b.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..=m).rev() {
+        for j in (0..=n).rev() {
+            if i == m && j == n {
+                continue;
+            }
+            dp[i][j] = if i == m {
+                a_is_dir || (segs_b[j] == "**" && dp[m][j + 1])
+            } else if j == n {
+                b_is_dir || (segs_a[i] == "**" && dp[i + 1][n])
+            } else if segs_a[i] == "**" {
+                dp[i + 1][j] || dp[i][j + 1]
+            } else if segs_b[j] == "**" {
+                dp[i][j + 1] || dp[i + 1][j]
+            } else {
+                segment_globs_overlap(segs_a[i], segs_b[j]) && dp[i + 1][j + 1]
+            };
+        }
+    }
+    dp[0][0]
+}
+
+fn glob_patterns_overlap(a: &str, b: &str) -> bool {
+    glob_patterns_overlap_with_case(a, b, cfg!(any(windows, target_os = "macos")))
+}
+
+pub(super) fn paths_overlap(a: &[String], b: &[String]) -> Option<(String, String)> {
+    let a_eff: Vec<&str> = if a.is_empty() {
+        vec!["*"]
+    } else {
+        a.iter().map(String::as_str).collect()
+    };
+    let b_eff: Vec<&str> = if b.is_empty() {
+        vec!["*"]
+    } else {
+        b.iter().map(String::as_str).collect()
+    };
+    for pa in &a_eff {
+        for pb in &b_eff {
+            if glob_patterns_overlap(pa, pb) {
+                return Some(((*pa).to_owned(), (*pb).to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn load_dispatch_owned_paths(
+    profile_dir: &Path,
+    store: &Store,
+    dispatch: &OrchestrationDispatchRow,
+) -> Result<Vec<String>, ErrorBody> {
+    let override_file = preamble::owned_paths_file(profile_dir, &dispatch.run_id, &dispatch.id);
+    if let Ok(raw) = fs::read_to_string(&override_file)
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw)
+    {
+        return normalize_owned_paths(&parsed);
+    }
+    let Some(ref task_id) = dispatch.task_id else {
+        return Ok(Vec::new());
+    };
+    let task = store.orchestration_task(task_id).map_err(store_error)?;
+    match task {
+        Some(t) => normalize_owned_paths(&parse_json_vec(&t.owned_paths_json)),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn check_writer_conflicts(
+    profile_dir: &Path,
+    store: &Store,
+    run_id: &str,
+    project_kind: Option<StoreProjectKind>,
+    role: OrchestrationRole,
+    effective_paths: &[String],
+) -> Result<(), ErrorBody> {
+    if role.is_read_only() {
+        return Ok(());
+    }
+    let live = store
+        .orchestration_live_dispatches(run_id)
+        .map_err(store_error)?;
+    for existing in live {
+        let existing_role = OrchestrationRole::parse(&existing.role);
+        if existing_role == OrchestrationRole::Orchestrator || existing_role.is_read_only() {
+            continue;
+        }
+        if project_kind == Some(StoreProjectKind::Folder) {
+            return Err(ErrorBody {
+                code: codes::ORCHESTRATION_PATH_OVERLAP.to_owned(),
+                message: format!(
+                    "folder projects serialize writing workers; live dispatch `{}` is already active",
+                    existing.id
+                ),
+                data: Some(json!({ "conflicting_dispatch": existing.id })),
+            });
+        }
+        let other_paths = load_dispatch_owned_paths(profile_dir, store, &existing)?;
+        if let Some((path, other_path)) = paths_overlap(effective_paths, &other_paths) {
+            return Err(ErrorBody {
+                code: codes::ORCHESTRATION_PATH_OVERLAP.to_owned(),
+                message: format!(
+                    "owned path `{path}` overlaps live dispatch `{}` path `{other_path}`",
+                    existing.id
+                ),
+                data: Some(json!({
+                    "conflicting_dispatch": existing.id,
+                    "path": path,
+                    "other_path": other_path,
+                })),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_dependencies(
+    store: &Store,
+    run_id: &str,
+    depends_on: &[String],
+) -> Result<Vec<preamble::DependencyContext>, ErrorBody> {
+    let mut deps = Vec::new();
+    for dep_id in depends_on {
+        let Some(dep_task) = store.orchestration_task(dep_id).map_err(store_error)? else {
+            continue;
+        };
+        let dispatches = store
+            .orchestration_dispatches(run_id, Some(dep_id), None)
+            .map_err(store_error)?;
+        let latest_summary = dispatches
+            .iter()
+            .rev()
+            .find_map(|d| d.summary.clone().filter(|s| !s.trim().is_empty()));
+        let artifacts = store
+            .orchestration_artifacts(run_id, None, None)
+            .map_err(store_error)?
+            .into_iter()
+            .filter(|a| a.task_id.as_deref() == Some(dep_id.as_str()))
+            .collect();
+        deps.push(preamble::DependencyContext {
+            task_id: dep_task.id,
+            title: dep_task.title,
+            status: dep_task.status,
+            latest_summary,
+            artifacts,
+        });
+    }
+    Ok(deps)
+}
+
+async fn ensure_integration_workspace(
+    state: &AppState,
+    run_id: &str,
+    project_id: &str,
+    project_path: &str,
+    base_ws_id: &str,
+    current_branch: Option<String>,
+    current_ws_id: Option<String>,
+    current_phase: &str,
+    current_pause_reason: Option<String>,
+) -> Result<(String, String), ErrorBody> {
+    if let (Some(branch), Some(ws_id)) = (current_branch.clone(), current_ws_id.clone()) {
+        return Ok((branch, ws_id));
+    }
+
+    let branch_name = current_branch.unwrap_or_else(|| format!("teamwork/{}", run_slug(run_id)));
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let base_ws_id_owned = base_ws_id.to_owned();
+    let project_path_owned = project_path.to_owned();
+    let branch_check = branch_name.clone();
+    let (branch_exists, base_branch) = tokio::task::spawn_blocking(move || {
+        let base_ws = store
+            .get_workspace(&base_ws_id_owned)
+            .map_err(store_error)?;
+        let base_branch = base_ws.and_then(|ws| ws.branch);
+        let exists = git
+            .branch_exists(Path::new(&project_path_owned), &branch_check)
+            .map_err(|e| ErrorBody::new(codes::GIT_FAILED, e.to_string()))?;
+        Ok::<_, ErrorBody>((exists, base_branch))
+    })
+    .await
+    .map_err(|e| ErrorBody::new(codes::INTERNAL, e.to_string()))??;
+
+    let domain = for_mutation_in(state).await?;
+    let project_id_owned = project_id.to_owned();
+    let run_id_owned = run_id.to_owned();
+    let branch_for_ws = branch_name.clone();
+    let created = ws_blocking(move || {
+        domain.create_workspace_once(WorkspaceCreateParams {
+            project: project_id_owned,
+            name: format!("tw-int-{}", run_slug(&run_id_owned)),
+            branch: Some(branch_for_ws),
+            base: if branch_exists { None } else { base_branch },
+            existing_branch: branch_exists,
+            refresh_base: false,
+            path: None,
+            request_id: Some(format!("teamwork:integration:{run_id_owned}")),
+            no_setup: false,
+            unique_name: false,
+            name_generated: false,
+            in_place: false,
+            startup_agent: None,
+        })
+    })
+    .await?;
+
+    if !created.repeated {
+        publish_in(state, TOPIC_WORKSPACE_CREATED, &created.workspace.id);
+    }
+
+    let ws_id = created.workspace.id;
+    let store = state.store.clone();
+    let run_id_owned = run_id.to_owned();
+    let phase_owned = current_phase.to_owned();
+    let branch_store = branch_name.clone();
+    let ws_id_store = ws_id.clone();
+    tokio::task::spawn_blocking(move || {
+        store
+            .apply_orchestration_change(
+                &format!("teamwork:integration-bind:{run_id_owned}"),
+                orchestration::RUN_PHASE,
+                &format!("int:{run_id_owned}"),
+                OrchestrationChange::UpdateRunPhase {
+                    run_id: run_id_owned,
+                    phase: phase_owned,
+                    pause_reason: current_pause_reason,
+                    clear_pause_reason: false,
+                    integration_branch: Some(branch_store),
+                    integration_workspace_id: Some(ws_id_store),
+                },
+                now_ms(),
+            )
+            .map_err(store_error)
+    })
+    .await
+    .map_err(|e| ErrorBody::new(codes::INTERNAL, e.to_string()))??;
+
+    Ok((branch_name, ws_id))
+}
+
+struct PreparedDispatch {
+    run: massorca_core_store::OrchestrationRunRow,
+    task: massorca_core_store::OrchestrationTaskRow,
+    role: OrchestrationRole,
+    kind: String,
+    model: Option<String>,
+    effort: Option<String>,
+    effective_paths: Vec<String>,
+    project_kind: Option<StoreProjectKind>,
+    project_id: Option<String>,
+    project_path: Option<String>,
+    milestone: Option<massorca_core_store::OrchestrationMilestoneRow>,
+    dependencies: Vec<preamble::DependencyContext>,
+}
+
+pub(super) async fn dispatch(
+    ctx: RequestCtx,
+    params: DispatchParams,
+) -> Result<DispatchResult, ErrorBody> {
+    let request = request_id_of(params.request_id)?;
+    let selector = params.selector.clone();
+    let explicit_role = params.role;
+    let explicit_kind = optional_text(params.kind);
+    let explicit_model = optional_text(params.model);
+    let explicit_effort = optional_text(params.effort);
+    let param_owned_paths = normalize_owned_paths(&params.owned_paths)?;
+    let dry_run = params.dry_run || params.preview_preamble;
+    let preview_preamble = params.preview_preamble;
+    let task_id = params.task.trim().to_owned();
+    if task_id.is_empty() {
+        return Err(invalid("task must not be empty"));
+    }
+
+    let mut hash_obj = serde_json::Map::from_iter([
+        ("run".to_owned(), json!(selector.run)),
+        ("terminal".to_owned(), json!(selector.terminal)),
+        ("session_id".to_owned(), json!(selector.session_id)),
+        ("task".to_owned(), json!(task_id)),
+        ("dry_run".to_owned(), json!(dry_run)),
+    ]);
+    if let Some(role) = explicit_role {
+        hash_obj.insert("role".to_owned(), json!(role.as_str()));
+    }
+    if let Some(ref k) = explicit_kind {
+        hash_obj.insert("kind".to_owned(), json!(k));
+    }
+    if let Some(ref m) = explicit_model {
+        hash_obj.insert("model".to_owned(), json!(m));
+    }
+    if let Some(ref e) = explicit_effort {
+        hash_obj.insert("effort".to_owned(), json!(e));
+    }
+    if !param_owned_paths.is_empty() {
+        hash_obj.insert("owned_paths".to_owned(), json!(param_owned_paths));
+    }
+    let hash = params_hash(&Value::Object(hash_obj));
+    let method = orchestration::DISPATCH;
+
+    check_selector_place_scope(&ctx, &selector, method).await?;
+    let _dispatch_guard = if !dry_run {
+        Some(DISPATCH_GATE.lock().await)
+    } else {
+        None
+    };
+
+    if !dry_run {
+        let principal = ctx.principal.clone();
+        let req_check = request.clone();
+        let hash_check = hash.clone();
+        let existing = blocking(&ctx, move |store, _agents| {
+            let Some(receipt) = earlier(store, &req_check, method, &hash_check)? else {
+                return Ok(None);
+            };
+            require_receipt_scope(store, &principal, method, &receipt)?;
+            let dispatch = store
+                .orchestration_dispatch(receipt.subject_id.as_deref().unwrap_or_default())
+                .map_err(store_error)?
+                .map(dispatch_view);
+            Ok(Some(DispatchResult {
+                request_id: req_check,
+                repeated: true,
+                dry_run: false,
+                dispatch,
+                preview: None,
+            }))
+        })
+        .await?;
+        if let Some(result) = existing {
+            return Ok(result);
+        }
+    }
+
+    let principal = ctx.principal.clone();
+    let profile_dir = ctx.state.profile.dir().to_path_buf();
+    let snapshots = ctx.state.usage.cached_snapshots(now_ms());
+    let prepared = blocking(&ctx, move |store, agents| {
+        let run = selected_run_row(store, &selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            run.base_workspace_id.as_deref(),
+            run.project_id.as_deref(),
+        )?;
+        let task = store
+            .orchestration_task(&task_id)
+            .map_err(store_error)?
+            .ok_or_else(|| super::task_not_found(&task_id))?;
+        if task.run_id != run.id {
+            return Err(super::task_not_found(&task_id));
+        }
+        if run.phase != "running" {
+            return Err(ErrorBody::new(
+                codes::ORCHESTRATION_INVALID_TRANSITION,
+                format!(
+                    "cannot dispatch task `{}` while run `{}` is in phase `{}`",
+                    task.id, run.id, run.phase
+                ),
+            ));
+        }
+        if task.circuit_broken {
+            return Err(ErrorBody::new(
+                codes::ORCHESTRATION_CIRCUIT_BROKEN,
+                format!(
+                    "task `{}` is circuit-broken after {} failures",
+                    task.id, task.attempt_count
+                ),
+            ));
+        }
+        let depends_on = parse_json_vec(&task.depends_on_json);
+        match task.status.as_str() {
+            "ready" => {}
+            "pending" => {
+                for dep_id in &depends_on {
+                    let dep_completed = store
+                        .orchestration_task(dep_id)
+                        .map_err(store_error)?
+                        .is_some_and(|d| d.run_id == run.id && d.status == "completed");
+                    if !dep_completed {
+                        return Err(ErrorBody::new(
+                            codes::ORCHESTRATION_INVALID_TRANSITION,
+                            format!(
+                                "cannot dispatch task `{}`: dependency `{dep_id}` is not completed",
+                                task.id
+                            ),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(ErrorBody::new(
+                    codes::ORCHESTRATION_INVALID_TRANSITION,
+                    format!("cannot dispatch task `{}` in status `{other}`", task.id),
+                ));
+            }
+        }
+
+        let role = explicit_role.unwrap_or_else(|| OrchestrationRole::parse(&task.role));
+        if role == OrchestrationRole::Unknown {
+            return Err(invalid("role must not be unknown"));
+        }
+        if role == OrchestrationRole::Orchestrator {
+            return Err(invalid(
+                "orchestrator role uses orchestration.rotate instead of orchestration.dispatch",
+            ));
+        }
+
+        let effective_paths = if role.is_read_only() {
+            Vec::new()
+        } else if !param_owned_paths.is_empty() {
+            param_owned_paths
+        } else {
+            normalize_owned_paths(&parse_json_vec(&task.owned_paths_json))?
+        };
+
+        let project = match &run.project_id {
+            Some(pid) => store.get_project(pid).map_err(store_error)?,
+            None => None,
+        };
+        let project_kind = project.as_ref().map(|p| p.kind);
+        let project_id = project.as_ref().map(|p| p.id.clone());
+        let project_path = project.as_ref().map(|p| p.path.clone());
+
+        check_writer_conflicts(
+            &profile_dir,
+            store,
+            &run.id,
+            project_kind,
+            role,
+            &effective_paths,
+        )?;
+
+        let (kind, model, effort) = match explicit_kind {
+            Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
+                // Validate kind exists before creating worktrees or dispatches.
+                let _ = agents.kinds();
+                agents.declared_kind(&kind_name).map_err(ErrorBody::from)?;
+                (kind_name, explicit_model, explicit_effort)
+            }
+            _ => {
+                let live = store
+                    .orchestration_live_dispatches(&run.id)
+                    .map_err(store_error)?;
+                let mut batch_loads = HashMap::new();
+                for d in &live {
+                    *batch_loads.entry(d.kind.clone()).or_insert(0) += 1;
+                }
+                let fallback_kind = store
+                    .orchestration_run_bindings(&run.id)
+                    .map_err(store_error)?
+                    .into_iter()
+                    .find_map(|b| b.session_id)
+                    .and_then(|sid| agents.show(&sid).ok())
+                    .map(|s| s.kind);
+                let brief = if task.body.is_empty() {
+                    task.title.clone()
+                } else {
+                    format!("{}\n{}", task.title, task.body)
+                };
+                let routed = agent_routing::route_teamwork_worker(
+                    agents,
+                    store,
+                    run.project_id.as_deref(),
+                    role.as_str(),
+                    &brief,
+                    role.is_read_only(),
+                    fallback_kind.as_deref(),
+                    explicit_model.as_deref(),
+                    explicit_effort.as_deref(),
+                    &snapshots,
+                    now_ms(),
+                    &batch_loads,
+                    &[],
+                )?;
+                (routed.kind, routed.model, routed.effort)
+            }
+        };
+
+        let milestone = match &task.milestone_id {
+            Some(mid) => store.orchestration_milestone(mid).map_err(store_error)?,
+            None => None,
+        };
+        let deps = build_dependencies(store, &run.id, &parse_json_vec(&task.depends_on_json))?;
+
+        Ok(PreparedDispatch {
+            run,
+            task,
+            role,
+            kind,
+            model,
+            effort,
+            effective_paths,
+            project_kind,
+            project_id,
+            project_path,
+            milestone,
+            dependencies: deps,
+        })
+    })
+    .await?;
+
+    let attempt = u32::try_from(prepared.task.attempt_count + 1).unwrap_or(u32::MAX);
+    let preview_dispatch_id = new_id();
+    let planned_prompt_path = preamble::prompt_path(
+        ctx.state.profile.dir(),
+        &prepared.run.id,
+        &preview_dispatch_id,
+    );
+    let full_prompt = preamble::render_dispatch_prompt(
+        &prepared.run,
+        prepared.milestone.as_ref(),
+        &prepared.task,
+        &preview_dispatch_id,
+        prepared.role,
+        attempt,
+        &prepared.effective_paths,
+        &prepared.dependencies,
+    );
+    let pointer_prompt = preamble::build_pointer_prompt(
+        &planned_prompt_path,
+        Some(&prepared.task.id),
+        &prepared.run.id,
+        &preview_dispatch_id,
+        prepared.role,
+    )?;
+
+    if dry_run {
+        return Ok(DispatchResult {
+            request_id: request,
+            repeated: false,
+            dry_run: true,
+            dispatch: None,
+            preview: Some(DispatchPreview {
+                run_id: prepared.run.id,
+                task_id: prepared.task.id,
+                role: prepared.role,
+                kind: prepared.kind,
+                model: prepared.model,
+                effort: prepared.effort,
+                read_only: prepared.role.is_read_only(),
+                owned_paths: prepared.effective_paths,
+                prompt_path: Some(preamble::display_prompt_path(&planned_prompt_path)),
+                pointer_prompt: Some(pointer_prompt),
+                full_prompt: preview_preamble.then_some(full_prompt),
+            }),
+        });
+    }
+
+    let dispatch_id = preview_dispatch_id;
+    let base_ws_id = prepared
+        .run
+        .base_workspace_id
+        .clone()
+        .ok_or_else(|| invalid("teamwork dispatch requires a run with base_workspace_id"))?;
+
+    let (target_ws_id, target_branch, created_worker_ws_id) =
+        if !prepared.role.is_read_only() && prepared.project_kind == Some(StoreProjectKind::Git) {
+            let project_id = prepared
+                .project_id
+                .clone()
+                .ok_or_else(|| invalid("git dispatch requires project_id on run"))?;
+            let project_path = prepared
+                .project_path
+                .clone()
+                .ok_or_else(|| invalid("git dispatch requires project path"))?;
+            let (integration_branch, _) = ensure_integration_workspace(
+                &ctx.state,
+                &prepared.run.id,
+                &project_id,
+                &project_path,
+                &base_ws_id,
+                prepared.run.integration_branch.clone(),
+                prepared.run.integration_workspace_id.clone(),
+                &prepared.run.phase,
+                prepared.run.pause_reason.clone(),
+            )
+            .await?;
+
+            let domain = for_mutation_in(&ctx.state).await?;
+            let dshort = short_id(&dispatch_id);
+            let rslug = run_slug(&prepared.run.id);
+            let req_ws = format!("teamwork:dispatch:{dispatch_id}");
+            let created = ws_blocking(move || {
+                domain.create_workspace_once(WorkspaceCreateParams {
+                    project: project_id,
+                    name: format!("tw-{dshort}"),
+                    branch: Some(format!("teamwork/{rslug}-{dshort}")),
+                    base: Some(integration_branch),
+                    existing_branch: false,
+                    refresh_base: false,
+                    path: None,
+                    request_id: Some(req_ws),
+                    no_setup: false,
+                    unique_name: false,
+                    name_generated: false,
+                    in_place: false,
+                    startup_agent: None,
+                })
+            })
+            .await?;
+            let created_ws = (!created.repeated).then(|| created.workspace.id.clone());
+            if !created.repeated {
+                publish_in(&ctx.state, TOPIC_WORKSPACE_CREATED, &created.workspace.id);
+            }
+            (created.workspace.id, created.workspace.branch, created_ws)
+        } else if prepared.role.is_read_only() {
+            let ws = prepared
+                .run
+                .integration_workspace_id
+                .clone()
+                .unwrap_or(base_ws_id);
+            (ws, None, None)
+        } else {
+            (base_ws_id, None, None)
+        };
+
+    if let Err(err) = preamble::write_atomic(&planned_prompt_path, &full_prompt) {
+        if let Some(ws_id) = created_worker_ws_id {
+            let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+        }
+        return Err(err);
+    }
+    if !prepared.role.is_read_only() {
+        let owned_file =
+            preamble::owned_paths_file(ctx.state.profile.dir(), &prepared.run.id, &dispatch_id);
+        let owned_json =
+            serde_json::to_string(&prepared.effective_paths).unwrap_or_else(|_| "[]".to_owned());
+        if let Err(err) = preamble::write_atomic(&owned_file, &owned_json) {
+            if let Some(ws_id) = created_worker_ws_id {
+                let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+            }
+            return Err(err);
+        }
+    }
+
+    let prompt_path_str = preamble::display_prompt_path(&planned_prompt_path);
+    let now = now_ms();
+    let row = OrchestrationDispatchRow {
+        id: dispatch_id.clone(),
+        run_id: prepared.run.id.clone(),
+        task_id: Some(prepared.task.id.clone()),
+        role: prepared.role.as_str().to_owned(),
+        session_id: None,
+        workspace_id: Some(target_ws_id.clone()),
+        kind: prepared.kind.clone(),
+        model: prepared.model.clone(),
+        effort: prepared.effort.clone(),
+        branch: target_branch,
+        status: DispatchStatus::Starting.as_str().to_owned(),
+        attempt: i64::from(attempt),
+        prompt_path: prompt_path_str,
+        summary: None,
+        error: None,
+        last_activity_at: Some(now),
+        started_at: now,
+        finished_at: None,
+    };
+
+    let req_create = request.clone();
+    let hash_create = hash.clone();
+    let create_res = blocking(&ctx, move |store, _agents| {
+        let (receipt, repeated) = apply(
+            store,
+            &req_create,
+            method,
+            &hash_create,
+            OrchestrationChange::CreateDispatch(row),
+        )?;
+        let stored = store
+            .orchestration_dispatch(receipt.subject_id.as_deref().unwrap_or_default())
+            .map_err(store_error)?;
+        Ok((repeated, stored))
+    })
+    .await;
+    let (repeated, created_row) = match create_res {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(ws_id) = created_worker_ws_id {
+                let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+            }
+            return Err(err);
+        }
+    };
+
+    if repeated {
+        return Ok(DispatchResult {
+            request_id: request,
+            repeated: true,
+            dry_run: false,
+            dispatch: created_row.map(dispatch_view),
+            preview: None,
+        });
+    }
+
+    let grant = crate::features::agents::secret_grant(&ctx);
+    let mut teamwork_env = BTreeMap::new();
+    teamwork_env.insert("MASSORCA_RUN_ID".to_owned(), prepared.run.id.clone());
+    teamwork_env.insert("MASSORCA_TASK_ID".to_owned(), prepared.task.id.clone());
+    teamwork_env.insert("MASSORCA_DISPATCH_ID".to_owned(), dispatch_id.clone());
+    teamwork_env.insert(
+        "MASSORCA_ROLE".to_owned(),
+        prepared.role.as_str().to_owned(),
+    );
+    let start_params = AgentStartParams {
+        account: None,
+        kind: prepared.kind,
+        workspace: Some(target_ws_id),
+        prompt: Some(pointer_prompt),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        read_only: prepared.role.is_read_only(),
+        cols: None,
+        rows: None,
+        permission_mode: None,
+        model: prepared.model,
+        effort: prepared.effort,
+        fast: None,
+        trust_vendor_home: None,
+        unlisted: false,
+        side_question_of: None,
+        wire_prompt: None,
+        title: Some(format!(
+            "[{}] {}",
+            prepared.role.as_str(),
+            prepared.task.title
+        )),
+        request_id: Some(format!("teamwork:dispatch:{dispatch_id}")),
+    };
+
+    let start_res = blocking(&ctx, move |_store, agents| {
+        agents
+            .start_teamwork_session(start_params, teamwork_env, grant)
+            .map_err(ErrorBody::from)
+    })
+    .await;
+
+    let run_id_for_event = prepared.run.id.clone();
+    let restore_task_status = prepared.task.status.clone();
+    match start_res {
+        Ok(session) => {
+            let disp_id = dispatch_id.clone();
+            let sid = session.id.clone();
+            let settled_res = blocking(&ctx, move |store, _agents| {
+                let ts = now_ms();
+                apply(
+                    store,
+                    &format!("teamwork:dispatch-running:{disp_id}"),
+                    method,
+                    &format!("running:{disp_id}:{sid}"),
+                    OrchestrationChange::UpdateDispatch {
+                        dispatch_id: disp_id.clone(),
+                        status: Some(DispatchStatus::Running.as_str().to_owned()),
+                        session_id: Some(sid),
+                        workspace_id: None,
+                        branch: None,
+                        prompt_path: None,
+                        summary: None,
+                        error: None,
+                        last_activity_at: Some(ts),
+                        finished_at: None,
+                    },
+                )?;
+                let row = store
+                    .orchestration_dispatch(&disp_id)
+                    .map_err(store_error)?
+                    .map(dispatch_view);
+                Ok(row)
+            })
+            .await;
+
+            let settled = match settled_res {
+                Ok(row) => row,
+                Err(err) => {
+                    let stop_sid = session.id;
+                    let _ = blocking(&ctx, move |_store, agents| {
+                        let _ = agents.stop(&stop_sid, true);
+                        Ok(())
+                    })
+                    .await;
+                    rollback_failed_dispatch(
+                        &ctx,
+                        method,
+                        &dispatch_id,
+                        &prepared.task.id,
+                        &restore_task_status,
+                        created_worker_ws_id,
+                        err.message.clone(),
+                    )
+                    .await;
+                    publish_run_changed(&ctx.state, &run_id_for_event);
+                    return Err(err);
+                }
+            };
+
+            publish_run_changed(&ctx.state, &run_id_for_event);
+            Ok(DispatchResult {
+                request_id: request,
+                repeated: false,
+                dry_run: false,
+                dispatch: settled,
+                preview: None,
+            })
+        }
+        Err(err) => {
+            rollback_failed_dispatch(
+                &ctx,
+                method,
+                &dispatch_id,
+                &prepared.task.id,
+                &restore_task_status,
+                created_worker_ws_id,
+                err.message.clone(),
+            )
+            .await;
+            publish_run_changed(&ctx.state, &run_id_for_event);
+            Err(err)
+        }
+    }
+}
+
+async fn rollback_failed_dispatch(
+    ctx: &RequestCtx,
+    method: &str,
+    dispatch_id: &str,
+    task_id: &str,
+    restore_status: &str,
+    created_worker_ws_id: Option<String>,
+    msg: String,
+) {
+    let disp_id = dispatch_id.to_owned();
+    let tid = task_id.to_owned();
+    let status = restore_status.to_owned();
+    let method_owned = method.to_owned();
+    let _ = blocking(ctx, move |store, _agents| {
+        let ts = now_ms();
+        let _ = apply(
+            store,
+            &format!("teamwork:dispatch-failed:{disp_id}"),
+            &method_owned,
+            &format!("failed:{disp_id}"),
+            OrchestrationChange::UpdateDispatch {
+                dispatch_id: disp_id,
+                status: Some(DispatchStatus::Failed.as_str().to_owned()),
+                session_id: None,
+                workspace_id: None,
+                branch: None,
+                prompt_path: None,
+                summary: None,
+                error: Some(msg),
+                last_activity_at: Some(ts),
+                finished_at: Some(ts),
+            },
+        );
+        let _ = apply(
+            store,
+            &format!("teamwork:dispatch-restore-task:{}", new_id()),
+            orchestration::TASK_UPDATE,
+            &format!("restore:{tid}:{status}:{ts}"),
+            OrchestrationChange::UpdateTaskStatus {
+                task_id: tid,
+                status,
+            },
+        );
+        Ok(())
+    })
+    .await;
+    if let Some(ws_id) = created_worker_ws_id {
+        let _ = remove_workspace(ctx, ws_id, RemovalWaivers::FORCE, true).await;
+    }
+}
+
+pub(super) async fn dispatch_list(
+    ctx: RequestCtx,
+    params: DispatchListParams,
+) -> Result<DispatchList, ErrorBody> {
+    let status = match params.status {
+        Some(DispatchStatus::Unknown) => {
+            let words: Vec<&str> = DispatchStatus::ALL.iter().map(|s| s.as_str()).collect();
+            return Err(invalid(format!(
+                "dispatch status must be one of: {}",
+                words.join(", ")
+            )));
+        }
+        Some(other) => Some(other.as_str().to_owned()),
+        None => None,
+    };
+    let task_id = optional_text(params.task_id);
+    let selector = params.selector;
+    let method = orchestration::DISPATCH_LIST;
+    check_selector_place_scope(&ctx, &selector, method).await?;
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, _agents| {
+        let run = selected_run_row(store, &selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            run.base_workspace_id.as_deref(),
+            run.project_id.as_deref(),
+        )?;
+        let dispatches = store
+            .orchestration_dispatches(&run.id, task_id.as_deref(), status.as_deref())
+            .map_err(store_error)?
+            .into_iter()
+            .map(dispatch_view)
+            .collect();
+        Ok(DispatchList {
+            run: run_view(run),
+            dispatches,
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_owned_paths_handles_dots_slashes_and_rejections() {
+        assert_eq!(
+            normalize_owned_paths(&["./.".to_owned()]).expect("./."),
+            vec!["*"]
+        );
+        assert_eq!(
+            normalize_owned_paths(&[".".to_owned(), "./".to_owned()]).expect("dot"),
+            vec!["*"]
+        );
+        assert_eq!(
+            normalize_owned_paths(&[
+                "./src/./foo\\bar.rs".to_owned(),
+                "src/foo/bar.rs".to_owned()
+            ])
+            .expect("dedup"),
+            vec!["src/foo/bar.rs"]
+        );
+        for bad in [
+            "",
+            "   ",
+            "../x",
+            "src/../x",
+            "/etc/passwd",
+            "C:\\temp\\a",
+            "a\0b",
+        ] {
+            assert!(
+                normalize_owned_paths(&[bad.to_owned()]).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_patterns_overlap_handles_globs_prefixes_and_case_sensitivity() {
+        assert!(glob_patterns_overlap_with_case(
+            "src/*.rs",
+            "src/lib.rs",
+            false
+        ));
+        assert!(glob_patterns_overlap_with_case(
+            "crates/a/**",
+            "crates/a/src/lib.rs",
+            false
+        ));
+        assert!(!glob_patterns_overlap_with_case(
+            "src/*.rs",
+            "src/sub/lib.rs",
+            false
+        ));
+        assert!(!glob_patterns_overlap_with_case(
+            "src/*.ts", "src/*.rs", false
+        ));
+        assert!(!glob_patterns_overlap_with_case(
+            "src/foo",
+            "src/foobar",
+            false
+        ));
+        assert!(glob_patterns_overlap_with_case("src/a*", "src/*b", false));
+        assert!(glob_patterns_overlap_with_case(
+            "src/**/a*",
+            "src/sub/*b",
+            false
+        ));
+        assert!(glob_patterns_overlap_with_case("src/a?c", "src/abc", false));
+        assert!(!glob_patterns_overlap_with_case("src/a?c", "src/ab", false));
+        assert!(!glob_patterns_overlap_with_case(
+            "**/*.rs", "**/*.ts", false
+        ));
+        assert!(glob_patterns_overlap_with_case("v1.0", "v1.0/a.rs", false));
+
+        // Case-insensitivity for Windows/macOS vs exact case for Linux.
+        assert!(glob_patterns_overlap_with_case(
+            "Src/Lib.rs",
+            "src/lib.rs",
+            true
+        ));
+        assert!(glob_patterns_overlap_with_case(
+            "SRC/*.RS",
+            "src/lib.rs",
+            true
+        ));
+        assert!(!glob_patterns_overlap_with_case(
+            "Src/Lib.rs",
+            "src/lib.rs",
+            false
+        ));
+        assert!(!glob_patterns_overlap_with_case(
+            "SRC/*.RS",
+            "src/lib.rs",
+            false
+        ));
+    }
+}
