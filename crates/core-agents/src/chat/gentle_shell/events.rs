@@ -367,6 +367,7 @@ impl GentleShellAdapter {
             status: ToolStatus::Started,
             output_summary: None,
             truncated,
+            background: false,
         };
         let key = tool_key(&self.run, id);
         self.tools.insert(
@@ -415,6 +416,7 @@ impl GentleShellAdapter {
                 status: ToolStatus::Started,
                 output_summary: None,
                 truncated: false,
+                background: false,
             },
             args: Value::Null,
         });

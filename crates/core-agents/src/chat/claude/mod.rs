@@ -92,6 +92,8 @@ pub struct ClaudeAdapter {
     pending_mode_requests: HashMap<String, (String, Option<String>)>,
     /// Active session permission mode, tracked from launch args, `system/init`, and live `set_permission_mode`.
     permission_mode: Option<String>,
+    /// Maps vendor `task_id` values (`task_started` / `task_progress` / `task_notification`) to the tracked `calls` key.
+    task_to_call: HashMap<String, String>,
 }
 
 impl Default for ClaudeAdapter {
@@ -114,6 +116,7 @@ impl ClaudeAdapter {
             can_switch_bypass_live: true,
             pending_mode_requests: HashMap::new(),
             permission_mode: None,
+            task_to_call: HashMap::new(),
         }
     }
 
@@ -130,9 +133,18 @@ impl ClaudeAdapter {
         self.permission_mode.as_deref() == Some("bypassPermissions")
     }
 
-    /// Forgets what the adapter follows within a turn: its partial messages and its unfinished calls.
-    fn end_of_turn(&mut self) {
-        self.calls.clear();
+    /// Forgets what the adapter follows within a turn: its partial messages and foreground calls,
+    /// while preserving active background tasks that outlive their launching turn.
+    fn end_of_turn(&mut self, clear_background: bool) {
+        if clear_background {
+            self.calls.clear();
+            self.task_to_call.clear();
+        } else {
+            self.calls
+                .retain(|_, call| matches!(&call.what, CallKind::Tool(tool) if tool.background));
+            self.task_to_call
+                .retain(|_, call_id| self.calls.contains_key(call_id));
+        }
         self.streamed.clear();
         self.streaming.clear();
         self.blocks_seen.clear();

@@ -19,6 +19,7 @@ fn a_tool_call_starts_updates_and_completes_with_bounded_output() {
         status: ToolStatus::Started,
         output_summary: None,
         truncated: false,
+        background: false,
     };
     assert_eq!(
         adapter.translate(&assistant(

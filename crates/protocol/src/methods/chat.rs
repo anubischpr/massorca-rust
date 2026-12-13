@@ -337,6 +337,9 @@ pub struct ToolUse {
     /// `input_summary` or `output_summary` was cut.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Whether this tool call runs as a background task (`run_in_background`, daemon, monitor, etc.).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 /// Where a tool call is.

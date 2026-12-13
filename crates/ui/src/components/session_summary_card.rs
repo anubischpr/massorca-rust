@@ -713,9 +713,15 @@ fn card_rows(
                     .gap(px(SPACE_2))
                     .min_w_0()
                     .child(AgentStatus::new(task.state).size(AgentStatusSize::XSmall))
-                    .child(data_row(None, task.name.clone(), text, p));
+                    .child(data_row(None, task.name.clone(), text, p).flex_1());
                 if let Some(duration) = &task.duration {
-                    line = line.child(data_row(None, duration.clone(), p.text.tertiary, p));
+                    line = line.child(
+                        div()
+                            .flex_none()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(duration.clone()),
+                    );
                 }
                 line.into_any_element()
             }));

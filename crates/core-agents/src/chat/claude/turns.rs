@@ -17,7 +17,7 @@ use crate::chat::adapter::JournalOp;
 impl ClaudeAdapter {
     /// `result`: the turn's end, unless it answers an interrupt.
     pub(super) fn result(&mut self, frame: &Value) -> Vec<JournalOp> {
-        self.end_of_turn();
+        self.end_of_turn(false);
         if self.interrupts_pending > 0 {
             self.interrupts_pending -= 1;
             return Vec::new();
@@ -51,7 +51,7 @@ impl ClaudeAdapter {
     /// The interrupt control request; the `result` it brings is skipped.
     pub(super) fn interrupt_line(&mut self) -> Vec<u8> {
         self.requests.clear();
-        self.end_of_turn();
+        self.end_of_turn(true);
         self.interrupts_pending += 1;
         self.next_request += 1;
         line_of(&json!({

@@ -1253,6 +1253,7 @@ mod tests {
                                 input_summary: "src/routes.rs".into(),
                                 output_summary: Some("200 OK".into()),
                                 truncated: false,
+                                background: false,
                             }),
                         ),
                         chat_item(

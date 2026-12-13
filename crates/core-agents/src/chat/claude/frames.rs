@@ -38,9 +38,6 @@ const SKIPPED_SYSTEM: &[&str] = &[
     "hook_progress",
     "hook_response",
     "plugin_install",
-    "task_started",
-    "task_updated",
-    "task_progress",
     "background_tasks_changed",
     "thinking_tokens",
     "session_state_changed",
@@ -181,6 +178,8 @@ impl ClaudeAdapter {
         let input = block["input"].clone();
         let key = tool_key(id);
         let (input_summary, truncated) = bounded(&input_text(name, &input));
+        let is_background = input["run_in_background"].as_bool().unwrap_or(false)
+            || matches!(name, "Monitor" | "ScheduleWakeup");
         let tool = ToolUse {
             tool_use_id: id.to_owned(),
             name: bounded_name(name),
@@ -188,6 +187,7 @@ impl ClaudeAdapter {
             status: ToolStatus::Started,
             output_summary: None,
             truncated,
+            background: is_background,
         };
         let (what, body) = if SUBAGENT_TOOLS.contains(&name) {
             let description = input["description"]
@@ -272,7 +272,28 @@ impl ClaudeAdapter {
                 continue;
             };
             let failed = part["is_error"].as_bool().unwrap_or(false);
-            ops.extend(self.finish_call(id, &result_text(&part["content"]), failed, structured));
+            let output_text = result_text(&part["content"]);
+            if !failed
+                && is_async_background_launch(structured, &output_text)
+                && let Some(Call {
+                    what: CallKind::Tool(tool),
+                    ..
+                }) = self.calls.get_mut(id)
+                && tool.background
+            {
+                let (summary, cut) = bounded(&output_text);
+                tool.status = ToolStatus::Updated;
+                if !summary.is_empty() {
+                    tool.output_summary = Some(summary);
+                }
+                tool.truncated |= cut;
+                ops.push(JournalOp::Replace {
+                    key: tool_key(id),
+                    body: ChatItemBody::ToolUse(tool.clone()),
+                });
+                continue;
+            }
+            ops.extend(self.finish_call(id, &output_text, failed, structured));
         }
         ops
     }
@@ -417,8 +438,110 @@ impl ClaudeAdapter {
                     format!("The permission mode denied {tool}."),
                 )]
             }
+            "task_started" => {
+                let tool_use_id = text_of(&frame["tool_use_id"]);
+                let task_id = text_of(&frame["task_id"]);
+                if let (Some(tid), Some(cid)) = (task_id, tool_use_id) {
+                    self.task_to_call.insert(tid.to_owned(), cid.to_owned());
+                }
+                if let Some(cid) = tool_use_id
+                    && let Some(Call {
+                        what: CallKind::Tool(tool),
+                        ..
+                    }) = self.calls.get_mut(cid)
+                {
+                    if !tool.background {
+                        tool.background = true;
+                        return vec![JournalOp::Replace {
+                            key: tool_key(cid),
+                            body: ChatItemBody::ToolUse(tool.clone()),
+                        }];
+                    }
+                    return Vec::new();
+                }
+                let Some(cid) = tool_use_id.or(task_id) else {
+                    return Vec::new();
+                };
+                if self.calls.contains_key(cid) {
+                    return Vec::new();
+                }
+                if let Some(tid) = task_id {
+                    self.task_to_call.insert(tid.to_owned(), cid.to_owned());
+                }
+                let name = bounded_name(
+                    text_of(&frame["description"])
+                        .or_else(|| text_of(&frame["task_type"]))
+                        .unwrap_or("Background task"),
+                );
+                let raw_input = text_of(&frame["command"])
+                    .or_else(|| text_of(&frame["description"]))
+                    .unwrap_or_default();
+                let (input_summary, truncated) = bounded(raw_input);
+                let tool = ToolUse {
+                    tool_use_id: cid.to_owned(),
+                    name,
+                    input_summary,
+                    status: ToolStatus::Started,
+                    output_summary: None,
+                    truncated,
+                    background: true,
+                };
+                let parent = parent_of(frame);
+                self.calls.insert(
+                    cid.to_owned(),
+                    Call {
+                        parent: parent.clone(),
+                        what: CallKind::Tool(tool.clone()),
+                    },
+                );
+                vec![JournalOp::Add {
+                    key: Some(tool_key(cid)),
+                    parent,
+                    body: ChatItemBody::ToolUse(tool),
+                }]
+            }
+            "task_progress" | "task_updated" => {
+                let call_id = text_of(&frame["tool_use_id"])
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        text_of(&frame["task_id"])
+                            .and_then(|tid| self.task_to_call.get(tid).cloned())
+                    })
+                    .or_else(|| text_of(&frame["task_id"]).map(str::to_owned));
+                let Some(cid) = call_id else {
+                    return Vec::new();
+                };
+                let Some(Call {
+                    what: CallKind::Tool(tool),
+                    ..
+                }) = self.calls.get_mut(&cid)
+                else {
+                    return Vec::new();
+                };
+                tool.background = true;
+                tool.status = ToolStatus::Updated;
+                if let Some(summary) =
+                    text_of(&frame["summary"]).or_else(|| text_of(&frame["description"]))
+                {
+                    let (bounded_out, cut) = bounded(summary);
+                    tool.output_summary = Some(bounded_out);
+                    tool.truncated |= cut;
+                }
+                vec![JournalOp::Replace {
+                    key: tool_key(&cid),
+                    body: ChatItemBody::ToolUse(tool.clone()),
+                }]
+            }
             "task_notification" => {
-                let Some(id) = text_of(&frame["tool_use_id"]) else {
+                let task_id = text_of(&frame["task_id"]);
+                let call_id = text_of(&frame["tool_use_id"])
+                    .map(str::to_owned)
+                    .or_else(|| task_id.and_then(|tid| self.task_to_call.remove(tid)))
+                    .or_else(|| task_id.map(str::to_owned));
+                if let Some(tid) = task_id {
+                    self.task_to_call.remove(tid);
+                }
+                let Some(id) = call_id else {
                     return Vec::new();
                 };
                 let failed = match frame["status"].as_str() {
@@ -426,10 +549,10 @@ impl ClaudeAdapter {
                     Some("failed" | "killed" | "stopped") => true,
                     _ => return Vec::new(),
                 };
-                match self.calls.get(id).map(|call| &call.what) {
+                match self.calls.get(&id).map(|call| &call.what) {
                     Some(CallKind::Subagent { .. } | CallKind::Tool(_) | CallKind::Edit { .. }) => {
                         let output = text_of(&frame["summary"]).unwrap_or_default();
-                        self.finish_call(id, output, failed, None)
+                        self.finish_call(&id, output, failed, None)
                     }
                     _ => Vec::new(),
                 }
@@ -444,6 +567,19 @@ impl ClaudeAdapter {
             )],
         }
     }
+}
+
+fn is_async_background_launch(structured: Option<&Value>, output: &str) -> bool {
+    if structured.is_some_and(|s| {
+        s["isAsync"].as_bool() == Some(true) || s["status"].as_str() == Some("async_launched")
+    }) {
+        return true;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("running in background")
+        || lower.contains("running in the background")
+        || lower.contains("launched in background")
+        || lower.contains("background task")
 }
 
 #[cfg(test)]
@@ -544,6 +680,134 @@ mod tests {
                 key,
                 body: ChatItemBody::ToolUse(tool),
             }] if key == "tool:tool_edit_fail" && tool.status == ToolStatus::Failed
+        ));
+    }
+
+    #[test]
+    fn background_bash_stays_updated_across_turns_and_completes_on_task_notification() {
+        let mut adapter = ClaudeAdapter::new();
+        let launch_ops = adapter.translate(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m1",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tool_bg",
+                        "name": "Bash",
+                        "input": { "command": "cargo test --watch", "run_in_background": true }
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            launch_ops.as_slice(),
+            [JournalOp::Add {
+                key: Some(key),
+                body: ChatItemBody::ToolUse(tool),
+                ..
+            }] if key == "tool:tool_bg" && tool.background && tool.status == ToolStatus::Started
+        ));
+
+        let ack_ops = adapter.translate(
+            &json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tool_bg",
+                        "is_error": false,
+                        "content": "Command running in background with ID: bg_1."
+                    }]
+                },
+                "tool_use_result": { "isAsync": true, "status": "async_launched" }
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            ack_ops.as_slice(),
+            [JournalOp::Replace {
+                key,
+                body: ChatItemBody::ToolUse(tool),
+            }] if key == "tool:tool_bg" && tool.background && tool.status == ToolStatus::Updated
+        ));
+
+        // End of turn does not forget active background tasks.
+        let _ = adapter.translate(&json!({ "type": "result", "subtype": "success" }).to_string());
+
+        let started_ops = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg_1",
+                "tool_use_id": "tool_bg"
+            })
+            .to_string(),
+        );
+        assert!(started_ops.is_empty());
+
+        let notif_ops = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "bg_1",
+                "status": "completed",
+                "summary": "Tests finished cleanly"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            notif_ops.as_slice(),
+            [JournalOp::Replace {
+                key,
+                body: ChatItemBody::ToolUse(tool),
+            }] if key == "tool:tool_bg"
+                && tool.background
+                && tool.status == ToolStatus::Completed
+                && tool.output_summary.as_deref() == Some("Tests finished cleanly")
+        ));
+
+        // Standalone task_started without a prior tool_use also creates and finishes a tracked item.
+        let standalone_start = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "task_only_1",
+                "description": "Indexer worker",
+                "command": "reindex"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            standalone_start.as_slice(),
+            [JournalOp::Add {
+                key: Some(key),
+                body: ChatItemBody::ToolUse(tool),
+                ..
+            }] if key == "tool:task_only_1"
+                && tool.background
+                && tool.name == "Indexer worker"
+                && tool.status == ToolStatus::Started
+        ));
+
+        let standalone_done = adapter.translate(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "task_only_1",
+                "status": "completed",
+                "summary": "Indexed 42 files"
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            standalone_done.as_slice(),
+            [JournalOp::Replace {
+                key,
+                body: ChatItemBody::ToolUse(tool),
+            }] if key == "tool:task_only_1" && tool.status == ToolStatus::Completed
         ));
     }
 }

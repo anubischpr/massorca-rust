@@ -54,6 +54,7 @@ mod tests {
             status,
             output_summary: None,
             truncated: false,
+            background: false,
         })
     }
 
@@ -161,6 +162,7 @@ mod tests {
             status: ToolStatus::Completed,
             output_summary: None,
             truncated: true,
+            background: false,
         });
         assert!(!records_write(&body, PATH));
     }

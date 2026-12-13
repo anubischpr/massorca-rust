@@ -1291,6 +1291,7 @@ pub(crate) mod fixtures {
             status: massorca_protocol::methods::chat::ToolStatus::Started,
             output_summary: None,
             truncated: false,
+            background: false,
         }
     }
 

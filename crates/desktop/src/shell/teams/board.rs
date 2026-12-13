@@ -2572,6 +2572,7 @@ mod tests {
                                 status: ToolStatus::Completed,
                                 output_summary: Some("42 lines".into()),
                                 truncated: false,
+                                background: false,
                             }),
                         },
                         ChatItem {

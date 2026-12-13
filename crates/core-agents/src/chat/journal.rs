@@ -456,7 +456,8 @@ impl<'a> JournalWriter<'a> {
                 let item = item_of(row);
                 let finalized = match item.body {
                     ChatItemBody::ToolUse(mut tool)
-                        if matches!(tool.status, ToolStatus::Started | ToolStatus::Updated) =>
+                        if matches!(tool.status, ToolStatus::Started | ToolStatus::Updated)
+                            && (!tool.background || state != TurnState::Completed) =>
                     {
                         tool.status = tool_done;
                         ChatItemBody::ToolUse(tool)
@@ -819,6 +820,7 @@ mod tests {
                 status: ToolStatus::Started,
                 output_summary: None,
                 truncated: false,
+                background: false,
             }),
         }
     }
@@ -936,6 +938,7 @@ mod tests {
                     status: ToolStatus::Updated,
                     output_summary: None,
                     truncated: false,
+                    background: false,
                 }),
             })
             .unwrap();
@@ -972,6 +975,7 @@ mod tests {
                         status: ToolStatus::Updated,
                         output_summary: None,
                         truncated: false,
+                        background: false,
                     }))
                     .unwrap(),
                     text: None,
@@ -1108,6 +1112,7 @@ mod tests {
                         status: ToolStatus::Started,
                         output_summary: None,
                         truncated: false,
+                        background: false,
                     }))
                     .unwrap(),
                     text: None,
@@ -1352,6 +1357,7 @@ mod tests {
                 status: ToolStatus::Completed,
                 output_summary: None,
                 truncated: false,
+                background: false,
             }),
         };
         let mut writer = JournalWriter::new(&store, &session, &mut state);
@@ -1479,5 +1485,71 @@ mod tests {
         let truncated = writer.last_result().expect("truncated result");
         assert_eq!(truncated.len(), MAX_RESULT_BYTES);
         assert!(truncated.chars().all(|ch| ch == 'é'));
+    }
+
+    #[test]
+    fn end_turn_preserves_running_background_tool_on_completion_and_interrupts_on_stop() {
+        let (store, session) = chat_session();
+        let mut state = JournalState::open(&store, &session).unwrap();
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+
+        writer.start_turn("launch bg").unwrap();
+        writer
+            .apply(JournalOp::Add {
+                key: Some("tool:bg-1".to_owned()),
+                parent: None,
+                body: ChatItemBody::ToolUse(ToolUse {
+                    tool_use_id: "bg-1".to_owned(),
+                    name: "Bash".to_owned(),
+                    input_summary: "npm run dev".to_owned(),
+                    status: ToolStatus::Updated,
+                    output_summary: Some("Running in background".to_owned()),
+                    truncated: false,
+                    background: true,
+                }),
+            })
+            .unwrap();
+        writer
+            .end_turn(TurnState::Completed, Some(Outcome::Success))
+            .unwrap();
+        writer.finish();
+
+        let item_id = state.keys.get("tool:bg-1").expect("keyed bg tool").clone();
+        let ChatItemBody::ToolUse(after_complete) =
+            item_of(store.chat_item(&session, &item_id).unwrap().unwrap()).body
+        else {
+            panic!("expected ToolUse");
+        };
+        assert_eq!(after_complete.status, ToolStatus::Updated);
+        assert!(after_complete.background);
+
+        // An interrupted turn still stops lingering background tools.
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("interrupt bg").unwrap();
+        writer
+            .apply(JournalOp::Add {
+                key: Some("tool:bg-2".to_owned()),
+                parent: None,
+                body: ChatItemBody::ToolUse(ToolUse {
+                    tool_use_id: "bg-2".to_owned(),
+                    name: "Bash".to_owned(),
+                    input_summary: "tail -f app.log".to_owned(),
+                    status: ToolStatus::Updated,
+                    output_summary: None,
+                    truncated: false,
+                    background: true,
+                }),
+            })
+            .unwrap();
+        writer.end_turn(TurnState::Interrupted, None).unwrap();
+        writer.finish();
+
+        let stopped_id = state.keys.get("tool:bg-2").expect("keyed bg-2").clone();
+        let ChatItemBody::ToolUse(after_interrupt) =
+            item_of(store.chat_item(&session, &stopped_id).unwrap().unwrap()).body
+        else {
+            panic!("expected ToolUse");
+        };
+        assert_eq!(after_interrupt.status, ToolStatus::Interrupted);
     }
 }

@@ -396,6 +396,7 @@ fn every_item_type_has_its_wire_shape() {
                 status: ToolStatus::Completed,
                 output_summary: Some("ok".to_owned()),
                 truncated: true,
+                background: false,
             }),
             json!({
                 "type": "tool_use", "tool_use_id": "toolu_1", "name": "Bash", "input_summary": "cargo test",
@@ -410,10 +411,26 @@ fn every_item_type_has_its_wire_shape() {
                 status: ToolStatus::Started,
                 output_summary: None,
                 truncated: false,
+                background: false,
             }),
             json!({
                 "type": "tool_use", "tool_use_id": "toolu_2", "name": "Read", "input_summary": "a.rs",
                 "status": "started"
+            }),
+        ),
+        (
+            ChatItemBody::ToolUse(ToolUse {
+                tool_use_id: "toolu_bg".to_owned(),
+                name: "Bash".to_owned(),
+                input_summary: "npm run dev".to_owned(),
+                status: ToolStatus::Updated,
+                output_summary: Some("Running in background".to_owned()),
+                truncated: false,
+                background: true,
+            }),
+            json!({
+                "type": "tool_use", "tool_use_id": "toolu_bg", "name": "Bash", "input_summary": "npm run dev",
+                "status": "updated", "output_summary": "Running in background", "background": true
             }),
         ),
         (

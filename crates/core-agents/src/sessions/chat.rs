@@ -2300,6 +2300,7 @@ mod tests {
                         status: ToolStatus::Started,
                         output_summary: None,
                         truncated: false,
+                        background: false,
                     }),
                 })
             })

@@ -224,6 +224,12 @@ impl CodexAdapter {
             .or_else(|| text_of(&item["aggregatedOutput"]).map(str::to_owned))
             .or_else(|| joined_text(&item["result"]["content"]))
             .or_else(|| (!streamed.is_empty()).then_some(streamed.clone()));
+        let background = item["background"].as_bool().unwrap_or(false)
+            || item["isBackground"].as_bool().unwrap_or(false)
+            || item["inBackground"].as_bool().unwrap_or(false)
+            || self.tools.get(id).is_some_and(|prev| prev.tool.background)
+            || (kind == "commandExecution"
+                && command_runs_in_background(input.as_deref().unwrap_or_default()));
         let (input_summary, input_cut) = bounded(&input.unwrap_or_default());
         let (output_summary, output_cut) = match output {
             Some(output) => {
@@ -239,6 +245,7 @@ impl CodexAdapter {
             status,
             output_summary,
             truncated: input_cut || output_cut,
+            background,
         };
         self.tools.insert(
             id.to_owned(),
@@ -341,4 +348,17 @@ impl CodexAdapter {
             },
         }]
     }
+}
+
+fn command_runs_in_background(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("start-job")
+        || lower.contains("start-process")
+        || lower.starts_with("nohup ")
+        || lower.contains(" nohup ")
+        || (trimmed.ends_with('&') && !trimmed.ends_with("&&"))
 }

@@ -188,11 +188,22 @@ impl AntigravityAdapter {
                 status: ToolStatus::Started,
                 output_summary: None,
                 truncated: false,
+                background: false,
             },
         });
         if let Some(title) = text_of(&update["title"]).or_else(|| text_of(&update["kind"])) {
             entry.item.name = bounded_name(title);
         }
+        let raw_bg = update["rawInput"]["IsDaemon"].as_bool().unwrap_or(false)
+            || update["rawInput"]["background"].as_bool().unwrap_or(false)
+            || update["rawInput"]["run_in_background"]
+                .as_bool()
+                .unwrap_or(false)
+            || matches!(
+                entry.item.name.to_ascii_lowercase().as_str(),
+                "monitor" | "schedule" | "schedulewakeup"
+            );
+        entry.item.background |= raw_bg;
         if let Some(raw_input) = value_summary(&update["rawInput"]) {
             let (summary, cut) = bounded(&raw_input);
             entry.item.input_summary = summary;
@@ -206,6 +217,13 @@ impl AntigravityAdapter {
         if let Some(output) =
             value_summary(&update["rawOutput"]).or_else(|| content_text(&update["content"]))
         {
+            let lower_out = output.to_ascii_lowercase();
+            if lower_out.contains("running in the background")
+                || lower_out.contains("running in background")
+                || lower_out.contains("background task")
+            {
+                entry.item.background = true;
+            }
             let (summary, cut) = bounded(&output);
             entry.item.output_summary = Some(summary);
             entry.item.truncated |= cut;

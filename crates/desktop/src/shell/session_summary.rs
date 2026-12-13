@@ -13,14 +13,15 @@ use gpui::{
 };
 use massorca_protocol::methods::agents::{AgentKind as ProtocolAgentKind, AgentSession};
 use massorca_protocol::methods::chat as wire;
+use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::components::agent_status::AgentState as UiAgentState;
 use massorca_ui::components::delegation_tree::{DelegationNode, TreeAction};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::scroll_area::ScrollArea;
 use massorca_ui::components::session_summary_card::{
-    ChecklistItem, Environment, ResultItem, SessionSummary, Subagent, SummaryAction,
-    SummaryHandler, summary_column,
+    BackgroundTask, ChecklistItem, Environment, ResultItem, SessionSummary, Subagent,
+    SummaryAction, SummaryHandler, summary_column,
 };
 use massorca_ui::tokens::SPACE_3;
 use serde::Deserialize;
@@ -159,6 +160,7 @@ fn build_local_summary(
     let plan = latest_plan(items);
     let checklist = resolve_checklist(items);
     let subagents = collect_subagents(items);
+    let background = collect_background_tasks(session, items);
     let workspace_root = ws.map(|workspace| Path::new(workspace.path.as_str()));
     let results = collect_results_for_session(
         session,
@@ -182,6 +184,7 @@ fn build_local_summary(
         results,
         child_sessions,
         subagents,
+        background,
         stale: !connected,
         ..SessionSummary::default()
     }
@@ -342,6 +345,129 @@ fn subagent_agent_state(status: wire::SubagentStatus) -> UiAgentState {
         wire::SubagentStatus::Completed => UiAgentState::Done,
         wire::SubagentStatus::Failed => UiAgentState::Error,
         wire::SubagentStatus::Interrupted | wire::SubagentStatus::Unknown => UiAgentState::Idle,
+    }
+}
+
+const MAX_BACKGROUND_TASK_CHARS: usize = 72;
+
+fn collect_background_tasks(
+    session: &AgentSession,
+    items: &[wire::ChatItem],
+) -> Vec<BackgroundTask> {
+    let session_live = session.execution.state == TerminalState::Live;
+    items
+        .iter()
+        .filter_map(|item| {
+            let wire::ChatItemBody::ToolUse(tool) = &item.body else {
+                return None;
+            };
+            if !is_background_tool_call(tool) {
+                return None;
+            }
+            let state = match tool.status {
+                wire::ToolStatus::Started | wire::ToolStatus::Updated => {
+                    if session_live {
+                        UiAgentState::Running
+                    } else {
+                        UiAgentState::Idle
+                    }
+                }
+                wire::ToolStatus::Completed => UiAgentState::Done,
+                wire::ToolStatus::Failed => UiAgentState::Error,
+                wire::ToolStatus::Interrupted | wire::ToolStatus::Unknown => UiAgentState::Idle,
+            };
+            Some(BackgroundTask {
+                name: background_task_label(tool).into(),
+                state,
+                duration: None,
+            })
+        })
+        .collect()
+}
+
+fn is_background_tool_call(tool: &wire::ToolUse) -> bool {
+    if tool.background {
+        return true;
+    }
+    let name_lower = tool.name.trim().to_ascii_lowercase();
+    if matches!(
+        name_lower.as_str(),
+        "monitor"
+            | "schedule"
+            | "schedulewakeup"
+            | "background"
+            | "background_task"
+            | "backgroundtask"
+            | "run_background"
+            | "start_background"
+    ) {
+        return true;
+    }
+    if has_legacy_background_flag(&tool.input_summary) {
+        return true;
+    }
+    tool.output_summary.as_deref().is_some_and(|out| {
+        let lower = out.to_ascii_lowercase();
+        lower.contains("running in background")
+            || lower.contains("running in the background")
+            || lower.contains("launched in background")
+            || lower.contains("background task")
+    })
+}
+
+fn has_legacy_background_flag(input_summary: &str) -> bool {
+    if input_summary.trim().is_empty() {
+        return false;
+    }
+    let compact: String = input_summary
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    compact.contains("\"run_in_background\":true")
+        || compact.contains("\"isdaemon\":true")
+        || compact.contains("\"background\":true")
+}
+
+fn background_task_label(tool: &wire::ToolUse) -> String {
+    let trimmed_input = tool.input_summary.trim();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed_input) {
+        for key in ["description", "command", "prompt"] {
+            if let Some(val) = json.get(key).and_then(|v| v.as_str()) {
+                let candidate = first_non_empty_line(val);
+                if !candidate.is_empty() {
+                    return truncate_single_line(&candidate, MAX_BACKGROUND_TASK_CHARS);
+                }
+            }
+        }
+    }
+    let first_line = first_non_empty_line(trimmed_input);
+    if !first_line.is_empty() {
+        return truncate_single_line(&first_line, MAX_BACKGROUND_TASK_CHARS);
+    }
+    let name = tool.name.trim();
+    if !name.is_empty() {
+        truncate_single_line(name, MAX_BACKGROUND_TASK_CHARS)
+    } else {
+        "Background task".to_owned()
+    }
+}
+
+fn first_non_empty_line(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
     }
 }
 
@@ -2548,6 +2674,7 @@ mod tests {
                     )
                     .into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2560,6 +2687,7 @@ mod tests {
                     status: wire::ToolStatus::Updated,
                     output_summary: Some("Listening on http://127.0.0.1:9000".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2572,6 +2700,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Preview URL: https://mcp-deploy.vercel.app".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2584,6 +2713,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Local: http://localhost:4444\nPreview URL: https://readme.vercel.app".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2596,6 +2726,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Listening on http://localhost:4445".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2608,6 +2739,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Local: http://localhost:4446".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2620,6 +2752,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Local: http://localhost:4447".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2632,6 +2765,7 @@ mod tests {
                     status: wire::ToolStatus::Completed,
                     output_summary: Some("Preview URL: https://other-deploy.vercel.app".into()),
                     truncated: false,
+                    background: false,
                 }),
             ),
             chat_item(
@@ -2647,6 +2781,7 @@ mod tests {
                             .into(),
                     ),
                     truncated: false,
+                    background: false,
                 }),
             ),
         ];
@@ -2717,6 +2852,7 @@ mod tests {
                                 .into(),
                         ),
                         truncated: false,
+                        background: false,
                     }),
                 )
             })
@@ -2835,6 +2971,7 @@ mod tests {
                                 .into(),
                         ),
                         truncated: false,
+                        background: false,
                     }),
                 ),
                 chat_item(
@@ -2847,6 +2984,7 @@ mod tests {
                         status: wire::ToolStatus::Started,
                         output_summary: Some("reports/target.pdf".into()),
                         truncated: false,
+                        background: false,
                     }),
                 ),
                 chat_item(
@@ -3042,5 +3180,132 @@ mod tests {
                 .expect("create symlink");
             assert_eq!(resolve_workspace_file_url(root, "reports/escape.csv"), None);
         }
+    }
+
+    #[test]
+    fn background_tasks_card_collects_flagged_and_legacy_tasks_with_live_vs_ended_states() {
+        use massorca_ui::components::session_summary_card::CardKind;
+
+        let mut state = StoreState::default();
+        let mut live_session = agent("s-bg", "w1", 10);
+        live_session.execution.state = TerminalState::Live;
+        state.agents.push(live_session);
+
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(wire::ChatSnapshot {
+            cursor: wire::ChatCursor {
+                epoch: "e1".into(),
+                seq: 5,
+            },
+            has_older: false,
+            latest_turn: None,
+            items: vec![
+                chat_item(
+                    "fg-tool",
+                    1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "fg-1".into(),
+                        name: "Bash".into(),
+                        input_summary: "git status".into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some("clean".into()),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                chat_item(
+                    "bg-running",
+                    2,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "bg-1".into(),
+                        name: "Bash".into(),
+                        input_summary: "npm run dev".into(),
+                        status: wire::ToolStatus::Updated,
+                        output_summary: Some("Listening on 5173".into()),
+                        truncated: false,
+                        background: true,
+                    }),
+                ),
+                chat_item(
+                    "bg-legacy-json",
+                    3,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "bg-2".into(),
+                        name: "Monitor".into(),
+                        input_summary:
+                            r#"{"description": "Watch API logs", "run_in_background": true}"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some("All clear".into()),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                chat_item(
+                    "bg-failed",
+                    4,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "bg-3".into(),
+                        name: "PowerShell".into(),
+                        input_summary: "cargo watch".into(),
+                        status: wire::ToolStatus::Failed,
+                        output_summary: Some("Command running in background failed".into()),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+            ],
+            activity: None,
+        })));
+
+        let live_summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-bg"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        assert!(live_summary.has(CardKind::BackgroundTasks));
+        assert_eq!(
+            live_summary.value(CardKind::BackgroundTasks).as_deref(),
+            Some("1 running")
+        );
+        assert_eq!(
+            live_summary.background,
+            vec![
+                BackgroundTask {
+                    name: "npm run dev".into(),
+                    state: UiAgentState::Running,
+                    duration: None,
+                },
+                BackgroundTask {
+                    name: "Watch API logs".into(),
+                    state: UiAgentState::Done,
+                    duration: None,
+                },
+                BackgroundTask {
+                    name: "cargo watch".into(),
+                    state: UiAgentState::Error,
+                    duration: None,
+                },
+            ]
+        );
+
+        // Once the session ends, previously running background tasks appear Idle instead of spinning.
+        state.agents[0].execution.state = TerminalState::Exited;
+        let ended_summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-bg"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+        assert_eq!(ended_summary.background[0].state, UiAgentState::Idle);
+        assert_eq!(
+            ended_summary.value(CardKind::BackgroundTasks).as_deref(),
+            Some("0 running")
+        );
     }
 }
