@@ -1244,6 +1244,23 @@ fn within_declared_levels(mut listed: Vec<Listed>, decl: &KindDecl) -> Vec<Liste
     listed
 }
 
+/// Formats an `agent.models` view from `declared` and the cached `entry`. When `CodexAppServer`
+/// returns a non-empty live account listing, only the discovered account-supported models are
+/// exposed so unsupported static declarations cannot leak into pickers or routing.
+fn view_for_format(
+    format: ListingFormat,
+    declared: &[ModelChoiceDecl],
+    entry: Option<&Entry>,
+    featured_prefix: Option<&str>,
+) -> AgentModels {
+    let use_only_discovered = format == ListingFormat::CodexAppServer
+        && entry
+            .and_then(|entry| entry.listed.as_ref())
+            .is_some_and(|listing| !listing.models.is_empty());
+    let effective_declared = if use_only_discovered { &[] } else { declared };
+    view(effective_declared, entry, featured_prefix)
+}
+
 /// The result of `agent.models` for a kind: the merged models, the time of the listing they come from, and the latest
 /// failure. `entry` is `None` when nothing has been listed for the account yet.
 pub fn view(
@@ -1382,7 +1399,8 @@ impl Agents {
                 leader.finish(outcome)
             }
         };
-        Ok(view(
+        Ok(view_for_format(
+            discover.format,
             declared,
             Some(&entry),
             discover.featured_prefix.as_deref(),
@@ -2664,6 +2682,89 @@ mod tests {
         );
         assert_eq!(models[1].label, "Sonnet");
         assert_eq!(models[1].efforts, Some(vec!["low".to_owned()]));
+    }
+
+    #[test]
+    fn codex_app_server_uses_only_discovered_models_when_listing_is_non_empty() {
+        let declared = vec![
+            choice("gpt-6.3-astra", "GPT-6.3 Astra", false, None),
+            choice("gpt-6.2-sol", "GPT-6.2 Sol", false, None),
+        ];
+        let live_entry = Entry {
+            listed: Some(Fetched {
+                at_ms: 1_000,
+                models: vec![
+                    Listed {
+                        id: "gpt-6.2-astra".to_owned(),
+                        label: "GPT-6.2 Astra".to_owned(),
+                        efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+                        resolved: None,
+                        replaces_declared: false,
+                        variants: Vec::new(),
+                        default_effort: None,
+                    },
+                    Listed {
+                        id: "gpt-6.1-sol".to_owned(),
+                        label: "GPT-6.1 Sol".to_owned(),
+                        efforts: Some(vec!["low".to_owned(), "medium".to_owned()]),
+                        resolved: None,
+                        replaces_declared: false,
+                        variants: Vec::new(),
+                        default_effort: None,
+                    },
+                ],
+            }),
+            failed: None,
+            stamp: None,
+        };
+        let codex_live = view_for_format(
+            ListingFormat::CodexAppServer,
+            &declared,
+            Some(&live_entry),
+            None,
+        );
+        let live_ids: Vec<&str> = codex_live.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(live_ids, ["gpt-6.2-astra", "gpt-6.1-sol"]);
+
+        // Empty or failed discovery falls back to declared models.
+        let empty_entry = Entry {
+            listed: Some(Fetched {
+                at_ms: 1_000,
+                models: Vec::new(),
+            }),
+            failed: None,
+            stamp: None,
+        };
+        let codex_fallback = view_for_format(
+            ListingFormat::CodexAppServer,
+            &declared,
+            Some(&empty_entry),
+            None,
+        );
+        let fallback_ids: Vec<&str> = codex_fallback
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(fallback_ids, ["gpt-6.3-astra", "gpt-6.2-sol"]);
+
+        // Non-CodexAppServer formats keep declared + discovered merged together.
+        let claude_view = view_for_format(
+            ListingFormat::ClaudeControl,
+            &declared,
+            Some(&live_entry),
+            None,
+        );
+        let merged_ids: Vec<&str> = claude_view.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            merged_ids,
+            [
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-sol"
+            ]
+        );
     }
 
     #[test]

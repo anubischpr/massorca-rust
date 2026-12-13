@@ -658,4 +658,57 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
         super::select_model_and_effort_with_listed(&agy, &agy_models, heavy, None, None),
         (Some("claude-opus-5-5".to_owned()), Some("high".to_owned()))
     );
+
+    // CodexAppServer: restrict selection to ModelSource::Discovered when live account models exist,
+    // never picking unsupported Declared entries such as `gpt-6.3-astra`.
+    let codex: KindDecl =
+        KindDecl::from_json(include_str!("../../../../core-agents/kinds/codex.json"))
+            .expect("codex kind");
+    let codex_mixed = vec![
+        AgentModel {
+            id: "gpt-6.3-astra".into(),
+            label: "GPT-6.3 Astra".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Declared,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gpt-6.2-astra".into(),
+            label: "GPT-6.2 Astra".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gpt-6.1-sol".into(),
+            label: "GPT-6.1 Sol".into(),
+            default: false,
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+    ];
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&codex, &codex_mixed, heavy, None, None),
+        (Some("gpt-6.2-astra".to_owned()), Some("xhigh".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&codex, &codex_mixed, light, None, None),
+        (Some("gpt-6.1-sol".to_owned()), Some("low".to_owned()))
+    );
 }

@@ -13,10 +13,12 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use massorca_core_agents::kind::ListingFormat;
 use massorca_core_agents::{Agents, KindDecl};
 use massorca_core_store::{BotRow, Store};
 use massorca_protocol::methods::agents::{
-    AgentDelegateParams, AgentKind, AgentModel, AutoRouteCandidate, AutoRouteDecision, PackageState,
+    AgentDelegateParams, AgentKind, AgentModel, AutoRouteCandidate, AutoRouteDecision, ModelSource,
+    PackageState,
 };
 use massorca_protocol::methods::usage::{
     AccountUsage, HOST_ACCOUNT, UsageState, UsageWindow, WindowKind,
@@ -983,11 +985,25 @@ fn select_model_and_effort_for_view(
 
 fn choose_model_for_tier(decl: &KindDecl, listed: &[AgentModel], tier: TaskTier) -> Option<String> {
     let model_decl = decl.model.as_ref()?;
+    let authoritative_discovered = model_decl
+        .discover
+        .as_ref()
+        .is_some_and(|discover| discover.format == ListingFormat::CodexAppServer);
     if !listed.is_empty() {
-        let standalone: Vec<&AgentModel> = listed
+        let mut standalone: Vec<&AgentModel> = listed
             .iter()
             .filter(|m| m.variants.is_empty() && decl.option_args(Some(&m.id), None).is_ok())
             .collect();
+        if authoritative_discovered {
+            let discovered: Vec<&AgentModel> = standalone
+                .iter()
+                .copied()
+                .filter(|m| m.source == ModelSource::Discovered)
+                .collect();
+            if !discovered.is_empty() {
+                standalone = discovered;
+            }
+        }
         if let Some(chosen) = choose_model_from_choices(
             &standalone,
             tier,
