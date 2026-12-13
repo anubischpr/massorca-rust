@@ -571,6 +571,10 @@ impl ArtifactKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_max_parallel() -> usize {
     DEFAULT_MAX_PARALLEL
 }
@@ -606,6 +610,8 @@ pub struct TeamworkConfig {
     pub quota_resume_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_command: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_dispatch: bool,
 }
 
 impl Default for TeamworkConfig {
@@ -617,6 +623,7 @@ impl Default for TeamworkConfig {
             quota_pause_pct: QUOTA_PAUSE_PCT,
             quota_resume_pct: QUOTA_RESUME_PCT,
             verification_command: None,
+            auto_dispatch: true,
         }
     }
 }
@@ -709,6 +716,8 @@ pub struct RunCreateParams {
     pub integrity_mode: Option<IntegrityMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<TeamworkConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dispatch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }

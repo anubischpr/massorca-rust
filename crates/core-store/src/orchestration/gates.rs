@@ -172,14 +172,34 @@ pub(super) fn resolve_gate(
              WHERE id = ?1 AND phase IN ('planning','awaiting_plan_approval','paused')",
             [&run_id],
         )?;
-    } else if matches!(gate_type.as_str(), "escalation" | "merge_conflict")
-        && matches!(status.as_str(), "resolved" | "approved")
+    } else if gate_type == "merge_conflict"
+        && matches!(status.as_str(), "resolved" | "approved" | "rejected")
     {
         let decision_norm = decision.as_deref().map(|d| d.trim().to_ascii_lowercase());
         let is_skip = decision_norm.as_deref() == Some("skip");
+        if (status == "rejected" || is_skip)
+            && let Some(ref tid) = task_id
+        {
+            transaction.execute(
+                "UPDATE orchestration_tasks \
+                 SET status = 'blocked', updated_at = ?2 \
+                 WHERE id = ?1",
+                params![tid, now],
+            )?;
+        }
+        if status != "rejected" {
+            transaction.execute(
+                "UPDATE orchestration_runs \
+                 SET phase = 'running', pause_reason = NULL \
+                 WHERE id = ?1 AND phase = 'paused' AND pause_reason IN ('gate','circuit_breaker')",
+                [&run_id],
+            )?;
+        }
+    } else if gate_type == "escalation" && matches!(status.as_str(), "resolved" | "approved") {
+        let decision_norm = decision.as_deref().map(|d| d.trim().to_ascii_lowercase());
+        let is_skip = decision_norm.as_deref() == Some("skip");
         let is_abort = decision_norm.as_deref() == Some("abort");
-        if gate_type == "escalation"
-            && !is_skip
+        if !is_skip
             && !is_abort
             && let Some(ref tid) = task_id
         {
@@ -190,7 +210,7 @@ pub(super) fn resolve_gate(
                 params![tid, now],
             )?;
         }
-        if !(gate_type == "escalation" && is_abort) {
+        if !is_abort {
             transaction.execute(
                 "UPDATE orchestration_runs \
                  SET phase = 'running', pause_reason = NULL \

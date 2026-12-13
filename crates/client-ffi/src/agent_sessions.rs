@@ -23,6 +23,7 @@ impl Host {
             let params = AgentListParams {
                 workspace,
                 include_archived: false,
+                include_unlisted: false,
             };
             let list = client
                 .agent_list_with(&params)

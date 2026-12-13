@@ -180,7 +180,7 @@ impl std::fmt::Debug for Attachment {
 }
 
 enum Next {
-    Ready(Option<AttachItem>),
+    Ready(Option<Box<AttachItem>>),
     /// Nothing queued yet.
     Wait,
     /// Lagging, but the last snapshot is too recent: the next one is due then.
@@ -211,7 +211,7 @@ impl Attachment {
     pub async fn next(&mut self) -> Option<AttachItem> {
         loop {
             match self.try_next() {
-                Next::Ready(item) => return item,
+                Next::Ready(item) => return item.map(|item| *item),
                 // `notify_one` keeps a permit when nobody waits, so a push between the check
                 // and this await is not missed.
                 Next::Wait => self.shared.notify.notified().await,
@@ -243,7 +243,7 @@ impl Attachment {
             AttachItem::Output { offset, bytes } => self.offset = offset + bytes.len() as u64,
             AttachItem::Resized { .. } | AttachItem::Exited { .. } => {}
         }
-        Next::Ready(Some(item))
+        Next::Ready(Some(Box::new(item)))
     }
 }
 
