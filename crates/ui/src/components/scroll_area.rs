@@ -11,9 +11,9 @@ use crate::tokens::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, DragMoveEvent, ElementId,
-    EmptyView, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, RenderOnce, ScrollHandle,
-    StatefulInteractiveElement, Styled, Task, Window, div, point, px,
+    EmptyView, Entity, FocusHandle, InteractiveElement, IntoElement, IsZero, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, RenderOnce,
+    ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, point, px,
 };
 use std::fmt;
 use std::time::Duration;
@@ -281,6 +281,17 @@ fn overflow_len(handle: &ScrollHandle, track: Track) -> f32 {
     }
 }
 
+/// Returns whether this area overflows along a supported axis that `delta` moves along.
+fn consumes_scroll(axis: ScrollAxis, handle: &ScrollHandle, delta: Point<Pixels>) -> bool {
+    let vertical = axis.supports(Track::Vertical)
+        && overflow_len(handle, Track::Vertical) > 0.0
+        && !delta.y.is_zero();
+    let horizontal = axis.supports(Track::Horizontal)
+        && overflow_len(handle, Track::Horizontal) > 0.0
+        && !delta.x.is_zero();
+    vertical || horizontal
+}
+
 /// The scrolled amount along `track`. Offsets are negative once a list has moved.
 fn scrolled_len(handle: &ScrollHandle, track: Track) -> f32 {
     -along(track, handle.offset())
@@ -363,14 +374,21 @@ impl RenderOnce for ScrollArea {
             })
             .focus_visible(|s| s.border_color(p.border.focus));
         viewport = match axis {
-            ScrollAxis::Vertical => viewport.overflow_y_scroll(),
+            ScrollAxis::Vertical => viewport.overflow_y_scroll().restrict_scroll_to_axis(),
             ScrollAxis::Horizontal => viewport.overflow_x_scroll(),
             ScrollAxis::Both => viewport.overflow_scroll(),
         };
         viewport = viewport
             .on_scroll({
                 let state = state.clone();
-                move |_, _, cx| reveal(&state, cx)
+                let handle = handle.clone();
+                move |event: &ScrollEvent, window, cx| {
+                    reveal(&state, cx);
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    if consumes_scroll(axis, &handle, delta) {
+                        cx.stop_propagation();
+                    }
+                }
             })
             .on_key_down({
                 let state = state.clone();
@@ -790,5 +808,158 @@ mod element_tests {
         let below = point(track.center().x, track.bottom() - px(5.));
         cx.simulate_click(below, Modifiers::none());
         assert_eq!(scrolled(&handle), VIEWPORT);
+    }
+
+    struct NestedHarness {
+        outer_axis: ScrollAxis,
+        outer_handle: ScrollHandle,
+        inner_handle: ScrollHandle,
+        inner_rows: usize,
+        outer_rows: usize,
+    }
+
+    impl Render for NestedHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let inner_content = div().flex().flex_col().children(
+                (0..self.inner_rows).map(|row| div().h(px(ROW_STEP_PX)).child(format!("In {row}"))),
+            );
+            let inner = div()
+                .debug_selector(|| "nested-inner-box".into())
+                .w(px(200.))
+                .h(px(100.))
+                .flex_shrink_0()
+                .child(
+                    ScrollArea::new("nested-inner")
+                        .axis(ScrollAxis::Vertical)
+                        .handle(self.inner_handle.clone())
+                        .child(inner_content),
+                );
+            let outer_content = match self.outer_axis {
+                ScrollAxis::Vertical | ScrollAxis::Both => {
+                    div().flex().flex_col().child(inner).children(
+                        (0..self.outer_rows)
+                            .map(|row| div().h(px(ROW_STEP_PX)).child(format!("Out {row}"))),
+                    )
+                }
+                ScrollAxis::Horizontal => div()
+                    .flex()
+                    .flex_row()
+                    .w(px(900.))
+                    .child(inner)
+                    .child(div().w(px(700.)).h(px(100.))),
+            };
+            div().w(px(300.)).h(px(VIEWPORT)).child(
+                ScrollArea::new("nested-outer")
+                    .axis(self.outer_axis)
+                    .handle(self.outer_handle.clone())
+                    .child(outer_content),
+            )
+        }
+    }
+
+    fn open_nested(
+        cx: &mut TestAppContext,
+        outer_axis: ScrollAxis,
+        inner_rows: usize,
+        outer_rows: usize,
+    ) -> (&mut VisualTestContext, ScrollHandle, ScrollHandle) {
+        let outer_handle = ScrollHandle::new();
+        let inner_handle = ScrollHandle::new();
+        let (_view, cx) = cx.add_window_view(|_, _| NestedHarness {
+            outer_axis,
+            outer_handle: outer_handle.clone(),
+            inner_handle: inner_handle.clone(),
+            inner_rows,
+            outer_rows,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        (cx, outer_handle, inner_handle)
+    }
+
+    fn simulate_scroll(cx: &mut VisualTestContext, position: Point<Pixels>, delta: Point<Pixels>) {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(delta),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+
+    fn scrolled_x(handle: &ScrollHandle) -> f32 {
+        -f32::from(handle.offset().x)
+    }
+
+    #[gpui::test]
+    fn vertical_scroll_in_overflowing_vertical_child_does_not_leak_to_parent(
+        cx: &mut TestAppContext,
+    ) {
+        let (cx, outer, inner) = open_nested(cx, ScrollAxis::Vertical, 40, 40);
+        let pos = cx
+            .debug_bounds("nested-inner-box")
+            .expect("inner box is drawn")
+            .center();
+        simulate_scroll(cx, pos, point(px(0.), px(-40.)));
+        assert_eq!(scrolled(&inner), 40.0, "inner list should scroll");
+        assert_eq!(
+            scrolled(&outer),
+            0.0,
+            "outer vertical container must not scroll when inner consumes the event"
+        );
+    }
+
+    #[gpui::test]
+    fn vertical_scroll_in_non_overflowing_vertical_child_passes_through_to_parent(
+        cx: &mut TestAppContext,
+    ) {
+        let (cx, outer, inner) = open_nested(cx, ScrollAxis::Vertical, 2, 40);
+        let pos = cx
+            .debug_bounds("nested-inner-box")
+            .expect("inner box is drawn")
+            .center();
+        simulate_scroll(cx, pos, point(px(0.), px(-40.)));
+        assert_eq!(scrolled(&inner), 0.0, "non-overflowing inner cannot scroll");
+        assert_eq!(
+            scrolled(&outer),
+            40.0,
+            "non-overflowing child must pass scroll through to parent"
+        );
+    }
+
+    #[gpui::test]
+    fn vertical_child_inside_horizontal_parent_routes_each_axis_independently(
+        cx: &mut TestAppContext,
+    ) {
+        let (cx, outer, inner) = open_nested(cx, ScrollAxis::Horizontal, 40, 0);
+        let pos = cx
+            .debug_bounds("nested-inner-box")
+            .expect("inner box is drawn")
+            .center();
+
+        simulate_scroll(cx, pos, point(px(-40.), px(0.)));
+        assert_eq!(
+            scrolled(&inner),
+            0.0,
+            "vertical child must ignore horizontal delta"
+        );
+        assert_eq!(
+            scrolled_x(&outer),
+            40.0,
+            "horizontal parent must receive horizontal scroll"
+        );
+
+        simulate_scroll(cx, pos, point(px(0.), px(-40.)));
+        assert_eq!(
+            scrolled(&inner),
+            40.0,
+            "vertical child consumes vertical delta"
+        );
+        assert_eq!(
+            scrolled_x(&outer),
+            40.0,
+            "horizontal parent must stay unaffected by inner vertical scroll"
+        );
     }
 }

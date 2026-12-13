@@ -465,6 +465,13 @@ impl RenderOnce for SegmentedControl {
                 }
                 content.push(label_el.into_any_element());
             }
+            let inner = div()
+                .min_w(px(SEGMENT_MIN_WIDTH - 2.0 * SPACE_2 - 4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(SPACE_1))
+                .children(content);
             let mut element = div()
                 .id(segment_id(&self.id, index))
                 .debug_selector(move || format!("segment-{index}"))
@@ -472,11 +479,9 @@ impl RenderOnce for SegmentedControl {
                 .aria_label(segment.name.clone())
                 .aria_toggled(Toggled::from(is_selected))
                 .flex_1()
-                .min_w(px(SEGMENT_MIN_WIDTH))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(SPACE_1))
                 .px(px(SPACE_2))
                 .rounded(px(segment_radius))
                 .border_2()
@@ -484,7 +489,7 @@ impl RenderOnce for SegmentedControl {
                 .bg(ink.fill)
                 .text_style(label_style)
                 .text_color(ink.label)
-                .children(content);
+                .child(inner);
             if is_enabled {
                 element = element
                     .track_focus(&handles[index])
@@ -822,6 +827,90 @@ mod tests {
         assert!(
             board_w < overview_w,
             "Board label ({board_w} px) must shrink to its own text width rather than inflate to Overview ({overview_w} px)"
+        );
+    }
+
+    struct AsymmetricHarness {
+        labels: Vec<&'static str>,
+    }
+
+    impl Render for AsymmetricHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let segments = self.labels.iter().copied().map(Segment::text).collect();
+            div().flex().flex_row().child(
+                SegmentedControl::new("asymmetric", "Asymmetric", segments)
+                    .size(SegmentedSize::Compact),
+            )
+        }
+    }
+
+    fn assert_segments_do_not_overlap(
+        cx: &mut gpui::TestAppContext,
+        labels: Vec<&'static str>,
+        selectors: &[(&'static str, &'static str)],
+    ) {
+        let (_view, cx) = cx.add_window_view(|_, _| AsymmetricHarness { labels });
+        cx.run_until_parked();
+
+        let mut prev_seg_right: Option<f32> = None;
+        let mut prev_label_right: Option<f32> = None;
+        for (index, &(seg_sel, label_sel)) in selectors.iter().enumerate() {
+            let seg = cx.debug_bounds(seg_sel).expect("segment is drawn");
+            let label = cx.debug_bounds(label_sel).expect("label is drawn");
+            let seg_left = f32::from(seg.left());
+            let seg_right = f32::from(seg.right());
+            let label_left = f32::from(label.left());
+            let label_right = f32::from(label.right());
+
+            assert!(
+                f32::from(seg.size.width) >= SEGMENT_MIN_WIDTH - 0.5,
+                "segment-{index} width {} must stay >= {SEGMENT_MIN_WIDTH}",
+                f32::from(seg.size.width)
+            );
+            assert!(
+                label_left >= seg_left - 0.5 && label_right <= seg_right + 0.5,
+                "segment-label-{index} [{label_left}..{label_right}] overflows segment-{index} [{seg_left}..{seg_right}]"
+            );
+            if let Some(prev) = prev_seg_right {
+                assert!(
+                    seg_left >= prev - 0.5,
+                    "segment-{index} left {seg_left} overlaps previous segment right {prev}"
+                );
+            }
+            if let Some(prev) = prev_label_right {
+                assert!(
+                    label_left >= prev - 0.5,
+                    "segment-label-{index} left {label_left} overlaps previous label right {prev}"
+                );
+            }
+            prev_seg_right = Some(seg_right);
+            prev_label_right = Some(label_right);
+        }
+    }
+
+    #[gpui::test]
+    fn asymmetric_count_labels_do_not_overlap(cx: &mut gpui::TestAppContext) {
+        assert_segments_do_not_overlap(
+            cx,
+            vec!["This project (26)", "All (26)"],
+            &[
+                ("segment-0", "segment-label-0"),
+                ("segment-1", "segment-label-1"),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn asymmetric_agent_filter_labels_do_not_overlap(cx: &mut gpui::TestAppContext) {
+        assert_segments_do_not_overlap(
+            cx,
+            vec!["All", "Claude", "Codex", "Antigravity"],
+            &[
+                ("segment-0", "segment-label-0"),
+                ("segment-1", "segment-label-1"),
+                ("segment-2", "segment-label-2"),
+                ("segment-3", "segment-label-3"),
+            ],
         );
     }
 

@@ -13,7 +13,9 @@ use crate::service::fixtures::{agent, project, workspace};
 use crate::service::{
     Command as BridgeCommand, ConnectionState, HistoryCommand, Script, StoreUpdate,
 };
-use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{
+    AppContext, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::history::{
     Conversation, HistoryImportResult, HistoryList, HistoryShow, Message, Role,
@@ -523,4 +525,152 @@ fn palette_command_opens_history_import_for_active_workspace(cx: &mut TestAppCon
     ));
     rig.shell
         .read_with(cx, |shell, _| assert!(shell.history_import.is_some()));
+}
+
+#[gpui::test]
+fn history_import_nested_scrolls_contain_wheel_events_without_leaking_to_dialog_body(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, true);
+    click(cx, "start-import-history");
+    cx.run_until_parked();
+
+    let HistoryCommand::List { reply, .. } = next_history_command(&mut rig.script, &[]) else {
+        panic!("expected history.list call");
+    };
+    let conversations: Vec<Conversation> = (0..15)
+        .map(|i| {
+            sample_conv(
+                &format!("claude/default/c-{i}"),
+                "claude",
+                &format!("Conversation {i}"),
+                r"D:\projects\perulaunch",
+            )
+        })
+        .collect();
+    let first = conversations[0].clone();
+    reply
+        .send(Ok(HistoryList {
+            conversations,
+            truncated: false,
+        }))
+        .expect("list sent");
+    cx.run_until_parked();
+
+    let HistoryCommand::Show { reply, .. } = next_history_command(&mut rig.script, &[]) else {
+        panic!("expected history.show call");
+    };
+    let messages: Vec<Message> = (0..20)
+        .map(|i| Message {
+            role: if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            text: format!("Preview message line {i} with enough content to overflow."),
+            at_ms: Some(1_000 + i as i64),
+            truncated: false,
+        })
+        .collect();
+    reply
+        .send(Ok(HistoryShow {
+            conversation: first,
+            messages,
+            total_messages: 20,
+            next_offset: None,
+            complete: true,
+        }))
+        .expect("show sent");
+    cx.run_until_parked();
+    draw(cx);
+
+    let body_bounds = cx
+        .debug_bounds("history-import-body")
+        .expect("history import body");
+    let body_y_0 = body_bounds.origin.y;
+    let row0_bounds = cx
+        .debug_bounds("history-import-row-0")
+        .expect("first conversation row");
+
+    // Scroll inside the conversation list: only the inner list should scroll.
+    cx.simulate_event(ScrollEvent {
+        position: row0_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let row0_y_after = cx
+        .debug_bounds("history-import-row-0")
+        .expect("first row after scroll")
+        .origin
+        .y;
+    assert!(
+        row0_y_after < row0_bounds.origin.y,
+        "conversation list should scroll ({row0_y_after:?} < {:?})",
+        row0_bounds.origin.y
+    );
+    assert_eq!(
+        cx.debug_bounds("history-import-body")
+            .expect("body after list scroll")
+            .origin
+            .y,
+        body_y_0,
+        "scrolling conversation list must not leak to outer dialog-body"
+    );
+
+    // Scroll inside the message preview: only the inner preview should scroll.
+    let msg_bounds = cx
+        .debug_bounds("history-import-preview-messages")
+        .expect("preview messages");
+    let preview_hit = point(msg_bounds.origin.x + px(20.), msg_bounds.origin.y + px(20.));
+    cx.simulate_event(ScrollEvent {
+        position: preview_hit,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let msg_y_after = cx
+        .debug_bounds("history-import-preview-messages")
+        .expect("preview messages after scroll")
+        .origin
+        .y;
+    assert!(
+        msg_y_after < msg_bounds.origin.y,
+        "preview area should scroll ({msg_y_after:?} < {:?})",
+        msg_bounds.origin.y
+    );
+    assert_eq!(
+        cx.debug_bounds("history-import-body")
+            .expect("body after preview scroll")
+            .origin
+            .y,
+        body_y_0,
+        "scrolling message preview must not leak to outer dialog-body"
+    );
+
+    // Scrolling on the non-nested dialog body area still scrolls the outer dialog-body.
+    cx.simulate_event(ScrollEvent {
+        position: point(
+            body_bounds.origin.x + px(20.),
+            body_bounds.origin.y + px(12.),
+        ),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let body_y_after = cx
+        .debug_bounds("history-import-body")
+        .expect("body after outer scroll")
+        .origin
+        .y;
+    assert!(
+        body_y_after < body_y_0,
+        "outer dialog-body should still scroll directly ({body_y_after:?} < {body_y_0:?})"
+    );
 }
