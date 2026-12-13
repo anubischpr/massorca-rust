@@ -221,6 +221,67 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::AUTOMATION_ZONE_INVALID, "automation.zone_invalid"),
     (codes::EXTENSION_PREFIX, "extension."),
     (codes::HISTORY_NOT_FOUND, "history.not_found"),
+    (
+        codes::ORCHESTRATION_RUN_NOT_FOUND,
+        "orchestration.run_not_found",
+    ),
+    (
+        codes::ORCHESTRATION_TASK_NOT_FOUND,
+        "orchestration.task_not_found",
+    ),
+    (codes::ORCHESTRATION_NOT_BOUND, "orchestration.not_bound"),
+    (
+        codes::ORCHESTRATION_TERMINAL_UNKNOWN,
+        "orchestration.terminal_unknown",
+    ),
+    (
+        codes::ORCHESTRATION_REQUEST_REUSED,
+        "orchestration.request_reused",
+    ),
+    (
+        codes::ORCHESTRATION_MIGRATION_REQUIRED,
+        "orchestration.migration_required",
+    ),
+    (
+        codes::ORCHESTRATION_MILESTONE_NOT_FOUND,
+        "orchestration.milestone_not_found",
+    ),
+    (
+        codes::ORCHESTRATION_DISPATCH_NOT_FOUND,
+        "orchestration.dispatch_not_found",
+    ),
+    (
+        codes::ORCHESTRATION_DISPATCH_STALE,
+        "orchestration.dispatch_stale",
+    ),
+    (
+        codes::ORCHESTRATION_GATE_NOT_FOUND,
+        "orchestration.gate_not_found",
+    ),
+    (
+        codes::ORCHESTRATION_GATE_RESOLVED,
+        "orchestration.gate_resolved",
+    ),
+    (
+        codes::ORCHESTRATION_ARTIFACT_NOT_FOUND,
+        "orchestration.artifact_not_found",
+    ),
+    (
+        codes::ORCHESTRATION_PATH_OVERLAP,
+        "orchestration.path_overlap",
+    ),
+    (
+        codes::ORCHESTRATION_CIRCUIT_BROKEN,
+        "orchestration.circuit_broken",
+    ),
+    (
+        codes::ORCHESTRATION_INVALID_TRANSITION,
+        "orchestration.invalid_transition",
+    ),
+    (
+        codes::ORCHESTRATION_MERGE_CONFLICT,
+        "orchestration.merge_conflict",
+    ),
 ];
 
 #[test]
@@ -295,4 +356,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::AUTOMATIONS, "automations/1");
     assert_eq!(capabilities::USAGE, "usage/1");
     assert_eq!(capabilities::HISTORY, "history/1");
+    assert_eq!(capabilities::ORCHESTRATION, "orchestration/1");
+    assert_eq!(capabilities::ORCHESTRATION_V2, "orchestration/2");
+    assert_eq!(capabilities::TEAMWORK, "teamwork/1");
 }

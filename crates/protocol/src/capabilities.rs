@@ -233,6 +233,12 @@ pub const WORKSPACE_SWARM: &str = "workspace-swarm/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
 /// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
 pub const ORCHESTRATION: &str = "orchestration/1";
+/// Teamwork orchestration v2: milestones, group messaging, decision gates, blocking `ask`, artifacts, and
+/// dispatch-fenced `worker_done` (decision 0259). A host offering it also keeps `orchestration/1`.
+pub const ORCHESTRATION_V2: &str = "orchestration/2";
+/// Autonomous Teamwork supervision, flat worker dispatch, and Orchestrator rotation (decision 0259).
+/// A host offering it also keeps `orchestration/1` and `orchestration/2`.
+pub const TEAMWORK: &str = "teamwork/1";
 /// Agent run identity (decision 0191): a local `hello.auth` may carry a run's session and token, and the connection then
 /// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
 /// acts as the owner, as before.

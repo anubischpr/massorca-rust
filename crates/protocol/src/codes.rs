@@ -584,3 +584,23 @@ pub const ORCHESTRATION_TERMINAL_UNKNOWN: &str = "orchestration.terminal_unknown
 pub const ORCHESTRATION_REQUEST_REUSED: &str = "orchestration.request_reused";
 /// The host does not offer `orchestration/1`, so a CLI sent no orchestration mutation and nothing changed (CLI-03).
 pub const ORCHESTRATION_MIGRATION_REQUIRED: &str = "orchestration.migration_required";
+/// No milestone of an orchestration Run has the id given (decision 0259).
+pub const ORCHESTRATION_MILESTONE_NOT_FOUND: &str = "orchestration.milestone_not_found";
+/// No dispatch of an orchestration Run has the id given (decision 0259).
+pub const ORCHESTRATION_DISPATCH_NOT_FOUND: &str = "orchestration.dispatch_not_found";
+/// A stale or duplicate `worker_done` on an already-settled or mismatched-session dispatch (decision 0259).
+pub const ORCHESTRATION_DISPATCH_STALE: &str = "orchestration.dispatch_stale";
+/// No decision gate of an orchestration Run has the id given (decision 0259).
+pub const ORCHESTRATION_GATE_NOT_FOUND: &str = "orchestration.gate_not_found";
+/// The decision gate was already resolved or cancelled (decision 0259).
+pub const ORCHESTRATION_GATE_RESOLVED: &str = "orchestration.gate_resolved";
+/// No artifact of an orchestration Run matches the selector given (decision 0259).
+pub const ORCHESTRATION_ARTIFACT_NOT_FOUND: &str = "orchestration.artifact_not_found";
+/// A writing dispatch's `owned_paths` overlaps another currently live writing dispatch in the same Run (decision 0259).
+pub const ORCHESTRATION_PATH_OVERLAP: &str = "orchestration.path_overlap";
+/// The orchestration task reached `CIRCUIT_BREAK_FAILURES` and is circuit-broken (decision 0259).
+pub const ORCHESTRATION_CIRCUIT_BROKEN: &str = "orchestration.circuit_broken";
+/// An illegal Run, task, milestone phase transition or `ask` timeout (decision 0259).
+pub const ORCHESTRATION_INVALID_TRANSITION: &str = "orchestration.invalid_transition";
+/// A Teamwork worker branch merge stopped on conflicts (decision 0259).
+pub const ORCHESTRATION_MERGE_CONFLICT: &str = "orchestration.merge_conflict";
