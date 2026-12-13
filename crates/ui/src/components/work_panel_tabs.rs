@@ -31,6 +31,7 @@ pub enum WorkTabKind {
     MobileEmulator,
     SideQuestion,
     Swarm,
+    File,
 }
 
 impl WorkTabKind {
@@ -52,6 +53,7 @@ impl WorkTabKind {
             Self::MobileEmulator => "New mobile emulator",
             Self::SideQuestion => "New side question",
             Self::Swarm => "Swarm",
+            Self::File => "File",
         }
     }
 
@@ -63,6 +65,7 @@ impl WorkTabKind {
             Self::MobileEmulator => IconName::Smartphone,
             Self::SideQuestion => IconName::MessageSquare,
             Self::Swarm => IconName::Sparkles,
+            Self::File => IconName::File,
         }
     }
 }
@@ -593,6 +596,20 @@ mod tests {
         );
         assert_eq!(WorkTabKind::SideQuestion.label(), "New side question");
         assert_eq!(WorkTabKind::SideQuestion.icon(), IconName::MessageSquare);
+    }
+
+    #[test]
+    fn file_tab_kind_is_excluded_from_all_and_supports_dirty_and_path() {
+        assert!(
+            !WorkTabKind::ALL.contains(&WorkTabKind::File),
+            "File tabs open from clicking a file, not the '+' menu"
+        );
+        assert_eq!(WorkTabKind::File.label(), "File");
+        assert_eq!(WorkTabKind::File.icon(), IconName::File);
+        let tab = WorkTab::new(WorkTabKind::File, "main.rs")
+            .path("src/main.rs")
+            .dirty(true);
+        assert_eq!(tab.accessible_name(), "main.rs, unsaved changes");
     }
 
     #[gpui::test]

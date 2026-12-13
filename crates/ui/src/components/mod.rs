@@ -12,6 +12,7 @@ pub mod browser_chrome;
 pub mod button;
 pub mod card;
 pub mod checkbox;
+pub mod code_editor;
 pub mod composer;
 pub mod danger_zone;
 pub mod delegation_tree;

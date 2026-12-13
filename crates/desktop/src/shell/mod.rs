@@ -67,6 +67,7 @@ mod transcript_rows;
 mod usage_popover;
 mod webview_host;
 mod work_panel;
+mod work_panel_editor;
 mod work_panel_swarm;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -444,6 +445,8 @@ pub struct Shell {
     side_questions: work_panel::SideQuestionsState,
     /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
     work_panel_swarm: work_panel_swarm::WorkPanelSwarmState,
+    /// Open lightweight code editor tabs hosted in the Work panel.
+    editors: work_panel_editor::WorkPanelEditorsState,
     /// Agent-run terminals explicitly pinned in the Work panel via "Open in Work panel"
     /// (`terminal_id -> seen in store.terminals`).
     pinned_session_terminals: BTreeMap<String, bool>,
@@ -945,6 +948,7 @@ impl Shell {
             browser: work_panel::BrowserTabsState::default(),
             side_questions: work_panel::SideQuestionsState::default(),
             work_panel_swarm: work_panel_swarm::WorkPanelSwarmState::default(),
+            editors: work_panel_editor::WorkPanelEditorsState::default(),
             pinned_session_terminals: BTreeMap::new(),
             remote_terminal: None,
             work_panel_size: Rc::default(),

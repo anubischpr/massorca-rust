@@ -738,14 +738,30 @@ impl Shell {
         }
     }
 
-    /// Handles activating a file in the Files tab: selects it and opens its diff if it has git changes.
+    /// Handles activating a file in the Files tab: opens its diff if it has git changes, otherwise opens
+    /// it directly in a lightweight Work Panel code editor tab (focusing an existing tab when already open).
     pub(super) fn open_project_file(&mut self, path: &str, cx: &mut Context<Self>) {
         self.source_control.files.selected_file = Some(path.to_owned());
         if let Some(file) = self.git_open_file_for_path(path, cx) {
             self.open_file(file, cx);
             return;
         }
+        if let Some(workspace) = self.project_sidebar_workspace(cx) {
+            self.open_file_in_work_panel(&workspace, path, cx);
+            return;
+        }
         cx.notify();
+    }
+
+    /// Opens the currently selected file from the Files tab directly in the Work Panel code editor.
+    pub(super) fn edit_selected_project_file(&mut self, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(path)) = (
+            self.project_sidebar_workspace(cx),
+            self.source_control.files.selected_file.clone(),
+        ) else {
+            return;
+        };
+        self.open_file_in_work_panel(&workspace, &path, cx);
     }
 
     /// Returns the diff descriptor for `path` if the active workspace has a non-conflicted git change for it.

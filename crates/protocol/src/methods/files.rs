@@ -13,6 +13,10 @@ pub const READ: &str = "file.read";
 pub const READ_RECORDED: &str = "file.read_recorded";
 /// Params: [`FileSearchParams`]. Result: [`FileSearch`].
 pub const SEARCH: &str = "file.search";
+/// Params: [`FileWriteParams`]. Result: [`FileWrite`].
+pub const WRITE: &str = "file.write";
+/// Params: [`FileCompleteParams`]. Result: [`FileComplete`].
+pub const COMPLETE: &str = "file.complete";
 
 /// Matches returned when the caller sets no limit.
 pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
@@ -23,8 +27,20 @@ pub const DEFAULT_LIST_LIMIT: u32 = 1_000;
 pub const MAX_LIST_LIMIT: u32 = 10_000;
 /// The largest file a whole read returns; a larger one answers `too_large` with its size and no bytes.
 pub const MAX_READ_BYTES: u64 = 4 << 20;
+/// The largest file opened in the lightweight code editor (2 MiB).
+pub const MAX_EDITOR_READ_BYTES: u64 = 2 << 20;
+/// The largest UTF-8 payload `file.write` accepts (2 MiB).
+pub const MAX_WRITE_BYTES: u64 = 2 << 20;
 /// The most bytes one range read returns; a longer `length` is cut to it.
 pub const MAX_RANGE_BYTES: u32 = 256 << 10;
+/// Default completion token budget for `file.complete`.
+pub const DEFAULT_COMPLETE_MAX_TOKENS: u32 = 96;
+/// Maximum completion token budget accepted by `file.complete`.
+pub const MAX_COMPLETE_MAX_TOKENS: u32 = 256;
+/// Maximum UTF-8 prefix bytes retained before the cursor for `file.complete`.
+pub const MAX_COMPLETE_PREFIX_BYTES: usize = 12 * 1024;
+/// Maximum UTF-8 suffix bytes retained after the cursor for `file.complete`.
+pub const MAX_COMPLETE_SUFFIX_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileListParams {
@@ -136,6 +152,111 @@ impl FileRead {
     pub fn decoded(&self) -> Option<Vec<u8>> {
         STANDARD.decode(self.content_base64.as_deref()?).ok()
     }
+
+    /// Decodes non-binary UTF-8 content for the editor; `None` when binary, too large, missing, or invalid UTF-8.
+    pub fn decoded_utf8(&self) -> Option<String> {
+        if self.binary || self.too_large {
+            return None;
+        }
+        String::from_utf8(self.decoded()?).ok()
+    }
+
+    /// Lightweight language identifier inferred from `self.path`.
+    pub fn language_hint(&self) -> &'static str {
+        language_hint_for_path(&self.path)
+    }
+}
+
+/// Params of `file.write`: writes UTF-8 text atomically to a workspace-relative path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteParams {
+    pub workspace: String,
+    /// Workspace-relative, with `/` separators.
+    pub path: String,
+    /// Full UTF-8 file contents to write.
+    pub content: String,
+    /// Optional optimistic-concurrency guard: if set, write fails when the file's current mtime differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_modified_ms: Option<i64>,
+}
+
+/// Result of `file.write`: confirmed path, bytes written, and new modification timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWrite {
+    /// The file as the service spelled its path: workspace-relative, with `/` separators.
+    pub path: String,
+    /// Bytes written to disk.
+    pub size: u64,
+    /// New file modification timestamp in epoch milliseconds, when reported by the host filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<i64>,
+}
+
+/// Params of `file.complete`: fast fill-in-the-middle inline code completion using a lightweight agent model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCompleteParams {
+    pub workspace: String,
+    /// Workspace-relative path of the file being edited.
+    pub path: String,
+    /// Code immediately before the cursor.
+    pub prefix: String,
+    /// Code immediately after the cursor.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suffix: String,
+    /// Optional language identifier (e.g. `"rust"`, `"typescript"`). Inferred from `path` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Optional token cap, clamped to [`MAX_COMPLETE_MAX_TOKENS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Result of `file.complete`: raw insertion text and metadata about the fast model that answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileComplete {
+    /// Raw text to insert at the cursor; empty when no suggestion was produced or no fast agent is available.
+    #[serde(default)]
+    pub completion: String,
+    /// Short display name of the fast model used (e.g. `"Haiku"`, `"Flash"`, `"Mini"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Agent kind ID that served the completion (e.g. `"claude"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    /// Whether a fast authenticated agent model was available to serve completions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub available: bool,
+    /// Human-readable explanation when `available` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Infers a lightweight language hint from a file path's name or extension.
+pub fn language_hint_for_path(path: &str) -> &'static str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" || lower == "makefile" {
+        return "shell";
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return "text";
+    };
+    match ext {
+        "rs" => "rust",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" | "pyi" => "python",
+        "json" | "jsonc" | "jsonl" => "json",
+        "toml" => "toml",
+        "md" | "mdx" | "markdown" => "markdown",
+        "html" | "htm" | "xml" | "svg" => "html",
+        "css" | "scss" | "sass" | "less" => "css",
+        "sql" => "sql",
+        "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" => "shell",
+        "yaml" | "yml" => "yaml",
+        "go" => "go",
+        _ => "text",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,8 +312,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FileEntry, FileKind, FileList, FileListParams, FileMatch, FileRead, FileReadParams,
-        FileReadRecordedParams, FileSearch, FileSearchParams, READ_RECORDED,
+        COMPLETE, FileComplete, FileCompleteParams, FileEntry, FileKind, FileList, FileListParams,
+        FileMatch, FileRead, FileReadParams, FileReadRecordedParams, FileSearch, FileSearchParams,
+        FileWrite, FileWriteParams, READ_RECORDED, WRITE, language_hint_for_path,
     };
 
     #[test]
@@ -296,5 +418,88 @@ mod tests {
         .unwrap();
         assert_eq!(bytes.decoded(), Some(vec![0]));
         assert!(bytes.binary);
+        assert_eq!(bytes.decoded_utf8(), None);
+    }
+
+    #[test]
+    fn write_and_complete_keep_their_wire_shape() {
+        assert_eq!(WRITE, "file.write");
+        assert_eq!(COMPLETE, "file.complete");
+
+        let write_params = FileWriteParams {
+            workspace: "w1".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            content: "fn main() {}\n".to_owned(),
+            expected_modified_ms: Some(1_700_000_000_000),
+        };
+        assert_eq!(
+            serde_json::to_value(&write_params).unwrap(),
+            json!({
+                "workspace": "w1",
+                "path": "src/lib.rs",
+                "content": "fn main() {}\n",
+                "expected_modified_ms": 1_700_000_000_000i64
+            })
+        );
+        let decoded_write: FileWriteParams = serde_json::from_value(json!({
+            "workspace": "w1",
+            "path": "src/lib.rs",
+            "content": "ok"
+        }))
+        .unwrap();
+        assert_eq!(decoded_write.expected_modified_ms, None);
+
+        let write_result = FileWrite {
+            path: "src/lib.rs".to_owned(),
+            size: 13,
+            modified_ms: Some(1_700_000_000_500),
+        };
+        assert_eq!(
+            serde_json::to_value(&write_result).unwrap(),
+            json!({
+                "path": "src/lib.rs",
+                "size": 13,
+                "modified_ms": 1_700_000_000_500i64
+            })
+        );
+
+        let complete_params: FileCompleteParams = serde_json::from_value(json!({
+            "workspace": "w1",
+            "path": "src/main.rs",
+            "prefix": "fn add(a: i32, b: i32) -> i32 {\n    "
+        }))
+        .unwrap();
+        assert_eq!(complete_params.suffix, "");
+        assert_eq!(complete_params.language, None);
+        assert_eq!(complete_params.max_tokens, None);
+
+        let complete_result = FileComplete {
+            completion: "a + b\n}".to_owned(),
+            model: Some("Haiku".to_owned()),
+            agent_kind: Some("claude".to_owned()),
+            available: true,
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&complete_result).unwrap(),
+            json!({
+                "completion": "a + b\n}",
+                "model": "Haiku",
+                "agent_kind": "claude",
+                "available": true
+            })
+        );
+    }
+
+    #[test]
+    fn language_hint_maps_common_extensions() {
+        assert_eq!(language_hint_for_path("src/main.rs"), "rust");
+        assert_eq!(language_hint_for_path("web/app.tsx"), "typescript");
+        assert_eq!(language_hint_for_path("scripts/run.py"), "python");
+        assert_eq!(language_hint_for_path("Cargo.toml"), "toml");
+        assert_eq!(language_hint_for_path("README.md"), "markdown");
+        assert_eq!(language_hint_for_path("query.sql"), "sql");
+        assert_eq!(language_hint_for_path("Dockerfile"), "shell");
+        assert_eq!(language_hint_for_path("notes"), "text");
     }
 }

@@ -1,8 +1,11 @@
-//! Workspace file listing and search calls (`files/1`, `file-search/1`, decisions 0136, 0185),
-//! used by the composer `@` mention menu to offer workspace files alongside agents and sessions.
+//! Workspace file listing, search, read, write, and fast code completion calls
+//! (`files/1`, `file-search/1`, decisions 0136, 0185).
 
 use massorca_client::Client;
-use massorca_protocol::methods::files::{FileList, FileListParams, FileSearch, FileSearchParams};
+use massorca_protocol::methods::files::{
+    self, FileComplete, FileCompleteParams, FileList, FileListParams, FileRead, FileReadParams,
+    FileSearch, FileSearchParams, FileWrite, FileWriteParams,
+};
 use tokio::sync::oneshot;
 
 use super::bridge::{Command, ServiceHandle};
@@ -18,6 +21,18 @@ pub(crate) enum FileCommand {
     Search {
         params: FileSearchParams,
         reply: oneshot::Sender<Result<FileSearch, Refusal>>,
+    },
+    Read {
+        params: FileReadParams,
+        reply: oneshot::Sender<Result<FileRead, Refusal>>,
+    },
+    Write {
+        params: FileWriteParams,
+        reply: oneshot::Sender<Result<FileWrite, Refusal>>,
+    },
+    Complete {
+        params: FileCompleteParams,
+        reply: oneshot::Sender<Result<FileComplete, Refusal>>,
     },
 }
 
@@ -40,6 +55,27 @@ pub(super) fn spawn_call(client: &Client, command: FileCommand) {
                     .map_err(|error| Refusal::from(&error));
                 let _ = reply.send(result);
             }
+            FileCommand::Read { params, reply } => {
+                let result = client
+                    .file_read(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            }
+            FileCommand::Write { params, reply } => {
+                let result = client
+                    .call(files::WRITE, &params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            }
+            FileCommand::Complete { params, reply } => {
+                let result = client
+                    .call(files::COMPLETE, &params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            }
         }
     });
 }
@@ -51,6 +87,15 @@ pub(super) fn refuse(command: FileCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         FileCommand::Search { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        FileCommand::Read { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        FileCommand::Write { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        FileCommand::Complete { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }
@@ -66,6 +111,24 @@ impl ServiceHandle {
     /// `file.search`: searches workspace files and directories (capability `file-search/1`).
     pub async fn file_search(&self, params: FileSearchParams) -> Result<FileSearch, Refusal> {
         self.ask(|reply| Command::Files(FileCommand::Search { params, reply }))
+            .await
+    }
+
+    /// `file.read`: reads a workspace file's bytes (capability `files/1`).
+    pub async fn file_read(&self, params: FileReadParams) -> Result<FileRead, Refusal> {
+        self.ask(|reply| Command::Files(FileCommand::Read { params, reply }))
+            .await
+    }
+
+    /// `file.write`: writes UTF-8 text atomically to a workspace file (capability `files/1`).
+    pub async fn file_write(&self, params: FileWriteParams) -> Result<FileWrite, Refusal> {
+        self.ask(|reply| Command::Files(FileCommand::Write { params, reply }))
+            .await
+    }
+
+    /// `file.complete`: requests a fast inline code completion using a lightweight agent model.
+    pub async fn file_complete(&self, params: FileCompleteParams) -> Result<FileComplete, Refusal> {
+        self.ask(|reply| Command::Files(FileCommand::Complete { params, reply }))
             .await
     }
 }

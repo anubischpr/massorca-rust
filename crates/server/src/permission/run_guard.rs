@@ -82,6 +82,9 @@ const SCOPED: &[&str] = &[
     "agent.set_options",
     "agent.start",
     "agent.stop",
+    // Files, by `workspace`.
+    "file.complete",
+    "file.write",
     // Git, by `workspace`.
     "git.abort",
     "git.branch_create",

@@ -16,6 +16,7 @@ pub mod chat_transcript;
 pub mod close_confirm;
 pub mod devices;
 pub mod display_settings;
+pub mod editor_tab;
 pub mod git_availability;
 pub mod history_import;
 pub mod home_start;

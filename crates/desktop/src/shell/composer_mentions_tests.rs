@@ -73,6 +73,9 @@ fn drain_file_commands(script: &mut Script, files: &[&str]) -> (usize, Vec<Strin
                         truncated: false,
                     }));
                 }
+                FileCommand::Read { .. }
+                | FileCommand::Write { .. }
+                | FileCommand::Complete { .. } => {}
             }
         }
     }

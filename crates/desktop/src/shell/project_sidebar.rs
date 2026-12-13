@@ -283,24 +283,33 @@ fn files_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement 
     }
     if let Some(selected_path) = shell.source_control.files.selected_file.clone() {
         let open_diff = shell.git_open_file_for_path(&selected_path, cx);
+        let has_workspace = shell.project_sidebar_workspace(cx).is_some();
         let has_root = shell.project_files_root(cx).is_some();
+        let edit_shell = handle.clone();
         let copy_shell = handle.clone();
         let open_shell = handle.clone();
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_1))
-            .child(
-                Button::new("files-copy-path", "Copy path")
-                    .variant(ButtonVariant::Ghost)
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(SPACE_1));
+        if has_workspace {
+            actions = actions.child(
+                Button::new("files-edit", "Edit")
+                    .variant(ButtonVariant::Secondary)
                     .size(ButtonSize::Compact)
-                    .leading_icon(IconName::Copy)
+                    .leading_icon(IconName::Code)
                     .on_click(move |_, cx| {
                         let _ =
-                            copy_shell.update(cx, |shell, cx| shell.copy_selected_file_path(cx));
+                            edit_shell.update(cx, |shell, cx| shell.edit_selected_project_file(cx));
                     }),
             );
+        }
+        actions = actions.child(
+            Button::new("files-copy-path", "Copy path")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .leading_icon(IconName::Copy)
+                .on_click(move |_, cx| {
+                    let _ = copy_shell.update(cx, |shell, cx| shell.copy_selected_file_path(cx));
+                }),
+        );
         if has_root {
             actions = actions.child(
                 Button::new("files-open-external", "Open")
