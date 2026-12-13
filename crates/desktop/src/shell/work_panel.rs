@@ -87,7 +87,7 @@ use crate::model::work_panel::{
     is_allowed_webview_navigation, navigation_url, new_terminal_grid,
     next_selection_after_browser_close, popup_target_url, reorder_browser_tabs,
     resolve_webview_visibility, scale_rect_to_physical, site_security, status_banner,
-    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_all,
+    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_files,
 };
 use crate::service::{
     AttachRole, BrowserBridgeHandle, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle,
@@ -518,6 +518,8 @@ enum WorkBody {
     SideQuestion(Box<SideQuestionFrame>),
     /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
     Swarm(AnyElement),
+    /// Fast lightweight code editor tab opened from a workspace file.
+    Editor(AnyElement),
 }
 
 struct BrowserFrame {
@@ -584,11 +586,17 @@ impl Shell {
             .unwrap_or(&[]);
         let side_tabs = self.side_questions.tabs();
         let swarm_tabs = self.workspace_swarm_tabs(state, workspace);
-        work_strip_with_all(
+        let editor_tabs: Vec<_> = self
+            .editor_tabs_for_workspace(workspace)
+            .into_iter()
+            .cloned()
+            .collect();
+        work_strip_with_files(
             &terminals,
             browsers,
             &side_tabs,
             &swarm_tabs,
+            &editor_tabs,
             workspace,
             &self.side_questions.selection,
         )
@@ -861,6 +869,9 @@ impl Shell {
                         cx,
                     ))
                 }
+                (Some(_), Some(WorkStripTab::File(tab))) => {
+                    WorkBody::Editor(self.render_editor_tab(&tab.tab_id, shell.clone(), cx))
+                }
                 _ => WorkBody::Empty,
             }
         };
@@ -884,6 +895,16 @@ impl Shell {
                         let mut work_tab =
                             WorkTab::new(WorkTabKind::Swarm, tab.title.clone()).loading(tab.active);
                         if let Some(reason) = self.swarm_tab_close_reason(&tab.mission_id, cx) {
+                            work_tab = work_tab.close_disabled_reason(reason);
+                        }
+                        work_tab
+                    }
+                    WorkStripTab::File(tab) => {
+                        let mut work_tab = WorkTab::new(WorkTabKind::File, tab.title.clone())
+                            .path(tab.rel_path.clone())
+                            .dirty(tab.dirty)
+                            .loading(tab.loading);
+                        if let Some(reason) = self.editor_tab_dirty_close_reason(&tab.tab_id) {
                             work_tab = work_tab.close_disabled_reason(reason);
                         }
                         work_tab
@@ -1650,6 +1671,12 @@ impl Shell {
                     self.browser.selected_by_workspace.remove(&workspace);
                     self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
                 }
+                Some(WorkStripTab::File(tab)) => {
+                    let id = tab.tab_id.clone();
+                    self.browser.selected_by_workspace.remove(&workspace);
+                    self.select_editor_tab(&workspace, &id, cx);
+                    self.side_questions.selection.select_file(&workspace, &id);
+                }
                 None => {}
             },
             WorkTabsAction::Close(index) => match strip.tabs.get(index) {
@@ -1679,6 +1706,11 @@ impl Shell {
                 Some(WorkStripTab::Swarm(tab)) => {
                     let mission_id = tab.mission_id.clone();
                     self.close_workspace_swarm_tab(&workspace, &mission_id, cx);
+                }
+                Some(WorkStripTab::File(tab)) => {
+                    let id = tab.tab_id.clone();
+                    self.close_editor_tab(&id, cx);
+                    self.side_questions.selection.forget_file(&id);
                 }
                 None => {}
             },
@@ -3275,6 +3307,7 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
         WorkBody::Swarm(panel) => panel,
+        WorkBody::Editor(editor) => editor,
         WorkBody::Browser(frame) => {
             let BrowserFrame {
                 tab,

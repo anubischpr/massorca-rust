@@ -46,13 +46,11 @@ pub(super) struct WorkPanelEditorsState {
 
 impl Shell {
     /// Returns all open file editor tabs belonging to `workspace_id`.
-    #[allow(dead_code)]
     pub(super) fn editor_tabs_for_workspace(&self, workspace_id: &str) -> Vec<&EditorTabModel> {
         self.editors.model.tabs_for_workspace(workspace_id)
     }
 
     /// Selects an already-open file editor tab in `workspace_id`.
-    #[allow(dead_code)]
     pub(super) fn select_editor_tab(
         &mut self,
         workspace_id: &str,
@@ -74,6 +72,10 @@ impl Shell {
     ) -> String {
         let outcome = self.editors.model.open_or_focus(workspace_id, rel_path);
         let tab_id = outcome.tab_id().to_owned();
+        self.browser.selected_by_workspace.remove(workspace_id);
+        self.side_questions
+            .selection
+            .select_file(workspace_id, &tab_id);
         self.model.show_region(Region::WorkPanel);
 
         if matches!(outcome, OpenEditorOutcome::CreatedNew(_)) {
@@ -104,7 +106,6 @@ impl Shell {
     }
 
     /// Reloads the file contents from disk via `file.read`, discarding unsaved in-memory edits.
-    #[allow(dead_code)]
     pub(super) fn reload_editor_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.editors.model.find_mut(tab_id) else {
             return;
@@ -458,21 +459,19 @@ impl Shell {
     }
 
     /// Returns why `tab_id` should warn/block closing (unsaved changes or active save), or `None` when clean.
-    #[allow(dead_code)]
     pub(super) fn editor_tab_dirty_close_reason(&self, tab_id: &str) -> Option<String> {
         self.editors.model.find(tab_id)?.dirty_close_reason()
     }
 
     /// Closes an open file editor tab and drops its GPUI entity and pending completion debounce task.
-    #[allow(dead_code)]
     pub(super) fn close_editor_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         self.editors.views.remove(tab_id);
         self.editors.model.close(tab_id);
+        self.side_questions.selection.forget_file(tab_id);
         cx.notify();
     }
 
     /// Renders the Work Panel body for file editor tab `tab_id`: toolbar + error banner + editor surface.
-    #[allow(dead_code)]
     pub(super) fn render_editor_tab(
         &self,
         tab_id: &str,

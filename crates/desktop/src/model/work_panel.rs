@@ -14,6 +14,7 @@ pub use super::browser_pane::{
     LogicalRect, PhysicalRect, ToastPlacement, WebViewVisibility, WebViewVisibilityInput,
     rects_overlap, resolve_webview_visibility, scale_rect_to_physical, toast_placement,
 };
+use super::editor_tab::EditorTabModel;
 use super::terminals::{
     TerminalStatus, may_run, status_of, tab_title, unverifiable_text,
     workspace_terminals_with_pinned,
@@ -113,13 +114,14 @@ pub enum WorkTabId {
     Browser(String),
 }
 
-/// One tab in a workspace's Work panel strip: a terminal, browser, side question, or Swarm panel.
+/// One tab in a workspace's Work panel strip: a terminal, browser, side question, Swarm panel, or file editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkStripTab {
     Terminal(TerminalTab),
     Browser(BrowserTabModel),
     SideQuestion(SideQuestionTab),
     Swarm(SwarmTab),
+    File(EditorTabModel),
 }
 
 /// Which non-terminal tab overrides the terminal selection in a workspace's Work panel strip.
@@ -128,6 +130,7 @@ pub enum WorkPanelTabOverride {
     Browser(String),
     SideQuestion(String),
     Swarm(String),
+    File(String),
 }
 
 /// Per-workspace override selecting an active browser, side-question, or swarm tab over the
@@ -165,6 +168,14 @@ impl WorkPanelSelection {
         );
     }
 
+    /// Selects an open file editor tab (`tab_id`) in `workspace`'s Work panel strip.
+    pub fn select_file(&mut self, workspace: &str, tab_id: &str) {
+        self.override_by_workspace.insert(
+            workspace.to_owned(),
+            WorkPanelTabOverride::File(tab_id.to_owned()),
+        );
+    }
+
     /// Clears any non-terminal tab override for `workspace`, returning selection to terminals.
     pub fn clear_workspace(&mut self, workspace: &str) {
         self.override_by_workspace.remove(workspace);
@@ -188,6 +199,13 @@ impl WorkPanelSelection {
     pub fn forget_swarm(&mut self, mission_id: &str) {
         self.override_by_workspace.retain(
             |_, selected| !matches!(selected, WorkPanelTabOverride::Swarm(id) if id == mission_id),
+        );
+    }
+
+    /// Drops any workspace override referencing a closed file editor tab.
+    pub fn forget_file(&mut self, tab_id: &str) {
+        self.override_by_workspace.retain(
+            |_, selected| !matches!(selected, WorkPanelTabOverride::File(id) if id == tab_id),
         );
     }
 
@@ -299,6 +317,28 @@ pub fn work_strip_with_all(
     workspace: &str,
     selection: &WorkPanelSelection,
 ) -> WorkStrip {
+    work_strip_with_files(
+        terminals,
+        browsers,
+        side_questions,
+        swarms,
+        &[],
+        workspace,
+        selection,
+    )
+}
+
+/// Combines a workspace's terminal, browser, ephemeral side-question, Workspace Swarm, and file
+/// editor tabs into one ordered strip.
+pub fn work_strip_with_files(
+    terminals: &TerminalStrip,
+    browsers: &[BrowserTabModel],
+    side_questions: &[SideQuestionTab],
+    swarms: &[SwarmTab],
+    files: &[EditorTabModel],
+    workspace: &str,
+    selection: &WorkPanelSelection,
+) -> WorkStrip {
     let mut tabs: Vec<WorkStripTab> = terminals
         .tabs
         .iter()
@@ -320,6 +360,13 @@ pub fn work_strip_with_all(
             .cloned()
             .map(WorkStripTab::Swarm),
     );
+    tabs.extend(
+        files
+            .iter()
+            .filter(|tab| tab.workspace_id == workspace)
+            .cloned()
+            .map(WorkStripTab::File),
+    );
     let chosen_override = match selection.override_by_workspace.get(workspace) {
         Some(WorkPanelTabOverride::Browser(id)) => tabs.iter().position(|tab| match tab {
             WorkStripTab::Browser(browser) => browser.id == *id,
@@ -331,6 +378,10 @@ pub fn work_strip_with_all(
         }),
         Some(WorkPanelTabOverride::Swarm(mission_id)) => tabs.iter().position(|tab| match tab {
             WorkStripTab::Swarm(sw) => sw.mission_id == *mission_id,
+            _ => false,
+        }),
+        Some(WorkPanelTabOverride::File(tab_id)) => tabs.iter().position(|tab| match tab {
+            WorkStripTab::File(file) => file.tab_id == *tab_id,
             _ => false,
         }),
         None => None,
