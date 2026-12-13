@@ -1,10 +1,10 @@
 //! The text lines of the `orchestration` commands. JSON output is the protocol document itself.
 
 use massorca_protocol::methods::orchestration::{
-    ArtifactMutation, AskResult, GateMutation, MessageAckResult, MessageSendResult,
-    MilestoneMutation, OrchestrationRun, RequestReceipt, RequestState, ResetResult, RunArtifact,
-    RunDetails, RunGate, RunMessage, RunMilestone, RunMutation, RunTask, RunTaskMutation,
-    WorkerDoneResult,
+    ArtifactMutation, AskResult, DispatchResult, GateMutation, MessageAckResult, MessageSendResult,
+    MilestoneMutation, OrchestrationRun, RequestReceipt, RequestState, ResetResult, RotateResult,
+    RunArtifact, RunDetails, RunDispatch, RunGate, RunMessage, RunMilestone, RunMutation, RunTask,
+    RunTaskMutation, WorkerDoneResult,
 };
 
 fn title_of(run: &OrchestrationRun) -> &str {
@@ -287,4 +287,110 @@ pub fn artifact_read_lines(artifact: &RunArtifact) -> Vec<String> {
         ),
         artifact.content.clone(),
     ]
+}
+
+pub fn dispatch_line(dispatch: &RunDispatch) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\ttask={}\tsession={}",
+        dispatch.id,
+        dispatch.role.as_str(),
+        dispatch.status.as_str(),
+        dispatch.kind,
+        dispatch.task_id.as_deref().unwrap_or("-"),
+        dispatch.session_id.as_deref().unwrap_or("-")
+    )
+}
+
+pub fn dispatch_result_lines(result: &DispatchResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(preview) = &result.preview {
+        let mut header = format!(
+            "dry-run dispatch for task {} in run {}: role={} (read_only={}), kind={}",
+            preview.task_id,
+            preview.run_id,
+            preview.role.as_str(),
+            preview.read_only,
+            preview.kind
+        );
+        if let Some(model) = &preview.model {
+            header.push_str(&format!(", model={model}"));
+        }
+        if let Some(effort) = &preview.effort {
+            header.push_str(&format!(", effort={effort}"));
+        }
+        lines.push(header);
+        lines.push(format!(
+            "owned paths: {}",
+            if preview.read_only {
+                "(read-only)".to_owned()
+            } else if preview.owned_paths.is_empty() {
+                "*".to_owned()
+            } else {
+                preview.owned_paths.join(", ")
+            }
+        ));
+        if let Some(path) = &preview.prompt_path {
+            lines.push(format!("prompt path: {path}"));
+        }
+        if let Some(pointer) = &preview.pointer_prompt {
+            lines.push(format!(
+                "pointer prompt ({} bytes): {pointer}",
+                pointer.len()
+            ));
+        }
+        if let Some(full) = &preview.full_prompt {
+            lines.push("--- PROMPT.md ---".to_owned());
+            lines.push(full.clone());
+        }
+        return lines;
+    }
+
+    match &result.dispatch {
+        Some(dispatch) => {
+            lines.push(format!(
+                "dispatched {} ({}, kind={}, status={})",
+                dispatch.id,
+                dispatch.role.as_str(),
+                dispatch.kind,
+                dispatch.status.as_str()
+            ));
+            if let Some(ws) = &dispatch.workspace_id {
+                let branch = dispatch.branch.as_deref().unwrap_or("-");
+                lines.push(format!("workspace: {ws} (branch: {branch})"));
+            }
+            if let Some(sid) = &dispatch.session_id {
+                lines.push(format!("session: {sid}"));
+            }
+            if !dispatch.prompt_path.is_empty() {
+                lines.push(format!("prompt path: {}", dispatch.prompt_path));
+            }
+        }
+        None => lines.push(GONE.to_owned()),
+    }
+    lines.extend(repeated_note(result.repeated, &result.request_id));
+    lines
+}
+
+pub fn rotate_lines(result: &RotateResult) -> Vec<String> {
+    let mut lines = vec![format!(
+        "rotated orchestrator in run {}: new dispatch {} (kind={}, status={})",
+        result.run.id,
+        result.new_dispatch.id,
+        result.new_dispatch.kind,
+        result.new_dispatch.status.as_str()
+    )];
+    if let Some(prev) = &result.previous_dispatch_id {
+        lines.push(format!("retired previous orchestrator dispatch {prev}"));
+    }
+    if let Some(handoff) = &result.handoff_artifact {
+        lines.push(format!(
+            "wrote handoff artifact {} ({})",
+            handoff.id, handoff.name
+        ));
+    }
+    if let Some(sid) = &result.new_dispatch.session_id {
+        lines.push(format!("session: {sid}"));
+    }
+    lines.extend(repeated_note(result.repeated, &result.request_id));
+    lines
 }
