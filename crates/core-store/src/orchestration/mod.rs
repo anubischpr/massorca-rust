@@ -166,6 +166,8 @@ pub enum OrchestrationChange {
         run_id: String,
         handoff: OrchestrationArtifactRow,
         old_dispatch_id: Option<String>,
+        old_session_id: Option<String>,
+        old_terminal_id: Option<String>,
         new_dispatch: OrchestrationDispatchRow,
         new_session_id: String,
         new_terminal_id: Option<String>,
@@ -188,6 +190,8 @@ pub enum OrchestrationOutcome {
     GateAlreadyResolved(String),
     ArtifactNotFound(String),
     MessageNotFound(String),
+    CircuitBroken(String),
+    InvalidTransition(String),
 }
 
 pub(super) type Applied = (Option<String>, Option<String>, String);
@@ -413,6 +417,8 @@ fn apply(
             run_id,
             handoff,
             old_dispatch_id,
+            old_session_id,
+            old_terminal_id,
             new_dispatch,
             new_session_id,
             new_terminal_id,
@@ -421,12 +427,42 @@ fn apply(
                 return Ok(Err(OrchestrationOutcome::RunNotFound(run_id)));
             }
             let handoff_id = artifacts::upsert_artifact_row(transaction, &handoff)?;
+            let retired_session_id = match old_session_id {
+                Some(sid) => Some(sid),
+                None => match old_dispatch_id {
+                    Some(ref old_id) => transaction
+                        .query_row(
+                            "SELECT session_id FROM orchestration_dispatches WHERE id = ?1",
+                            [old_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten(),
+                    None => None,
+                },
+            };
             if let Some(ref old_id) = old_dispatch_id {
                 transaction.execute(
                     "UPDATE orchestration_dispatches \
                      SET status = 'completed', finished_at = ?2, last_activity_at = ?2 \
                      WHERE id = ?1 AND status IN ('starting','running')",
                     params![old_id, now],
+                )?;
+            }
+            if let Some(ref old_sid) = retired_session_id
+                && old_sid != &new_session_id
+            {
+                transaction.execute(
+                    "DELETE FROM orchestration_bindings WHERE run_id = ?1 AND session_id = ?2",
+                    params![run_id, old_sid],
+                )?;
+            }
+            if let Some(ref old_tid) = old_terminal_id
+                && new_terminal_id.as_deref() != Some(old_tid.as_str())
+            {
+                transaction.execute(
+                    "DELETE FROM orchestration_bindings WHERE run_id = ?1 AND terminal_id = ?2",
+                    params![run_id, old_tid],
                 )?;
             }
             dispatches::insert_dispatch(transaction, &new_dispatch)?;
