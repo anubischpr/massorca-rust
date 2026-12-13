@@ -1,9 +1,11 @@
 //! `history.list`, `history.show`, and `history.import` (capabilities `history/1`, `history-import/1`, decisions 0157, 0246):
-//! the Claude Code, Codex, and Antigravity conversations this host kept, read from their session logs where the service
-//! runs. Read-only; a read never reaches a folder the service does not look in (the user's home, its credential homes
-//! and the accounts of the store).
+//! the Claude Code, Codex, and Antigravity conversations this host kept, read from the user's external vendor
+//! folders where the service runs. Read-only; MassOrca's own managed account directories and native MassOrca
+//! sessions are excluded so local import lists match what the user sees in the vendor apps.
 
 pub(super) mod commands;
+
+use std::collections::HashSet;
 
 use massorca_core_agents::history::{self, HistoryHome};
 use massorca_protocol::methods::history::{
@@ -65,9 +67,13 @@ async fn list(state: &AppState, params: HistoryListParams) -> Result<HistoryList
             format!("no conversation history for the kind `{kind}`"),
         ));
     }
-    let homes = homes(state, params.kind.as_deref()).await?;
+    let homes = homes(state, params.kind.as_deref());
+    let owned_refs = owned_vendor_refs(state, params.kind.as_deref()).await?;
     let kind = params.kind;
-    blocking_read(state, move || history::list(&homes, kind.as_deref())).await
+    blocking_read(state, move || {
+        history::list_excluding(&homes, kind.as_deref(), &owned_refs)
+    })
+    .await
 }
 
 async fn show(state: &AppState, params: HistoryShowParams) -> Result<HistoryShow, ErrorBody> {
@@ -80,7 +86,7 @@ async fn show(state: &AppState, params: HistoryShowParams) -> Result<HistoryShow
     let kind = history::parse_id(&params.id)
         .map(|(kind, _, _)| kind.to_owned())
         .ok_or_else(not_found)?;
-    let homes = homes(state, Some(kind.as_str())).await?;
+    let homes = homes(state, Some(kind.as_str()));
     let offset = params.offset.unwrap_or(0);
     let limit = params.limit.map_or(history::DEFAULT_PAGE, |limit| {
         usize::try_from(limit).unwrap_or(history::MAX_PAGE)
@@ -104,7 +110,7 @@ async fn import(
     let kind = history::parse_id(&params.id)
         .map(|(kind, _, _)| kind.to_owned())
         .ok_or_else(not_found)?;
-    let homes = homes(&ctx.state, Some(kind.as_str())).await?;
+    let homes = homes(&ctx.state, Some(kind.as_str()));
     let id = params.id;
     let imported = blocking_read(&ctx.state, move || history::read_for_import(&homes, &id))
         .await?
@@ -116,28 +122,57 @@ async fn import(
     .await
 }
 
-/// The folders of the kinds asked for: the usual folder, the credential home and each account's, per kind.
-async fn homes(state: &AppState, kind: Option<&str>) -> Result<Vec<HistoryHome>, ErrorBody> {
-    let rows = store_blocking::run(state, |store| store.list_all_agent_accounts()).await?;
+/// The external vendor folders of the kinds asked for: only the user's own vendor app folders (`default`),
+/// never MassOrca's managed credential homes or per-account directories.
+fn homes(state: &AppState, kind: Option<&str>) -> Vec<HistoryHome> {
     let kinds: Vec<&str> = match kind {
         Some(kind) => vec![kind],
         None => history::supported_kinds().to_vec(),
     };
     let mut homes = Vec::new();
     for kind in kinds {
-        let accounts: Vec<&str> = rows
-            .iter()
-            .filter(|row| row.kind == kind)
-            .map(|row| row.id.as_str())
-            .collect();
-        homes.extend(history::homes(
+        homes.extend(history::external_homes(
             &state.usual_homes,
             state.profile.dir(),
             kind,
-            &accounts,
         ));
     }
-    Ok(homes)
+    homes
+}
+
+/// Vendor session references already owned by native MassOrca sessions (`imported_from IS NULL`),
+/// so sessions launched by MassOrca itself are not surfaced as foreign external conversations.
+async fn owned_vendor_refs(
+    state: &AppState,
+    kind: Option<&str>,
+) -> Result<HashSet<(String, String)>, ErrorBody> {
+    let kind_filter = kind.map(str::to_owned);
+    store_blocking::run(state, move |store| {
+        let mut refs = HashSet::new();
+        for row in store.list_agent_sessions(None)? {
+            if kind_filter
+                .as_deref()
+                .is_some_and(|wanted| wanted != row.kind)
+            {
+                continue;
+            }
+            let Some(agent_ref) = row.agent_ref else {
+                continue;
+            };
+            let trimmed = agent_ref.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Conversations previously imported from external apps remain external vendor conversations;
+            // only sessions natively created by MassOrca are excluded here.
+            if store.agent_session_imported_from(&row.id)?.is_some() {
+                continue;
+            }
+            refs.insert((row.kind, trimmed.to_owned()));
+        }
+        Ok(refs)
+    })
+    .await
 }
 
 /// Runs one read of the logs on the blocking pool, counted as work for the shutdown.

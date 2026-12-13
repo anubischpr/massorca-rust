@@ -9,6 +9,9 @@ mod codex;
 mod import;
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -21,7 +24,7 @@ pub use import::{ImportedConversation, ImportedTurn, read_for_import};
 use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow, Message, Role};
 use serde_json::Value;
 
-use crate::log_files::{ScanEnd, scan_within, walk_capped};
+use crate::log_files::{MAX_LINE_BYTES, ScanEnd, scan_within};
 use crate::paths;
 
 /// Messages a page returns when it does not say how many, and at most.
@@ -39,6 +42,12 @@ pub(crate) const MAX_LISTED_FILES: usize = 1_000;
 pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest session part of a conversation id.
 pub(super) const MAX_SESSION_BYTES: usize = 255;
+/// Head bytes scanned when summarizing a large conversation log for `history.list`.
+pub(super) const LIST_HEAD_BYTES: u64 = 384 * 1024;
+/// Tail bytes scanned when summarizing a large conversation log for `history.list`.
+pub(super) const LIST_TAIL_BYTES: u64 = 128 * 1024;
+/// Logs larger than this use a bounded head+tail summary read during `history.list`.
+pub(super) const LIST_FULL_SCAN_THRESHOLD: u64 = LIST_HEAD_BYTES + LIST_TAIL_BYTES;
 
 /// One folder that may hold a kind's conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +106,9 @@ pub struct Line {
     pub at_ms: Option<i64>,
     /// The working folder the line records.
     pub project: Option<String>,
-    /// A title the vendor wrote for the conversation.
+    /// A vendor-assigned custom/renamed title (highest display priority).
+    pub custom_title: Option<String>,
+    /// A title or summary the vendor wrote for the conversation.
     pub title: Option<String>,
     /// A message of the conversation.
     pub turn: Option<Turn>,
@@ -135,6 +146,24 @@ pub fn supported_kinds() -> &'static [&'static str] {
 /// Whether `kind` has local conversation history support.
 pub fn supports_kind(kind: &str) -> bool {
     supported_kinds().contains(&kind)
+}
+
+/// The external vendor folder where the user's own `kind` app keeps its conversation logs (`default`),
+/// excluding MassOrca's own managed `profile` and `accounts` directories so MassOrca-launched runs do
+/// not surface as unrecognized external conversations to import.
+pub fn external_homes(usual: &UsualHomes, profile_dir: &Path, kind: &str) -> Vec<HistoryHome> {
+    let Some(path) = usual.for_kind(kind) else {
+        return Vec::new();
+    };
+    // Guard against an env override pointing inside MassOrca's own profile folder.
+    if path.starts_with(profile_dir) {
+        return Vec::new();
+    }
+    vec![HistoryHome {
+        kind: kind.to_owned(),
+        label: "default".to_owned(),
+        path,
+    }]
 }
 
 /// The folders that may hold `kind`'s conversation logs, in the order they are listed: the usual folder, the kind's
@@ -185,37 +214,60 @@ pub fn parse_id(id: &str) -> Option<(&str, &str, &str)> {
 
 /// Every conversation in the logs of `homes` (of `kind` when given), newest first, within the default bounds.
 pub fn list(homes: &[HistoryHome], kind: Option<&str>) -> HistoryList {
-    list_within(homes, kind, Limits::DEFAULT)
+    list_excluding(homes, kind, &HashSet::new())
+}
+
+/// Like [`list`], while excluding any conversation whose `(kind, vendor_session_id)` is in `excluded_refs`
+/// (for example native sessions already created and tracked by MassOrca).
+pub fn list_excluding(
+    homes: &[HistoryHome],
+    kind: Option<&str>,
+    excluded_refs: &HashSet<(String, String)>,
+) -> HistoryList {
+    list_within_excluding(homes, kind, Limits::DEFAULT, excluded_refs)
 }
 
 /// `list` within `limits`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn list_within(
     homes: &[HistoryHome],
     kind: Option<&str>,
     limits: Limits,
 ) -> HistoryList {
-    let (found, mut truncated) = find(homes, kind, limits.files);
-    let mut budget = limits.bytes;
+    list_within_excluding(homes, kind, limits, &HashSet::new())
+}
+
+/// `list` within `limits`, excluding any `(kind, vendor_session_id)` in `excluded_refs`.
+pub(crate) fn list_within_excluding(
+    homes: &[HistoryHome],
+    kind: Option<&str>,
+    limits: Limits,
+    excluded_refs: &HashSet<(String, String)>,
+) -> HistoryList {
     let mut conversations = Vec::new();
-    for log in &found {
-        let Some(reader) = reader(&log.kind) else {
-            continue;
-        };
-        let read = read_log(reader, &log.path, Page::NONE, &mut budget);
-        match read.end {
-            ScanEnd::Complete => {}
-            ScanEnd::OutOfBudget => {
-                truncated = true;
-                break;
-            }
-            ScanEnd::Unavailable => continue,
-        }
-        if read.summary.count > 0 {
-            conversations.push(conversation(log, &read.summary));
-        }
+    let mut truncated = false;
+
+    if kind.is_none_or(|wanted| wanted == claude::KIND) {
+        claude::list_into(
+            homes,
+            limits,
+            excluded_refs,
+            &mut conversations,
+            &mut truncated,
+        );
+    }
+    if kind.is_none_or(|wanted| wanted == codex::KIND) {
+        codex::list_into(
+            homes,
+            limits,
+            excluded_refs,
+            &mut conversations,
+            &mut truncated,
+        );
     }
     if kind.is_none_or(|wanted| wanted == antigravity::KIND) {
         let mut antigravity_budget = limits.bytes;
+        let before = conversations.len();
         antigravity::list_into(
             homes,
             limits,
@@ -223,7 +275,20 @@ pub(crate) fn list_within(
             &mut conversations,
             &mut truncated,
         );
+        if !excluded_refs.is_empty() {
+            let mut idx = before;
+            while idx < conversations.len() {
+                let excluded = parse_id(&conversations[idx].id)
+                    .is_some_and(|(k, _, session)| is_excluded_ref(excluded_refs, k, session));
+                if excluded {
+                    conversations.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
     }
+
     // Stable, so conversations with the same last update keep the order of their files.
     conversations.sort_by_key(|conversation| Reverse(conversation.updated_at_ms));
     if conversations.len() > limits.files {
@@ -250,30 +315,12 @@ pub(crate) fn show_within(
     limits: Limits,
 ) -> Option<HistoryShow> {
     let (kind, label, session) = parse_id(id)?;
-    if kind == antigravity::KIND {
-        return antigravity::show_within(homes, label, session, offset, limit, limits);
+    match kind {
+        antigravity::KIND => antigravity::show_within(homes, label, session, offset, limit, limits),
+        claude::KIND => claude::show_within(homes, label, session, offset, limit, limits),
+        codex::KIND => codex::show_within(homes, label, session, offset, limit, limits),
+        _ => None,
     }
-    let (found, _) = find(homes, Some(kind), limits.files);
-    let log = found
-        .into_iter()
-        .find(|log| log.label == label && log.session == session)?;
-    let reader = reader(kind)?;
-    let mut budget = limits.bytes;
-    let page = Page {
-        offset,
-        limit: limit.clamp(1, MAX_PAGE),
-    };
-    let read = read_log(reader, &log.path, page, &mut budget);
-    if read.end == ScanEnd::Unavailable {
-        return None;
-    }
-    Some(build_show(
-        conversation(&log, &read.summary),
-        &read.summary,
-        read.messages,
-        offset,
-        read.end,
-    ))
 }
 
 /// The bounds of one call. The service uses `DEFAULT`; tests use smaller ones.
@@ -298,46 +345,7 @@ pub(crate) struct Found {
     pub(crate) label: String,
     pub(crate) session: String,
     pub(crate) path: PathBuf,
-    modified: SystemTime,
-}
-
-/// The logs of `homes` (of `kind` when given), newest first and at most `max_files`, and whether that cut any.
-pub(crate) fn find(
-    homes: &[HistoryHome],
-    kind: Option<&str>,
-    max_files: usize,
-) -> (Vec<Found>, bool) {
-    let mut found = Vec::new();
-    let mut capped = false;
-    for home in homes {
-        if kind.is_some_and(|kind| kind != home.kind) {
-            continue;
-        }
-        let Some(reader) = reader(&home.kind) else {
-            continue;
-        };
-        let (folder, depth) = reader.log_root();
-        let Ok(Some((logs, cut))) = walk_capped(&home.path.join(folder), depth, None) else {
-            continue;
-        };
-        capped |= cut;
-        for (modified, path) in logs {
-            let Some(session) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            found.push(Found {
-                kind: home.kind.clone(),
-                label: home.label.clone(),
-                session: session.to_owned(),
-                path,
-                modified,
-            });
-        }
-    }
-    found.sort_by_key(|log| Reverse(log.modified));
-    let truncated = capped || found.len() > max_files;
-    found.truncate(max_files);
-    (found, truncated)
+    pub(crate) modified: SystemTime,
 }
 
 /// The messages a read collects: `limit` of them from `offset`. `NONE` collects none, for a listing.
@@ -354,16 +362,10 @@ impl Page {
     };
 }
 
-/// What one read of a conversation's log found.
-struct Read {
-    summary: Summary,
-    messages: Vec<Message>,
-    end: ScanEnd,
-}
-
 /// The facts a conversation's log sums up to.
 #[derive(Default)]
 pub(super) struct Summary {
+    pub(super) custom_title: Option<String>,
     pub(super) vendor_title: Option<String>,
     pub(super) prompt_title: Option<String>,
     pub(super) project: Option<String>,
@@ -374,8 +376,9 @@ pub(super) struct Summary {
 
 impl Summary {
     pub(super) fn title(&self) -> Option<String> {
-        self.vendor_title
+        self.custom_title
             .clone()
+            .or_else(|| self.vendor_title.clone())
             .or_else(|| self.prompt_title.clone())
     }
 
@@ -393,8 +396,17 @@ impl Summary {
         if self.project.is_none() {
             self.project = line.project;
         }
+        if let Some(custom) = line.custom_title {
+            let trimmed = one_line(&custom);
+            if !trimmed.is_empty() {
+                self.custom_title = Some(trimmed);
+            }
+        }
         if let Some(title) = line.title {
-            self.vendor_title = Some(one_line(&title));
+            let trimmed = one_line(&title);
+            if !trimmed.is_empty() {
+                self.vendor_title = Some(trimmed);
+            }
         }
         let Some(turn) = line.turn else {
             return;
@@ -402,7 +414,10 @@ impl Summary {
         let index = self.count;
         self.count += 1;
         if self.prompt_title.is_none() && turn.role == Role::User {
-            self.prompt_title = Some(one_line(&turn.text));
+            let trimmed = one_line(&turn.text);
+            if !trimmed.is_empty() {
+                self.prompt_title = Some(trimmed);
+            }
         }
         let wanted =
             index >= page.offset && messages.len() < page.limit && *page_bytes < MAX_PAGE_BYTES;
@@ -439,23 +454,7 @@ pub(super) fn build_show(
     }
 }
 
-/// Reads one conversation's log in one pass: its summary, and the messages of `page`.
-fn read_log(reader: &dyn HistoryReader, path: &Path, page: Page, budget: &mut u64) -> Read {
-    let mut summary = Summary::default();
-    let mut messages = Vec::new();
-    let mut page_bytes = 0;
-    let end = scan_within(path, "", budget, |value| {
-        let line = reader.read_line(&value);
-        summary.push_line(line, page, &mut messages, &mut page_bytes);
-    });
-    Read {
-        summary,
-        messages,
-        end,
-    }
-}
-
-fn conversation(log: &Found, summary: &Summary) -> Conversation {
+pub(super) fn conversation(log: &Found, summary: &Summary) -> Conversation {
     Conversation {
         id: format!("{}/{}/{}", log.kind, log.label, log.session),
         kind: log.kind.clone(),
@@ -496,6 +495,240 @@ pub(crate) fn cut(text: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (text[..end].to_owned(), true)
+}
+
+/// Removes Windows extended-length path prefixes (`\\?\` and `\\?\UNC\`) for clean display and matching.
+pub(super) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        return rest.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Whether `text` is a MassOrca-generated internal protocol, delegation, side-question, coordinator,
+/// or bot-worker prompt that should never appear as an external user conversation to import.
+pub(super) fn is_massorca_internal_prompt(text: &str) -> bool {
+    let mut trimmed = text.trim_start();
+    // Strip optional `<pasted_content ...>` wrapper used by some routed coordinator prompts.
+    if let Some(rest) = trimmed.strip_prefix("<pasted_content")
+        && let Some(end) = rest.find('>')
+    {
+        trimmed = rest[end + 1..].trim_start();
+    }
+    const PREFIXES: [&str; 10] = [
+        "[MassOrca Workspace Swarm Protocol]",
+        "[MassOrca read-only delegation",
+        "[MassOrca Read-Only Planning Mode]",
+        "[MassOrca Read-Only Design Interview Mode]",
+        "[MassOrca Boost Pipeline]",
+        "[MassOrca team message ",
+        "You are answering a read-only ephemeral side question about a separate main conversation",
+        "You are the sole Coordinator",
+        "You are the Coordinator for team ",
+        "You route one request posted in the Conference room",
+    ];
+    if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return true;
+    }
+    // Bot / ephemeral team-swarm worker prompts:
+    // `You are <name>, a bot in the team <team>. Your job: ...`
+    // `You are <name>, an ephemeral Swarm worker in the team <team>. Your job: ...`
+    if let Some(after_you_are) = trimmed.strip_prefix("You are ")
+        && let Some(first_line) = after_you_are.lines().next()
+        && let Some((_, rest)) = first_line.split_once(", ")
+        && (rest.starts_with("a bot in the team ")
+            || rest.starts_with("an ephemeral Swarm worker in the team "))
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn is_excluded_ref(
+    excluded: &HashSet<(String, String)>,
+    kind: &str,
+    candidate: &str,
+) -> bool {
+    if excluded.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    excluded.contains(&(kind.to_owned(), candidate.to_owned()))
+}
+
+/// Opens `path` read-only without following a link at its last component, returning `None` if it is
+/// missing, unreadable, or not a plain file.
+pub(super) fn open_plain_file_no_follow(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link or junction itself instead of its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && !meta.is_symlink()).then_some(file)
+}
+
+/// Scans a JSONL log for listing summary within `budget`.
+///
+/// Small files (up to `LIST_FULL_SCAN_THRESHOLD`) or calls with a remaining budget below that threshold
+/// are read completely via `scan_within`, preserving exact byte-budget accounting. Large files (for
+/// example 100+ MiB Claude transcripts) read a bounded head window plus a bounded tail window so a
+/// single huge conversation never starves the listing while still capturing `cwd`, initial user prompt,
+/// latest `custom-title`/`summary`, and latest timestamp.
+pub(super) fn scan_head_and_tail(
+    path: &Path,
+    budget: &mut u64,
+    mut on_line: impl FnMut(Value, bool),
+) -> ScanEnd {
+    let Some(mut file) = open_plain_file_no_follow(path) else {
+        return ScanEnd::Unavailable;
+    };
+    let Ok(meta) = file.metadata() else {
+        return ScanEnd::Unavailable;
+    };
+    let file_len = meta.len();
+    if file_len <= LIST_FULL_SCAN_THRESHOLD || *budget < LIST_FULL_SCAN_THRESHOLD {
+        drop(file);
+        return scan_within(path, "", budget, |value| on_line(value, false));
+    }
+    if *budget == 0 {
+        return ScanEnd::OutOfBudget;
+    }
+
+    let mut head_cap = LIST_HEAD_BYTES.min(*budget);
+    {
+        let mut reader = BufReader::new(&mut file);
+        let head_end = scan_reader_capped(&mut reader, &mut head_cap, budget, &mut |value| {
+            on_line(value, false);
+        });
+        if head_end == ScanEnd::Unavailable {
+            return ScanEnd::Unavailable;
+        }
+    }
+
+    if *budget == 0 {
+        return ScanEnd::Complete;
+    }
+
+    let tail_start = file_len.saturating_sub(LIST_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return ScanEnd::Complete;
+    }
+    let mut reader = BufReader::new(&mut file);
+    // Discard the partial line at `tail_start`.
+    let (_, skipped) = skip_until_newline(&mut reader);
+    *budget = budget.saturating_sub(skipped);
+    if *budget == 0 {
+        return ScanEnd::Complete;
+    }
+    let mut tail_cap = LIST_TAIL_BYTES.min(*budget);
+    let _ = scan_reader_capped(&mut reader, &mut tail_cap, budget, &mut |value| {
+        on_line(value, true);
+    });
+    ScanEnd::Complete
+}
+
+/// Peeks the last `LIST_TAIL_BYTES` of `path` (anti-symlink) to recover trailing metadata such as the
+/// latest `custom-title` on logs larger than the preview read bound.
+pub(super) fn peek_tail_lines(path: &Path, mut on_line: impl FnMut(Value)) {
+    let Some(mut file) = open_plain_file_no_follow(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return;
+    }
+    let tail_start = file_len.saturating_sub(LIST_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(&mut file);
+    if tail_start > 0 {
+        let _ = skip_until_newline(&mut reader);
+    }
+    let mut local_cap = LIST_TAIL_BYTES;
+    let mut global_cap = LIST_TAIL_BYTES;
+    let _ = scan_reader_capped(&mut reader, &mut local_cap, &mut global_cap, &mut on_line);
+}
+
+fn scan_reader_capped(
+    reader: &mut impl BufRead,
+    local_cap: &mut u64,
+    global_budget: &mut u64,
+    on_line: &mut impl FnMut(Value),
+) -> ScanEnd {
+    let mut buffer = Vec::new();
+    let max_line = u64::try_from(MAX_LINE_BYTES + 1).unwrap_or(u64::MAX);
+    loop {
+        if *local_cap == 0 || *global_budget == 0 {
+            return ScanEnd::OutOfBudget;
+        }
+        buffer.clear();
+        let read = match reader
+            .by_ref()
+            .take(max_line)
+            .read_until(b'\n', &mut buffer)
+        {
+            Ok(0) => return ScanEnd::Complete,
+            Ok(count) => u64::try_from(count).unwrap_or(u64::MAX),
+            Err(_) => return ScanEnd::Unavailable,
+        };
+        *local_cap = local_cap.saturating_sub(read);
+        *global_budget = global_budget.saturating_sub(read);
+        if buffer.len() > MAX_LINE_BYTES {
+            if buffer.last() != Some(&b'\n') {
+                let (found, skipped) = skip_until_newline(reader);
+                *local_cap = local_cap.saturating_sub(skipped);
+                *global_budget = global_budget.saturating_sub(skipped);
+                if !found {
+                    return ScanEnd::Complete;
+                }
+            }
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buffer) else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str(text) {
+            on_line(value);
+        }
+    }
+}
+
+fn skip_until_newline(reader: &mut impl BufRead) -> (bool, u64) {
+    let mut skipped = 0u64;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) if !chunk.is_empty() => chunk,
+            _ => return (false, skipped),
+        };
+        if let Some(at) = chunk.iter().position(|byte| *byte == b'\n') {
+            reader.consume(at + 1);
+            let consumed = u64::try_from(at + 1).unwrap_or(u64::MAX);
+            return (true, skipped.saturating_add(consumed));
+        }
+        let len = chunk.len();
+        reader.consume(len);
+        skipped = skipped.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
 }
 
 #[cfg(test)]

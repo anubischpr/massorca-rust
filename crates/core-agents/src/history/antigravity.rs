@@ -380,6 +380,7 @@ fn parse_record(value: &Value) -> Option<ParsedRecord> {
             project,
             title,
             turn,
+            ..Line::default()
         },
     })
 }
@@ -415,6 +416,7 @@ fn parse_transcript_line(value: &Value) -> Line {
         project: None,
         title: None,
         turn,
+        ..Line::default()
     }
 }
 

@@ -252,3 +252,282 @@ fn a_linked_folder_inside_projects_is_skipped() {
 
     assert!(listed.conversations.is_empty());
 }
+
+#[test]
+fn claude_prefers_latest_custom_title_over_summary_and_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let log = project_log(root.path(), "-work-app");
+    write_lines(
+        &log,
+        &[
+            json!({ "type": "summary", "summary": "Old summary", "leafUuid": "u1" }),
+            user(T0, "First prompt", "/work/app"),
+            json!({ "type": "custom-title", "customTitle": "Early title", "sessionId": SESSION }),
+            reply(T1, "Answer"),
+            json!({ "type": "custom-title", "customTitle": "Final renamed title", "sessionId": SESSION }),
+        ],
+    );
+    let homes = [home("claude", "default", root.path())];
+
+    let listed = history::list(&homes, Some("claude"));
+    assert_eq!(listed.conversations.len(), 1);
+    assert_eq!(
+        listed.conversations[0].title.as_deref(),
+        Some("Final renamed title")
+    );
+
+    let shown = history::show(&homes, &listed.conversations[0].id, 0, 10).unwrap();
+    assert_eq!(
+        shown.conversation.title.as_deref(),
+        Some("Final renamed title")
+    );
+
+    let imported = history::read_for_import(&homes, &listed.conversations[0].id).unwrap();
+    assert_eq!(imported.title.as_deref(), Some("Final renamed title"));
+}
+
+#[test]
+fn claude_strips_synthetic_xml_tags_and_formats_slash_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let s1 = "0195c0de-0000-7000-8000-0000000000e1";
+    let s2 = "0195c0de-0000-7000-8000-0000000000e2";
+    write_lines(
+        &root
+            .path()
+            .join("projects/-work-app")
+            .join(format!("{s1}.jsonl")),
+        &[
+            // Compaction transcript-only injection must be ignored.
+            json!({
+                "type": "user",
+                "isVisibleInTranscriptOnly": true,
+                "cwd": "/work/app",
+                "timestamp": T0,
+                "message": { "role": "user", "content": "<artifact-content-authored-by-others/> The summarized conversation..." }
+            }),
+            // Worktree system-reminder block followed by real user text block.
+            json!({
+                "type": "user",
+                "cwd": r"\\?\D:\projects\app",
+                "timestamp": T1,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nYou are operating in a git worktree.\n</system-reminder>" },
+                        { "type": "text", "text": "<ide_opened_file>src/main.rs</ide_opened_file>\nIntegrate IDENTIA biometrics API" }
+                    ]
+                }
+            }),
+            reply(T2, "Working on it."),
+        ],
+    );
+    write_lines(
+        &root
+            .path()
+            .join("projects/-work-app")
+            .join(format!("{s2}.jsonl")),
+        &[
+            json!({
+                "type": "user",
+                "cwd": "/work/app",
+                "timestamp": T1,
+                "message": {
+                    "role": "user",
+                    "content": "<command-message>design</command-message>\n<command-name>/design</command-name>\n<command-args>Improve button hierarchy</command-args>"
+                }
+            }),
+            reply(T2, "Here are three options."),
+        ],
+    );
+    let homes = [home("claude", "default", root.path())];
+
+    let listed = history::list(&homes, Some("claude"));
+    assert_eq!(listed.conversations.len(), 2);
+
+    let first = listed
+        .conversations
+        .iter()
+        .find(|c| c.id.ends_with(s1))
+        .unwrap();
+    assert_eq!(
+        first.title.as_deref(),
+        Some("Integrate IDENTIA biometrics API")
+    );
+    assert_eq!(first.project.as_deref(), Some(r"D:\projects\app"));
+    let shown = history::show(&homes, &first.id, 0, 10).unwrap();
+    assert_eq!(
+        texts(&shown.messages),
+        ["Integrate IDENTIA biometrics API", "Working on it."]
+    );
+
+    let second = listed
+        .conversations
+        .iter()
+        .find(|c| c.id.ends_with(s2))
+        .unwrap();
+    assert_eq!(
+        second.title.as_deref(),
+        Some("/design Improve button hierarchy")
+    );
+}
+
+#[test]
+fn claude_excludes_subagent_files_interrupted_only_warmup_massorca_internal_and_owned_sessions() {
+    use std::collections::HashSet;
+
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("projects/-work-app");
+    let real_id = "0195c0de-0000-7000-8000-0000000000f1";
+    let owned_id = "0195c0de-0000-7000-8000-0000000000f2";
+
+    // Real user conversation -> MUST be included.
+    write_lines(
+        &proj.join(format!("{real_id}.jsonl")),
+        &[
+            user(T0, "Refactor auth middleware", "/work/app"),
+            reply(T1, "Done."),
+        ],
+    );
+    // Depth-1 agent-* subagent file -> MUST be excluded.
+    write_lines(
+        &proj.join("agent-a1b2c3.jsonl"),
+        &[user(T0, "Subagent prompt", "/work/app"), reply(T1, "ok")],
+    );
+    // Sidechain-only file -> MUST be excluded.
+    write_lines(
+        &proj.join("0195c0de-0000-7000-8000-0000000000f3.jsonl"),
+        &[json!({
+            "type": "user",
+            "isSidechain": true,
+            "cwd": "/work/app",
+            "timestamp": T0,
+            "message": { "role": "user", "content": "Sidechain work" }
+        })],
+    );
+    // Interrupted-only and Warmup-only files -> MUST be excluded.
+    write_lines(
+        &proj.join("0195c0de-0000-7000-8000-0000000000f4.jsonl"),
+        &[user(T0, "[Request interrupted by user]", "/work/app")],
+    );
+    write_lines(
+        &proj.join("0195c0de-0000-7000-8000-0000000000f5.jsonl"),
+        &[user(T0, "Warmup", "/work/app")],
+    );
+    // MassOrca internal protocol / swarm / delegation / side-question / team-bot prompts -> MUST be excluded.
+    for (idx, prompt) in [
+        "[MassOrca Workspace Swarm Protocol]\nCoordinate workers.",
+        "[MassOrca read-only delegation: inspect and analyze only]",
+        "[MassOrca Read-Only Design Interview Mode]\nAsk questions.",
+        "You are answering a read-only ephemeral side question about a separate main conversation.",
+        "You are the sole Coordinator and planner for team Dev.",
+        "<pasted_content id=\"1234\">\nYou are the Coordinator for team Dev.",
+        "You are Claudia, a bot in the team Marketing. Your job: writer.",
+        "You are reviewer, an ephemeral Swarm worker in the team Dev. Your job: audit.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_lines(
+            &proj.join(format!("0195c0de-0000-7000-8000-00000000010{idx}.jsonl")),
+            &[user(T0, prompt, "/work/app"), reply(T1, "Acknowledged.")],
+        );
+    }
+    // Session already tracked natively by MassOrca -> MUST be excluded via excluded_refs.
+    write_lines(
+        &proj.join(format!("{owned_id}.jsonl")),
+        &[
+            json!({
+                "type": "user",
+                "sessionId": owned_id,
+                "cwd": "/work/app",
+                "timestamp": T0,
+                "message": { "role": "user", "content": "Native MassOrca session" }
+            }),
+            reply(T1, "Done."),
+        ],
+    );
+
+    let homes = [home("claude", "default", root.path())];
+    let excluded = HashSet::from([("claude".to_owned(), owned_id.to_owned())]);
+    let listed = history::list_excluding(&homes, Some("claude"), &excluded);
+
+    assert_eq!(listed.conversations.len(), 1);
+    assert_eq!(
+        listed.conversations[0].id,
+        format!("claude/default/{real_id}")
+    );
+    assert_eq!(
+        listed.conversations[0].title.as_deref(),
+        Some("Refactor auth middleware")
+    );
+}
+
+#[test]
+fn claude_large_log_uses_head_and_tail_summary_without_starving_other_conversations() {
+    use super::set_modified;
+    use crate::history::{LIST_FULL_SCAN_THRESHOLD, Limits};
+
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("projects/-work-app");
+    let huge_id = "0195c0de-0000-7000-8000-0000000000a9";
+    let older_id = "0195c0de-0000-7000-8000-0000000000aa";
+
+    // Build a Claude transcript larger than LIST_FULL_SCAN_THRESHOLD (512 KiB) with an early
+    // cwd + user prompt, lots of middle filler, and a renamed custom-title at the tail.
+    let mut lines = vec![
+        user(T0, "Initial rough question", "/work/huge"),
+        json!({ "type": "custom-title", "customTitle": "Early title", "sessionId": huge_id }),
+    ];
+    let filler = "x".repeat(4_096);
+    for _ in 0..160 {
+        lines.push(reply(T1, &filler));
+    }
+    lines.push(json!({
+        "type": "custom-title",
+        "customTitle": "Renamed tail title",
+        "sessionId": huge_id
+    }));
+    lines.push(reply(T2, "Final reply"));
+
+    let huge_path = proj.join(format!("{huge_id}.jsonl"));
+    write_lines(&huge_path, &lines);
+    assert!(fs::metadata(&huge_path).unwrap().len() > LIST_FULL_SCAN_THRESHOLD);
+    set_modified(&huge_path, 2_000);
+
+    let older_path = proj.join(format!("{older_id}.jsonl"));
+    write_lines(
+        &older_path,
+        &[user(T0, "Older conversation", "/work/old"), reply(T1, "ok")],
+    );
+    set_modified(&older_path, 1_000);
+
+    let homes = [home("claude", "default", root.path())];
+    // Budget of 768 KiB is smaller than the huge file (~700+ KiB + older) if scanned naively,
+    // yet head+tail (512 KiB max) leaves plenty of room for the older conversation too.
+    let listed = history::list_within(
+        &homes,
+        Some("claude"),
+        Limits {
+            files: 100,
+            bytes: LIST_FULL_SCAN_THRESHOLD + 256 * 1024,
+        },
+    );
+
+    assert!(!listed.truncated);
+    assert_eq!(listed.conversations.len(), 2);
+    let huge = listed
+        .conversations
+        .iter()
+        .find(|c| c.id.ends_with(huge_id))
+        .unwrap();
+    assert_eq!(huge.title.as_deref(), Some("Renamed tail title"));
+    assert_eq!(huge.project.as_deref(), Some("/work/huge"));
+    assert_eq!(huge.updated_at_ms, Some(millis(T2)));
+
+    let older = listed
+        .conversations
+        .iter()
+        .find(|c| c.id.ends_with(older_id))
+        .unwrap();
+    assert_eq!(older.title.as_deref(), Some("Older conversation"));
+}

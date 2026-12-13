@@ -124,3 +124,36 @@ fn the_readers_are_claude_and_codex_and_supported_kinds_include_antigravity() {
     let listed = history::list(&[home("gentle-shell", "default", root.path())], None);
     assert!(listed.conversations.is_empty());
 }
+
+#[test]
+fn external_homes_returns_only_user_vendor_folder_and_excludes_profile_dirs() {
+    let profile = tempfile::tempdir().unwrap();
+    let profile_dir = profile.path().join("massorca-profile");
+    let usual = UsualHomes {
+        user_home: Some(profile.path().join("user")),
+        claude_config_dir: None,
+        codex_home: None,
+    };
+
+    let claude_homes = history::external_homes(&usual, &profile_dir, "claude");
+    assert_eq!(claude_homes.len(), 1);
+    assert_eq!(claude_homes[0].label, "default");
+    assert_eq!(
+        claude_homes[0].path,
+        profile.path().join("user").join(".claude")
+    );
+
+    // An override pointing inside MassOrca's own profile folder is excluded.
+    let inside_profile = UsualHomes {
+        user_home: Some(profile.path().join("user")),
+        claude_config_dir: Some(
+            profile_dir
+                .join("agents")
+                .join("accounts")
+                .join("claude")
+                .join("a1"),
+        ),
+        codex_home: None,
+    };
+    assert!(history::external_homes(&inside_profile, &profile_dir, "claude").is_empty());
+}

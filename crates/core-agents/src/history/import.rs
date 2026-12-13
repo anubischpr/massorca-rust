@@ -1,16 +1,11 @@
 //! Read-only extraction of a vendor conversation log for import into a MassOrca workspace (decision 0246).
 //!
-//! Uses the same discovery (`find`) and bounded anti-symlink scanner (`scan_within`) as `history.show`; never
-//! builds a file path from an id and never modifies vendor files.
+//! Uses the same discovery and bounded anti-symlink scanners as `history.show`; never builds a file path from an id
+//! and never modifies vendor files.
 
 use massorca_protocol::methods::history::Role;
-use serde_json::Value;
 
-use super::{
-    Found, HistoryHome, Limits, MAX_MESSAGE_BYTES, antigravity, cut, find, non_empty_str, one_line,
-    parse_id, reader,
-};
-use crate::log_files::{ScanEnd, scan_within};
+use super::{HistoryHome, Limits, antigravity, claude, codex, parse_id};
 
 /// One message turn read from a vendor log for import into MassOrca's chat journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,99 +44,12 @@ pub(crate) fn read_for_import_within(
     limits: Limits,
 ) -> Option<ImportedConversation> {
     let (kind, label, session) = parse_id(id)?;
-    if kind == antigravity::KIND {
-        return antigravity::read_for_import_within(homes, label, session, limits);
-    }
-    let (found, _) = find(homes, Some(kind), limits.files);
-    let log = found
-        .into_iter()
-        .find(|log| log.label == label && log.session == session)?;
-    let reader = reader(kind)?;
-    let mut budget = limits.bytes;
-    let mut vendor_title: Option<String> = None;
-    let mut prompt_title: Option<String> = None;
-    let mut project: Option<String> = None;
-    let mut started_at_ms: Option<i64> = None;
-    let mut updated_at_ms: Option<i64> = None;
-    let mut learned_ref: Option<String> = None;
-    let mut turns = Vec::new();
-
-    let end = scan_within(&log.path, "", &mut budget, |value| {
-        if learned_ref.is_none() {
-            learned_ref = extract_ref(kind, &value);
-        }
-        let line = reader.read_line(&value);
-        if let Some(at) = line.at_ms {
-            started_at_ms = Some(started_at_ms.map_or(at, |first| first.min(at)));
-            updated_at_ms = Some(updated_at_ms.map_or(at, |last| last.max(at)));
-        }
-        if project.is_none() {
-            project = line.project;
-        }
-        if let Some(title) = line.title {
-            vendor_title = Some(one_line(&title));
-        }
-        let Some(turn) = line.turn else {
-            return;
-        };
-        if prompt_title.is_none() && turn.role == Role::User {
-            prompt_title = Some(one_line(&turn.text));
-        }
-        let (text, _) = cut(&turn.text, MAX_MESSAGE_BYTES);
-        turns.push(ImportedTurn {
-            role: turn.role,
-            text,
-            at_ms: line.at_ms,
-        });
-    });
-
-    if end == ScanEnd::Unavailable {
-        return None;
-    }
-
-    let agent_ref = learned_ref.unwrap_or_else(|| fallback_ref(&log));
-    Some(ImportedConversation {
-        id: format!("{}/{}/{}", log.kind, log.label, log.session),
-        kind: log.kind,
-        home: log.label,
-        agent_ref,
-        title: vendor_title.or(prompt_title),
-        project,
-        started_at_ms,
-        updated_at_ms,
-        turns,
-        reference_only: false,
-        complete: end == ScanEnd::Complete,
-    })
-}
-
-fn extract_ref(kind: &str, value: &Value) -> Option<String> {
     match kind {
-        "claude" => non_empty_str(value.get("sessionId")),
-        "codex" if value.get("type").and_then(Value::as_str) == Some("session_meta") => {
-            non_empty_str(value.get("payload").and_then(|p| p.get("id")))
-        }
+        antigravity::KIND => antigravity::read_for_import_within(homes, label, session, limits),
+        claude::KIND => claude::read_for_import_within(homes, label, session, limits),
+        codex::KIND => codex::read_for_import_within(homes, label, session, limits),
         _ => None,
     }
-}
-
-fn fallback_ref(log: &Found) -> String {
-    if log.kind == "codex"
-        && let Some(uuid) = codex_uuid_from_rollout(&log.session)
-    {
-        return uuid.to_owned();
-    }
-    log.session.clone()
-}
-
-/// Extracts the trailing 36-character UUID from `rollout-<timestamp>-<uuid>` when present.
-fn codex_uuid_from_rollout(stem: &str) -> Option<&str> {
-    if !stem.starts_with("rollout-") || stem.len() <= 37 {
-        return None;
-    }
-    let candidate = &stem[stem.len() - 36..];
-    let prefix = &stem[..stem.len() - 36];
-    (prefix.ends_with('-') && uuid::Uuid::try_parse(candidate).is_ok()).then_some(candidate)
 }
 
 #[cfg(test)]
@@ -268,6 +176,34 @@ mod tests {
 
         let imported = read_for_import(&homes, &format!("codex/default/{rollout}")).unwrap();
         assert_eq!(imported.agent_ref, uuid);
+    }
+
+    #[test]
+    fn codex_continuation_rollout_extracts_primary_thread_uuid() {
+        let root = tempfile::tempdir().unwrap();
+        let thread_uuid = "0195c0de-0000-7000-8000-0000000000b1";
+        let suffix_uuid = "0195c0de-0000-7000-8000-0000000000f9";
+        let rollout = format!("rollout-2026-11-27T10-00-00-{thread_uuid}_{suffix_uuid}");
+        let path = root
+            .path()
+            .join("sessions/2026/11/27")
+            .join(format!("{rollout}.jsonl"));
+        write_lines(
+            &path,
+            &[json!({
+                "timestamp": T1,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Continued thread" }]
+                }
+            })],
+        );
+        let homes = [home("codex", "default", root.path())];
+
+        let imported = read_for_import(&homes, &format!("codex/default/{rollout}")).unwrap();
+        assert_eq!(imported.agent_ref, thread_uuid);
     }
 
     #[test]
