@@ -235,3 +235,109 @@ fn g4_run_scope_blocks_cross_project_wipe_read_mutation_and_allows_session_fallb
     assert_eq!(beta_shown["tasks"].as_array().map(Vec::len), Some(1));
     assert_eq!(beta_shown["tasks"][0]["status"], "pending");
 }
+
+#[test]
+fn teamwork_run_scope_refuses_cross_project_dispatch_rotate_and_phase() {
+    let sandbox = sandbox();
+    git_project(&sandbox, "proj-a");
+    let ws_a = sandbox.json_ok("default", &["workspace", "create", "proj-a", "ws-a"]);
+    let ws_a_id = id_of(&ws_a);
+    folder_project(&sandbox, "proj-b");
+    workspace(&sandbox, "proj-b", "ws-b");
+
+    // Owner sets up a running Teamwork Run and task in Project A.
+    let created_a = sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "run-create",
+            "--title",
+            "proj-a-run",
+            "--mode",
+            "teamwork",
+            "--workspace",
+            &ws_a_id,
+        ],
+    );
+    let run_a_id = id_of(&created_a["run"]);
+    sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "run-phase",
+            "--run",
+            &run_a_id,
+            "--phase",
+            "running",
+        ],
+    );
+    let task_a = sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "task-create",
+            "proj-a task",
+            "--run",
+            &run_a_id,
+            "--role",
+            "worker",
+            "--owned-path",
+            "src/a.rs",
+        ],
+    );
+    let task_a_id = id_of(&task_a["task"]);
+
+    // Principal::Run from Project B cannot dispatch, list dispatches, rotate, or change phase on Project A's run.
+    let run_b = start_run(&sandbox, KIND, "ws-b");
+
+    for args in [
+        vec![
+            "orchestration",
+            "dispatch",
+            "--run",
+            &run_a_id,
+            "--task",
+            &task_a_id,
+            "--kind",
+            KIND,
+        ],
+        vec!["orchestration", "dispatch-list", "--run", &run_a_id],
+        vec![
+            "orchestration",
+            "rotate",
+            "--run",
+            &run_a_id,
+            "--summary",
+            "hijack",
+            "--kind",
+            KIND,
+        ],
+        vec![
+            "orchestration",
+            "run-phase",
+            "--run",
+            &run_a_id,
+            "--phase",
+            "paused",
+            "--pause-reason",
+            "user",
+        ],
+    ] {
+        let err = run_refused(&sandbox, &run_b, &args);
+        assert_scope_refusal(&err, &run_b);
+    }
+
+    // Project A's run remains untouched.
+    let a_shown = sandbox.json_ok("default", &["orchestration", "run-show", &run_a_id]);
+    assert_eq!(a_shown["run"]["phase"], "running", "{a_shown}");
+    assert_eq!(
+        a_shown["dispatches"].as_array().map_or(0, Vec::len),
+        0,
+        "{a_shown}"
+    );
+    assert_eq!(
+        a_shown["artifacts"].as_array().map_or(0, Vec::len),
+        0,
+        "{a_shown}"
+    );
+}

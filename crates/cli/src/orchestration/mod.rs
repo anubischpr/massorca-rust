@@ -15,12 +15,13 @@ use clap::{Args, Subcommand, ValueEnum};
 use massorca_client::ClientError;
 use massorca_protocol::methods::orchestration::{
     ArtifactKind, ArtifactListParams, ArtifactReadParams, ArtifactWriteParams, AskParams,
-    GateCreateParams, GateListParams, GateResolveParams, GateStatus, GateType, IntegrityMode,
-    MessageAckParams, MessageKind, MessageListParams, MessageSendParams, MilestoneCreateParams,
-    MilestoneListParams, MilestoneStatus, MilestoneUpdateParams, OrchestrationMode,
-    OrchestrationRole, PauseReason, RequestShowParams, ResetParams, ResetScope, RunCreateParams,
-    RunCurrentParams, RunPhase, RunPhaseParams, RunRef, RunSelector, RunTaskCreateParams,
-    RunTaskListParams, RunTaskStatus, RunTaskUpdateParams, RunUseParams, WorkerDoneParams,
+    DispatchListParams, DispatchParams, DispatchStatus, GateCreateParams, GateListParams,
+    GateResolveParams, GateStatus, GateType, IntegrityMode, MessageAckParams, MessageKind,
+    MessageListParams, MessageSendParams, MilestoneCreateParams, MilestoneListParams,
+    MilestoneStatus, MilestoneUpdateParams, OrchestrationMode, OrchestrationRole, PauseReason,
+    RequestShowParams, ResetParams, ResetScope, RotateParams, RunCreateParams, RunCurrentParams,
+    RunPhase, RunPhaseParams, RunRef, RunSelector, RunTaskCreateParams, RunTaskListParams,
+    RunTaskStatus, RunTaskUpdateParams, RunUseParams, WorkerDoneParams,
 };
 use massorca_protocol::{capabilities, codes};
 use serde_json::{Value, json};
@@ -89,6 +90,12 @@ pub enum OrchestrationCommand {
     ArtifactRead(ArtifactReadArgs),
     /// Lists structured Run artifacts.
     ArtifactList(ArtifactListArgs),
+    /// Dispatches a Teamwork agent for a task with file-backed PROMPT.md and worktree/path isolation.
+    Dispatch(DispatchArgs),
+    /// Lists dispatches of a Run.
+    DispatchList(DispatchListArgs),
+    /// Rotates the Teamwork orchestrator with a durable handoff artifact while active workers keep running.
+    Rotate(RotateArgs),
     /// Shows whether an earlier mutation, by its request id, took effect.
     RequestShow {
         /// The request id the mutation carried.
@@ -470,6 +477,73 @@ pub struct ArtifactListArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct DispatchArgs {
+    /// Task id to dispatch.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: String,
+    /// Role override (defaults to the task's role).
+    #[arg(long, value_enum, value_name = "ROLE")]
+    pub role: Option<RoleArg>,
+    /// Agent kind id, or `auto` to route automatically.
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Model id override.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Reasoning effort override.
+    #[arg(long, value_name = "EFFORT")]
+    pub effort: Option<String>,
+    /// Owned file path or glob override (repeatable).
+    #[arg(long = "owned-path", value_name = "PATH")]
+    pub owned_path: Vec<String>,
+    /// Validate task, owned paths, and routing without starting an agent or mutating state.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print the full rendered PROMPT.md and compact pointer prompt without starting an agent.
+    #[arg(long)]
+    pub preview_preamble: bool,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct DispatchListArgs {
+    /// Filter by task id.
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+    /// Filter by dispatch status.
+    #[arg(long, value_enum, value_name = "STATUS")]
+    pub status: Option<DispatchStatusArg>,
+    #[command(flatten)]
+    pub run: RunArg,
+}
+
+#[derive(Debug, Args)]
+pub struct RotateArgs {
+    /// Handoff summary for the incoming orchestrator.
+    #[arg(long, value_name = "TEXT")]
+    pub summary: Option<String>,
+    /// Recommended next steps for the incoming orchestrator.
+    #[arg(long, value_name = "TEXT")]
+    pub next_steps: Option<String>,
+    /// Agent kind id for the new orchestrator, or `auto`.
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Model id override for the new orchestrator.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Reasoning effort override for the new orchestrator.
+    #[arg(long, value_name = "EFFORT")]
+    pub effort: Option<String>,
+    #[command(flatten)]
+    pub run: RunArg,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
 pub struct ResetArgs {
     /// The one scope to clear: `all` (Runs with their tasks, milestones, dispatches, messages, gates, artifacts, and bindings), `tasks`, or `messages`.
     #[arg(long, value_enum, value_name = "SCOPE")]
@@ -737,6 +811,29 @@ impl From<ArtifactKindArg> for ArtifactKind {
             ArtifactKindArg::SuccessAudit => Self::SuccessAudit,
             ArtifactKindArg::DiffSummary => Self::DiffSummary,
             ArtifactKindArg::Note => Self::Note,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DispatchStatusArg {
+    Starting,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Lost,
+}
+
+impl From<DispatchStatusArg> for DispatchStatus {
+    fn from(status: DispatchStatusArg) -> Self {
+        match status {
+            DispatchStatusArg::Starting => Self::Starting,
+            DispatchStatusArg::Running => Self::Running,
+            DispatchStatusArg::Completed => Self::Completed,
+            DispatchStatusArg::Failed => Self::Failed,
+            DispatchStatusArg::Cancelled => Self::Cancelled,
+            DispatchStatusArg::Lost => Self::Lost,
         }
     }
 }
@@ -1262,6 +1359,67 @@ pub async fn execute(
             };
             output.success(&list, &lines);
         }
+        OrchestrationCommand::Dispatch(args) => {
+            let is_dry = args.dry_run || args.preview_preamble;
+            let request = request_id(args.request);
+            let params = DispatchParams {
+                selector: selector(target, args.run),
+                task: args.task,
+                role: args.role.map(OrchestrationRole::from),
+                kind: args.kind,
+                model: args.model,
+                effort: args.effort,
+                owned_paths: args.owned_path,
+                dry_run: args.dry_run,
+                preview_preamble: args.preview_preamble,
+                request_id: Some(request.clone()),
+            };
+            let result = client
+                .orchestration_dispatch(&params)
+                .await
+                .map_err(|error| {
+                    if is_dry {
+                        call_error(error)
+                    } else {
+                        mutation_error(error, &request)
+                    }
+                })?;
+            output.success(&result, &text::dispatch_result_lines(&result));
+        }
+        OrchestrationCommand::DispatchList(args) => {
+            let params = DispatchListParams {
+                selector: selector(target, args.run),
+                task_id: args.task,
+                status: args.status.map(DispatchStatus::from),
+            };
+            let list = client
+                .orchestration_dispatch_list(&params)
+                .await
+                .map_err(call_error)?;
+            let lines = if list.dispatches.is_empty() {
+                vec!["no dispatches".to_owned()]
+            } else {
+                list.dispatches.iter().map(text::dispatch_line).collect()
+            };
+            output.success(&list, &lines);
+        }
+        OrchestrationCommand::Rotate(args) => {
+            let request = request_id(args.request);
+            let params = RotateParams {
+                selector: selector(target, args.run),
+                summary: args.summary,
+                next_steps: args.next_steps,
+                kind: args.kind,
+                model: args.model,
+                effort: args.effort,
+                request_id: Some(request.clone()),
+            };
+            let rotated = client
+                .orchestration_rotate(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&rotated, &text::rotate_lines(&rotated));
+        }
         OrchestrationCommand::RequestShow { request_id } => {
             let receipt = client
                 .orchestration_request_show(&RequestShowParams { request_id })
@@ -1406,5 +1564,111 @@ mod tests {
     #[test]
     fn generated_request_ids_differ_within_one_process() {
         assert_ne!(generated_request_id(), generated_request_id());
+    }
+
+    #[test]
+    fn dispatch_and_rotate_text_formatters_cover_preview_dispatch_and_handoff() {
+        use massorca_protocol::methods::orchestration::{
+            DispatchPreview, DispatchResult, DispatchStatus, OrchestrationRun, RotateResult,
+            RunArtifact, RunDispatch,
+        };
+
+        let preview = DispatchResult {
+            request_id: "req-prev".to_owned(),
+            repeated: false,
+            dry_run: true,
+            dispatch: None,
+            preview: Some(DispatchPreview {
+                run_id: "run-1".to_owned(),
+                task_id: "task-1".to_owned(),
+                role: OrchestrationRole::Worker,
+                kind: "fake".to_owned(),
+                model: Some("m-1".to_owned()),
+                effort: Some("high".to_owned()),
+                read_only: false,
+                owned_paths: vec!["src/a.rs".to_owned()],
+                prompt_path: Some("/tmp/PROMPT.md".to_owned()),
+                pointer_prompt: Some("Read \"/tmp/PROMPT.md\" and execute task.".to_owned()),
+                full_prompt: Some("# Teamwork Dispatch Prompt\nBody".to_owned()),
+            }),
+        };
+        let preview_lines = text::dispatch_result_lines(&preview).join("\n");
+        assert!(preview_lines.contains("dry-run dispatch for task task-1"));
+        assert!(preview_lines.contains("owned paths: src/a.rs"));
+        assert!(preview_lines.contains("pointer prompt ("));
+        assert!(preview_lines.contains("--- PROMPT.md ---"));
+
+        let dispatch = RunDispatch {
+            id: "disp-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: Some("task-1".to_owned()),
+            role: OrchestrationRole::Worker,
+            session_id: Some("sess-1".to_owned()),
+            workspace_id: Some("ws-1".to_owned()),
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: Some("teamwork/run1-disp1".to_owned()),
+            status: DispatchStatus::Running,
+            attempt: 1,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at_ms: None,
+            started_at_ms: 1,
+            finished_at_ms: None,
+        };
+        assert!(text::dispatch_line(&dispatch).contains("disp-1\tworker\trunning\tfake"));
+        let disp_lines = text::dispatch_result_lines(&DispatchResult {
+            request_id: "req-d".to_owned(),
+            repeated: true,
+            dry_run: false,
+            dispatch: Some(dispatch.clone()),
+            preview: None,
+        })
+        .join("\n");
+        assert!(disp_lines.contains("dispatched disp-1"));
+        assert!(disp_lines.contains("already taken effect"));
+
+        let rot_lines = text::rotate_lines(&RotateResult {
+            request_id: "req-rot".to_owned(),
+            repeated: false,
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                title: "demo".to_owned(),
+                project_id: None,
+                base_workspace_id: None,
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Running),
+                pause_reason: None,
+                integrity_mode: Some(IntegrityMode::Balanced),
+                integration_branch: None,
+                integration_workspace_id: None,
+                config: None,
+                created_at_ms: 1,
+            },
+            handoff_artifact: Some(RunArtifact {
+                id: "art-1".to_owned(),
+                run_id: "run-1".to_owned(),
+                milestone_id: None,
+                task_id: None,
+                dispatch_id: None,
+                kind: ArtifactKind::Handoff,
+                name: "rotation-1".to_owned(),
+                content: "# Handoff".to_owned(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }),
+            previous_dispatch_id: Some("disp-old".to_owned()),
+            new_dispatch: RunDispatch {
+                id: "disp-new".to_owned(),
+                role: OrchestrationRole::Orchestrator,
+                ..dispatch
+            },
+        })
+        .join("\n");
+        assert!(rot_lines.contains("rotated orchestrator in run run-1"));
+        assert!(rot_lines.contains("retired previous orchestrator dispatch disp-old"));
+        assert!(rot_lines.contains("wrote handoff artifact art-1 (rotation-1)"));
     }
 }
