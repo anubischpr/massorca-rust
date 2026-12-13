@@ -31,6 +31,9 @@ pub const TOPIC_TEAM_ROOM_CHANGED: &str = "team.room_changed";
 pub const TOPIC_TEAM_SWARM_CHANGED: &str = "team.swarm_changed";
 /// A Workspace Swarm mission, member set, or board changed; the id is the coordinator session id (capability `workspace-swarm/1`).
 pub const TOPIC_WORKSPACE_SWARM_CHANGED: &str = "workspace.swarm_changed";
+/// An orchestration Run, milestone, task, dispatch, message, gate, or artifact changed; the id is the run id
+/// (capabilities `orchestration/2`, `teamwork/1`, decision 0259).
+pub const TOPIC_ORCHESTRATION_CHANGED: &str = "orchestration.changed";
 /// A task was created, changed, finished, reopened or removed; the id is the task id.
 pub const TOPIC_TASK_CHANGED: &str = "task.changed";
 /// A secret was set, rotated, linked, unlinked or removed. The id is `<scope>/<name>`; never a value.
