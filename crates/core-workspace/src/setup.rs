@@ -1,16 +1,16 @@
-//! A project's `orca.yaml` scripts: `scripts.setup` of the new worktree's copy (decision 0086) and `scripts.archive`
+//! A project's `massorca.yaml` scripts: `scripts.setup` of the new worktree's copy (decision 0086) and `scripts.archive`
 //! of the project's copy (decision 0095). The runner that a service terminal starts is in `setup_runner`.
 
 use std::fmt;
 use std::path::Path;
 
 /// The committed file that names the setup script, read from the new worktree (its base's copy).
-pub const SETUP_FILE: &str = "orca.yaml";
+pub const SETUP_FILE: &str = "massorca.yaml";
 /// A larger file is not read: setup scripts are short, and the read happens on every create.
 pub const MAX_SETUP_FILE_BYTES: u64 = 256 * 1024;
 
 /// The setup script of the worktree at `workspace_dir`, or `None` when it has none. An unreadable or oversized
-/// `orca.yaml` is an error, so the create can report it instead of skipping setup unseen.
+/// `massorca.yaml` is an error, so the create can report it instead of skipping setup unseen.
 pub fn read_setup_script(workspace_dir: &Path) -> Result<Option<String>, SetupFileError> {
     read_script(workspace_dir, SETUP_KEY)
 }
@@ -20,7 +20,7 @@ pub const SETUP_KEY: &str = "setup";
 /// The key of the archive script under `scripts:` (decision 0095).
 pub const ARCHIVE_KEY: &str = "archive";
 
-/// `scripts.<key>` of the `orca.yaml` in `dir`, or `None` when it has none; errors as [`read_setup_script`].
+/// `scripts.<key>` of the `massorca.yaml` in `dir`, or `None` when it has none; errors as [`read_setup_script`].
 pub fn read_script(dir: &Path, key: &str) -> Result<Option<String>, SetupFileError> {
     let path = dir.join(SETUP_FILE);
     let metadata = match std::fs::metadata(&path) {
@@ -57,13 +57,13 @@ impl fmt::Display for SetupFileError {
     }
 }
 
-/// `scripts.setup` of an `orca.yaml` text, trimmed; `None` when absent or empty. Reads the block-mapping subset the
+/// `scripts.setup` of a `massorca.yaml` text, trimmed; `None` when absent or empty. Reads the block-mapping subset the
 /// file uses: a plain, single- or double-quoted one-line value, or a `|` / `>` block. Any other form reads as absent.
 pub fn parse_setup_script(text: &str) -> Option<String> {
     parse_script(text, SETUP_KEY)
 }
 
-/// `scripts.<key>` of an `orca.yaml` text, read as [`parse_setup_script`] reads `scripts.setup`.
+/// `scripts.<key>` of a `massorca.yaml` text, read as [`parse_setup_script`] reads `scripts.setup`.
 pub fn parse_script(text: &str, key: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .split('\n')

@@ -98,7 +98,7 @@ pub const WORKSPACE_BRANCH_CHANGED: &str = "workspace.branch_changed";
 pub const WORKSPACE_BRANCH_PUBLISHED: &str = "workspace.branch_published";
 /// A workspace's archive script failed or timed out; nothing was stopped or removed. `allow_failed_archive` waives it.
 pub const WORKSPACE_ARCHIVE_FAILED: &str = "workspace.archive_failed";
-/// The project's `orca.yaml` defines no script of the kind asked for.
+/// The project's `massorca.yaml` defines no script of the kind asked for.
 pub const SCRIPT_NOT_FOUND: &str = "script.not_found";
 /// The script's content no longer has the hash the caller asked to trust.
 pub const SCRIPT_CHANGED: &str = "script.changed";

@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::server_status::listener_table;
 
 /// The schema name of the record, and its version.
-pub const SCHEMA: &str = "orca_server_ready";
+pub const SCHEMA: &str = "massorca_server_ready";
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// What a started service is, where it listens and what pairing can do now. The start identity is `ServiceInfo`'s.

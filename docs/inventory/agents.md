@@ -414,7 +414,7 @@ Small, agent-specific behaviours that each need an owner when the agent is suppo
 **What the user does:** sees a Checklist card in a chat's summary and a row in the transcript where the agent wrote its list. Ticks items, adds notes, screenshots and items of their own; the agent reads those marks on its next turn.
 **Behaviour and rules:**
 - Source: pv96 (unmerged). New feature: a checklist that the agent and the person both update, with its state kept on the host that owns the chat.
-- The agent writes its list in a fenced `orca-checklist` block in its reply (`- [ ]` and `- [x]` items, with an optional title line). The format is part of the instructions every structured agent receives, Gentle Shell included, so it does not depend on the visuals setting.
+- The agent writes its list in a fenced `massorca-checklist` block in its reply (`- [ ]` and `- [x]` items, with an optional title line). The format is part of the instructions every structured agent receives, Gentle Shell included, so it does not depend on the visuals setting.
 - One checklist per chat, and the latest block's title wins. Items are checked or unchecked, with no failed state. The person can add and remove items.
 - Each item shows who changed it last and when; the latest change, by the agent or the person, wins.
 - Marks, notes and screenshots live on the host, so desktop, phone and paired or SSH clients read the same record. A host without the checklist methods shows the card read-only.

@@ -540,13 +540,13 @@ fn a_task_worktree_does_not_run_the_projects_setup_script() {
     let repo = sandbox.home().join("setup-repo");
     git_repo(&repo);
     std::fs::write(
-        repo.join("orca.yaml"),
+        repo.join("massorca.yaml"),
         "scripts:
   setup: echo ran > setup-out.txt
 ",
     )
-    .expect("write orca.yaml");
-    harness::git(&repo, &["add", "orca.yaml"]);
+    .expect("write massorca.yaml");
+    harness::git(&repo, &["add", "massorca.yaml"]);
     harness::git(&repo, &["commit", "-q", "-m", "setup"]);
     link_source(&sandbox, &repo, false, "parser");
     let task = create_task(

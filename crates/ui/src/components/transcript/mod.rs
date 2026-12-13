@@ -32,10 +32,13 @@ pub mod approval;
 pub mod cards;
 mod fold;
 mod markdown;
+pub mod question;
 pub mod secret;
 pub mod selectable;
 #[cfg(test)]
 mod tests;
+
+pub use question::{QuestionOption, QuestionRow, QuestionState, format_question_answer};
 
 pub use selectable::{
     BubbleColors, DocShaped, MdBlock, MdInline, MdListItem, MdStyle, MdTable, MessageBubbleTone,
@@ -97,6 +100,11 @@ pub enum TranscriptRow {
         id: SharedString,
         secret: SecretRow,
     },
+    /// An interactive `massorca-question` card emitted by `/massorca:grill-me` or `/massorca:plan`.
+    Question {
+        id: SharedString,
+        question: QuestionRow,
+    },
     Notice {
         id: SharedString,
         level: NoticeLevel,
@@ -122,6 +130,7 @@ impl TranscriptRow {
             | Self::Diff { id, .. }
             | Self::Approval { id, .. }
             | Self::Secret { id, .. }
+            | Self::Question { id, .. }
             | Self::Notice { id, .. }
             | Self::Turn { id, .. } => id,
         }
@@ -240,6 +249,11 @@ pub enum TranscriptAction {
         message_id: SharedString,
         speaker: SharedString,
         text: SharedString,
+    },
+    /// Answer submitted from an interactive `massorca-question` card.
+    AnswerQuestion {
+        question_id: SharedString,
+        answer: SharedString,
     },
 }
 
@@ -1231,6 +1245,10 @@ fn render_row(
                 }
                 TranscriptRow::Secret { id, secret } => {
                     secret::secret_card(id, secret, host.is_some(), on_action)
+                }
+                TranscriptRow::Question { id, question } => {
+                    let view_key = ui.read(cx).view_key.clone();
+                    question::question_card(&view_key, id, question, host, on_action, window, cx)
                 }
                 TranscriptRow::Notice { level, text, .. } => cards::notice(*level, text, p),
                 TranscriptRow::Turn { state, usage, .. } => {

@@ -49,7 +49,7 @@ use tokio::sync::watch;
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
-use super::transcript_rows::transcript_rows_for_activity;
+use super::transcript_rows::transcript_rows_with_sending;
 #[cfg(target_os = "windows")]
 use super::webview_host::{EnvApplier, capture_windows_env};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -703,17 +703,19 @@ impl Shell {
                                         .get(session_id)
                                         .or_else(|| state.chat.get(session_id))
                                         .map(|transcript| {
-                                            transcript_rows_for_activity(
+                                            transcript_rows_with_sending(
                                                 transcript,
                                                 &[],
                                                 session_working,
+                                                &self.question_sending,
                                             )
                                         })
                                         .unwrap_or_else(|| {
-                                            transcript_rows_for_activity(
+                                            transcript_rows_with_sending(
                                                 &ChatTranscript::default(),
                                                 &[],
                                                 session_working,
+                                                &self.question_sending,
                                             )
                                         })
                                 })
@@ -2974,7 +2976,9 @@ fn side_question_body(
             let for_answers = session_id.clone();
             view = view
                 .on_action(move |action, window, cx| match action {
-                    TranscriptAction::Answer { .. } | TranscriptAction::Secret { .. } => {
+                    TranscriptAction::Answer { .. }
+                    | TranscriptAction::Secret { .. }
+                    | TranscriptAction::AnswerQuestion { .. } => {
                         let _ = answers.update(cx, |shell, cx| {
                             shell.answer_transcript(&for_answers, action, window, cx)
                         });

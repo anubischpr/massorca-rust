@@ -147,7 +147,7 @@ fn readiness_record_names_its_schema_and_the_bound_and_advertised_endpoints() {
     let listen = format!("localhost:{port}");
     let (_service, record, _line) = start_with_readiness(&sandbox, &["--listen", listen.as_str()]);
 
-    assert_eq!(record["schema"], "orca_server_ready");
+    assert_eq!(record["schema"], "massorca_server_ready");
     assert_eq!(record["schema_version"], 1);
     let bound = record["network"]["listeners"][0]["bound"].clone();
     assert_eq!(record["bound_endpoints"], json!([bound]));
@@ -160,7 +160,7 @@ fn readiness_record_without_a_listener_has_no_endpoints_and_says_pairing_needs_o
     let sandbox = Sandbox::new();
     let (_service, record, _line) = start_with_readiness(&sandbox, &[]);
 
-    assert_eq!(record["schema"], "orca_server_ready");
+    assert_eq!(record["schema"], "massorca_server_ready");
     assert_eq!(record["bound_endpoints"], json!([]));
     assert_eq!(record["advertised_endpoints"], json!([]));
     assert_eq!(record["pairing"]["available"], false);

@@ -364,7 +364,7 @@ fn latest_checklist_in_items(items: &[wire::ChatItem]) -> Option<ParsedChecklist
     let mut latest = None;
     for item in items {
         if let wire::ChatItemBody::AssistantMessage { text, .. } = &item.body
-            && let Some(parsed) = parse_orca_checklist(text)
+            && let Some(parsed) = parse_massorca_checklist(text)
             && !parsed.entries.is_empty()
         {
             latest = Some(parsed);
@@ -373,7 +373,7 @@ fn latest_checklist_in_items(items: &[wire::ChatItem]) -> Option<ParsedChecklist
     latest
 }
 
-fn parse_orca_checklist(markdown: &str) -> Option<ParsedChecklist> {
+fn parse_massorca_checklist(markdown: &str) -> Option<ParsedChecklist> {
     let mut latest: Option<ParsedChecklist> = None;
     let mut in_block = false;
     let mut current = ParsedChecklist::default();
@@ -382,7 +382,7 @@ fn parse_orca_checklist(markdown: &str) -> Option<ParsedChecklist> {
         let trimmed = raw_line.trim();
         if !in_block {
             if let Some(rest) = trimmed.strip_prefix("```")
-                && rest.trim().eq_ignore_ascii_case("orca-checklist")
+                && rest.trim().eq_ignore_ascii_case("massorca-checklist")
             {
                 in_block = true;
                 current = ParsedChecklist::default();
@@ -2219,7 +2219,7 @@ mod tests {
                     "chk-1",
                     1,
                     ChatItemBody::AssistantMessage {
-                        text: "```orca-checklist\ntitle: Release\n- [x] Run tests\n- [ ] Build app\n```"
+                        text: "```massorca-checklist\ntitle: Release\n- [x] Run tests\n- [ ] Build app\n```"
                             .into(),
                         state: massorca_protocol::methods::chat::MessageState::Completed,
                     },

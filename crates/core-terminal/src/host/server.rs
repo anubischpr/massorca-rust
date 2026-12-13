@@ -75,7 +75,7 @@ pub async fn start_host(profile: Profile, cfg: ManagerConfig) -> Result<RunningH
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let manifest = HostManifest {
-        schema: "orca_terminal_host".into(),
+        schema: "massorca_terminal_host".into(),
         schema_version: 1,
         instance_id: uuid::Uuid::now_v7().to_string(),
         pid: std::process::id(),

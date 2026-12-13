@@ -477,7 +477,7 @@ fn check_image_src(src: &str, source: ProjectIconSource) -> Result<(), String> {
     Ok(())
 }
 
-/// An `orca.yaml` script kind that runs only once its owner trusts its content (decision 0095).
+/// An `massorca.yaml` script kind that runs only once its owner trusts its content (decision 0095).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptKind {
@@ -491,7 +491,7 @@ pub enum ScriptKind {
 }
 
 impl ScriptKind {
-    /// The key under `scripts:` in `orca.yaml`, and the wire name.
+    /// The key under `scripts:` in `massorca.yaml`, and the wire name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -512,12 +512,12 @@ pub struct ProjectScriptsParams {
     pub workspace: Option<String>,
 }
 
-/// Result of `project.scripts`: the scripts of the `orca.yaml` at `source`, with their content hashes.
+/// Result of `project.scripts`: the scripts of the `massorca.yaml` at `source`, with their content hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectScripts {
     /// The project's id.
     pub project: String,
-    /// The `orca.yaml` file that was read.
+    /// The `massorca.yaml` file that was read.
     pub source: String,
     /// One entry per kind the file defines; empty when it defines none.
     #[serde(default)]

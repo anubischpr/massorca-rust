@@ -1,6 +1,6 @@
 //! The rows a chat session's transcript draws, mapped from the items the desktop holds (decision 0101, D3-D6).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gpui::SharedString;
@@ -8,8 +8,8 @@ use massorca_protocol::methods::chat as wire;
 use massorca_ui::components::diff_view::{DiffModel, FileStatus};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::transcript::{
-    ApprovalRow, ApprovalState, NoticeLevel, StepRow, StepState, TranscriptReplyRef, TranscriptRow,
-    TurnState,
+    ApprovalRow, ApprovalState, NoticeLevel, QuestionOption, QuestionRow, QuestionState, StepRow,
+    StepState, TranscriptReplyRef, TranscriptRow, TurnState,
 };
 
 use crate::model::chat_transcript::ChatTranscript;
@@ -31,6 +31,16 @@ pub(super) fn transcript_rows_for_activity(
     secrets: &[SecretCard],
     session_working: bool,
 ) -> Vec<TranscriptRow> {
+    transcript_rows_with_sending(transcript, secrets, session_working, &BTreeSet::new())
+}
+
+/// Builds transcript rows with in-flight `massorca-question` submission state.
+pub(super) fn transcript_rows_with_sending(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    session_working: bool,
+    sending_questions: &BTreeSet<String>,
+) -> Vec<TranscriptRow> {
     let items = transcript.items();
     let mut turn_states: HashMap<&str, wire::TurnState> = HashMap::new();
     for item in items.iter().chain(transcript.latest_turn()) {
@@ -45,8 +55,10 @@ pub(super) fn transcript_rows_for_activity(
         )
     });
     let mut historical = vec![false; items.len()];
+    let mut next_user_answer: Vec<Option<String>> = vec![None; items.len()];
     let mut later_prose_or_turn = false;
     let mut later_turn = false;
+    let mut latest_user_text: Option<&str> = None;
     for (index, item) in items.iter().enumerate().rev() {
         let turn_ended = item
             .turn
@@ -57,10 +69,16 @@ pub(super) fn transcript_rows_for_activity(
             wire::ChatItemBody::Turn(_) => later_turn,
             _ => later_prose_or_turn || turn_ended || latest_turn_ended,
         };
+        if let Some(answer) = latest_user_text {
+            next_user_answer[index] = Some(summarize_answer(answer));
+        }
         match &item.body {
-            wire::ChatItemBody::AssistantMessage { .. }
-            | wire::ChatItemBody::UserMessage { .. } => {
+            wire::ChatItemBody::AssistantMessage { .. } => {
                 later_prose_or_turn = true;
+            }
+            wire::ChatItemBody::UserMessage { text, .. } => {
+                later_prose_or_turn = true;
+                latest_user_text = Some(text.as_str());
             }
             wire::ChatItemBody::Turn(_) => {
                 later_prose_or_turn = true;
@@ -77,7 +95,17 @@ pub(super) fn transcript_rows_for_activity(
             rows.push(card.row.clone());
         }
         let settle = !session_working || historical[index];
-        rows.extend(item_row(item, settle));
+        if let wire::ChatItemBody::AssistantMessage { text, .. } = &item.body {
+            rows.extend(assistant_message_rows(
+                &item.id,
+                text,
+                settle,
+                next_user_answer[index].as_deref(),
+                sending_questions,
+            ));
+        } else {
+            rows.extend(item_row(item, settle));
+        }
     }
     rows.extend(cards.map(|card| card.row.clone()));
     if let Some(turn) = transcript.latest_turn()
@@ -86,6 +114,554 @@ pub(super) fn transcript_rows_for_activity(
         rows.extend(item_row(turn, !session_working));
     }
     rows
+}
+
+fn summarize_answer(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let compact: String = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut chars = compact.chars();
+    let preview: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn assistant_message_rows(
+    item_id: &str,
+    text: &str,
+    settle: bool,
+    answered_with: Option<&str>,
+    sending_questions: &BTreeSet<String>,
+) -> Vec<TranscriptRow> {
+    let segments = split_massorca_questions(text, settle);
+    let has_question = segments
+        .iter()
+        .any(|seg| matches!(seg, MessageSegment::Question(_)));
+    if !has_question {
+        return vec![TranscriptRow::Prose {
+            id: SharedString::from(item_id.to_owned()),
+            text: SharedString::from(text.to_owned()),
+        }];
+    }
+
+    let has_prose = segments
+        .iter()
+        .any(|seg| matches!(seg, MessageSegment::Prose(p) if !p.trim().is_empty()));
+    let mut rows = Vec::with_capacity(segments.len());
+    let mut prose_ix = 0usize;
+    let mut question_ix = 0usize;
+    for segment in segments {
+        match segment {
+            MessageSegment::Prose(prose) => {
+                if prose.trim().is_empty() {
+                    continue;
+                }
+                let id = if prose_ix == 0 {
+                    item_id.to_owned()
+                } else {
+                    format!("{item_id}-p-{prose_ix}")
+                };
+                prose_ix += 1;
+                rows.push(TranscriptRow::Prose {
+                    id: id.into(),
+                    text: prose.into(),
+                });
+            }
+            MessageSegment::Question(parsed) => {
+                let q_id = if !has_prose && question_ix == 0 {
+                    item_id.to_owned()
+                } else {
+                    format!("{item_id}-q-{question_ix}")
+                };
+                question_ix += 1;
+                let state = if answered_with.is_some() {
+                    QuestionState::Answered
+                } else if sending_questions.contains(&q_id) {
+                    QuestionState::Sending
+                } else {
+                    QuestionState::Pending
+                };
+                rows.push(TranscriptRow::Question {
+                    id: q_id.clone().into(),
+                    question: QuestionRow {
+                        question_id: q_id.into(),
+                        prompt: parsed.prompt.into(),
+                        context: parsed.context.map(Into::into),
+                        multi: parsed.multi,
+                        options: parsed.options,
+                        state,
+                        answer_summary: answered_with
+                            .filter(|summary| !summary.is_empty())
+                            .map(|summary| SharedString::from(summary.to_owned())),
+                    },
+                });
+            }
+        }
+    }
+    rows
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedQuestion {
+    prompt: String,
+    context: Option<String>,
+    multi: bool,
+    options: Vec<QuestionOption>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MessageSegment {
+    Prose(String),
+    Question(ParsedQuestion),
+}
+
+fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<MessageSegment> {
+    let mut segments: Vec<MessageSegment> = Vec::new();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut block_raw_lines: Vec<&str> = Vec::new();
+    let mut block_body_lines: Vec<&str> = Vec::new();
+    let mut open_fence_len: Option<usize> = None;
+
+    let flush_prose = |prose_lines: &mut Vec<&str>, segments: &mut Vec<MessageSegment>| {
+        if prose_lines.is_empty() {
+            return;
+        }
+        let joined = prose_lines.join("\n");
+        prose_lines.clear();
+        if !joined.trim().is_empty() {
+            segments.push(MessageSegment::Prose(joined));
+        }
+    };
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(fence_len) = open_fence_len {
+            let closing_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if closing_ticks >= fence_len && trimmed[closing_ticks..].trim().is_empty() {
+                let body = block_body_lines.join("\n");
+                if let Some(parsed) = parse_massorca_question_block(&body) {
+                    flush_prose(&mut prose_lines, &mut segments);
+                    segments.push(MessageSegment::Question(parsed));
+                } else {
+                    prose_lines.extend(block_raw_lines.iter().copied());
+                    prose_lines.push(raw_line);
+                }
+                block_raw_lines.clear();
+                block_body_lines.clear();
+                open_fence_len = None;
+            } else {
+                block_raw_lines.push(raw_line);
+                block_body_lines.push(raw_line);
+            }
+            continue;
+        }
+
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3
+            && trimmed[ticks..]
+                .trim()
+                .eq_ignore_ascii_case("massorca-question")
+        {
+            open_fence_len = Some(ticks);
+            block_raw_lines.clear();
+            block_body_lines.clear();
+            block_raw_lines.push(raw_line);
+            continue;
+        }
+        prose_lines.push(raw_line);
+    }
+
+    if open_fence_len.is_some() {
+        let body = block_body_lines.join("\n");
+        if allow_unclosed && let Some(parsed) = parse_massorca_question_block(&body) {
+            flush_prose(&mut prose_lines, &mut segments);
+            segments.push(MessageSegment::Question(parsed));
+        } else {
+            prose_lines.extend(block_raw_lines.iter().copied());
+        }
+    }
+    flush_prose(&mut prose_lines, &mut segments);
+    segments
+}
+
+fn parse_massorca_question_block(body: &str) -> Option<ParsedQuestion> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Some(parsed) = parse_question_json(trimmed)
+    {
+        return Some(parsed);
+    }
+    parse_question_lines(trimmed)
+}
+
+fn parse_question_json(raw: &str) -> Option<ParsedQuestion> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object()?;
+    let prompt = obj
+        .get("question")
+        .or_else(|| obj.get("prompt"))
+        .or_else(|| obj.get("title"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_owned();
+    if prompt.is_empty() {
+        return None;
+    }
+    let context = obj
+        .get("context")
+        .or_else(|| obj.get("rationale"))
+        .or_else(|| obj.get("why"))
+        .or_else(|| obj.get("description"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let multi = obj
+        .get("multi")
+        .or_else(|| obj.get("multi_select"))
+        .or_else(|| obj.get("is_multi_select"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let recommended_hint = obj.get("recommended").and_then(|v| {
+        v.as_str()
+            .map(str::to_owned)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    });
+
+    let mut options = Vec::new();
+    if let Some(arr) = obj.get("options").and_then(serde_json::Value::as_array) {
+        for entry in arr {
+            if let Some(s) = entry.as_str() {
+                if let Some(opt) = parse_option_text(s) {
+                    options.push(opt);
+                }
+            } else if let Some(item) = entry.as_object() {
+                let raw_label = item
+                    .get("label")
+                    .or_else(|| item.get("text"))
+                    .or_else(|| item.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let unemph = strip_markdown_emphasis(raw_label.trim());
+                let (clean_label, marker_rec) = strip_recommended_marker(unemph);
+                let label = strip_markdown_emphasis(clean_label.trim())
+                    .trim()
+                    .to_owned();
+                if label.is_empty() {
+                    continue;
+                }
+                let description = item
+                    .get("description")
+                    .or_else(|| item.get("detail"))
+                    .or_else(|| item.get("rationale"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(Into::into);
+                let recommended = item
+                    .get("recommended")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || marker_rec;
+                options.push(QuestionOption {
+                    label: label.into(),
+                    description,
+                    recommended,
+                });
+            }
+        }
+    }
+    apply_recommended_hint(&mut options, recommended_hint.as_deref());
+    Some(ParsedQuestion {
+        prompt,
+        context,
+        multi,
+        options,
+    })
+}
+
+fn parse_question_lines(body: &str) -> Option<ParsedQuestion> {
+    let mut prompt = String::new();
+    let mut context_lines: Vec<String> = Vec::new();
+    let mut multi = false;
+    let mut recommended_hint: Option<String> = None;
+    let mut options: Vec<QuestionOption> = Vec::new();
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(option_text) = strip_list_marker(trimmed) {
+            if let Some(option) = parse_option_text(option_text) {
+                options.push(option);
+            }
+            continue;
+        }
+        if let Some((key, value)) = split_key_value(trimmed) {
+            let val = unquote(value.trim());
+            match key {
+                "question" | "prompt" | "title" => {
+                    if !val.is_empty() {
+                        prompt = val.to_owned();
+                    }
+                }
+                "context" | "rationale" | "why" => {
+                    if !val.is_empty() {
+                        context_lines.push(val.to_owned());
+                    }
+                }
+                "multi" | "multi_select" | "is_multi_select" => {
+                    multi = matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "1" | "si" | "sí"
+                    );
+                }
+                "recommended" | "recommendation" => {
+                    if !val.is_empty() {
+                        recommended_hint = Some(val.to_owned());
+                    }
+                }
+                "options" => {}
+                _ => {
+                    if prompt.is_empty() && options.is_empty() {
+                        prompt = trimmed.to_owned();
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Indented continuation under an existing option extends its description.
+        if (raw_line.starts_with("  ") || raw_line.starts_with('\t'))
+            && let Some(last) = options.last_mut()
+        {
+            match &mut last.description {
+                Some(existing) => {
+                    *existing = SharedString::from(format!("{existing} {trimmed}"));
+                }
+                None => last.description = Some(SharedString::from(trimmed.to_owned())),
+            }
+            continue;
+        }
+
+        if prompt.is_empty() && options.is_empty() {
+            prompt = trimmed.to_owned();
+        } else if options.is_empty() {
+            context_lines.push(trimmed.to_owned());
+        }
+    }
+
+    if prompt.is_empty() {
+        return None;
+    }
+    apply_recommended_hint(&mut options, recommended_hint.as_deref());
+    let context = (!context_lines.is_empty()).then(|| context_lines.join("\n"));
+    Some(ParsedQuestion {
+        prompt,
+        context,
+        multi,
+        options,
+    })
+}
+
+fn split_key_value(line: &str) -> Option<(&'static str, &str)> {
+    let (raw_key, rest) = line.split_once(':')?;
+    let key = raw_key.trim();
+    let canonical = if key.eq_ignore_ascii_case("question") {
+        "question"
+    } else if key.eq_ignore_ascii_case("prompt") {
+        "prompt"
+    } else if key.eq_ignore_ascii_case("title") {
+        "title"
+    } else if key.eq_ignore_ascii_case("context") {
+        "context"
+    } else if key.eq_ignore_ascii_case("rationale") {
+        "rationale"
+    } else if key.eq_ignore_ascii_case("why") {
+        "why"
+    } else if key.eq_ignore_ascii_case("multi") {
+        "multi"
+    } else if key.eq_ignore_ascii_case("multi_select") {
+        "multi_select"
+    } else if key.eq_ignore_ascii_case("is_multi_select") {
+        "is_multi_select"
+    } else if key.eq_ignore_ascii_case("recommended") {
+        "recommended"
+    } else if key.eq_ignore_ascii_case("recommendation") {
+        "recommendation"
+    } else if key.eq_ignore_ascii_case("options") {
+        "options"
+    } else {
+        return None;
+    };
+    Some((canonical, rest))
+}
+
+fn strip_list_marker(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("[ ] ")
+            .or_else(|| rest.strip_prefix("[x] "))
+            .or_else(|| rest.strip_prefix("[X] "))
+            .unwrap_or(rest);
+        return Some(rest);
+    }
+    // Numbered (`1. `, `2) `) or single-letter (`A. `, `B) `) option markers.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && matches!(bytes[i], b'.' | b')') && bytes[i + 1] == b' ' {
+        return Some(line[i + 2..].trim_start());
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && matches!(bytes[1], b'.' | b')')
+        && bytes[2] == b' '
+    {
+        return Some(line[3..].trim_start());
+    }
+    None
+}
+
+fn parse_option_text(raw: &str) -> Option<QuestionOption> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (without_marker, mut recommended) = strip_recommended_marker(trimmed);
+    let (raw_label, raw_desc) = split_option_description(&without_marker);
+    let unemph = strip_markdown_emphasis(raw_label.trim());
+    let (clean_label, label_rec) = strip_recommended_marker(unemph);
+    recommended |= label_rec;
+    let label = strip_markdown_emphasis(clean_label.trim())
+        .trim()
+        .to_owned();
+    if label.is_empty() {
+        return None;
+    }
+    let description = raw_desc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| SharedString::from(s.to_owned()));
+    Some(QuestionOption {
+        label: label.into(),
+        description,
+        recommended,
+    })
+}
+
+fn split_option_description(text: &str) -> (&str, Option<&str>) {
+    for sep in [" — ", " – ", " :: ", " | ", " - "] {
+        if let Some((left, right)) = text.split_once(sep)
+            && !left.trim().is_empty()
+            && !right.trim().is_empty()
+        {
+            return (left.trim(), Some(right.trim()));
+        }
+    }
+    (text.trim(), None)
+}
+
+fn strip_recommended_marker(text: &str) -> (String, bool) {
+    let mut current = text.trim().to_owned();
+    let mut found = false;
+    let markers = [
+        "(recommended)",
+        "[recommended]",
+        "(recomendado)",
+        "[recomendado]",
+        "(recomendada)",
+        "[recomendada]",
+        "recommended:",
+        "recomendado:",
+        "★",
+        "⭐",
+    ];
+    loop {
+        let lower = current.to_lowercase();
+        let mut changed = false;
+        for marker in markers {
+            if lower.starts_with(marker) {
+                current = current[marker.len()..].trim().to_owned();
+                found = true;
+                changed = true;
+                break;
+            }
+            if lower.ends_with(marker) {
+                let cut = current.len() - marker.len();
+                current = current[..cut].trim().to_owned();
+                found = true;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (current, found)
+}
+
+fn strip_markdown_emphasis(text: &str) -> &str {
+    if let Some(inner) = text.strip_prefix("**").and_then(|s| s.strip_suffix("**"))
+        && !inner.trim().is_empty()
+    {
+        return inner;
+    }
+    if let Some(inner) = text.strip_prefix("__").and_then(|s| s.strip_suffix("__"))
+        && !inner.trim().is_empty()
+    {
+        return inner;
+    }
+    text
+}
+
+fn unquote(value: &str) -> &str {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn apply_recommended_hint(options: &mut [QuestionOption], hint: Option<&str>) {
+    let Some(hint) = hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if options.iter().any(|opt| opt.recommended) {
+        return;
+    }
+    if let Ok(one_based) = hint.parse::<usize>()
+        && one_based >= 1
+        && one_based <= options.len()
+    {
+        options[one_based - 1].recommended = true;
+        return;
+    }
+    let needle = hint.to_lowercase();
+    if let Some(opt) = options
+        .iter_mut()
+        .find(|opt| opt.label.to_lowercase().contains(&needle))
+    {
+        opt.recommended = true;
+    }
 }
 
 fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
@@ -1095,5 +1671,145 @@ mod tests {
             &rows[6],
             TranscriptRow::Step { step, .. } if step.state == StepState::Running
         ));
+    }
+
+    #[test]
+    fn massorca_question_block_extracts_interactive_card_with_prose_and_tracks_answered_state() {
+        let text = "Before locking down the spec:\n\n```massorca-question\nquestion: How should biometric timeout fallback behave?\ncontext: RENIEC spikes above 8s during peak hours.\nmulti: false\n- **(Recommended) Fallback to OTP** — Keeps signup conversion high\n- Block registration — Zero fraud risk, higher drop-off\n```\n\nLet me know your preference.";
+        let pending_transcript = transcript(
+            vec![item(
+                "a1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: text.to_owned(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            None,
+        );
+        let rows = transcript_rows_for_activity(&pending_transcript, &[], false);
+        assert_eq!(ids(&rows), ["a1", "a1-q-0", "a1-p-1"]);
+        assert!(
+            matches!(&rows[0], TranscriptRow::Prose { text, .. } if text.contains("Before locking"))
+        );
+        let TranscriptRow::Question { question, .. } = &rows[1] else {
+            panic!("expected Question row");
+        };
+        assert_eq!(question.question_id.as_ref(), "a1-q-0");
+        assert_eq!(
+            question.prompt.as_ref(),
+            "How should biometric timeout fallback behave?"
+        );
+        assert_eq!(
+            question.context.as_deref(),
+            Some("RENIEC spikes above 8s during peak hours.")
+        );
+        assert!(!question.multi);
+        assert_eq!(question.state, QuestionState::Pending);
+        assert_eq!(question.answer_summary, None);
+        assert_eq!(question.options.len(), 2);
+        assert_eq!(question.options[0].label.as_ref(), "Fallback to OTP");
+        assert_eq!(
+            question.options[0].description.as_deref(),
+            Some("Keeps signup conversion high")
+        );
+        assert!(question.options[0].recommended);
+        assert_eq!(question.options[1].label.as_ref(), "Block registration");
+        assert!(!question.options[1].recommended);
+
+        // Sending state while RPC is in flight.
+        let sending = BTreeSet::from(["a1-q-0".to_owned()]);
+        let sending_rows = transcript_rows_with_sending(&pending_transcript, &[], false, &sending);
+        assert!(matches!(
+            &sending_rows[1],
+            TranscriptRow::Question { question, .. } if question.state == QuestionState::Sending
+        ));
+
+        // Once a user message follows, the question becomes Answered with a summary.
+        let answered_transcript = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: text.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u2",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Fallback to OTP\n\nNote: log telemetry".to_owned(),
+                        reply_to: None,
+                    },
+                ),
+            ],
+            None,
+        );
+        let answered_rows = transcript_rows_for_activity(&answered_transcript, &[], false);
+        assert!(matches!(
+            &answered_rows[1],
+            TranscriptRow::Question { question, .. }
+                if question.state == QuestionState::Answered
+                    && question.answer_summary.as_deref() == Some("Fallback to OTP · Note: log telemetry")
+        ));
+    }
+
+    #[test]
+    fn massorca_question_supports_json_body_streaming_guard_and_malformed_fallback() {
+        let json_msg = "```massorca-question\n{\"question\":\"Which channels?\",\"multi\":true,\"recommended\":2,\"options\":[{\"label\":\"Email\",\"description\":\"Async\"},\"SMS — Instant\"]}\n```";
+        let t = transcript(
+            vec![item(
+                "j1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: json_msg.to_owned(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            None,
+        );
+        let rows = transcript_rows_for_activity(&t, &[], false);
+        assert_eq!(ids(&rows), ["j1"]);
+        let TranscriptRow::Question { question, .. } = &rows[0] else {
+            panic!("expected Question row from JSON block");
+        };
+        assert!(question.multi);
+        assert_eq!(question.options.len(), 2);
+        assert!(!question.options[0].recommended);
+        assert_eq!(question.options[1].label.as_ref(), "SMS");
+        assert_eq!(question.options[1].description.as_deref(), Some("Instant"));
+        assert!(question.options[1].recommended);
+
+        // Unclosed block stays Prose while session is still streaming (`session_working = true`).
+        let streaming = transcript(
+            vec![item(
+                "s1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: "```massorca-question\nquestion: Still typing?\n- Option A".to_owned(),
+                    state: wire::MessageState::Running,
+                },
+            )],
+            Some(turn("t1", 1, wire::TurnState::Running)),
+        );
+        let live_rows = transcript_rows_for_activity(&streaming, &[], true);
+        assert!(matches!(&live_rows[0], TranscriptRow::Prose { .. }));
+
+        // Malformed empty block falls back cleanly to Prose without losing text.
+        let malformed = transcript(
+            vec![item(
+                "m1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: "```massorca-question\n   \n```".to_owned(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            None,
+        );
+        let fallback_rows = transcript_rows_for_activity(&malformed, &[], false);
+        assert!(matches!(&fallback_rows[0], TranscriptRow::Prose { .. }));
     }
 }

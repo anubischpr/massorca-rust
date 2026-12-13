@@ -6,16 +6,16 @@ mod harness;
 
 use harness::{Sandbox, eventually, git, git_repo, stdout_text};
 
-/// Adds `<home>/repo`, whose `orca.yaml` setup writes `setup-out.txt`, as a project with workspaces under `<home>/ws`.
+/// Adds `<home>/repo`, whose `massorca.yaml` setup writes `setup-out.txt`, as a project with workspaces under `<home>/ws`.
 fn add_project_with_setup(sandbox: &Sandbox) {
     let repo = sandbox.home().join("repo");
     git_repo(&repo);
     std::fs::write(
-        repo.join("orca.yaml"),
+        repo.join("massorca.yaml"),
         "scripts:\n  setup: echo ok > setup-out.txt\n  archive: echo archived\n",
     )
-    .expect("write orca.yaml");
-    git(&repo, &["add", "orca.yaml"]);
+    .expect("write massorca.yaml");
+    git(&repo, &["add", "massorca.yaml"]);
     git(&repo, &["commit", "-q", "-m", "setup"]);
     let repo_text = repo.to_string_lossy().into_owned();
     let root_text = sandbox.home().join("ws").to_string_lossy().into_owned();

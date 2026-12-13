@@ -8,7 +8,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "project.scripts",
-            "Show a project's orca.yaml scripts with their hashes and trust",
+            "Show a project's massorca.yaml scripts with their hashes and trust",
             "project.scripts",
             json!({
                 "type": "object",
@@ -18,7 +18,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "project.trust-scripts",
-            "Show a project's orca.yaml scripts and trust one by its hash",
+            "Show a project's massorca.yaml scripts and trust one by its hash",
             "project.trust_script",
             json!({
                 "type": "object",

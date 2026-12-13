@@ -1016,3 +1016,166 @@ fn bubble_colors_provides_high_contrast_bold_text_and_inline_code_bg_in_both_the
         );
     }
 }
+
+#[test]
+fn format_question_answer_handles_single_multi_and_custom_notes() {
+    let options = vec![
+        QuestionOption {
+            label: "Fallback OTP".into(),
+            description: Some("Keeps conversion".into()),
+            recommended: true,
+        },
+        QuestionOption {
+            label: "Strict block".into(),
+            description: None,
+            recommended: false,
+        },
+    ];
+    let empty = std::collections::BTreeSet::new();
+    assert_eq!(format_question_answer(&options, &empty, "   "), None);
+    assert_eq!(
+        format_question_answer(&options, &empty, "  Custom path  ").as_deref(),
+        Some("Custom path")
+    );
+    let single = std::collections::BTreeSet::from([0]);
+    assert_eq!(
+        format_question_answer(&options, &single, "").as_deref(),
+        Some("Fallback OTP")
+    );
+    assert_eq!(
+        format_question_answer(&options, &single, "only after 5s").as_deref(),
+        Some("Fallback OTP\n\nNote: only after 5s")
+    );
+    let multi = std::collections::BTreeSet::from([0, 1]);
+    assert_eq!(
+        format_question_answer(&options, &multi, "").as_deref(),
+        Some("- Fallback OTP\n- Strict block")
+    );
+    assert_eq!(
+        format_question_answer(&options, &multi, "with telemetry").as_deref(),
+        Some("- Fallback OTP\n- Strict block\n\nNote: with telemetry")
+    );
+}
+
+#[gpui::test]
+fn question_card_supports_single_select_recommended_and_answered_states(cx: &mut TestAppContext) {
+    let row = TranscriptRow::Question {
+        id: "q1".into(),
+        question: QuestionRow {
+            question_id: "q1".into(),
+            prompt: "How should biometric fallback behave?".into(),
+            context: Some("RENIEC can spike above 8s.".into()),
+            multi: false,
+            options: vec![
+                QuestionOption {
+                    label: "Fallback to OTP".into(),
+                    description: Some("Keeps onboarding flowing".into()),
+                    recommended: true,
+                },
+                QuestionOption {
+                    label: "Block signup".into(),
+                    description: Some("Zero fraud risk".into()),
+                    recommended: false,
+                },
+            ],
+            state: QuestionState::Pending,
+            answer_summary: None,
+        },
+    };
+    let (view, asked, cx) = open(cx, vec![row], None);
+    assert!(cx.debug_bounds("question-card-q1").is_some());
+    assert!(cx.debug_bounds("question-option-q1-0").is_some());
+    assert!(cx.debug_bounds("question-option-q1-1").is_some());
+
+    // Submit without selection does nothing.
+    click(cx, "button:question-submit-q1");
+    assert!(asked.borrow().is_empty());
+
+    // Select second option and submit.
+    click(cx, "question-option-q1-1");
+    click(cx, "button:question-submit-q1");
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[TranscriptAction::AnswerQuestion {
+            question_id: "q1".into(),
+            answer: "Block signup".into(),
+        }]
+    );
+
+    // One-click recommended button submits the recommended option directly.
+    asked.borrow_mut().clear();
+    click(cx, "button:question-recommended-q1");
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[TranscriptAction::AnswerQuestion {
+            question_id: "q1".into(),
+            answer: "Fallback to OTP".into(),
+        }]
+    );
+
+    // Settling the row renders the compact answered card.
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(vec![TranscriptRow::Question {
+            id: "q1".into(),
+            question: QuestionRow {
+                question_id: "q1".into(),
+                prompt: "How should biometric fallback behave?".into(),
+                context: None,
+                multi: false,
+                options: Vec::new(),
+                state: QuestionState::Answered,
+                answer_summary: Some("Fallback to OTP".into()),
+            },
+        }]);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("question-card-answered-q1").is_some());
+    assert!(cx.debug_bounds("question-card-q1").is_none());
+}
+
+#[gpui::test]
+fn question_card_multi_select_combines_checked_options_and_respects_unreachable_host(
+    cx: &mut TestAppContext,
+) {
+    let make_row = || TranscriptRow::Question {
+        id: "q2".into(),
+        question: QuestionRow {
+            question_id: "q2".into(),
+            prompt: "Which channels should receive alerts?".into(),
+            context: None,
+            multi: true,
+            options: vec![
+                QuestionOption {
+                    label: "Email".into(),
+                    description: None,
+                    recommended: false,
+                },
+                QuestionOption {
+                    label: "SMS".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            state: QuestionState::Pending,
+            answer_summary: None,
+        },
+    };
+    let (_view, asked, cx) = open(cx, vec![make_row()], None);
+    click(cx, "question-option-q2-0");
+    click(cx, "question-option-q2-1");
+    click(cx, "button:question-submit-q2");
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[TranscriptAction::AnswerQuestion {
+            question_id: "q2".into(),
+            answer: "- Email\n- SMS".into(),
+        }]
+    );
+
+    // When host is unreachable, options and submit are locked.
+    let (_view2, asked2, cx2) = open(cx, vec![make_row()], Some("remote-box".into()));
+    click(cx2, "question-option-q2-0");
+    click(cx2, "button:question-submit-q2");
+    assert!(asked2.borrow().is_empty());
+}

@@ -1,4 +1,4 @@
-//! Setup scripts on workspace create (decision 0086): the new worktree's `orca.yaml` setup runs in a service terminal in
+//! Setup scripts on workspace create (decision 0086): the new worktree's `massorca.yaml` setup runs in a service terminal in
 //! the workspace with the workspace's variables; `no_setup` and a project without a script start no terminal. A script
 //! runs only once the owner trusts its exact content (decision 0095).
 
@@ -28,17 +28,17 @@ fn env_script() -> &'static str {
          echo %MASSORCA_WORKSPACE_NAME% >>setup-out.txt\n\
          echo %MASSORCA_ROOT_PATH% >>setup-out.txt\n\
          echo %MASSORCA_WORKSPACE_BRANCH% >>setup-out.txt\n\
-         echo %ORCA_WORKTREE_PATH% >>setup-out.txt"
+         echo %MASSORCA_WORKTREE_PATH% >>setup-out.txt"
     } else {
         "echo \"$MASSORCA_WORKSPACE_PATH\" >> setup-out.txt\n\
          echo \"$MASSORCA_WORKSPACE_NAME\" >> setup-out.txt\n\
          echo \"$MASSORCA_ROOT_PATH\" >> setup-out.txt\n\
          echo \"$MASSORCA_WORKSPACE_BRANCH\" >> setup-out.txt\n\
-         echo \"$ORCA_WORKTREE_PATH\" >> setup-out.txt"
+         echo \"$MASSORCA_WORKTREE_PATH\" >> setup-out.txt"
     }
 }
 
-/// A repository whose committed `orca.yaml` holds `script` as `scripts.setup`, when given.
+/// A repository whose committed `massorca.yaml` holds `script` as `scripts.setup`, when given.
 pub(super) fn repo_with_setup(dir: &Path, script: Option<&str>) {
     std::fs::create_dir_all(dir).expect("create repository dir");
     git(dir, &["init", "-q"]);
@@ -47,11 +47,11 @@ pub(super) fn repo_with_setup(dir: &Path, script: Option<&str>) {
     if let Some(script) = script {
         let body: String = script.lines().map(|line| format!("    {line}\n")).collect();
         std::fs::write(
-            dir.join("orca.yaml"),
+            dir.join("massorca.yaml"),
             format!("scripts:\n  setup: |\n{body}"),
         )
-        .expect("write orca.yaml");
-        git(dir, &["add", "orca.yaml"]);
+        .expect("write massorca.yaml");
+        git(dir, &["add", "massorca.yaml"]);
     }
     git(dir, &["commit", "-q", "-m", "initial"]);
 }
@@ -441,12 +441,12 @@ async fn a_changed_setup_script_needs_trust_again() {
     assert!(trusted.trusted);
 
     std::fs::write(
-        repo.join("orca.yaml"),
+        repo.join("massorca.yaml"),
         "scripts:
   setup: echo changed>setup-out.txt
 ",
     )
-    .expect("change orca.yaml");
+    .expect("change massorca.yaml");
     git(&repo, &["commit", "-q", "-am", "change setup"]);
     let shown = shown_script(&client, &project.id, ScriptKind::Setup).await;
     assert!(!shown.trusted);

@@ -1,4 +1,4 @@
-//! Archive scripts on workspace removal (decision 0095): the project's `orca.yaml` archive script runs in the worktree
+//! Archive scripts on workspace removal (decision 0095): the project's `massorca.yaml` archive script runs in the worktree
 //! before anything is stopped or removed, only once its content is trusted. A failure refuses the removal unless it is
 //! waived; a folder workspace has no archive script.
 
@@ -41,18 +41,18 @@ pub(super) fn copy_script() -> &'static str {
     }
 }
 
-/// A repository whose committed `orca.yaml` holds `script` as `scripts.archive`, and a committed `keep.txt`.
+/// A repository whose committed `massorca.yaml` holds `script` as `scripts.archive`, and a committed `keep.txt`.
 pub(super) fn repo_with_archive(dir: &Path, script: &str) {
     std::fs::create_dir_all(dir).expect("create repository dir");
     git(dir, &["init", "-q"]);
     std::fs::write(dir.join("keep.txt"), "work worth keeping\n").expect("write keep.txt");
     let body: String = script.lines().map(|line| format!("    {line}\n")).collect();
     std::fs::write(
-        dir.join("orca.yaml"),
+        dir.join("massorca.yaml"),
         format!("scripts:\n  archive: |\n{body}"),
     )
-    .expect("write orca.yaml");
-    git(dir, &["add", "keep.txt", "orca.yaml"]);
+    .expect("write massorca.yaml");
+    git(dir, &["add", "keep.txt", "massorca.yaml"]);
     git(dir, &["commit", "-q", "-m", "initial"]);
 }
 
@@ -283,10 +283,10 @@ async fn a_folder_workspace_has_no_archive_script() {
     std::fs::create_dir_all(&folder).expect("create folder");
     std::fs::write(folder.join("keep.txt"), "keep\n").expect("write keep.txt");
     std::fs::write(
-        folder.join("orca.yaml"),
+        folder.join("massorca.yaml"),
         format!("scripts:\n  archive: |\n    {}\n", copy_script()),
     )
-    .expect("write orca.yaml");
+    .expect("write massorca.yaml");
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     let project: Project = client

@@ -52,7 +52,7 @@ use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::transcript_rows_for_activity;
+use super::transcript_rows::transcript_rows_with_sending;
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
@@ -811,15 +811,21 @@ impl Shell {
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
                 .map(|transcript| {
-                    transcript_rows_for_activity(transcript, &secrets, session_working)
+                    transcript_rows_with_sending(
+                        transcript,
+                        &secrets,
+                        session_working,
+                        &self.question_sending,
+                    )
                 })
         };
         let transcript = match held {
             Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => Some(transcript_rows_for_activity(
+            None if !is_terminal_arm(&session) => Some(transcript_rows_with_sending(
                 &ChatTranscript::default(),
                 &secrets,
                 session_working,
+                &self.question_sending,
             )),
             None => None,
         };
@@ -1417,6 +1423,12 @@ impl Shell {
                     cx,
                 );
             }
+            TranscriptAction::AnswerQuestion {
+                question_id,
+                answer,
+            } => {
+                return self.answer_question(session, &question_id, answer.to_string(), cx);
+            }
         };
         let request_id = request_id.to_string();
         let Some(service) = self.service.clone() else {
@@ -1475,6 +1487,72 @@ impl Shell {
             };
             self.session_notices.insert(session.to_owned(), note);
         }
+        cx.notify();
+    }
+
+    /// Sends the user's selected answer from an interactive `massorca-question` card back to the
+    /// session without clobbering any draft typed in the main composer.
+    fn answer_question(
+        &mut self,
+        session: &str,
+        question_id: &str,
+        answer_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let q_id = question_id.to_owned();
+        if !self.question_sending.insert(q_id.clone()) {
+            return;
+        }
+        let should_queue = self
+            .store
+            .read(cx)
+            .state()
+            .agents
+            .iter()
+            .any(|agent| agent.id == session && session_state(agent) == AgentState::Running);
+        self.session_notices.remove(session);
+        let id = session.to_owned();
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = if should_queue {
+                service
+                    .agent_queue(AgentQueueParams {
+                        session: id.clone(),
+                        text: answer_text,
+                        request_id: None,
+                        attachments: Vec::new(),
+                        reply_to: None,
+                    })
+                    .await
+                    .map(|_| ())
+            } else {
+                service
+                    .agent_prompt(AgentPromptParams {
+                        session: id.clone(),
+                        text: answer_text,
+                        force: false,
+                        attachments: Vec::new(),
+                        reply_to: None,
+                        wire_prompt: None,
+                    })
+                    .await
+                    .map(|_| ())
+            };
+            let _ = shell.update(cx, |shell, cx| {
+                shell.question_sending.remove(&q_id);
+                if let Err(refusal) = result {
+                    shell.session_notices.insert(
+                        id.clone(),
+                        format!("Could not send your answer: {}", refusal.sentence()),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

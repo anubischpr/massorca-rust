@@ -200,8 +200,8 @@ pub fn write_runner(runner: &SetupRunner) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The variables the setup script sees: MassOrca's names, the reference's `ORCA_*` and compatibility names, and git's
-/// prompt guard, since nobody may be watching. Path values are `/c/...` for a POSIX runner on Windows.
+/// The variables the setup script sees: MassOrca's names and git's prompt guard, since nobody may be watching.
+/// Path values are `/c/...` for a POSIX runner on Windows.
 pub fn setup_env(
     root: &str,
     workspace_path: &str,
@@ -218,20 +218,14 @@ pub fn setup_env(
             value.to_owned()
         }
     };
-    let folder_name = Path::new(workspace_path).file_name().map_or_else(
-        || workspace_name.to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
     let mut vars = vec![
         ("MASSORCA_ROOT_PATH".to_owned(), path(root)),
         ("MASSORCA_WORKSPACE_PATH".to_owned(), path(workspace_path)),
+        ("MASSORCA_WORKTREE_PATH".to_owned(), path(workspace_path)),
         (
             "MASSORCA_WORKSPACE_NAME".to_owned(),
             workspace_name.to_owned(),
         ),
-        ("ORCA_ROOT_PATH".to_owned(), path(root)),
-        ("ORCA_WORKTREE_PATH".to_owned(), path(workspace_path)),
-        ("ORCA_WORKSPACE_NAME".to_owned(), folder_name),
         ("CONDUCTOR_ROOT_PATH".to_owned(), path(root)),
         ("GHOSTX_ROOT_PATH".to_owned(), path(root)),
         ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
@@ -512,7 +506,7 @@ mod tests {
                 .map(|(_, value)| value.as_str())
         };
         assert_eq!(get("MASSORCA_ROOT_PATH"), Some("/c/repo"));
-        assert_eq!(get("ORCA_WORKTREE_PATH"), Some("/c/ws/feat"));
+        assert_eq!(get("MASSORCA_WORKTREE_PATH"), Some("/c/ws/feat"));
         assert_eq!(get("MASSORCA_WORKSPACE_NAME"), Some("feat"));
         assert_eq!(get("MASSORCA_WORKSPACE_BRANCH"), Some("feat/x"));
         assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));

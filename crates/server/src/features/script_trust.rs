@@ -1,4 +1,4 @@
-//! Per-script trust of a project's `orca.yaml` scripts (decision 0095): `project.scripts` and `project.trust_script`
+//! Per-script trust of a project's `massorca.yaml` scripts (decision 0095): `project.scripts` and `project.trust_script`
 //! (capability `script-trust/1`), and the check a setup or archive script passes before it runs. A script runs only
 //! when the owner trusted its exact content: the store keeps one SHA-256 per project and kind, so changed content needs
 //! trust again.
@@ -142,7 +142,7 @@ async fn trust_script(
         if params.kind == ScriptKind::Archive && params.workspace.is_some() {
             return Err(ErrorBody::new(
                 codes::REQUEST_INVALID_PARAMS,
-                "the archive script is read from the project's orca.yaml; trust it without a workspace",
+                "the archive script is read from the project's massorca.yaml; trust it without a workspace",
             ));
         }
         let (project, dir) = source(&domain, &params.project, params.workspace.as_deref())?;
@@ -170,7 +170,7 @@ async fn trust_script(
     .await
 }
 
-/// The project, and the folder whose `orca.yaml` is read: the project's, or that of `workspace` when given.
+/// The project, and the folder whose `massorca.yaml` is read: the project's, or that of `workspace` when given.
 fn source(
     domain: &Workspaces,
     project: &str,

@@ -1,5 +1,5 @@
 //! Runs a worktree's archive script before the worktree is removed (decision 0095), as the reference does: the
-//! project's `orca.yaml` `scripts.archive`, in the worktree, before anything in it is stopped or removed. It runs in a
+//! project's `massorca.yaml` `scripts.archive`, in the worktree, before anything in it is stopped or removed. It runs in a
 //! service terminal titled `Archive`, so every client can watch it, and the removal waits for its exit. A failure or a
 //! timeout refuses the removal unless the caller waives it; an untrusted script does not run and the removal goes on.
 
@@ -101,7 +101,7 @@ fn archive(
     let project = domain
         .show_project(&workspace.project_id)
         .map_err(ErrorBody::from)?;
-    // As the reference does, an orca.yaml that cannot be read counts as no archive script, so it never blocks removal.
+    // As the reference does, an massorca.yaml that cannot be read counts as no archive script, so it never blocks removal.
     let script = match read_script(Path::new(&project.path), ARCHIVE_KEY) {
         Ok(Some(script)) => script,
         Ok(None) => return Ok(None),

@@ -110,7 +110,7 @@ Operating rules:\n\
 3. Dedicated verifier lane: whenever any code/config edits occur or 3+ workers run, spawn a dedicated read-only `verifier` (`massorca swarm add verifier --role verifier --read-only --brief \"...\"`) to independently audit diffs, formatting, lints, and tests before final sign-off.\n\
 4. Swarm Board & waiting: coordinate peer handoffs and completion signals (`[done]`, `[blocked]`, `[ready-for-review]`, `[changes-requested]`) on the Swarm Board (`massorca swarm post`, `massorca swarm read`, `massorca swarm wait`). Rely on automatic internal board wakeups or wait with `massorca swarm wait` / `massorca agent status <CHILD> --until done --timeout <SECS>`. NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
 5. Model failover & cleanup: switch a stalled/quota-limited worker's model with `massorca swarm model <member> <model>`, stop unneeded workers with `massorca swarm kill <member>`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, close the mission with `massorca swarm close --summary \"...\"`, and deliver one concise final synthesis.\n\
-6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) as waves complete so Session summary stays accurate.\n\
+6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) as waves complete so Session summary stays accurate.\n\
 7. Continuous Monitor: MassOrca's Monitor (`Awake`/`Sleeping`, 0 cost at rest) stays awake across waves until `massorca swarm close` or Coordinator exit, posting `[stall]` with `#seq` to the Swarm Board (never polluting main chat) and never editing code or killing processes."
         ),
         WorkspaceCommandKind::Boost => format!(
@@ -128,7 +128,7 @@ Phase 1 — Mode Classification:\n\
 Operating rules:\n\
 1. Waiting & completion: wait via automatic completion notices or `massorca agent status <CHILD> --until done --timeout <SECS>` — NEVER use `--until exited`.\n\
 2. Evidence & discipline: ground every claim in observed code (`path:line`), diffs, and real test/lint output.\n\
-3. Progress visibility: include a concise ```orca-checklist``` fenced block (`- [ ]` / `- [x]` items) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
+3. Progress visibility: include a concise ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
         ),
         WorkspaceCommandKind::Plan => format!(
             "[MassOrca Read-Only Planning Mode]\n\
@@ -140,11 +140,11 @@ Objective:\n\
 \n\
 Operating rules:\n\
 1. Strictly read-only: inspect files, search code, and run read-only checks only. NEVER create, modify, or delete repository files, and NEVER run mutating commands.\n\
-2. Discovery & clarifying questions: inspect the codebase first; whenever real ambiguity, missing constraints, or meaningful architecture/UX tradeoffs remain (even when an objective was passed), ask concise, targeted clarifying questions (one focused round) and wait for the user's answer before locking down the final plan.\n\
+2. Discovery & clarifying questions: inspect the codebase first; whenever real ambiguity, missing constraints, or meaningful architecture/UX tradeoffs remain (even when an objective was passed), ask concise, targeted clarifying questions (one focused round) using a ```massorca-question``` fenced block (`question:`, optional `context:`, `multi: false|true`, and `- (Recommended) <option> — <rationale>` / `- <option> — <tradeoff>` lines) so MassOrca renders an interactive question card, and wait for the user's answer before locking down the final plan.\n\
 3. Structured plan output: present your plan with these sections:\n\
    - `## Goal & Scope`: crisp problem statement, non-goals, and affected components.\n\
    - `## Plan`: ordered, concrete implementation steps naming exact files, interfaces, and boundaries.\n\
-   - An ```orca-checklist``` fenced code block containing `- [ ] <step>` items so MassOrca populates the Session summary checklist automatically.\n\
+   - A ```massorca-checklist``` fenced code block containing `- [ ] <step>` items so MassOrca populates the Session summary checklist automatically.\n\
    - `## Tradeoffs & Risks`: alternatives considered, edge cases, and regression hazards.\n\
    - `## Verification criteria`: exact build, lint, and test commands (plus observable acceptance checks).\n\
    - `## Open decisions`: remaining questions or explicit defaults awaiting user sign-off.\n\
@@ -161,7 +161,15 @@ Objective:\n\
 Operating rules:\n\
 1. Inspect existing codebase first: before asking the user anything, inspect the relevant repository files, schemas, and tests so you answer every question that can already be verified directly from source.\n\
 2. Walk the decision tree: systematically traverse every branch of the design/architecture decision tree (scope, contracts, data flow, edge cases, failure modes, and tradeoffs), resolving dependencies one by one.\n\
-3. Exactly ONE focused question per turn: ask exactly ONE focused question per turn, provide your concrete recommended answer with clear technical rationale (why it fits the codebase and what tradeoffs it makes), then STOP and wait for the user's answer before moving on. Never batch multiple questions or jump ahead.\n\
+3. Exactly ONE focused question per turn via ```massorca-question```: ask exactly ONE focused question per turn inside a fenced ```massorca-question``` block so MassOrca renders an interactive card directly in chat, with your recommended answer marked `(Recommended)` and clear technical rationale, then STOP and wait for the user's answer before moving on. Never batch multiple questions or jump ahead. Use this exact block structure:\n\
+```massorca-question\n\
+question: <one crisp decision question>\n\
+context: <concise technical context & why this choice matters>\n\
+multi: false\n\
+- (Recommended) <recommended option> — <clear technical rationale & tradeoffs>\n\
+- <alternative option> — <tradeoffs>\n\
+```\n\
+(Set `multi: true` only when multiple choices genuinely apply simultaneously; the card always provides a custom-answer input automatically so do not add a redundant 'Other' option.)\n\
 4. Strictly read-only: NEVER create, edit, or delete repository files, NEVER create commits, and NEVER implement code or run mutating commands during the interview. Reply in the user's language while keeping technical identifiers, file paths, and symbol names intact.\n\
 5. Crisp final summary: once every branch of the decision tree is resolved, conclude with a crisp summary of all agreed design decisions, accepted tradeoffs, and explicit confirmation readiness before any implementation."
         ),
@@ -381,7 +389,8 @@ mod tests {
         assert!(intercepted.prompt.contains("verifier"));
         assert!(intercepted.prompt.contains("--until done"));
         assert!(intercepted.prompt.contains("NEVER use `--until exited`"));
-        assert!(intercepted.prompt.contains("orca-checklist"));
+        assert!(intercepted.prompt.contains("massorca-checklist"));
+        assert!(!intercepted.prompt.contains("```orca-checklist"));
         assert!(intercepted.prompt.contains("Session summary"));
     }
 
@@ -405,7 +414,8 @@ mod tests {
         );
         assert!(intercepted.prompt.contains("--until done"));
         assert!(intercepted.prompt.contains("NEVER use `--until exited`"));
-        assert!(intercepted.prompt.contains("orca-checklist"));
+        assert!(intercepted.prompt.contains("massorca-checklist"));
+        assert!(!intercepted.prompt.contains("```orca-checklist"));
     }
 
     #[test]
@@ -421,7 +431,9 @@ mod tests {
         assert!(intercepted.prompt.contains("clarifying questions"));
         assert!(intercepted.prompt.contains("## Goal & Scope"));
         assert!(intercepted.prompt.contains("## Plan"));
-        assert!(intercepted.prompt.contains("orca-checklist"));
+        assert!(intercepted.prompt.contains("massorca-question"));
+        assert!(intercepted.prompt.contains("massorca-checklist"));
+        assert!(!intercepted.prompt.contains("```orca-checklist"));
         assert!(intercepted.prompt.contains("## Tradeoffs & Risks"));
         assert!(intercepted.prompt.contains("## Verification criteria"));
         assert!(intercepted.prompt.contains("## Open decisions"));
@@ -453,7 +465,9 @@ mod tests {
                 .prompt
                 .contains("exactly ONE focused question per turn")
         );
+        assert!(intercepted.prompt.contains("```massorca-question"));
         assert!(intercepted.prompt.contains("recommended answer"));
+        assert!(intercepted.prompt.contains("(Recommended)"));
         assert!(intercepted.prompt.contains("STOP and wait"));
         assert!(intercepted.prompt.contains("Strictly read-only"));
         assert!(intercepted.prompt.contains("NEVER create, edit, or delete"));

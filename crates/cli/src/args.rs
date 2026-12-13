@@ -403,7 +403,7 @@ pub enum ProjectCommand {
         /// Project id, name or path.
         project: String,
     },
-    /// Shows a project's orca.yaml setup and archive scripts with their hashes and whether each is trusted.
+    /// Shows a project's massorca.yaml setup and archive scripts with their hashes and whether each is trusted.
     Scripts {
         /// Project id, name or path.
         project: String,
@@ -411,7 +411,7 @@ pub enum ProjectCommand {
         #[arg(long, value_name = "WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Shows a project's orca.yaml setup and archive scripts with their hashes; `--hash` trusts the shown script with
+    /// Shows a project's massorca.yaml setup and archive scripts with their hashes; `--hash` trusts the shown script with
     /// that hash. A script runs only once its exact content is trusted, and a changed script needs trust again.
     TrustScripts {
         /// Project id, name or path.
@@ -615,7 +615,7 @@ pub struct WorkspaceCreateArgs {
     /// Client request id: repeating it returns the first workspace instead of creating another.
     #[arg(long, value_name = "ID")]
     pub request_id: Option<String>,
-    /// Do not run the setup script of the new worktree's `orca.yaml`.
+    /// Do not run the setup script of the new worktree's `massorca.yaml`.
     #[arg(long)]
     pub no_setup: bool,
     /// When the name, its branch or its folder is taken, use the next free `NAME-2` .. `NAME-100` instead of refusing.

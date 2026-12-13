@@ -1,4 +1,4 @@
-//! `massorca project add|clone|list|show|inspect|rm|set-base|update|init-git|trust-scripts`: registering, cloning, unregistering, inspecting and setting the base of projects, initialising git in folder projects, and trusting their `orca.yaml` scripts, through the service.
+//! `massorca project add|clone|list|show|inspect|rm|set-base|update|init-git|trust-scripts`: registering, cloning, unregistering, inspecting and setting the base of projects, initialising git in folder projects, and trusting their `massorca.yaml` scripts, through the service.
 
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectCloneParams, ProjectInspectParams, ProjectInspection,

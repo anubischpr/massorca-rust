@@ -1897,3 +1897,110 @@ fn chat_swarm_link_keeps_work_panel_closed_until_clicked_then_opens_swarm_tab(
         "clicking Swarm link renders the Workspace Swarm panel"
     );
 }
+
+#[gpui::test]
+fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_reply(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let item = |id: &str, position: u64, body: ChatItemBody| ChatItem {
+        id: id.to_owned(),
+        position,
+        seq: position,
+        body,
+        ..crate::service::fixtures::base_chat_item()
+    };
+    let question_markdown = "Let's decide the auth flow:\n\n```massorca-question\nquestion: Which biometric fallback should we use?\ncontext: RENIEC can time out at peak hours.\nmulti: false\n- (Recommended) Fallback to OTP — Keeps onboarding conversion\n- Block signup — Strict zero-fallback\n```";
+    let mut transcript = crate::model::chat_transcript::ChatTranscript::default();
+    transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+        cursor: ChatCursor {
+            ..crate::service::fixtures::base_chat_cursor()
+        },
+        items: vec![item(
+            "grill-1",
+            1,
+            ChatItemBody::AssistantMessage {
+                text: question_markdown.to_owned(),
+                state: MessageState::Completed,
+            },
+        )],
+        ..crate::service::fixtures::base_chat_snapshot()
+    })));
+    rig.shell.update(cx, |shell, cx| {
+        shell.chat_transcripts.insert("s1".to_owned(), transcript);
+        let composer = shell.session_composer("s1", cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_draft("unrelated draft note", cx);
+        });
+    });
+    draw(cx);
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("question-card-grill-1-q-0").is_some());
+    let opt = cx
+        .debug_bounds("question-option-grill-1-q-0-0")
+        .expect("recommended option bounds");
+    cx.simulate_click(opt.center(), Modifiers::none());
+    draw(cx);
+    let submit = cx
+        .debug_bounds("button:question-submit-grill-1-q-0")
+        .expect("submit button bounds");
+    cx.simulate_click(submit.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    let (params, reply) = prompt_call(&mut rig.script).expect("question answer calls agent.prompt");
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "Fallback to OTP");
+    let _ = reply.send(Ok(PromptReceipt {
+        receipt: ReceiptKind::HandedToTerminal,
+        bytes: 15,
+    }));
+    cx.run_until_parked();
+
+    // Unrelated composer draft stays intact.
+    rig.shell.update(cx, |shell, cx| {
+        let composer = shell.session_composer("s1", cx);
+        assert_eq!(composer.read(cx).draft(cx), "unrelated draft note");
+    });
+
+    // Once the user's answer appears in the transcript stream, the card settles.
+    rig.shell.update(cx, |shell, cx| {
+        if let Some(t) = shell.chat_transcripts.get_mut("s1") {
+            t.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![
+                    item(
+                        "grill-1",
+                        1,
+                        ChatItemBody::AssistantMessage {
+                            text: question_markdown.to_owned(),
+                            state: MessageState::Completed,
+                        },
+                    ),
+                    item(
+                        "user-reply",
+                        2,
+                        ChatItemBody::UserMessage {
+                            text: "Fallback to OTP".to_owned(),
+                            reply_to: None,
+                        },
+                    ),
+                ],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })));
+        }
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("question-card-answered-grill-1-q-0")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("question-card-grill-1-q-0").is_none());
+}
