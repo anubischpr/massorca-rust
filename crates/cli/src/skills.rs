@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::connect::connect;
 use crate::error::{CliError, exit};
 use crate::output::Output;
-use crate::skill_guide::{SKILL_NAME, massorca_skill_text};
+use crate::skill_guide::bundled_skill_text;
 use crate::target::Target;
 
 #[derive(Debug, Subcommand)]
@@ -413,17 +413,16 @@ struct BundledText<'a> {
     text: &'a str,
 }
 
-/// Prints the bundled skill's text as this build renders it: the checked-in part with this build's command reference, the text
-/// a placed copy holds. Only the MassOrca skill is bundled.
+/// Prints the bundled skill's text as this build renders it: the checked-in part with this build's command reference
+/// (when the skill contains the commands marker), the text a placed copy holds.
 fn show_bundled(name: &str, output: Output) -> Result<(), CliError> {
-    if name != SKILL_NAME {
+    let Some(text) = bundled_skill_text(name) else {
         return Err(CliError::new(
             codes::REQUEST_INVALID_PARAMS,
             format!("no bundled skill is named {name:?}"),
             exit::USAGE,
         ));
-    }
-    let text = massorca_skill_text();
+    };
     output.success(
         &BundledText { name, text: &text },
         &text.lines().map(str::to_owned).collect::<Vec<_>>(),
