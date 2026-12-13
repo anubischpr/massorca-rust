@@ -939,23 +939,96 @@ mod tests {
 
     #[test]
     fn is_orchestration_dispatch_session_handles_missing_and_present_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("store.sqlite3");
-        let store = Store::open(&db_path).unwrap();
+        // 1. Pre-0251 databases without `orchestration_dispatches` return Ok(false) cleanly.
+        let pre_0251 = Store::open_in_memory().unwrap();
+        pre_0251
+            .lock()
+            .execute_batch(
+                "DROP TABLE orchestration_messages;
+                 DROP TABLE orchestration_artifacts;
+                 DROP TABLE orchestration_dispatches;",
+            )
+            .unwrap();
+        assert!(
+            !pre_0251
+                .is_orchestration_dispatch_session("sess-1")
+                .unwrap()
+        );
 
-        // Pre-0251 databases without `orchestration_dispatches` return Ok(false) cleanly.
-        assert!(!store.is_orchestration_dispatch_session("sess-1").unwrap());
+        // 2. Post-0251 databases with `orchestration_dispatches` return Ok(true) only for matching `session_id`.
+        let store = Store::open_in_memory().unwrap();
+        let project = ProjectRow {
+            id: new_id(),
+            kind: ProjectKind::Folder,
+            path: "/repos/app".to_owned(),
+            path_key: "/repos/app".to_owned(),
+            name: "app".to_owned(),
+            workspaces_root: "/repos/app-ws".to_owned(),
+            added_at: now_ms(),
+            base_ref: None,
+            icon: None,
+        };
+        store.insert_project(&project).unwrap();
+        let ws = WorkspaceRow {
+            in_place: false,
+            id: new_id(),
+            project_id: project.id,
+            kind: WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: "/repos/app".to_owned(),
+            path_key: "/repos/app".to_owned(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        };
+        store.insert_workspace(&ws).unwrap();
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: "sess-1".to_owned(),
+                kind: "fake".to_owned(),
+                workspace_id: ws.id,
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .unwrap();
 
-        // When `orchestration_dispatches` exists, only matching `session_id` rows return Ok(true).
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS orchestration_dispatches (
-                id TEXT PRIMARY KEY,
-                session_id TEXT UNIQUE
-            );
-            INSERT INTO orchestration_dispatches (id, session_id) VALUES ('disp-1', 'sess-1');",
-        )
-        .unwrap();
+        let now = now_ms();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO orchestration_runs (id, title, created_at) VALUES ('run-1', 'run', ?1)",
+                [now],
+            )
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO orchestration_dispatches (id, run_id, role, session_id, kind, started_at)
+                 VALUES ('disp-1', 'run-1', 'worker', 'sess-1', 'fake', ?1)",
+                [now],
+            )
+            .unwrap();
 
         assert!(store.is_orchestration_dispatch_session("sess-1").unwrap());
         assert!(

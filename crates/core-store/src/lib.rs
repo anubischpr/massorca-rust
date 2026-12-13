@@ -62,8 +62,10 @@ pub use devices::DeviceRow;
 pub use error::StoreError;
 pub use migrations::{MIGRATIONS, Migration};
 pub use orchestration::{
-    OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
-    OrchestrationRunRow, OrchestrationTaskRow,
+    OrchestrationArtifactRow, OrchestrationBindingRow, OrchestrationChange,
+    OrchestrationDispatchRow, OrchestrationGateRow, OrchestrationMessageRow,
+    OrchestrationMilestoneRow, OrchestrationOutcome, OrchestrationRequestRow,
+    OrchestrationResetScope, OrchestrationRunRow, OrchestrationTaskRow,
 };
 pub use project_components::{ProjectComponentKind, ProjectComponentOverrideRow};
 pub use project_folders::ProjectFolderRow;
