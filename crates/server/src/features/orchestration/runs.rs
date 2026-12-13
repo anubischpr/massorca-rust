@@ -80,6 +80,7 @@ pub(super) async fn run_create(
         ));
     }
     let config = params.config;
+    let auto_dispatch = params.auto_dispatch;
 
     // Keep exact v1 params hash when no v2/scope fields are supplied.
     let mut hash_obj = serde_json::Map::from_iter([("title".to_owned(), json!(title))]);
@@ -97,6 +98,9 @@ pub(super) async fn run_create(
     }
     if let Some(cfg) = &config {
         hash_obj.insert("config".to_owned(), json!(cfg));
+    }
+    if let Some(auto_dispatch) = auto_dispatch {
+        hash_obj.insert("auto_dispatch".to_owned(), json!(auto_dispatch));
     }
     let hash = params_hash(&Value::Object(hash_obj));
     let method = orchestration::RUN_CREATE;
@@ -203,12 +207,18 @@ pub(super) async fn run_create(
         let config_json = match config {
             Some(mut cfg) => {
                 cfg.max_parallel = cfg.clamped_max_parallel();
+                if let Some(auto_dispatch) = auto_dispatch {
+                    cfg.auto_dispatch = auto_dispatch;
+                }
                 serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_owned())
             }
             None => {
-                if mode == OrchestrationMode::Teamwork {
-                    serde_json::to_string(&TeamworkConfig::default())
-                        .unwrap_or_else(|_| "{}".to_owned())
+                if mode == OrchestrationMode::Teamwork || auto_dispatch.is_some() {
+                    let mut cfg = TeamworkConfig::default();
+                    if let Some(auto_dispatch) = auto_dispatch {
+                        cfg.auto_dispatch = auto_dispatch;
+                    }
+                    serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_owned())
                 } else {
                     "{}".to_owned()
                 }

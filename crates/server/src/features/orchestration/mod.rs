@@ -7,12 +7,16 @@ pub(super) mod commands;
 mod artifacts;
 mod dispatch;
 mod gates;
+pub(super) mod integrate;
 mod messages;
 mod milestones;
 mod preamble;
 mod rotate;
 mod runs;
+pub(super) mod supervisor;
 mod tasks;
+
+pub(crate) use supervisor::follow_teamwork;
 
 use std::collections::HashSet;
 
@@ -34,7 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
-use crate::features::teams::{blocking, invalid, optional_text, store_error};
+use crate::features::teams::{invalid, optional_text, store_error};
 use crate::owner::Owner;
 use crate::permission::{Permission, Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
@@ -641,14 +645,23 @@ pub(super) async fn check_selector_place_scope(
     selector: &RunSelector,
     method: &str,
 ) -> Result<(), ErrorBody> {
-    if ctx.principal.run().is_none() || optional_text(selector.run.clone()).is_some() {
+    check_selector_place_scope_with(&ctx.state, &ctx.principal, selector, method).await
+}
+
+pub(super) async fn check_selector_place_scope_with(
+    state: &std::sync::Arc<AppState>,
+    principal: &Principal,
+    selector: &RunSelector,
+    method: &str,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() || optional_text(selector.run.clone()).is_some() {
         return Ok(());
     }
     let term_ws = if let Some(terminal) = optional_text(selector.terminal.clone()) {
-        match ctx.state.terminals.get_async(&terminal).await {
+        match state.terminals.get_async(&terminal).await {
             Ok(info) => Some(info.workspace_id),
             Err(_) => {
-                require_run_scope(&ctx.principal, method, None, None)?;
+                require_run_scope(principal, method, None, None)?;
                 None
             }
         }
@@ -656,12 +669,15 @@ pub(super) async fn check_selector_place_scope(
         None
     };
     let sess_sel = optional_text(selector.session_id.clone());
-    let principal = ctx.principal.clone();
-    let host_agents = ctx.state.agents.clone();
+    let principal = principal.clone();
+    let store = state.store.clone();
+    let host_agents = state.agents.clone();
     let method = method.to_owned();
-    blocking(ctx, move |store, _agents| {
+    let work = state.activity.enter();
+    tokio::task::spawn_blocking(move || {
+        let _work = work;
         if let Some(ws_id) = term_ws {
-            let proj = workspace_project(store, &ws_id)?;
+            let proj = workspace_project(&store, &ws_id)?;
             require_run_scope(&principal, &method, Some(&ws_id), proj.as_deref())?;
         }
         if let Some(ref sel) = sess_sel {
@@ -672,7 +688,7 @@ pub(super) async fn check_selector_place_scope(
                     return Err(ErrorBody::from(err));
                 }
             };
-            let proj = workspace_project(store, &session.workspace_id)?;
+            let proj = workspace_project(&store, &session.workspace_id)?;
             require_run_scope(
                 &principal,
                 &method,
@@ -683,6 +699,12 @@ pub(super) async fn check_selector_place_scope(
         Ok(())
     })
     .await
+    .map_err(|error| {
+        ErrorBody::new(
+            codes::INTERNAL,
+            format!("the orchestration task failed: {error}"),
+        )
+    })?
 }
 
 pub(super) fn workspace_project(

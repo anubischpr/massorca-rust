@@ -841,6 +841,7 @@ async fn teamwork_v1_and_orchestration_v2_rpcs_work_and_enforce_g4_and_fencing()
             session_id: Some(session_a.clone()),
             mode: Some(OrchestrationMode::Teamwork),
             integrity_mode: Some(IntegrityMode::Strict),
+            auto_dispatch: Some(false),
             ..Default::default()
         })
         .await
@@ -1549,6 +1550,7 @@ async fn m2_dispatch_isolation_routing_circuit_breaker_and_rotation() {
             title: Some("m2-run".to_owned()),
             session_id: Some(orch_sid.clone()),
             mode: Some(OrchestrationMode::Teamwork),
+            auto_dispatch: Some(false),
             ..Default::default()
         })
         .await
@@ -2025,6 +2027,7 @@ async fn m2_gate2_guards_retry_circuit_breaker_and_rotate_binding_replacement() 
             session_id: Some(orch_sid.clone()),
             mode: Some(OrchestrationMode::Teamwork),
             integrity_mode: Some(IntegrityMode::Strict),
+            auto_dispatch: Some(false),
             ..Default::default()
         })
         .await
@@ -2337,6 +2340,7 @@ async fn m2_gate2_guards_retry_circuit_breaker_and_rotate_binding_replacement() 
             workspace: Some(ws.id.clone()),
             mode: Some(OrchestrationMode::Teamwork),
             integrity_mode: Some(IntegrityMode::Balanced),
+            auto_dispatch: Some(false),
             ..Default::default()
         })
         .await

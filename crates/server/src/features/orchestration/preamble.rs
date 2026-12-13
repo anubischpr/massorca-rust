@@ -263,6 +263,10 @@ pub(super) fn render_dispatch_prompt(
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders orchestrator rotation handoff markdown from run snapshot slices"
+)]
 pub(super) fn render_handoff_markdown(
     run: &OrchestrationRunRow,
     seq: usize,

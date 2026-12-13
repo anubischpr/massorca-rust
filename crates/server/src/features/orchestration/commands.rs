@@ -97,6 +97,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "workspace": text,
                     "mode": { "type": "string", "enum": ["manual", "teamwork"] },
                     "integrity_mode": { "type": "string", "enum": ["fast", "balanced", "strict"] },
+                    "auto_dispatch": boolean,
                     "request_id": text
                 }),
             ),
@@ -497,6 +498,104 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             object(
                 &["scope"],
                 json!({ "scope": { "type": "string", "enum": ["all", "tasks", "messages"] }, "request_id": text }),
+            ),
+        ),
+        command(
+            "teamwork.start",
+            "Create and bind a Teamwork Run",
+            "orchestration.run_create",
+            object(
+                &[],
+                json!({
+                    "title": text,
+                    "project": text,
+                    "workspace": text,
+                    "integrity_mode": { "type": "string", "enum": ["fast", "balanced", "strict"] },
+                    "max_parallel": integer,
+                    "verification_command": text,
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "teamwork.status",
+            "Show lifecycle status and summary counts of a Teamwork Run",
+            "orchestration.run_show",
+            object(&["run"], json!({ "run": text })),
+        ),
+        command(
+            "teamwork.pause",
+            "Pause a Teamwork Run",
+            "orchestration.run_phase",
+            object(
+                &["run"],
+                json!({
+                    "run": text,
+                    "reason": { "type": "string", "enum": ["user", "quota", "gate", "circuit_breaker"] },
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "teamwork.resume",
+            "Resume a paused Teamwork Run",
+            "orchestration.run_phase",
+            object(&["run"], json!({ "run": text, "request_id": text })),
+        ),
+        command(
+            "teamwork.cancel",
+            "Cancel a Teamwork Run",
+            "orchestration.run_phase",
+            object(&["run"], json!({ "run": text, "request_id": text })),
+        ),
+        command(
+            "teamwork.gates",
+            "List Decision Gates of a Teamwork Run",
+            "orchestration.gate_list",
+            object(
+                &["run"],
+                json!({
+                    "run": text,
+                    "status": { "type": "string", "enum": GATE_STATUSES }
+                }),
+            ),
+        ),
+        command(
+            "teamwork.approve",
+            "Approve or reject a pending Teamwork Decision Gate",
+            "orchestration.gate_resolve",
+            object(
+                &["gate"],
+                json!({
+                    "gate": text,
+                    "reject": boolean,
+                    "decision": text,
+                    "resolved_by": text,
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "teamwork.board",
+            "Render the full Teamwork board for a Run",
+            "orchestration.run_show",
+            object(&["run"], json!({ "run": text })),
+        ),
+        command(
+            "teamwork.rotate",
+            "Rotate the Teamwork Orchestrator with a durable handoff artifact",
+            "orchestration.rotate",
+            object(
+                &["run"],
+                json!({
+                    "run": text,
+                    "summary": text,
+                    "next_steps": text,
+                    "kind": text,
+                    "model": text,
+                    "effort": text,
+                    "request_id": text
+                }),
             ),
         ),
     ]

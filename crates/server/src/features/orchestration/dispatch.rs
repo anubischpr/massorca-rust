@@ -2,14 +2,19 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{
     OrchestrationChange, OrchestrationDispatchRow, ProjectKind as StoreProjectKind, Store, new_id,
     now_ms,
 };
 use massorca_core_workspace::RemovalWaivers;
 use massorca_protocol::methods::agents::AgentStartParams;
-use massorca_protocol::methods::events::TOPIC_WORKSPACE_CREATED;
+use massorca_protocol::methods::events::{
+    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
+    TOPIC_WORKSPACE_UPDATED,
+};
 use massorca_protocol::methods::orchestration::{
     self, DispatchList, DispatchListParams, DispatchParams, DispatchPreview, DispatchResult,
     DispatchStatus, OrchestrationRole,
@@ -22,13 +27,12 @@ use crate::context::{AppState, RequestCtx};
 use crate::features::agent_routing;
 use crate::features::teams::{blocking, invalid, optional_text, store_error};
 use crate::features::workspace_domain::{blocking as ws_blocking, for_mutation_in, publish_in};
-use crate::features::workspaces::remove_workspace;
-use crate::permission::require_run_scope;
+use crate::permission::{Permission, Principal, authorize, require_run_scope};
 
 use super::{
-    apply, check_selector_place_scope, dispatch_view, earlier, params_hash, parse_json_vec,
-    preamble, publish_run_changed, request_id_of, require_receipt_scope, run_view,
-    selected_run_row,
+    apply, check_selector_place_scope, check_selector_place_scope_with, dispatch_view, earlier,
+    params_hash, parse_json_vec, preamble, publish_run_changed, request_id_of,
+    require_receipt_scope, run_view, selected_run_row,
 };
 
 static DISPATCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -189,10 +193,8 @@ fn glob_patterns_overlap_with_case(a: &str, b: &str, case_insensitive: bool) -> 
                 a_is_dir || (segs_b[j] == "**" && dp[m][j + 1])
             } else if j == n {
                 b_is_dir || (segs_a[i] == "**" && dp[i + 1][n])
-            } else if segs_a[i] == "**" {
+            } else if segs_a[i] == "**" || segs_b[j] == "**" {
                 dp[i + 1][j] || dp[i][j + 1]
-            } else if segs_b[j] == "**" {
-                dp[i][j + 1] || dp[i + 1][j]
             } else {
                 segment_globs_overlap(segs_a[i], segs_b[j]) && dp[i + 1][j + 1]
             };
@@ -247,7 +249,7 @@ fn load_dispatch_owned_paths(
     }
 }
 
-fn check_writer_conflicts(
+pub(super) fn check_writer_conflicts(
     profile_dir: &Path,
     store: &Store,
     run_id: &str,
@@ -329,6 +331,10 @@ fn build_dependencies(
     Ok(deps)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ensures run integration workspace and branch from prepared run metadata"
+)]
 async fn ensure_integration_workspace(
     state: &AppState,
     run_id: &str,
@@ -435,8 +441,85 @@ struct PreparedDispatch {
     dependencies: Vec<preamble::DependencyContext>,
 }
 
+async fn blocking_with_principal<T, F>(
+    state: &AppState,
+    principal: &Principal,
+    call: F,
+) -> Result<T, ErrorBody>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store, &Agents) -> Result<T, ErrorBody> + Send + 'static,
+{
+    let store = state.store.clone();
+    let agents = state.agents.for_caller(principal.run().cloned());
+    let work = state.activity.enter();
+    match tokio::task::spawn_blocking(move || {
+        let _work = work;
+        call(&store, &agents)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            format!("the orchestration task failed: {error}"),
+        )),
+    }
+}
+
+fn secret_grant_for(principal: &Principal) -> SecretGrant {
+    if principal.run().is_some() {
+        SecretGrant::Withhold(
+            "vault secrets go only to runs the owner's own client starts, not an agent run",
+        )
+    } else if authorize(principal, Permission::HostAdmin).is_ok() {
+        SecretGrant::Provide
+    } else {
+        SecretGrant::Withhold("vault secrets require host-admin scope")
+    }
+}
+
+async fn rollback_remove_workspace(state: &AppState, ws_id: String) {
+    let Ok(domain) = for_mutation_in(state).await.map(Arc::new) else {
+        return;
+    };
+    let domain_begin = Arc::clone(&domain);
+    let selector = ws_id.clone();
+    let Ok(begun) =
+        ws_blocking(move || domain_begin.begin_remove(&selector, RemovalWaivers::FORCE)).await
+    else {
+        return;
+    };
+    publish_in(state, TOPIC_WORKSPACE_REMOVING, &begun.id);
+    let begun_id = begun.id.clone();
+    if let Ok((removed, released)) =
+        ws_blocking(move || domain.finish_remove_releasing(&begun_id, RemovalWaivers::FORCE)).await
+    {
+        for child in &released {
+            publish_in(state, TOPIC_WORKSPACE_UPDATED, child);
+        }
+        let terminals = state.terminals.clone();
+        let ws_for_terms = begun.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for terminal in terminals.list(Some(&ws_for_terms)) {
+                let _ = terminals.close(&terminal.id);
+            }
+        })
+        .await;
+        publish_in(state, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
+    }
+}
+
 pub(super) async fn dispatch(
     ctx: RequestCtx,
+    params: DispatchParams,
+) -> Result<DispatchResult, ErrorBody> {
+    dispatch_with_state(&ctx.state, &ctx.principal, params).await
+}
+
+pub(super) async fn dispatch_with_state(
+    state: &Arc<AppState>,
+    principal: &Principal,
     params: DispatchParams,
 ) -> Result<DispatchResult, ErrorBody> {
     let request = request_id_of(params.request_id)?;
@@ -478,7 +561,7 @@ pub(super) async fn dispatch(
     let hash = params_hash(&Value::Object(hash_obj));
     let method = orchestration::DISPATCH;
 
-    check_selector_place_scope(&ctx, &selector, method).await?;
+    check_selector_place_scope_with(state, principal, &selector, method).await?;
     let _dispatch_guard = if !dry_run {
         Some(DISPATCH_GATE.lock().await)
     } else {
@@ -486,14 +569,14 @@ pub(super) async fn dispatch(
     };
 
     if !dry_run {
-        let principal = ctx.principal.clone();
+        let principal_check = principal.clone();
         let req_check = request.clone();
         let hash_check = hash.clone();
-        let existing = blocking(&ctx, move |store, _agents| {
+        let existing = blocking_with_principal(state, principal, move |store, _agents| {
             let Some(receipt) = earlier(store, &req_check, method, &hash_check)? else {
                 return Ok(None);
             };
-            require_receipt_scope(store, &principal, method, &receipt)?;
+            require_receipt_scope(store, &principal_check, method, &receipt)?;
             let dispatch = store
                 .orchestration_dispatch(receipt.subject_id.as_deref().unwrap_or_default())
                 .map_err(store_error)?
@@ -512,13 +595,13 @@ pub(super) async fn dispatch(
         }
     }
 
-    let principal = ctx.principal.clone();
-    let profile_dir = ctx.state.profile.dir().to_path_buf();
-    let snapshots = ctx.state.usage.cached_snapshots(now_ms());
-    let prepared = blocking(&ctx, move |store, agents| {
+    let principal_prep = principal.clone();
+    let profile_dir = state.profile.dir().to_path_buf();
+    let snapshots = state.usage.cached_snapshots(now_ms());
+    let prepared = blocking_with_principal(state, principal, move |store, agents| {
         let run = selected_run_row(store, &selector)?;
         require_run_scope(
-            &principal,
+            &principal_prep,
             method,
             run.base_workspace_id.as_deref(),
             run.project_id.as_deref(),
@@ -682,11 +765,8 @@ pub(super) async fn dispatch(
 
     let attempt = u32::try_from(prepared.task.attempt_count + 1).unwrap_or(u32::MAX);
     let preview_dispatch_id = new_id();
-    let planned_prompt_path = preamble::prompt_path(
-        ctx.state.profile.dir(),
-        &prepared.run.id,
-        &preview_dispatch_id,
-    );
+    let planned_prompt_path =
+        preamble::prompt_path(state.profile.dir(), &prepared.run.id, &preview_dispatch_id);
     let full_prompt = preamble::render_dispatch_prompt(
         &prepared.run,
         prepared.milestone.as_ref(),
@@ -745,7 +825,7 @@ pub(super) async fn dispatch(
                 .clone()
                 .ok_or_else(|| invalid("git dispatch requires project path"))?;
             let (integration_branch, _) = ensure_integration_workspace(
-                &ctx.state,
+                state,
                 &prepared.run.id,
                 &project_id,
                 &project_path,
@@ -757,7 +837,7 @@ pub(super) async fn dispatch(
             )
             .await?;
 
-            let domain = for_mutation_in(&ctx.state).await?;
+            let domain = for_mutation_in(state).await?;
             let dshort = short_id(&dispatch_id);
             let rslug = run_slug(&prepared.run.id);
             let req_ws = format!("teamwork:dispatch:{dispatch_id}");
@@ -781,7 +861,7 @@ pub(super) async fn dispatch(
             .await?;
             let created_ws = (!created.repeated).then(|| created.workspace.id.clone());
             if !created.repeated {
-                publish_in(&ctx.state, TOPIC_WORKSPACE_CREATED, &created.workspace.id);
+                publish_in(state, TOPIC_WORKSPACE_CREATED, &created.workspace.id);
             }
             (created.workspace.id, created.workspace.branch, created_ws)
         } else if prepared.role.is_read_only() {
@@ -797,18 +877,18 @@ pub(super) async fn dispatch(
 
     if let Err(err) = preamble::write_atomic(&planned_prompt_path, &full_prompt) {
         if let Some(ws_id) = created_worker_ws_id {
-            let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+            rollback_remove_workspace(state, ws_id).await;
         }
         return Err(err);
     }
     if !prepared.role.is_read_only() {
         let owned_file =
-            preamble::owned_paths_file(ctx.state.profile.dir(), &prepared.run.id, &dispatch_id);
+            preamble::owned_paths_file(state.profile.dir(), &prepared.run.id, &dispatch_id);
         let owned_json =
             serde_json::to_string(&prepared.effective_paths).unwrap_or_else(|_| "[]".to_owned());
         if let Err(err) = preamble::write_atomic(&owned_file, &owned_json) {
             if let Some(ws_id) = created_worker_ws_id {
-                let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+                rollback_remove_workspace(state, ws_id).await;
             }
             return Err(err);
         }
@@ -839,7 +919,7 @@ pub(super) async fn dispatch(
 
     let req_create = request.clone();
     let hash_create = hash.clone();
-    let create_res = blocking(&ctx, move |store, _agents| {
+    let create_res = blocking_with_principal(state, principal, move |store, _agents| {
         let (receipt, repeated) = apply(
             store,
             &req_create,
@@ -857,7 +937,7 @@ pub(super) async fn dispatch(
         Ok(res) => res,
         Err(err) => {
             if let Some(ws_id) = created_worker_ws_id {
-                let _ = remove_workspace(&ctx, ws_id, RemovalWaivers::FORCE, true).await;
+                rollback_remove_workspace(state, ws_id).await;
             }
             return Err(err);
         }
@@ -873,7 +953,7 @@ pub(super) async fn dispatch(
         });
     }
 
-    let grant = crate::features::agents::secret_grant(&ctx);
+    let grant = secret_grant_for(principal);
     let mut teamwork_env = BTreeMap::new();
     teamwork_env.insert("MASSORCA_RUN_ID".to_owned(), prepared.run.id.clone());
     teamwork_env.insert("MASSORCA_TASK_ID".to_owned(), prepared.task.id.clone());
@@ -908,7 +988,7 @@ pub(super) async fn dispatch(
         request_id: Some(format!("teamwork:dispatch:{dispatch_id}")),
     };
 
-    let start_res = blocking(&ctx, move |_store, agents| {
+    let start_res = blocking_with_principal(state, principal, move |_store, agents| {
         agents
             .start_teamwork_session(start_params, teamwork_env, grant)
             .map_err(ErrorBody::from)
@@ -921,7 +1001,7 @@ pub(super) async fn dispatch(
         Ok(session) => {
             let disp_id = dispatch_id.clone();
             let sid = session.id.clone();
-            let settled_res = blocking(&ctx, move |store, _agents| {
+            let settled_res = blocking_with_principal(state, principal, move |store, _agents| {
                 let ts = now_ms();
                 apply(
                     store,
@@ -953,13 +1033,14 @@ pub(super) async fn dispatch(
                 Ok(row) => row,
                 Err(err) => {
                     let stop_sid = session.id;
-                    let _ = blocking(&ctx, move |_store, agents| {
+                    let _ = blocking_with_principal(state, principal, move |_store, agents| {
                         let _ = agents.stop(&stop_sid, true);
                         Ok(())
                     })
                     .await;
                     rollback_failed_dispatch(
-                        &ctx,
+                        state,
+                        principal,
                         method,
                         &dispatch_id,
                         &prepared.task.id,
@@ -968,12 +1049,12 @@ pub(super) async fn dispatch(
                         err.message.clone(),
                     )
                     .await;
-                    publish_run_changed(&ctx.state, &run_id_for_event);
+                    publish_run_changed(state, &run_id_for_event);
                     return Err(err);
                 }
             };
 
-            publish_run_changed(&ctx.state, &run_id_for_event);
+            publish_run_changed(state, &run_id_for_event);
             Ok(DispatchResult {
                 request_id: request,
                 repeated: false,
@@ -984,7 +1065,8 @@ pub(super) async fn dispatch(
         }
         Err(err) => {
             rollback_failed_dispatch(
-                &ctx,
+                state,
+                principal,
                 method,
                 &dispatch_id,
                 &prepared.task.id,
@@ -993,14 +1075,19 @@ pub(super) async fn dispatch(
                 err.message.clone(),
             )
             .await;
-            publish_run_changed(&ctx.state, &run_id_for_event);
+            publish_run_changed(state, &run_id_for_event);
             Err(err)
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rolls back failed dispatch, restores task status, and cleans temporary worker worktree"
+)]
 async fn rollback_failed_dispatch(
-    ctx: &RequestCtx,
+    state: &AppState,
+    principal: &Principal,
     method: &str,
     dispatch_id: &str,
     task_id: &str,
@@ -1012,7 +1099,7 @@ async fn rollback_failed_dispatch(
     let tid = task_id.to_owned();
     let status = restore_status.to_owned();
     let method_owned = method.to_owned();
-    let _ = blocking(ctx, move |store, _agents| {
+    let _ = blocking_with_principal(state, principal, move |store, _agents| {
         let ts = now_ms();
         let _ = apply(
             store,
@@ -1046,7 +1133,7 @@ async fn rollback_failed_dispatch(
     })
     .await;
     if let Some(ws_id) = created_worker_ws_id {
-        let _ = remove_workspace(ctx, ws_id, RemovalWaivers::FORCE, true).await;
+        rollback_remove_workspace(state, ws_id).await;
     }
 }
 

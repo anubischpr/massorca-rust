@@ -442,6 +442,15 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "orchestration.artifact-list",
     "orchestration.request-show",
     "orchestration.reset",
+    "teamwork.start",
+    "teamwork.status",
+    "teamwork.pause",
+    "teamwork.resume",
+    "teamwork.cancel",
+    "teamwork.gates",
+    "teamwork.approve",
+    "teamwork.board",
+    "teamwork.rotate",
 ];
 
 #[tokio::test]

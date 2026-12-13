@@ -630,6 +630,8 @@ impl Service {
         // Subscribed before the first request is served, so no agent change is missed (decision 0072).
         let outcome_changes = state.agent_changes.subscribe();
         let automation_changes = state.agent_changes.subscribe();
+        let teamwork_changes = state.agent_changes.subscribe();
+        let teamwork_events = state.events.subscribe();
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
@@ -652,6 +654,12 @@ impl Service {
         let automations_stop = tokio::spawn(features::follow_automations(
             Arc::clone(&state),
             automation_changes,
+            signal.clone(),
+        ));
+        let teamwork_stop = tokio::spawn(features::follow_teamwork(
+            Arc::clone(&state),
+            teamwork_changes,
+            teamwork_events,
             signal.clone(),
         ));
         let routines_stop = tokio::spawn(features::follow_routines(
@@ -689,6 +697,7 @@ impl Service {
             let _ = routines_stop.await;
             let _ = swarm_monitor_stop.await;
             let _ = automations_stop.await;
+            let _ = teamwork_stop.await;
             let _ = usage_stop.await;
             let _ = review_refresh_stop.await;
             let _ = restart_stop.await;
