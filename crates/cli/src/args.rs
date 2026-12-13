@@ -217,6 +217,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: MarketplaceCommand,
     },
+    /// Inspects and controls live embedded browser tabs in MassOrca Desktop (`tabs`, `navigate`, `eval`, `inspect`).
+    Browser {
+        #[command(subcommand)]
+        command: crate::browser::BrowserCommand,
+    },
 }
 
 /// `massorca history`: the conversations the local agents kept (decisions 0157, 0246).

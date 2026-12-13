@@ -16,6 +16,10 @@ use gpui::{
 };
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::agents::{ActivityState, AgentSession, AgentStartParams};
+use massorca_protocol::methods::browser::{
+    BrowserHostCommand, BrowserHostCommandKind, BrowserHostReplyParams, BrowserTabInfo,
+    is_allowed_agent_navigation_url,
+};
 use massorca_protocol::methods::chat::ChatItemBody;
 use massorca_protocol::methods::terminals::{Terminal, TerminalState};
 use massorca_ui::components::badge::{Badge, BadgeTone};
@@ -57,15 +61,17 @@ use super::webview_host::{
     BROWSER_BRIDGE_INIT_SCRIPT, HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview,
 };
 #[cfg(target_os = "windows")]
-use super::webview_host::{EnvApplier, capture_windows_env};
+use super::webview_host::{EnvApplier, capture_windows_element_preview, capture_windows_env};
 use super::webview_host::{
-    script_clear_annotations, script_clear_find, script_find_in_page, script_reload_ignoring_cache,
-    script_set_picker_active,
+    script_agent_eval, script_agent_inspect, script_clear_annotations, script_clear_find,
+    script_find_in_page, script_reload_ignoring_cache, script_set_picker_active,
 };
 use crate::model::agent_queue::queued_items;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::model::browser_navigation::parse_browser_ipc_message;
-use crate::model::browser_navigation::{BrowserIpcMessage, BrowserMoreAction};
+use crate::model::browser_navigation::{
+    BrowserIpcMessage, BrowserMoreAction, decode_element_preview_data_url,
+};
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::regions::Region;
 use crate::model::remote_sessions::host_label_of_session;
@@ -84,8 +90,9 @@ use crate::model::work_panel::{
     terminal_strip_with_pinned, terminal_unavailable, work_strip_with_all,
 };
 use crate::service::{
-    AttachRole, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle, StoreState,
-    StoreUpdate, StreamEnd, TerminalStream, TerminalStreamItem, feed_events,
+    AttachRole, BrowserBridgeHandle, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle,
+    StoreState, StoreUpdate, StreamEnd, TerminalStream, TerminalStreamItem, feed_events,
+    profile_from_browser_dir,
 };
 
 /// The shell new terminals start (SET-01); empty uses the host default.
@@ -164,7 +171,7 @@ pub(super) enum BrowserEngineEvent {
     LoadStarted(String),
     LoadFinished(String),
     OpenTabRequested(String),
-    Ipc(BrowserIpcMessage),
+    Ipc(Box<BrowserIpcMessage>),
 }
 
 /// Rebindable event sender passed into a mounted child `wry::WebView` so recycled hosts can
@@ -405,6 +412,9 @@ pub(super) struct BrowserTabsState {
     pub(super) active_page_rect: Rc<Cell<Option<LogicalRect>>>,
     pub(super) active_browser_id: Option<String>,
     pub(super) data_directory: Option<PathBuf>,
+    pub(super) bridge: Option<BrowserBridgeHandle>,
+    bridge_task: Option<Task<()>>,
+    pub(super) pending_host_requests: BTreeMap<String, String>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(super) recycled_webviews: Vec<RecycledBrowserWebView>,
     #[cfg(target_os = "windows")]
@@ -1622,6 +1632,7 @@ impl Shell {
                         .selected_by_workspace
                         .insert(workspace, WorkTabId::Browser(tab_id));
                     self.terminal_notice = None;
+                    self.publish_browser_tabs_snapshot(cx);
                 }
                 Some(WorkStripTab::SideQuestion(tab)) => {
                     let tab_id = tab.id.clone();
@@ -1937,7 +1948,179 @@ impl Shell {
             .selected_by_workspace
             .insert(workspace.to_owned(), WorkTabId::Browser(id));
         self.terminal_notice = None;
+        self.ensure_browser_bridge(window, cx);
+        self.publish_browser_tabs_snapshot(cx);
         cx.notify();
+    }
+
+    /// Attaches a live or test [`BrowserBridgeHandle`] and starts forwarding incoming agent browser
+    /// commands onto this `Shell` window.
+    pub(super) fn attach_browser_bridge(
+        &mut self,
+        handle: BrowserBridgeHandle,
+        mut commands_rx: tokio::sync::mpsc::UnboundedReceiver<BrowserHostCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser.bridge = Some(handle);
+        let window_handle = window.window_handle();
+        let task = cx.spawn(async move |shell, cx| {
+            while let Some(cmd) = commands_rx.recv().await {
+                let updated = cx
+                    .update_window(window_handle, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.handle_browser_host_command(cmd, window, cx);
+                        })
+                    })
+                    .is_ok_and(|inner| inner.is_ok());
+                if !updated {
+                    break;
+                }
+            }
+        });
+        self.browser.bridge_task = Some(task);
+        self.publish_browser_tabs_snapshot(cx);
+    }
+
+    fn ensure_browser_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser.bridge.is_some() || self.service.is_none() {
+            return;
+        }
+        self.ensure_browser_web_context(cx);
+        let Some(profile) = self
+            .browser
+            .data_directory
+            .as_deref()
+            .and_then(profile_from_browser_dir)
+        else {
+            return;
+        };
+        if let Ok((handle, commands_rx)) = BrowserBridgeHandle::start(profile) {
+            self.attach_browser_bridge(handle, commands_rx, window, cx);
+        }
+    }
+
+    /// Publishes the current embedded browser tab snapshot to the service bridge.
+    pub(super) fn publish_browser_tabs_snapshot(&self, cx: &App) {
+        let Some(bridge) = &self.browser.bridge else {
+            return;
+        };
+        let active_tab = self
+            .has_active_browser_tab(cx)
+            .or_else(|| self.browser.active_browser_id.clone());
+        let mut tabs = Vec::new();
+        for (workspace, list) in &self.browser.tabs_by_workspace {
+            let session_id = self.active_side_question_parent(workspace, cx);
+            for tab in list {
+                tabs.push(BrowserTabInfo {
+                    tab_id: tab.id.clone(),
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    active: active_tab.as_deref() == Some(tab.id.as_str()),
+                    workspace_id: Some(workspace.clone()),
+                    session_id: session_id.clone(),
+                });
+            }
+        }
+        bridge.publish_tabs(tabs);
+    }
+
+    /// Executes an agent-initiated `browser.navigate`, `browser.eval`, or `browser.inspect`
+    /// command directly against the target embedded browser tab.
+    pub(super) fn handle_browser_host_command(
+        &mut self,
+        cmd: BrowserHostCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let BrowserHostCommand {
+            request_id,
+            tab_id,
+            command,
+        } = cmd;
+        let tab_exists = self
+            .browser
+            .tabs_by_workspace
+            .values()
+            .any(|tabs| tabs.iter().any(|tab| tab.id == tab_id));
+        if !tab_exists || !self.browser.views.contains_key(&tab_id) {
+            if let Some(bridge) = &self.browser.bridge {
+                bridge.reply(BrowserHostReplyParams {
+                    request_id,
+                    ok: false,
+                    result: None,
+                    error: Some(format!("embedded browser tab '{tab_id}' is no longer open")),
+                });
+            }
+            return;
+        }
+        match command {
+            BrowserHostCommandKind::Navigate { url } => {
+                let target = url.trim().to_owned();
+                if !is_allowed_agent_navigation_url(&target) {
+                    if let Some(bridge) = &self.browser.bridge {
+                        bridge.reply(BrowserHostReplyParams {
+                            request_id,
+                            ok: false,
+                            result: None,
+                            error: Some(
+                                "only http://, https://, and about:blank URLs are allowed"
+                                    .to_owned(),
+                            ),
+                        });
+                    }
+                    return;
+                }
+                let mut title = target.clone();
+                if let Some(tab) = self.find_browser_tab_mut(&tab_id) {
+                    if target.eq_ignore_ascii_case("about:blank") {
+                        tab.url = target.clone();
+                        tab.title = "New browser tab".to_owned();
+                        tab.loading = false;
+                    } else {
+                        tab.navigate(&target);
+                    }
+                    title = tab.title.clone();
+                }
+                if let Some(view) = self.browser.views.get(&tab_id) {
+                    view.address
+                        .update(cx, |field, cx| field.set_text(&target, window, cx));
+                    view.host_sync.borrow_mut().load_url(&target);
+                }
+                self.publish_browser_tabs_snapshot(cx);
+                if let Some(bridge) = &self.browser.bridge {
+                    bridge.reply(BrowserHostReplyParams {
+                        request_id,
+                        ok: true,
+                        result: Some(serde_json::json!({
+                            "tab_id": tab_id,
+                            "url": target,
+                            "title": title,
+                        })),
+                        error: None,
+                    });
+                }
+                cx.notify();
+            }
+            BrowserHostCommandKind::Eval { script } => {
+                let wrapped = script_agent_eval(&request_id, &script);
+                self.browser
+                    .pending_host_requests
+                    .insert(request_id, tab_id.clone());
+                if let Some(view) = self.browser.views.get(&tab_id) {
+                    view.host_sync.borrow_mut().eval_script(&wrapped);
+                }
+            }
+            BrowserHostCommandKind::Inspect { selector } => {
+                let wrapped = script_agent_inspect(&request_id, selector.as_deref());
+                self.browser
+                    .pending_host_requests
+                    .insert(request_id, tab_id.clone());
+                if let Some(view) = self.browser.views.get(&tab_id) {
+                    view.host_sync.borrow_mut().eval_script(&wrapped);
+                }
+            }
+        }
     }
 
     fn close_browser_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
@@ -1981,6 +2164,25 @@ impl Shell {
                 }
             }
         }
+        let orphaned: Vec<String> = self
+            .browser
+            .pending_host_requests
+            .iter()
+            .filter(|(_, pending_tab)| pending_tab.as_str() == tab_id)
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        for req_id in orphaned {
+            self.browser.pending_host_requests.remove(&req_id);
+            if let Some(bridge) = &self.browser.bridge {
+                bridge.reply(BrowserHostReplyParams {
+                    request_id: req_id,
+                    ok: false,
+                    result: None,
+                    error: Some("browser tab was closed before command completed".to_owned()),
+                });
+            }
+        }
+        self.publish_browser_tabs_snapshot(cx);
         cx.notify();
     }
 
@@ -2108,6 +2310,7 @@ impl Shell {
             }
             BrowserAction::More | BrowserAction::TakeOver => {}
         }
+        self.publish_browser_tabs_snapshot(cx);
         cx.notify();
     }
 
@@ -2316,7 +2519,7 @@ impl Shell {
             return;
         }
         if let BrowserEngineEvent::Ipc(msg) = event {
-            self.apply_browser_ipc(tab_id, msg, window, cx);
+            self.apply_browser_ipc(tab_id, *msg, window, cx);
             return;
         }
         let history_state = self
@@ -2367,6 +2570,7 @@ impl Shell {
                 }
             }
         }
+        self.publish_browser_tabs_snapshot(cx);
         cx.notify();
     }
 
@@ -2383,6 +2587,7 @@ impl Shell {
                 selector,
                 element_id,
                 classes,
+                display_name,
                 text_snippet,
                 x,
                 y,
@@ -2391,6 +2596,9 @@ impl Shell {
                 page_url,
                 page_title,
                 comment,
+                preview_data_url,
+                preview_width: _,
+                preview_height: _,
             } => {
                 let workspace = self.workspace_of_browser_tab(tab_id).map(str::to_owned);
                 let (fallback_url, fallback_title) = match self.find_browser_tab_mut(tab_id) {
@@ -2400,24 +2608,42 @@ impl Shell {
                     }
                     None => return,
                 };
+                let bounds = ElementBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                };
+                let mut preview = preview_data_url
+                    .as_deref()
+                    .and_then(decode_element_preview_data_url);
                 if let Some(view) = self.browser.views.get(tab_id) {
                     let mut sync = view.host_sync.borrow_mut();
+                    #[cfg(target_os = "windows")]
+                    if preview.is_none()
+                        && sync.mounted
+                        && let Some(logical) = sync.last_logical_bounds
+                    {
+                        preview = capture_windows_element_preview(
+                            window,
+                            logical,
+                            sync.last_scale_factor.unwrap_or(1.0),
+                            bounds,
+                        );
+                    }
                     sync.picker_active = false;
                     sync.return_focus_to_parent();
                 }
                 let annotation = ElementAnnotation {
                     id: 0,
+                    tab_id: Some(tab_id.to_owned().into()),
                     tag: tag.into(),
                     selector: selector.into(),
                     element_id: element_id.filter(|s| !s.trim().is_empty()).map(Into::into),
                     classes: classes.into_iter().map(Into::into).collect(),
+                    display_name: display_name.into(),
                     text_snippet: text_snippet.into(),
-                    bounds: ElementBounds {
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
+                    bounds,
                     page_url: if page_url.trim().is_empty() {
                         fallback_url.into()
                     } else {
@@ -2429,6 +2655,7 @@ impl Shell {
                         page_title.into()
                     },
                     comment: comment.into(),
+                    preview,
                 };
                 if let Some(workspace) = workspace
                     && let Some(composer) = self.target_composer_for_annotation(&workspace, cx)
@@ -2482,6 +2709,50 @@ impl Shell {
                             .update(cx, |field, cx| field.set_text(&next_url, window, cx));
                     }
                 }
+                self.publish_browser_tabs_snapshot(cx);
+            }
+            BrowserIpcMessage::HostCommandResult {
+                request_id,
+                ok,
+                mut result,
+                error,
+            } => {
+                let pending_tab = self.browser.pending_host_requests.remove(&request_id);
+                let resolved_tab_id = pending_tab.unwrap_or_else(|| tab_id.to_owned());
+                if ok && let Some(serde_json::Value::Object(map)) = result.as_mut() {
+                    map.entry("tab_id".to_owned())
+                        .or_insert_with(|| serde_json::Value::String(resolved_tab_id.clone()));
+                    if let Some(tab) = self.find_browser_tab_mut(&resolved_tab_id) {
+                        if let Some(url) = map
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            tab.record_engine_navigation(url);
+                        } else {
+                            map.insert(
+                                "url".to_owned(),
+                                serde_json::Value::String(tab.url.clone()),
+                            );
+                        }
+                        if let Some(title) = map
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            tab.title = title.to_owned();
+                        }
+                    }
+                }
+                if let Some(bridge) = &self.browser.bridge {
+                    bridge.reply(BrowserHostReplyParams {
+                        request_id,
+                        ok,
+                        result,
+                        error,
+                    });
+                }
+                self.publish_browser_tabs_snapshot(cx);
             }
         }
         cx.notify();
@@ -3350,7 +3621,9 @@ fn build_child_webview(
         .with_initialization_script(BROWSER_BRIDGE_INIT_SCRIPT)
         .with_ipc_handler(move |request| {
             if let Some(msg) = parse_browser_ipc_message(request.body()) {
-                let _ = ipc_sink.borrow().send(BrowserEngineEvent::Ipc(msg));
+                let _ = ipc_sink
+                    .borrow()
+                    .send(BrowserEngineEvent::Ipc(Box::new(msg)));
             }
         })
         .with_document_title_changed_handler(move |title| {

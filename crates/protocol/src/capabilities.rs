@@ -239,3 +239,5 @@ pub const ORCHESTRATION: &str = "orchestration/1";
 pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
 /// `marketplace.catalog.audit` (SKL-43): every Marketplace row on the host, with whether its page opens. Read only.
 pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
+/// Live embedded browser control (`browser.*`): list tabs, inspect DOM, navigate, and evaluate JS on MassOrca Desktop.
+pub const BROWSER: &str = "browser/1";

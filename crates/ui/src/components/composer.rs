@@ -30,8 +30,8 @@ use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
 pub use self::policy::{
-    ElementAnnotation, ElementBounds, MentionCharacter, MentionChip, MentionItem, MentionKind,
-    serialize_element_annotations,
+    ElementAnnotation, ElementBounds, ElementPreview, MentionCharacter, MentionChip, MentionItem,
+    MentionKind, compose_user_display_with_annotations, serialize_element_annotations,
 };
 use self::policy::{
     EnterAction, EscapeAction, PrimaryAction, SentHistory, Situation, compose_inline_draft,
@@ -2582,10 +2582,12 @@ mod tests {
             c.add_element_annotation(
                 ElementAnnotation {
                     id: 0,
+                    tab_id: Some("browser-1".into()),
                     tag: "button".into(),
                     selector: "main > button#submit-btn".into(),
                     element_id: Some("submit-btn".into()),
                     classes: vec!["primary".into()],
+                    display_name: "Save".into(),
                     text_snippet: "Save".into(),
                     bounds: ElementBounds {
                         x: 20,
@@ -2596,6 +2598,7 @@ mod tests {
                     page_url: "http://localhost:3000/form".into(),
                     page_title: "Form".into(),
                     comment: "Increase padding".into(),
+                    preview: None,
                 },
                 cx,
             )
@@ -2610,7 +2613,7 @@ mod tests {
             PrimaryAction::Send
         );
 
-        // Clicking the chip opens the inline comment editor; typing & clicking Save updates it.
+        // Clicking the chip opens the inline comment editor with visual preview; typing & clicking Save updates it.
         let chip = cx
             .debug_bounds("composer-annotation-chip-1")
             .expect("annotation chip is drawn")
@@ -2618,6 +2621,10 @@ mod tests {
         cx.simulate_click(chip, gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(cx.debug_bounds("composer-annotation-editor").is_some());
+        assert!(
+            cx.debug_bounds("composer-annotation-editor-preview")
+                .is_some()
+        );
 
         cx.simulate_input("Make button pill-shaped");
         let save = cx
@@ -2675,6 +2682,62 @@ mod tests {
         assert_eq!(
             composer.read_with(cx, |c, cx| c.primary_action(cx)),
             PrimaryAction::Disabled
+        );
+    }
+
+    #[gpui::test]
+    fn element_annotation_with_png_preview_renders_visual_preview_in_editor(
+        cx: &mut TestAppContext,
+    ) {
+        // Minimal valid 1x1 transparent PNG.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let (composer, cx) = composer_in(cx);
+        focus_and_draw(&composer, cx);
+
+        let preview = ElementPreview::from_png(TINY_PNG.to_vec(), 272, 92).expect("valid png");
+        composer.update(cx, |c, cx| {
+            c.add_element_annotation(
+                ElementAnnotation {
+                    id: 0,
+                    tab_id: Some("browser-1".into()),
+                    tag: "svg".into(),
+                    selector: "div#sI1XGe > div.naW5gc:nth-of-type(1) > svg.ESTs9d".into(),
+                    element_id: None,
+                    classes: vec!["ESTs9d".into()],
+                    display_name: "Google".into(),
+                    text_snippet: "Google".into(),
+                    bounds: ElementBounds {
+                        x: 100,
+                        y: 60,
+                        width: 272,
+                        height: 92,
+                    },
+                    page_url: "https://www.google.com/".into(),
+                    page_title: "Google".into(),
+                    comment: "Change to Guugle".into(),
+                    preview: Some(preview),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let chip_bounds = cx
+            .debug_bounds("composer-annotation-chip-1")
+            .expect("annotation chip is drawn");
+        cx.simulate_click(chip_bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("composer-annotation-editor").is_some());
+        assert!(
+            cx.debug_bounds("composer-annotation-editor-preview")
+                .is_some()
         );
     }
 }

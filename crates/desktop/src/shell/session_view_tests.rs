@@ -2125,10 +2125,12 @@ fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_c
         let id = c.add_element_annotation(
             ElementAnnotation {
                 id: 0,
+                tab_id: Some("browser-1".into()),
                 tag: "a".into(),
                 selector: "header > a.nav-docs".into(),
                 element_id: None,
                 classes: vec!["nav-docs".into()],
+                display_name: "Docs".into(),
                 text_snippet: "Docs".into(),
                 bounds: ElementBounds {
                     x: 80,
@@ -2139,6 +2141,7 @@ fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_c
                 page_url: "http://localhost:3000/".into(),
                 page_title: "Landing".into(),
                 comment: "Old note".into(),
+                preview: None,
             },
             cx,
         );
@@ -2160,15 +2163,26 @@ fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_c
         assert_eq!(c.element_annotations()[0].comment, "Open docs in a new tab");
     });
 
-    // Clicking Send delivers the serialized annotation block + user message.
+    // Clicking Send keeps the user-facing message clean (no raw CSS selectors) while sending
+    // full technical annotation metadata + live browser control guidance over `wire_prompt`.
     click(cx, "composer-primary");
     let (params, reply) = prompt_call(&mut rig.script).expect("prompt sent with annotations");
     assert_eq!(params.session, "s1");
-    assert!(params.text.contains("[Browser Element Annotations]"));
-    assert!(params.text.contains("header > a.nav-docs"));
-    assert!(params.text.contains("http://localhost:3000/"));
-    assert!(params.text.contains("Comment: Open docs in a new tab"));
+    assert!(!params.text.contains("header > a.nav-docs"));
+    assert!(params.text.contains("[Docs] Open docs in a new tab"));
     assert!(params.text.ends_with("Please update this nav link."));
+
+    let wire = params
+        .wire_prompt
+        .as_deref()
+        .expect("wire_prompt carries full browser annotation context");
+    assert!(wire.contains("[Browser Element Annotations]"));
+    assert!(wire.contains("Tab: browser-1"));
+    assert!(wire.contains("header > a.nav-docs"));
+    assert!(wire.contains("http://localhost:3000/"));
+    assert!(wire.contains("Comment: Open docs in a new tab"));
+    assert!(wire.contains("massorca browser eval"));
+    assert!(wire.ends_with("Please update this nav link."));
 
     // Accepting the prompt clears both draft text and attached annotations.
     reply

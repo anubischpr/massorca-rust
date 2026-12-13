@@ -29,7 +29,9 @@ use massorca_ui::components::agent_status::{
 };
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
-use massorca_ui::components::composer::{Composer, ComposerEvent};
+use massorca_ui::components::composer::{
+    Composer, ComposerEvent, compose_user_display_with_annotations,
+};
 use massorca_ui::components::model_picker::frame_interval::{
     FrameIntervalSink, FrameIntervalSummary,
 };
@@ -1249,16 +1251,27 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let reply_to = self.pending_reply_ref(session, cx);
+        let (display_text, wire_prompt) = {
+            let view = composer.read(cx);
+            let annotations = view.element_annotations();
+            if annotations.is_empty() {
+                (text, None)
+            } else {
+                let raw_draft = view.draft(cx);
+                let clean = compose_user_display_with_annotations(&raw_draft, annotations);
+                (clean, Some(text))
+            }
+        };
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
         let params = AgentPromptParams {
             session: session.to_owned(),
-            text,
+            text: display_text,
             force: false,
             attachments: Vec::new(),
             reply_to,
-            wire_prompt: None,
+            wire_prompt,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();

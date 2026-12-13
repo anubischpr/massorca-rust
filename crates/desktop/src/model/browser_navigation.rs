@@ -1,7 +1,17 @@
 //! Pure browser-tab navigation state, URL resolution, popup filtering, and per-profile
 //! storage identifier helpers for Work panel browser tabs.
 
+use base64::Engine as _;
+use image::ImageFormat;
+use image::imageops::FilterType;
 use massorca_ui::components::browser_chrome::{AddressIntent, SiteSecurity};
+use massorca_ui::components::composer::ElementPreview;
+
+/// Maximum pixel dimensions of a stored element visual preview thumbnail.
+pub const MAX_ELEMENT_PREVIEW_WIDTH: u32 = 280;
+pub const MAX_ELEMENT_PREVIEW_HEIGHT: u32 = 140;
+/// Maximum encoded PNG payload size accepted from the WebView (256 KiB).
+const MAX_ELEMENT_PREVIEW_BYTES: usize = 256 * 1024;
 
 /// Plain state of one browser tab in the Work panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +34,7 @@ pub struct BrowserTabModel {
 }
 
 /// Messages sent from the embedded `wry` WebView's injected bridge script via `window.ipc.postMessage`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserIpcMessage {
     /// The user selected a DOM element and submitted its floating comment card.
@@ -35,6 +45,8 @@ pub enum BrowserIpcMessage {
         element_id: Option<String>,
         #[serde(default)]
         classes: Vec<String>,
+        #[serde(default)]
+        display_name: String,
         #[serde(default)]
         text_snippet: String,
         #[serde(default)]
@@ -51,6 +63,12 @@ pub enum BrowserIpcMessage {
         page_title: String,
         #[serde(default)]
         comment: String,
+        #[serde(default)]
+        preview_data_url: Option<String>,
+        #[serde(default)]
+        preview_width: u32,
+        #[serde(default)]
+        preview_height: u32,
     },
     /// The user cancelled element-inspection mode (e.g. via Escape or card Cancel).
     PickerCancelled,
@@ -62,6 +80,51 @@ pub enum BrowserIpcMessage {
         #[serde(default)]
         title: String,
     },
+    /// Reply from an agent-initiated `browser.eval` or `browser.inspect` script executed inside the page.
+    HostCommandResult {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+/// Decodes and validates a `data:image/png;base64,...` element preview captured by the WebView,
+/// downscaling it within [`MAX_ELEMENT_PREVIEW_WIDTH`]×[`MAX_ELEMENT_PREVIEW_HEIGHT`] if needed.
+pub fn decode_element_preview_data_url(data_url: &str) -> Option<ElementPreview> {
+    let trimmed = data_url.trim();
+    let encoded = trimmed.strip_prefix("data:image/png;base64,")?;
+    if encoded.is_empty() || encoded.len() > MAX_ELEMENT_PREVIEW_BYTES * 2 {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .ok()?;
+    if raw.is_empty() || raw.len() > MAX_ELEMENT_PREVIEW_BYTES {
+        return None;
+    }
+    let decoded = image::load_from_memory_with_format(&raw, ImageFormat::Png).ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w <= MAX_ELEMENT_PREVIEW_WIDTH && h <= MAX_ELEMENT_PREVIEW_HEIGHT {
+        return ElementPreview::from_png(raw, w, h);
+    }
+    let resized = decoded.resize(
+        MAX_ELEMENT_PREVIEW_WIDTH,
+        MAX_ELEMENT_PREVIEW_HEIGHT,
+        FilterType::Triangle,
+    );
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    resized.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    if out.len() > MAX_ELEMENT_PREVIEW_BYTES {
+        return None;
+    }
+    ElementPreview::from_png(out, resized.width(), resized.height())
 }
 
 /// Parses a raw JSON IPC payload from `window.ipc.postMessage`, ignoring unknown or malformed frames.
@@ -405,7 +468,7 @@ mod tests {
     #[test]
     fn parse_browser_ipc_message_handles_all_supported_variants_and_rejects_noise() {
         let annotated = parse_browser_ipc_message(
-            r#"{"type":"element_annotated","tag":"button","selector":"header > button#cta","element_id":"cta","classes":["primary"],"text_snippet":"Deploy","x":12,"y":34,"width":100,"height":32,"page_url":"http://localhost:3000","page_title":"App","comment":"Make brighter"}"#,
+            r#"{"type":"element_annotated","tag":"button","selector":"header > button#cta","element_id":"cta","classes":["primary"],"display_name":"Deploy","text_snippet":"Deploy","x":12,"y":34,"width":100,"height":32,"page_url":"http://localhost:3000","page_title":"App","comment":"Make brighter"}"#,
         );
         assert_eq!(
             annotated,
@@ -414,6 +477,7 @@ mod tests {
                 selector: "header > button#cta".to_owned(),
                 element_id: Some("cta".to_owned()),
                 classes: vec!["primary".to_owned()],
+                display_name: "Deploy".to_owned(),
                 text_snippet: "Deploy".to_owned(),
                 x: 12,
                 y: 34,
@@ -422,6 +486,23 @@ mod tests {
                 page_url: "http://localhost:3000".to_owned(),
                 page_title: "App".to_owned(),
                 comment: "Make brighter".to_owned(),
+                preview_data_url: None,
+                preview_width: 0,
+                preview_height: 0,
+            })
+        );
+        let cmd_reply = parse_browser_ipc_message(
+            r#"{"type":"host_command_result","request_id":"brw-1","ok":true,"result":{"url":"https://www.google.com/","value":"Guugle"}}"#,
+        );
+        assert_eq!(
+            cmd_reply,
+            Some(BrowserIpcMessage::HostCommandResult {
+                request_id: "brw-1".to_owned(),
+                ok: true,
+                result: Some(
+                    serde_json::json!({"url": "https://www.google.com/", "value": "Guugle"})
+                ),
+                error: None,
             })
         );
         assert_eq!(
@@ -446,5 +527,25 @@ mod tests {
         );
         assert_eq!(parse_browser_ipc_message("not json"), None);
         assert_eq!(parse_browser_ipc_message(r#"{"type":"unknown"}"#), None);
+    }
+
+    #[test]
+    fn decode_element_preview_data_url_decodes_valid_png_and_bounds_large_images() {
+        let img = image::RgbaImage::from_pixel(400, 200, image::Rgba([66, 133, 244, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .expect("encode png");
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let preview = decode_element_preview_data_url(&data_url).expect("decodes png");
+        assert!(preview.width <= MAX_ELEMENT_PREVIEW_WIDTH);
+        assert!(preview.height <= MAX_ELEMENT_PREVIEW_HEIGHT);
+        assert!(preview.width > 0 && preview.height > 0);
+
+        assert!(decode_element_preview_data_url("data:text/plain,hello").is_none());
+        assert!(decode_element_preview_data_url("data:image/png;base64,not-a-png").is_none());
     }
 }

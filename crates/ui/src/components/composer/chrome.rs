@@ -5,9 +5,9 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
-    relative,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
+    deferred, div, img, point, px, relative,
 };
 
 use super::policy::{
@@ -34,6 +34,199 @@ use crate::tokens::{
 };
 
 const CHIP_NAME_MAX: usize = 24;
+const TOOLTIP_PREVIEW_MAX_W: f32 = 264.0;
+const TOOLTIP_PREVIEW_MAX_H: f32 = 132.0;
+const EDITOR_PREVIEW_MAX_W: f32 = 240.0;
+const EDITOR_PREVIEW_MAX_H: f32 = 104.0;
+
+/// Renders either the captured visual thumbnail of a picked web element or a clean visual preview
+/// card (never raw CSS selector code).
+fn annotation_visual_preview(
+    annotation: &ElementAnnotation,
+    theme: &Theme,
+    selector: &'static str,
+    max_w: f32,
+    max_h: f32,
+) -> AnyElement {
+    let p = theme.palette;
+    if let Some(preview) = &annotation.preview {
+        let (draw_w, draw_h) = fit_preview_size(preview.width, preview.height, max_w, max_h);
+        return div()
+            .debug_selector(move || selector.to_owned())
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(SPACE_2))
+            .rounded(px(RADIUS_MD))
+            .bg(p.surface.canvas)
+            .border_1()
+            .border_color(p.border.subtle)
+            .child(
+                img(preview.image_source())
+                    .w(px(draw_w))
+                    .h(px(draw_h))
+                    .max_w(px(max_w))
+                    .max_h(px(max_h))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
+
+    let friendly = annotation.friendly_label();
+    let snippet = annotation.text_snippet.trim().to_owned();
+    let show_snippet = !snippet.is_empty() && snippet != friendly;
+    let dimensions = (annotation.bounds.width > 0 && annotation.bounds.height > 0)
+        .then(|| format!("{}×{}", annotation.bounds.width, annotation.bounds.height));
+
+    div()
+        .debug_selector(move || selector.to_owned())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .p(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface.canvas)
+        .border_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Crosshair)
+                                .size(IconSize::XSmall)
+                                .color(p.accent.fg),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_style(TYPE_LABEL)
+                                .text_color(p.text.primary)
+                                .child(friendly),
+                        ),
+                )
+                .when_some(dimensions, |row, dims| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(dims),
+                    )
+                }),
+        )
+        .when(show_snippet, |card| {
+            card.child(
+                div()
+                    .line_clamp(2)
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.secondary)
+                    .child(format!("\"{snippet}\"")),
+            )
+        })
+        .into_any_element()
+}
+
+fn fit_preview_size(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).max(24.0), (h * scale).max(20.0))
+}
+
+/// Rich visual hover tooltip for an attached web element chip.
+struct ElementAnnotationTooltip {
+    annotation: ElementAnnotation,
+}
+
+impl Render for ElementAnnotationTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let friendly = self.annotation.friendly_label();
+        let page = self.annotation.page_display_label();
+        let comment = self.annotation.comment.trim().to_owned();
+        let accessible = SharedString::from(self.annotation.tooltip_text());
+
+        overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
+            .id("composer-annotation-tooltip")
+            .debug_selector(|| "composer-annotation-tooltip".to_owned())
+            .role(Role::Tooltip)
+            .aria_label(accessible)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .w(px(292.0))
+            .max_w(px(292.0))
+            .p(px(SPACE_2))
+            .child(annotation_visual_preview(
+                &self.annotation,
+                &theme,
+                "composer-annotation-tooltip-preview",
+                TOOLTIP_PREVIEW_MAX_W,
+                TOOLTIP_PREVIEW_MAX_H,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_2))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_style(TYPE_LABEL)
+                                    .text_color(p.text.primary)
+                                    .child(friendly),
+                            )
+                            .when_some(page, |row, page| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(140.0))
+                                        .truncate()
+                                        .text_style(TYPE_CAPTION)
+                                        .text_color(p.text.tertiary)
+                                        .child(page),
+                                )
+                            }),
+                    )
+                    .when(!comment.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .line_clamp(3)
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .child(comment),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child("Click to edit comment"),
+                    ),
+            )
+    }
+}
 
 struct ChipSpec {
     key: (&'static str, usize),
@@ -419,7 +612,7 @@ impl Composer {
             .as_ref()
             .is_some_and(|(edit_id, _, _)| *edit_id == id);
         let label = annotation.chip_label();
-        let tooltip = SharedString::from(annotation.tooltip_text());
+        let tooltip_annotation = annotation.clone();
         let composer = cx.entity();
         let edit_composer = composer.clone();
         let remove_focus = window
@@ -457,7 +650,10 @@ impl Composer {
             .cursor_pointer()
             .hover(move |style| style.bg(p.fill.hover_raised))
             .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
-            .tooltip(tooltip_view(Tooltip::new(tooltip)))
+            .tooltip(move |_, cx| {
+                let annotation = tooltip_annotation.clone();
+                cx.new(|_| ElementAnnotationTooltip { annotation }).into()
+            })
             .on_click(move |_, window, cx| {
                 edit_composer.update(cx, |this, cx| {
                     this.start_editing_annotation(id, window, cx);
@@ -498,12 +694,13 @@ impl Composer {
     fn annotation_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (edit_id, field, _) = self.editing_annotation.as_ref()?;
         let annotation = self.annotations.iter().find(|ann| ann.id == *edit_id)?;
-        let p = cx.theme().palette;
+        let theme = *cx.theme();
+        let p = theme.palette;
         let save_composer = cx.entity();
         let cancel_composer = cx.entity();
         let key_composer = cx.entity();
-        let badge = annotation.element_badge();
-        let selector = annotation.selector.clone();
+        let friendly = annotation.friendly_label();
+        let page = annotation.page_display_label();
 
         Some(
             div()
@@ -538,20 +735,31 @@ impl Composer {
                         )
                         .child(
                             div()
-                                .text_style(TYPE_LABEL)
-                                .text_color(p.text.primary)
-                                .child(badge),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_style(TYPE_CAPTION)
-                                .text_color(p.text.tertiary)
-                                .child(selector),
-                        ),
+                                .text_style(TYPE_LABEL)
+                                .text_color(p.text.primary)
+                                .child(friendly),
+                        )
+                        .when_some(page, |row, page| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_style(TYPE_CAPTION)
+                                    .text_color(p.text.tertiary)
+                                    .child(page),
+                            )
+                        }),
                 )
+                .child(annotation_visual_preview(
+                    annotation,
+                    &theme,
+                    "composer-annotation-editor-preview",
+                    EDITOR_PREVIEW_MAX_W,
+                    EDITOR_PREVIEW_MAX_H,
+                ))
                 .child(
                     div()
                         .flex()

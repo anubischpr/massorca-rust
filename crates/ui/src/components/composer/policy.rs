@@ -3,9 +3,11 @@
 //! and `@` mention parsing/serialization.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
-use gpui::SharedString;
+use gpui::{Image, ImageFormat, ImageSource, SharedString};
 
 use crate::components::agent_icon::AgentKind;
 use crate::components::team_character::{CharacterState, TeamShape};
@@ -255,23 +257,128 @@ pub struct ElementBounds {
     pub height: i32,
 }
 
+/// Bounded visual preview thumbnail captured when the user picks a DOM element.
+#[derive(Clone)]
+pub struct ElementPreview {
+    image: Arc<Image>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ElementPreview {
+    /// Builds a cached GPUI image preview from validated PNG bytes and pixel dimensions.
+    pub fn from_png(bytes: Vec<u8>, width: u32, height: u32) -> Option<Self> {
+        if bytes.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        Some(Self {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+            width,
+            height,
+        })
+    }
+
+    /// Returns a cheap cloneable GPUI [`ImageSource`] sharing the underlying decoded image cache key.
+    pub fn image_source(&self) -> ImageSource {
+        ImageSource::from(Arc::clone(&self.image))
+    }
+
+    /// Raw encoded PNG bytes for inspection or tests.
+    pub fn bytes(&self) -> &[u8] {
+        self.image.bytes()
+    }
+}
+
+impl fmt::Debug for ElementPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ElementPreview")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes_len", &self.image.bytes().len())
+            .finish()
+    }
+}
+
+impl PartialEq for ElementPreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (Arc::ptr_eq(&self.image, &other.image) || self.image.bytes() == other.image.bytes())
+    }
+}
+
+impl Eq for ElementPreview {}
+
 /// A DOM element captured from the embedded browser with an editable user comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementAnnotation {
     pub id: u64,
+    /// Embedded browser tab ID that this element was picked from (for live agent control).
+    pub tab_id: Option<SharedString>,
     pub tag: SharedString,
+    /// Internal CSS selector sent to the agent (never shown as raw code to the user).
     pub selector: SharedString,
     pub element_id: Option<SharedString>,
     pub classes: Vec<SharedString>,
+    /// Human-readable element label inferred from visible text, `aria-label`, `alt`, or role.
+    pub display_name: SharedString,
     pub text_snippet: SharedString,
     pub bounds: ElementBounds,
     pub page_url: SharedString,
     pub page_title: SharedString,
     pub comment: SharedString,
+    /// Optional bounded visual preview thumbnail captured right when the element was picked.
+    pub preview: Option<ElementPreview>,
+}
+
+/// Maps an HTML/SVG tag name to a plain, user-facing element noun.
+fn friendly_tag_label(tag: &str) -> &'static str {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "svg" => "Graphic",
+        "img" | "picture" => "Image",
+        "button" => "Button",
+        "a" => "Link",
+        "input" | "textarea" | "select" => "Input field",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "Heading",
+        "nav" => "Navigation",
+        "header" => "Header",
+        "footer" => "Footer",
+        "form" => "Form",
+        "table" => "Table",
+        "video" => "Video",
+        "canvas" => "Canvas",
+        "p" | "span" | "label" => "Text",
+        "li" => "List item",
+        "ul" | "ol" => "List",
+        "section" | "article" | "main" | "aside" | "div" => "Section",
+        _ => "Page element",
+    }
+}
+
+/// Extracts a clean display host from `url` (e.g. `www.google.com` or `localhost:3000`).
+fn url_display_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_owned())
+    }
+}
+
+fn clean_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl ElementAnnotation {
-    /// Compact DOM identity such as `button#save.primary`.
+    /// Compact internal DOM identity such as `button#save.primary` (for agent prompts only).
     pub fn element_badge(&self) -> String {
         let tag = if self.tag.trim().is_empty() {
             "element"
@@ -301,29 +408,53 @@ impl ElementAnnotation {
         badge
     }
 
-    /// Concise label shown on the composer chip.
+    /// Clean human-readable label for the user UI (never exposes raw CSS selectors or obfuscated classes).
+    pub fn friendly_label(&self) -> String {
+        let explicit = clean_single_line(self.display_name.as_ref());
+        if !explicit.is_empty() {
+            return truncate_name(&explicit, 36);
+        }
+        let text = clean_single_line(self.text_snippet.as_ref());
+        if !text.is_empty() {
+            return truncate_name(&text, 36);
+        }
+        friendly_tag_label(self.tag.as_ref()).to_owned()
+    }
+
+    /// Clean human-readable page title or host label for tooltips and the comment editor.
+    pub fn page_display_label(&self) -> Option<String> {
+        let title = clean_single_line(self.page_title.as_ref());
+        let host = url_display_host(self.page_url.as_ref());
+        match (title.is_empty(), host) {
+            (false, Some(host)) if !title.eq_ignore_ascii_case(&host) => {
+                Some(format!("{} · {}", truncate_name(&title, 24), host))
+            }
+            (false, _) => Some(truncate_name(&title, 36)),
+            (true, Some(host)) => Some(host),
+            (true, None) => None,
+        }
+    }
+
+    /// Concise human-readable label shown on the composer chip.
     pub fn chip_label(&self) -> String {
-        let badge = self.element_badge();
+        let label = self.friendly_label();
         let comment = self.comment.trim();
         if comment.is_empty() {
-            truncate_name(&badge, 32)
+            truncate_name(&label, 32)
         } else {
             format!(
                 "{}: {}",
-                truncate_name(&badge, 20),
+                truncate_name(&label, 18),
                 truncate_name(comment, 28)
             )
         }
     }
 
-    /// Detailed tooltip text for hovering the chip.
+    /// Accessible plain-text summary for hovering the chip (never contains raw CSS selectors).
     pub fn tooltip_text(&self) -> String {
-        let mut lines = vec![format!("Element: {}", self.selector)];
-        if !self.page_url.trim().is_empty() {
-            lines.push(format!("Page: {}", self.page_url.trim()));
-        }
-        if !self.text_snippet.trim().is_empty() {
-            lines.push(format!("Text: \"{}\"", self.text_snippet.trim()));
+        let mut lines = vec![self.friendly_label()];
+        if let Some(page) = self.page_display_label() {
+            lines.push(format!("Page: {page}"));
         }
         if !self.comment.trim().is_empty() {
             lines.push(format!("Comment: {}", self.comment.trim()));
@@ -333,7 +464,7 @@ impl ElementAnnotation {
     }
 }
 
-/// Serializes attached browser element annotations into a structured context block for the agent.
+/// Serializes attached browser element annotations into a structured internal context block for the agent.
 pub fn serialize_element_annotations(annotations: &[ElementAnnotation]) -> String {
     if annotations.is_empty() {
         return String::new();
@@ -346,6 +477,14 @@ pub fn serialize_element_annotations(annotations: &[ElementAnnotation]) -> Strin
             out.push_str(&format!("{}. `<{badge}>`\n", index + 1));
         } else {
             out.push_str(&format!("{}. `<{badge}>` (`{selector}`)\n", index + 1));
+        }
+        if let Some(tab_id) = ann
+            .tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(&format!("   - Tab: {tab_id}\n"));
         }
         let title = ann.page_title.trim();
         let url = ann.page_url.trim();
@@ -368,7 +507,39 @@ pub fn serialize_element_annotations(annotations: &[ElementAnnotation]) -> Strin
             out.push_str(&format!("   - Comment: {}\n", ann.comment.trim()));
         }
     }
+    out.push_str(
+        "Live embedded browser control: you can inspect and apply live visual/DOM changes directly in MassOrca's embedded browser using `massorca browser tabs`, `massorca browser inspect [--tab <id>] [--selector <css>]`, `massorca browser eval <js> [--tab <id>]`, or `massorca browser navigate <url> [--tab <id>]` (or edit source files if this is a local workspace app).",
+    );
     out.trim_end().to_owned()
+}
+
+/// Builds clean, human-readable user message text (no raw CSS selectors) for the chat bubble
+/// when sending browser element annotations alongside an optional typed message.
+pub fn compose_user_display_with_annotations(
+    text: &str,
+    annotations: &[ElementAnnotation],
+) -> String {
+    let trimmed = text.trim();
+    if annotations.is_empty() {
+        return text.to_owned();
+    }
+    let summary: Vec<String> = annotations
+        .iter()
+        .map(|ann| {
+            let label = ann.friendly_label();
+            let comment = ann.comment.trim();
+            if comment.is_empty() {
+                format!("[{label}]")
+            } else {
+                format!("[{label}] {comment}")
+            }
+        })
+        .collect();
+    if trimmed.is_empty() {
+        summary.join("\n")
+    } else {
+        format!("{}\n\n{trimmed}", summary.join("\n"))
+    }
 }
 
 /// Combines attached browser element annotations with the composer's draft text when sending.
@@ -750,36 +921,54 @@ mod tests {
     }
 
     #[test]
-    fn element_annotation_formats_badge_chip_and_serialized_prompt() {
+    fn element_annotation_formats_friendly_ui_and_keeps_selector_internal_for_agent() {
         let ann = ElementAnnotation {
             id: 1,
-            tag: "button".into(),
-            selector: "main > button#save-btn.primary".into(),
-            element_id: Some("save-btn".into()),
-            classes: vec!["primary".into(), "cta".into(), "extra".into()],
-            text_snippet: "Save changes".into(),
+            tab_id: Some("browser-1".into()),
+            tag: "svg".into(),
+            selector: "div#sI1XGe > div.naW5gc.uZekje:nth-of-type(1) > svg.ESTs9d".into(),
+            element_id: None,
+            classes: vec!["ESTs9d".into()],
+            display_name: "Google".into(),
+            text_snippet: "Google".into(),
             bounds: ElementBounds {
                 x: 120,
-                y: 480,
-                width: 140,
-                height: 36,
+                y: 80,
+                width: 272,
+                height: 92,
             },
-            page_url: "http://localhost:3000/settings".into(),
-            page_title: "Settings".into(),
-            comment: "Make this button larger".into(),
+            page_url: "https://www.google.com/".into(),
+            page_title: "Google".into(),
+            comment: "Change to Guugle".into(),
+            preview: None,
         };
-        assert_eq!(ann.element_badge(), "button#save-btn.primary.cta");
-        assert!(ann.chip_label().contains("Make this button larger"));
+        assert_eq!(ann.friendly_label(), "Google");
+        assert_eq!(ann.chip_label(), "Google: Change to Guugle");
+        assert!(!ann.chip_label().contains("svg.ESTs9d"));
+        assert!(!ann.chip_label().contains("sI1XGe"));
 
-        let prompt = compose_prompt_with_annotations("Please update the button style.", &[ann]);
+        let tooltip = ann.tooltip_text();
+        assert!(tooltip.contains("Google"));
+        assert!(tooltip.contains("Change to Guugle"));
+        assert!(tooltip.contains("Click to edit comment"));
+        assert!(!tooltip.contains("svg.ESTs9d"));
+        assert!(!tooltip.contains("div#sI1XGe"));
+
+        let display = compose_user_display_with_annotations("", std::slice::from_ref(&ann));
+        assert_eq!(display, "[Google] Change to Guugle");
+        assert!(!display.contains("div#sI1XGe"));
+
+        let prompt = compose_prompt_with_annotations("Please update the logo.", &[ann]);
         assert!(prompt.contains("[Browser Element Annotations]"));
-        assert!(prompt.contains("`<button#save-btn.primary.cta>`"));
-        assert!(prompt.contains("`main > button#save-btn.primary`"));
-        assert!(prompt.contains("Page: Settings (http://localhost:3000/settings)"));
-        assert!(prompt.contains("Text: \"Save changes\""));
-        assert!(prompt.contains("Bounds: x=120, y=480, 140x36"));
-        assert!(prompt.contains("Comment: Make this button larger"));
-        assert!(prompt.ends_with("Please update the button style."));
+        assert!(prompt.contains("Tab: browser-1"));
+        assert!(prompt.contains("`<svg.ESTs9d>`"));
+        assert!(prompt.contains("`div#sI1XGe > div.naW5gc.uZekje:nth-of-type(1) > svg.ESTs9d`"));
+        assert!(prompt.contains("Page: Google (https://www.google.com/)"));
+        assert!(prompt.contains("Text: \"Google\""));
+        assert!(prompt.contains("Bounds: x=120, y=80, 272x92"));
+        assert!(prompt.contains("Comment: Change to Guugle"));
+        assert!(prompt.contains("massorca browser eval"));
+        assert!(prompt.ends_with("Please update the logo."));
 
         assert_eq!(compose_prompt_with_annotations("plain", &[]), "plain");
     }

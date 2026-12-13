@@ -7,6 +7,7 @@ mod agent_routing;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
+mod browser;
 mod calendar;
 mod command_schema;
 mod config;
@@ -135,6 +136,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
     (automations::register, automations::commands::descriptors),
+    (browser::register, browser::commands::descriptors),
     (calendar::register, calendar::commands::descriptors),
     (
         orchestration::register,

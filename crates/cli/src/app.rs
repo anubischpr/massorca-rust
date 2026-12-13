@@ -285,6 +285,10 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
                 &target, autostart, command, output,
             ))
         }
+        Commands::Browser { command } => {
+            let target = globals.target()?;
+            block_on(crate::browser::execute(&target, autostart, command, output))
+        }
     }
 }
 

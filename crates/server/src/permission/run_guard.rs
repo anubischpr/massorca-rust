@@ -151,6 +151,8 @@ const READS: &[&str] = &[
     "automation.list",
     "automation.runs",
     "automation.show",
+    "browser.inspect",
+    "browser.tabs",
     "calendar.occurrences",
     "commands.describe",
     "config.get",
@@ -428,6 +430,9 @@ const HOST_WIDE: &[&str] = &[
     "agent.settings.clear",
     "agent.settings.get",
     "agent.settings.set",
+    "browser.host.register",
+    "browser.host.reply",
+    "browser.host.subscribe",
     "config.reset",
     "config.set",
     "extensions.git_cancel",
@@ -484,6 +489,14 @@ const OPEN: &[(&str, &str)] = &[
     (
         "agent.models",
         "lists a kind's models; no session, workspace or terminal",
+    ),
+    (
+        "browser.eval",
+        "evaluates JavaScript in the user's open MassOrca Desktop embedded browser tab",
+    ),
+    (
+        "browser.navigate",
+        "navigates the user's open MassOrca Desktop embedded browser tab",
     ),
     (
         "orchestration.reset",

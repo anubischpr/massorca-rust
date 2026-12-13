@@ -171,3 +171,69 @@ pub async fn execute(target: &Target, autostart: bool, output: Output) -> Result
     output.success(&schema, &text_lines(&schema));
     Ok(())
 }
+
+/// Concise agent-facing guidance explaining how to inspect and live-modify MassOrca's embedded browser.
+pub const EMBEDDED_BROWSER_GUIDE: &str = "MassOrca Desktop exposes its live embedded browser tabs via `massorca browser tabs`, `massorca browser inspect [--selector <css>] [--tab <id>]`, `massorca browser eval <js> [--tab <id>]`, and `massorca browser navigate <url> [--tab <id>]`.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use massorca_protocol::capabilities::BROWSER;
+    use serde_json::json;
+
+    #[test]
+    fn agent_context_includes_live_embedded_browser_commands() {
+        let table = CommandTable {
+            commands: vec![
+                CommandEntry {
+                    id: "browser.tabs".to_owned(),
+                    title: "List open tabs in MassOrca's embedded browser".to_owned(),
+                    method: "browser.tabs".to_owned(),
+                    capability: Some(BROWSER.to_owned()),
+                    permission: Some("read".to_owned()),
+                    args_schema: json!({"type": "object"}),
+                },
+                CommandEntry {
+                    id: "browser.navigate".to_owned(),
+                    title: "Navigate a live tab in MassOrca's embedded browser to a URL".to_owned(),
+                    method: "browser.navigate".to_owned(),
+                    capability: Some(BROWSER.to_owned()),
+                    permission: Some("workspace".to_owned()),
+                    args_schema: json!({"type": "object", "required": ["url"]}),
+                },
+                CommandEntry {
+                    id: "browser.eval".to_owned(),
+                    title: "Evaluate JavaScript in a live tab of MassOrca's embedded browser and return JSON".to_owned(),
+                    method: "browser.eval".to_owned(),
+                    capability: Some(BROWSER.to_owned()),
+                    permission: Some("workspace".to_owned()),
+                    args_schema: json!({"type": "object", "required": ["script"]}),
+                },
+                CommandEntry {
+                    id: "browser.inspect".to_owned(),
+                    title: "Inspect the page and matching DOM elements in MassOrca's embedded browser".to_owned(),
+                    method: "browser.inspect".to_owned(),
+                    capability: Some(BROWSER.to_owned()),
+                    permission: Some("read".to_owned()),
+                    args_schema: json!({"type": "object"}),
+                },
+            ],
+        };
+        let context = build(&table, &Cli::command());
+        for expected in [
+            "browser tabs",
+            "browser navigate",
+            "browser eval",
+            "browser inspect",
+        ] {
+            assert!(
+                context
+                    .commands
+                    .iter()
+                    .any(|cmd| cmd.command == expected && !cmd.local),
+                "expected `{expected}` in agent context"
+            );
+        }
+        assert!(EMBEDDED_BROWSER_GUIDE.contains("massorca browser eval"));
+    }
+}

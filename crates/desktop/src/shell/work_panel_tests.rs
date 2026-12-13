@@ -2056,10 +2056,12 @@ fn browser_find_in_page_toggles_bar_runs_search_scripts_and_updates_match_counts
         shell.browser.views[&browser_id].events_tx.clone()
     });
     events_tx
-        .send(BrowserEngineEvent::Ipc(BrowserIpcMessage::FindResult {
-            current: 2,
-            total: 5,
-        }))
+        .send(BrowserEngineEvent::Ipc(Box::new(
+            BrowserIpcMessage::FindResult {
+                current: 2,
+                total: 5,
+            },
+        )))
         .expect("events channel open");
     cx.run_until_parked();
     draw(cx);
@@ -2169,15 +2171,18 @@ fn browser_overflow_menu_hides_webview_copies_url_hard_reloads_and_clears_annota
                 c.add_element_annotation(
                     ElementAnnotation {
                         id: 0,
+                        tab_id: Some(browser_id.clone().into()),
                         tag: "div".into(),
                         selector: "#banner".into(),
                         element_id: Some("banner".into()),
                         classes: Vec::new(),
+                        display_name: "Hero".into(),
                         text_snippet: "Hero".into(),
                         bounds: ElementBounds::default(),
                         page_url: "https://example.com/app".into(),
                         page_title: "App".into(),
                         comment: "Tighten spacing".into(),
+                        preview: None,
                     },
                     cx,
                 );
@@ -2267,46 +2272,266 @@ fn browser_element_picker_toggles_and_attaches_annotation_to_active_session_comp
         shell.browser.views[&browser_id].events_tx.clone()
     });
     events_tx
-        .send(BrowserEngineEvent::Ipc(BrowserIpcMessage::PickerCancelled))
+        .send(BrowserEngineEvent::Ipc(Box::new(
+            BrowserIpcMessage::PickerCancelled,
+        )))
         .expect("events channel open");
     cx.run_until_parked();
     rig.shell.read_with(cx, |shell, _| {
         assert!(!shell.browser.tabs_by_workspace["w1"][0].picker_active);
     });
 
-    // Re-activate picker and deliver a submitted DOM element annotation over wry IPC.
+    // Re-activate picker and deliver a submitted DOM element annotation with PNG preview over wry IPC.
+    use base64::Engine as _;
+    let png_img = image::RgbaImage::from_pixel(120, 40, image::Rgba([66, 133, 244, 255]));
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(png_img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+    let preview_data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+
     click(cx, "grab");
     draw(cx);
     events_tx
-        .send(BrowserEngineEvent::Ipc(
+        .send(BrowserEngineEvent::Ipc(Box::new(
             BrowserIpcMessage::ElementAnnotated {
-                tag: "button".to_owned(),
-                selector: "nav > button#login-cta.primary".to_owned(),
-                element_id: Some("login-cta".to_owned()),
-                classes: vec!["primary".to_owned()],
-                text_snippet: "Sign in".to_owned(),
+                tag: "svg".to_owned(),
+                selector: "div#sI1XGe > div.naW5gc:nth-of-type(1) > svg.ESTs9d".to_owned(),
+                element_id: None,
+                classes: vec!["ESTs9d".to_owned()],
+                display_name: "Google".to_owned(),
+                text_snippet: "Google".to_owned(),
                 x: 420,
                 y: 24,
-                width: 96,
-                height: 36,
-                page_url: "http://localhost:3000/home".to_owned(),
-                page_title: "Home".to_owned(),
-                comment: "Increase contrast in dark mode".to_owned(),
+                width: 272,
+                height: 92,
+                page_url: "https://www.google.com/".to_owned(),
+                page_title: "Google".to_owned(),
+                comment: "Change visually to Guugle".to_owned(),
+                preview_data_url: Some(preview_data_url),
+                preview_width: 120,
+                preview_height: 40,
             },
-        ))
+        )))
         .expect("events channel open");
     cx.run_until_parked();
     draw(cx);
 
-    // Picker turns off and the annotation chip is attached to active session `s1`'s composer.
+    // Picker turns off and the annotation chip with visual preview is attached to active session `s1`'s composer.
     assert!(cx.debug_bounds("composer-annotation-chip-1").is_some());
     rig.shell.read_with(cx, |shell, cx| {
         assert!(!shell.browser.tabs_by_workspace["w1"][0].picker_active);
         let composer = shell.session_composers["s1"].entity.read(cx);
         let anns = composer.element_annotations();
         assert_eq!(anns.len(), 1);
-        assert_eq!(anns[0].selector, "nav > button#login-cta.primary");
-        assert_eq!(anns[0].comment, "Increase contrast in dark mode");
-        assert_eq!(anns[0].page_url, "http://localhost:3000/home");
+        assert_eq!(anns[0].tab_id.as_deref(), Some(browser_id.as_str()));
+        assert_eq!(anns[0].friendly_label(), "Google");
+        assert!(!anns[0].chip_label().contains("svg.ESTs9d"));
+        assert!(!anns[0].tooltip_text().contains("div#sI1XGe"));
+        assert!(anns[0].preview.is_some());
+        assert_eq!(
+            anns[0].selector,
+            "div#sI1XGe > div.naW5gc:nth-of-type(1) > svg.ESTs9d"
+        );
+        assert_eq!(anns[0].comment, "Change visually to Guugle");
+        assert_eq!(anns[0].page_url, "https://www.google.com/");
     });
+
+    // Clicking the chip opens the inline comment editor showing the visual preview (no raw CSS selector).
+    click(cx, "composer-annotation-chip-1");
+    draw(cx);
+    assert!(cx.debug_bounds("composer-annotation-editor").is_some());
+    assert!(
+        cx.debug_bounds("composer-annotation-editor-preview")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn browser_control_bridge_publishes_tabs_and_executes_navigate_eval_and_inspect(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::browser_navigation::BrowserIpcMessage;
+    use crate::service::BrowserBridgeHandle;
+    use massorca_protocol::methods::browser::{BrowserHostCommand, BrowserHostCommandKind};
+
+    let (mut rig, cx) = start_page(cx);
+    let (bridge_handle, commands_rx, mut script) = BrowserBridgeHandle::scripted();
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.attach_browser_bridge(bridge_handle, commands_rx, window, cx);
+        });
+    });
+
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+    cx.run_until_parked();
+
+    // Opening a tab publishes it to the bridge.
+    let published = script.tabs_rx.borrow().clone();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].tab_id, browser_id);
+    assert!(published[0].active);
+    assert_eq!(published[0].workspace_id.as_deref(), Some("w1"));
+
+    // Navigate command updates tab state, address bar, and replies ok.
+    script
+        .commands_tx
+        .send(BrowserHostCommand {
+            request_id: "req-nav".to_owned(),
+            tab_id: browser_id.clone(),
+            command: BrowserHostCommandKind::Navigate {
+                url: "https://www.google.com/".to_owned(),
+            },
+        })
+        .expect("send nav");
+    cx.run_until_parked();
+    draw(cx);
+
+    let nav_reply = script
+        .replies_rx
+        .try_recv()
+        .expect("navigate reply received");
+    assert_eq!(nav_reply.request_id, "req-nav");
+    assert!(nav_reply.ok);
+    assert_eq!(
+        nav_reply
+            .result
+            .as_ref()
+            .and_then(|v| v.get("url"))
+            .and_then(|v| v.as_str()),
+        Some("https://www.google.com/")
+    );
+    rig.shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.browser.views[&browser_id].address.read(cx).text(),
+            "https://www.google.com/"
+        );
+    });
+
+    // Unsafe javascript: navigate is refused cleanly.
+    script
+        .commands_tx
+        .send(BrowserHostCommand {
+            request_id: "req-bad-nav".to_owned(),
+            tab_id: browser_id.clone(),
+            command: BrowserHostCommandKind::Navigate {
+                url: "javascript:alert(1)".to_owned(),
+            },
+        })
+        .expect("send bad nav");
+    cx.run_until_parked();
+    let bad_reply = script.replies_rx.try_recv().expect("bad nav reply");
+    assert!(!bad_reply.ok);
+
+    // Eval command runs injected JS helper and resolves when WebView posts HostCommandResult IPC.
+    script
+        .commands_tx
+        .send(BrowserHostCommand {
+            request_id: "req-eval".to_owned(),
+            tab_id: browser_id.clone(),
+            command: BrowserHostCommandKind::Eval {
+                script: "document.title = 'Guugle'".to_owned(),
+            },
+        })
+        .expect("send eval");
+    cx.run_until_parked();
+
+    let events_tx = rig.shell.read_with(cx, |shell, _| {
+        let scripts = &shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .scripts_run;
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.runAgentEval(\"req-eval\"")),
+            "eval script dispatched to WebView"
+        );
+        shell.browser.views[&browser_id].events_tx.clone()
+    });
+    events_tx
+        .send(BrowserEngineEvent::Ipc(Box::new(
+            BrowserIpcMessage::HostCommandResult {
+                request_id: "req-eval".to_owned(),
+                ok: true,
+                result: Some(serde_json::json!({
+                    "url": "https://www.google.com/",
+                    "value": "Guugle"
+                })),
+                error: None,
+            },
+        )))
+        .expect("ipc send");
+    cx.run_until_parked();
+
+    let eval_reply = script.replies_rx.try_recv().expect("eval reply received");
+    assert_eq!(eval_reply.request_id, "req-eval");
+    assert!(eval_reply.ok);
+    assert_eq!(
+        eval_reply
+            .result
+            .as_ref()
+            .and_then(|v| v.get("tab_id"))
+            .and_then(|v| v.as_str()),
+        Some(browser_id.as_str())
+    );
+    assert_eq!(
+        eval_reply
+            .result
+            .as_ref()
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str()),
+        Some("Guugle")
+    );
+
+    // Inspect command runs injected inspect helper and resolves cleanly.
+    script
+        .commands_tx
+        .send(BrowserHostCommand {
+            request_id: "req-inspect".to_owned(),
+            tab_id: browser_id.clone(),
+            command: BrowserHostCommandKind::Inspect {
+                selector: Some("svg.ESTs9d".to_owned()),
+            },
+        })
+        .expect("send inspect");
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let scripts = &shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .scripts_run;
+        assert!(scripts.iter().any(|s| {
+            s.contains("window.__massorcaBrowser.runAgentInspect(\"req-inspect\", \"svg.ESTs9d\")")
+        }));
+    });
+    events_tx
+        .send(BrowserEngineEvent::Ipc(Box::new(
+            BrowserIpcMessage::HostCommandResult {
+                request_id: "req-inspect".to_owned(),
+                ok: true,
+                result: Some(serde_json::json!({
+                    "url": "https://www.google.com/",
+                    "title": "Google",
+                    "selector": "svg.ESTs9d",
+                    "match_count": 1,
+                    "elements": []
+                })),
+                error: None,
+            },
+        )))
+        .expect("ipc inspect send");
+    cx.run_until_parked();
+    let inspect_reply = script
+        .replies_rx
+        .try_recv()
+        .expect("inspect reply received");
+    assert_eq!(inspect_reply.request_id, "req-inspect");
+    assert!(inspect_reply.ok);
 }
