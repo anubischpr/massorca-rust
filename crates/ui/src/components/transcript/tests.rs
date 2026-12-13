@@ -1102,16 +1102,22 @@ fn question_card_supports_single_select_recommended_and_answered_states(cx: &mut
         }]
     );
 
-    // One-click recommended button submits the recommended option directly.
+    // One-click Skip button submits `"Skipped"`.
     asked.borrow_mut().clear();
-    click(cx, "button:question-recommended-q1");
+    click(cx, "button:question-skip-q1");
     assert_eq!(
         asked.borrow().as_slice(),
         &[TranscriptAction::AnswerQuestion {
             question_id: "q1".into(),
-            answer: "Fallback to OTP".into(),
+            answer: "Skipped".into(),
         }]
     );
+
+    // Collapse toggle hides and restores the options list cleanly.
+    click(cx, "question-toggle-q1");
+    assert!(cx.debug_bounds("question-option-q1-0").is_none());
+    click(cx, "question-toggle-q1");
+    assert!(cx.debug_bounds("question-option-q1-0").is_some());
 
     // Settling the row renders the compact answered card.
     view.update(cx, |host, cx| {
@@ -1228,9 +1234,10 @@ fn question_card_custom_field_submits_on_enter_preserves_note_on_recommended_and
         }]
     );
 
-    // Clicking `Use recommended` while a note is present keeps the note attached.
+    // Selecting the recommended option while a note is present and clicking Submit keeps the note attached.
     asked.borrow_mut().clear();
-    click(cx, "button:question-recommended-q3");
+    click(cx, "question-option-q3-0");
+    click(cx, "button:question-submit-q3");
     assert_eq!(
         asked.borrow().as_slice(),
         &[TranscriptAction::AnswerQuestion {
@@ -1251,5 +1258,6 @@ fn question_card_custom_field_submits_on_enter_preserves_note_on_recommended_and
     cx.simulate_keystrokes("enter");
     draw(cx);
     click(cx, "button:question-submit-q3");
+    click(cx, "button:question-skip-q3");
     assert!(asked.borrow().is_empty());
 }

@@ -661,6 +661,7 @@ pub struct TextField {
     leading_icon: Option<IconName>,
     comfortable: bool,
     mono: bool,
+    borderless: bool,
     clearable: bool,
     clear_when_filled: bool,
     disabled: bool,
@@ -700,6 +701,7 @@ impl fmt::Debug for TextField {
             .field("leading_icon", &self.leading_icon)
             .field("comfortable", &self.comfortable)
             .field("mono", &self.mono)
+            .field("borderless", &self.borderless)
             .field("clearable", &self.clearable)
             .field("clear_when_filled", &self.clear_when_filled)
             .field("disabled", &self.disabled)
@@ -745,6 +747,7 @@ impl TextField {
             leading_icon: None,
             comfortable: false,
             mono: false,
+            borderless: false,
             clearable: false,
             clear_when_filled: false,
             disabled: false,
@@ -802,6 +805,12 @@ impl TextField {
     /// Paths, IDs and values use the mono type style.
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    /// Omits the outer box border, background fill, and horizontal padding for inline container rows.
+    pub fn borderless(mut self) -> Self {
+        self.borderless = true;
         self
     }
 
@@ -1230,18 +1239,33 @@ impl Render for TextField {
         let focused = self.focus_handle.is_focused(window);
         let enabled = !self.disabled;
         let (outline, width) = self.outline(focused, &palette);
-        let (text_color, fill_color) = if self.disabled {
+        let (text_color, fill_color) = if self.borderless {
+            (
+                if self.disabled {
+                    palette.text.disabled
+                } else {
+                    palette.text.primary
+                },
+                Color::rgba8(0, 0, 0, 0.0),
+            )
+        } else if self.disabled {
             (palette.text.disabled, palette.fill.disabled)
         } else {
             (palette.text.primary, palette.surface.sunken)
         };
-        let inset = if self.comfortable { SPACE_3 } else { SPACE_2 };
+        let inset = if self.borderless {
+            0.0
+        } else if self.comfortable {
+            SPACE_3
+        } else {
+            SPACE_2
+        };
         let height = if self.comfortable {
             SIZE_CONTROL_COMFORTABLE
         } else {
             SIZE_CONTROL_DEFAULT
         };
-        let field = div()
+        let mut field = div()
             .group(FIELD_GROUP)
             .key_context(KEY_CONTEXT)
             .when(enabled, |field| {
@@ -1281,17 +1305,20 @@ impl Render for TextField {
             .gap(px(SPACE_2))
             .h(px(height))
             .w_full()
-            .px(px(inset - (width - 1.)))
-            .rounded(px(RADIUS_MD))
             .bg(fill_color)
-            .border_color(outline)
             .text_color(text_color)
             .text_style(if self.mono { TYPE_MONO } else { TYPE_BODY });
-        let field = if width > 1. {
-            field.border_2()
-        } else {
-            field.border_1()
-        };
+        if !self.borderless {
+            field = field
+                .px(px(inset - (width - 1.)))
+                .rounded(px(RADIUS_MD))
+                .border_color(outline);
+            field = if width > 1. {
+                field.border_2()
+            } else {
+                field.border_1()
+            };
+        }
         let icon_color = if self.disabled {
             palette.text.disabled
         } else {

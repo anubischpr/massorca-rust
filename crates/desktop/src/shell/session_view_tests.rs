@@ -2049,10 +2049,15 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
     cx.run_until_parked();
 
     // First attempt fails: card recovers back to Pending and reports a session notice.
-    let rec = cx
-        .debug_bounds("button:question-recommended-plan-1-q-0")
-        .expect("recommended button bounds");
-    cx.simulate_click(rec.center(), Modifiers::none());
+    let opt = cx
+        .debug_bounds("question-option-plan-1-q-0-0")
+        .expect("option bounds");
+    cx.simulate_click(opt.center(), Modifiers::none());
+    cx.run_until_parked();
+    let submit = cx
+        .debug_bounds("button:question-submit-plan-1-q-0")
+        .expect("submit button bounds");
+    cx.simulate_click(submit.center(), Modifiers::none());
     cx.run_until_parked();
 
     let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
@@ -2073,10 +2078,10 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
     );
 
     // Retry succeeds via agent.queue: card settles immediately without waiting for UserMessage stream echo.
-    let rec_retry = cx
-        .debug_bounds("button:question-recommended-plan-1-q-0")
-        .expect("recommended button bounds on retry");
-    cx.simulate_click(rec_retry.center(), Modifiers::none());
+    let submit_retry = cx
+        .debug_bounds("button:question-submit-plan-1-q-0")
+        .expect("submit button bounds on retry");
+    cx.simulate_click(submit_retry.center(), Modifiers::none());
     cx.run_until_parked();
     let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
         panic!("retry must call agent.queue");

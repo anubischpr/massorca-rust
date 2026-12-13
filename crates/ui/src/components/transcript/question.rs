@@ -1,27 +1,33 @@
 //! Interactive `massorca-question` card for chat transcripts: renders structured single- or
 //! multi-select questions emitted by `/massorca:grill-me`, `/massorca:plan`, or any assistant
-//! turn, with an optional custom answer input and a settled summary once answered.
+//! turn, with 16 px rounded corners, numbered pill-contoured options, inline custom answer row,
+//! and Skip / Submit actions.
 
 use std::collections::BTreeSet;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, ElementId, Entity, Render, SharedString, Subscription,
-    Window, div, px,
+    AnyElement, App, Context, CursorStyle, Div, ElementId, Entity, Render, SharedString,
+    Subscription, Window, div, px,
 };
 
-use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::badge::{Badge, BadgeTone};
-use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM,
-    TYPE_BODY_STRONG, TYPE_CAPTION,
+    Color, Palette, RADIUS_FULL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_LABEL,
 };
 
 use super::{TranscriptAction, TranscriptActionHandler};
+
+/// Corner radius of the interactive question card (`16 px`).
+const CARD_RADIUS: f32 = 16.0;
+/// Corner radius for multi-line option rows that include a description.
+const DESCRIBED_PILL_RADIUS: f32 = 20.0;
+/// Fully transparent color for unselected option pills and borders.
+const TRANSPARENT: Color = Color::rgba8(0, 0, 0, 0.0);
 
 /// One selectable option inside a [`QuestionRow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +134,7 @@ struct QuestionCardView {
     host_unreachable: Option<SharedString>,
     on_action: Option<TranscriptActionHandler>,
     selected: BTreeSet<usize>,
+    collapsed: bool,
     custom_field: Entity<TextField>,
     _field_sub: Subscription,
 }
@@ -146,7 +153,8 @@ impl QuestionCardView {
             || question.state != QuestionState::Pending;
         let custom_field = cx.new(|cx| {
             TextField::new(cx)
-                .placeholder("Or write a custom answer / add a note...")
+                .placeholder("Other (write your answer)")
+                .borderless()
                 .disabled(initially_locked)
         });
         let _field_sub = cx.subscribe_in(
@@ -163,6 +171,7 @@ impl QuestionCardView {
             host_unreachable,
             on_action,
             selected: BTreeSet::new(),
+            collapsed: false,
             custom_field,
             _field_sub,
         }
@@ -239,32 +248,15 @@ impl QuestionCardView {
         }
     }
 
-    fn submit_recommended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.locked() {
             return;
         }
-        let Some((ix, _)) = self
-            .question
-            .options
-            .iter()
-            .enumerate()
-            .find(|(_, opt)| opt.recommended)
-        else {
-            return;
-        };
-        self.selected.clear();
-        self.selected.insert(ix);
-        let custom = self.custom_field.read(cx).text().to_owned();
-        let Some(answer) = format_question_answer(&self.question.options, &self.selected, &custom)
-        else {
-            return;
-        };
-        cx.notify();
         if let Some(handler) = self.on_action.clone() {
             handler(
                 TranscriptAction::AnswerQuestion {
                     question_id: self.question.question_id.clone(),
-                    answer: answer.into(),
+                    answer: "Skipped".into(),
                 },
                 window,
                 cx,
@@ -281,12 +273,7 @@ impl Render for QuestionCardView {
         let sending = self.question.state == QuestionState::Sending;
         let custom_non_empty = !self.custom_field.read(cx).text().trim().is_empty();
         let can_submit = !locked && (!self.selected.is_empty() || custom_non_empty);
-        let has_recommended = !self.question.multi
-            && self
-                .question
-                .options
-                .iter()
-                .any(|option| option.recommended);
+        let other_number = self.question.options.len() + 1;
 
         let options_list = div().flex().flex_col().gap(px(SPACE_1)).children(
             self.question
@@ -296,7 +283,12 @@ impl Render for QuestionCardView {
                 .map(|(ix, option)| {
                     let checked = self.selected.contains(&ix);
                     let opt_id = id.clone();
-                    let indicator = option_indicator(self.question.multi, checked, p);
+                    let pill_radius = if option.description.is_some() {
+                        DESCRIBED_PILL_RADIUS
+                    } else {
+                        RADIUS_FULL
+                    };
+                    let badge = number_badge(ix + 1, self.question.multi && checked, checked, p);
                     div()
                         .id(ElementId::Name(SharedString::from(format!(
                             "question-opt-{id}-{ix}"
@@ -305,28 +297,34 @@ impl Render for QuestionCardView {
                         .flex()
                         .items_start()
                         .gap(px(SPACE_2))
-                        .px(px(SPACE_2))
-                        .py(px(SPACE_2))
-                        .rounded(px(RADIUS_MD))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(pill_radius))
                         .border_1()
                         .border_color(if checked {
-                            p.accent.default
+                            p.border.strong
                         } else {
-                            p.border.subtle
+                            TRANSPARENT
                         })
                         .bg(if checked {
                             p.fill.selected_raised
                         } else {
-                            p.surface.raised
+                            TRANSPARENT
                         })
                         .when(!locked, |row| {
                             row.cursor(CursorStyle::PointingHand)
-                                .hover(|style| style.bg(p.fill.hover_raised))
+                                .hover(|style| {
+                                    if checked {
+                                        style.bg(p.fill.selected_raised)
+                                    } else {
+                                        style.bg(p.fill.hover_raised)
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_option(ix, cx);
                                 }))
                         })
-                        .child(div().pt(px(2.0)).child(indicator))
+                        .child(div().pt(px(1.0)).child(badge))
                         .child(
                             div()
                                 .flex_1()
@@ -347,7 +345,11 @@ impl Render for QuestionCardView {
                                                 } else {
                                                     TYPE_BODY_SM
                                                 })
-                                                .text_color(p.text.primary)
+                                                .text_color(if checked {
+                                                    p.text.primary
+                                                } else {
+                                                    p.text.secondary
+                                                })
                                                 .child(option.label.clone()),
                                         )
                                         .when(option.recommended, |row| {
@@ -368,168 +370,268 @@ impl Render for QuestionCardView {
                 }),
         );
 
-        let view_for_rec = cx.entity().downgrade();
-        let view_for_submit = cx.entity().downgrade();
-        let rec_id = id.clone();
+        let skip_id = id.clone();
+        let skip_sel = id.clone();
         let submit_id = id.clone();
-        let actions = div()
+        let submit_sel = id.clone();
+        let custom_id = id.clone();
+        let toggle_id = id.clone();
+        let toggle_sel = id.clone();
+        let card_id = id.clone();
+
+        let bottom_row = div()
             .flex()
             .items_center()
-            .justify_end()
             .gap(px(SPACE_2))
-            .when(has_recommended, |row| {
-                row.child(
-                    Button::new(format!("question-recommended-{rec_id}"), "Use recommended")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .disabled(locked)
-                        .on_click(move |window, cx| {
-                            let _ = view_for_rec.update(cx, |card, cx| {
-                                card.submit_recommended(window, cx);
-                            });
-                        }),
-                )
-            })
             .child(
-                Button::new(
-                    format!("question-submit-{submit_id}"),
-                    if sending { "Sending…" } else { "Send answer" },
-                )
-                .variant(ButtonVariant::Primary)
-                .size(ButtonSize::Compact)
-                .disabled(!can_submit)
-                .on_click(move |window, cx| {
-                    let _ = view_for_submit.update(cx, |card, cx| {
-                        card.submit_current(window, cx);
-                    });
-                }),
+                div()
+                    .debug_selector(move || format!("question-custom-{custom_id}"))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .px(px(12.0))
+                    .py(px(2.0))
+                    .rounded(px(RADIUS_FULL))
+                    .border_1()
+                    .border_color(if custom_non_empty {
+                        p.border.strong
+                    } else {
+                        TRANSPARENT
+                    })
+                    .bg(if custom_non_empty {
+                        p.fill.selected_raised
+                    } else {
+                        TRANSPARENT
+                    })
+                    .child(number_badge(other_number, false, custom_non_empty, p))
+                    .child(div().flex_1().min_w_0().child(self.custom_field.clone())),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "question-skip-{skip_id}"
+                            ))))
+                            .debug_selector(move || format!("button:question-skip-{skip_sel}"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(px(RADIUS_FULL))
+                            .text_style(TYPE_LABEL)
+                            .text_color(if locked {
+                                p.text.disabled
+                            } else {
+                                p.text.secondary
+                            })
+                            .when(!locked, |btn| {
+                                btn.cursor(CursorStyle::PointingHand)
+                                    .hover(|style| {
+                                        style.bg(p.fill.hover_raised).text_color(p.text.primary)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_skip(window, cx);
+                                    }))
+                            })
+                            .child("Skip"),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "question-submit-{submit_id}"
+                            ))))
+                            .debug_selector(move || format!("button:question-submit-{submit_sel}"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(30.0))
+                            .px(px(14.0))
+                            .rounded(px(RADIUS_FULL))
+                            .text_style(TYPE_LABEL)
+                            .bg(if can_submit {
+                                p.accent.r#default
+                            } else {
+                                p.fill.disabled
+                            })
+                            .text_color(if can_submit {
+                                p.text.on_accent
+                            } else {
+                                p.text.disabled
+                            })
+                            .when(can_submit, |btn| {
+                                btn.cursor(CursorStyle::PointingHand)
+                                    .hover(|style| style.bg(p.accent.hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_current(window, cx);
+                                    }))
+                            })
+                            .child(if sending { "Sending…" } else { "Submit ↵" }),
+                    ),
             );
 
-        let card_id = id.clone();
-        let custom_id = id.clone();
+        let header_row = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .pt(px(2.0))
+                            .child(
+                                Icon::new(IconName::CircleHelp)
+                                    .size(IconSize::Small)
+                                    .color(p.text.secondary),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.0))
+                                    .right(px(-1.0))
+                                    .size(px(5.0))
+                                    .rounded(px(RADIUS_FULL))
+                                    .bg(p.accent.r#default),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .text_style(TYPE_BODY_STRONG)
+                                    .text_color(p.text.primary)
+                                    .child(self.question.prompt.clone()),
+                            )
+                            .when(self.question.multi, |row| {
+                                row.child(Badge::text("Multi-select").tone(BadgeTone::Neutral))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "question-toggle-{toggle_id}"
+                    ))))
+                    .debug_selector(move || format!("question-toggle-{toggle_sel}"))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(px(RADIUS_FULL))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|style| style.bg(p.fill.hover_raised))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.collapsed = !this.collapsed;
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if self.collapsed {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::Small)
+                        .color(p.text.secondary),
+                    ),
+            );
+
         div()
             .debug_selector(move || format!("question-card-{card_id}"))
             .flex()
             .flex_col()
             .gap(px(SPACE_2))
-            .p(px(SPACE_3))
-            .rounded(px(RADIUS_LG))
-            .bg(p.agent.waiting_bg)
+            .px(px(16.0))
+            .py(px(14.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(p.surface.raised)
             .border_1()
-            .border_color(p.border.subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_2))
-                    .child(
+            .border_color(p.border.default)
+            .child(header_row)
+            .when(!self.collapsed, |card| {
+                card.when_some(self.question.context.clone(), |card, context| {
+                    card.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .child(
-                                AgentStatus::new(AgentState::Waiting).size(AgentStatusSize::Medium),
-                            )
-                            .child(
-                                div()
-                                    .text_style(TYPE_CAPTION)
-                                    .text_color(p.agent.waiting)
-                                    .child("Waiting for your answer"),
-                            ),
+                            .pl(px(24.0))
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.secondary)
+                            .child(context),
                     )
-                    .when(self.question.multi, |row| {
-                        row.child(Badge::text("Multi-select").tone(BadgeTone::Neutral))
-                    }),
-            )
-            .child(
-                div()
-                    .text_style(TYPE_BODY_STRONG)
-                    .text_color(p.text.primary)
-                    .child(self.question.prompt.clone()),
-            )
-            .when_some(self.question.context.clone(), |card, context| {
-                card.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.secondary)
-                        .child(context),
-                )
+                })
+                .when(!self.question.options.is_empty(), |card| {
+                    card.child(options_list)
+                })
+                .child(bottom_row)
+                .when_some(self.host_unreachable.clone(), |card, host| {
+                    card.child(
+                        div()
+                            .pl(px(12.0))
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.secondary)
+                            .child(format!(
+                                "Can't reach {host}. Your answer would not reach the agent."
+                            )),
+                    )
+                })
             })
-            .when(!self.question.options.is_empty(), |card| {
-                card.child(options_list)
-            })
-            .child(
-                div()
-                    .debug_selector(move || format!("question-custom-{custom_id}"))
-                    .child(self.custom_field.clone()),
-            )
-            .when_some(self.host_unreachable.clone(), |card, host| {
-                card.child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.secondary)
-                        .child(format!(
-                            "Can't reach {host}. Your answer would not reach the agent."
-                        )),
-                )
-            })
-            .child(actions)
     }
 }
 
-fn option_indicator(multi: bool, checked: bool, p: Palette) -> AnyElement {
-    if multi {
-        div()
-            .flex_none()
-            .size(px(14.0))
-            .rounded(px(RADIUS_SM))
-            .border_1()
-            .border_color(if checked {
-                p.accent.default
-            } else {
-                p.border.default
-            })
-            .bg(if checked {
-                p.accent.default
-            } else {
-                p.surface.canvas
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(checked, |box_el| {
-                box_el.child(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(p.text.on_accent),
-                )
-            })
-            .into_any_element()
+fn number_badge(number: usize, show_check: bool, active: bool, p: Palette) -> Div {
+    let badge = div()
+        .flex_none()
+        .size(px(20.0))
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(if active {
+            p.border.strong
+        } else {
+            p.border.subtle
+        })
+        .bg(if active {
+            p.accent.subtle_raised
+        } else {
+            p.surface.sunken
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_style(TYPE_CAPTION);
+    if show_check {
+        badge.child(
+            Icon::new(IconName::Check)
+                .size(IconSize::XSmall)
+                .color(p.accent.fg),
+        )
     } else {
-        div()
-            .flex_none()
-            .size(px(14.0))
-            .rounded(px(RADIUS_FULL))
-            .border_1()
-            .border_color(if checked {
-                p.accent.default
+        badge
+            .text_color(if active {
+                p.accent.fg
             } else {
-                p.border.default
+                p.text.secondary
             })
-            .bg(p.surface.canvas)
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(checked, |ring| {
-                ring.child(
-                    div()
-                        .size(px(6.0))
-                        .rounded(px(RADIUS_FULL))
-                        .bg(p.accent.default),
-                )
-            })
-            .into_any_element()
+            .child(number.to_string())
     }
 }
 
@@ -540,9 +642,9 @@ fn answered_card(id: &SharedString, question: &QuestionRow, p: Palette) -> AnyEl
         .flex()
         .flex_col()
         .gap(px(SPACE_1))
-        .px(px(SPACE_3))
-        .py(px(SPACE_2))
-        .rounded(px(RADIUS_LG))
+        .px(px(16.0))
+        .py(px(10.0))
+        .rounded(px(CARD_RADIUS))
         .bg(p.surface.raised)
         .border_1()
         .border_color(p.border.subtle)
