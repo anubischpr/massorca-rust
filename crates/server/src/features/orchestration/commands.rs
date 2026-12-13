@@ -23,27 +23,27 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "orchestration.run-create",
-            "Create an orchestration run and bind the calling coordinator terminal to it",
+            "Create an orchestration run and bind the calling coordinator terminal or session to it",
             "orchestration.run_create",
             object(
                 &[],
-                json!({ "title": text, "terminal": text, "request_id": text }),
+                json!({ "title": text, "terminal": text, "session_id": text, "project": text, "workspace": text, "request_id": text }),
             ),
         ),
         command(
             "orchestration.run-use",
-            "Bind the calling coordinator terminal to an existing orchestration run",
+            "Bind the calling coordinator terminal or session to an existing orchestration run",
             "orchestration.run_use",
             object(
-                &["run", "terminal"],
-                json!({ "run": text, "terminal": text, "request_id": text }),
+                &["run"],
+                json!({ "run": text, "terminal": text, "session_id": text, "request_id": text }),
             ),
         ),
         command(
             "orchestration.run-current",
-            "Show the orchestration run the calling terminal is bound to",
+            "Show the orchestration run the calling terminal or session is bound to",
             "orchestration.run_current",
-            object(&["terminal"], json!({ "terminal": text })),
+            object(&[], json!({ "terminal": text, "session_id": text })),
         ),
         command(
             "orchestration.run-list",
@@ -63,7 +63,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "orchestration.task_create",
             object(
                 &["title"],
-                json!({ "run": text, "terminal": text, "title": text, "body": text, "request_id": text }),
+                json!({ "run": text, "terminal": text, "session_id": text, "title": text, "body": text, "request_id": text }),
             ),
         ),
         command(
@@ -72,7 +72,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "orchestration.task_list",
             object(
                 &[],
-                json!({ "run": text, "terminal": text, "status": { "type": "string", "enum": STATUSES } }),
+                json!({ "run": text, "terminal": text, "session_id": text, "status": { "type": "string", "enum": STATUSES } }),
             ),
         ),
         command(

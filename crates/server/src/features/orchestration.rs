@@ -1,8 +1,10 @@
 //! Orchestration Runs (`orchestration.*`, capability `orchestration/1`, CLI-12, decision 0190): Runs, their tasks, the
-//! coordinator terminals bound to them, and the request receipts that resolve a lost mutation response. Apart from the
-//! Bot Teams Board (`task.*`, decision 0072): no Board row is read or written here.
+//! coordinator terminals or sessions bound to them, and the request receipts that resolve a lost mutation response.
+//! Apart from the Bot Teams Board (`task.*`, decision 0072): no Board row is read or written here.
 
 pub(super) mod commands;
+
+use std::sync::Arc;
 
 use massorca_core_store::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
@@ -92,13 +94,11 @@ fn capped(text: String, max: usize, what: &str) -> Result<String, ErrorBody> {
     Ok(text)
 }
 
-/// A terminal the host knows, live or exited; a coordinator binds the terminal it runs in. An agent run binds only a
-/// terminal of its own project (decision 0191).
-async fn known_terminal(
+/// Looks up `terminal` on this host and returns its `(terminal_id, workspace_id)`.
+async fn lookup_terminal(
     ctx: &RequestCtx,
     terminal: Option<String>,
-    method: &str,
-) -> Result<Option<String>, ErrorBody> {
+) -> Result<Option<(String, String)>, ErrorBody> {
     let Some(terminal) = optional_text(terminal) else {
         return Ok(None);
     };
@@ -108,23 +108,10 @@ async fn known_terminal(
             format!("no terminal `{terminal}` on this host"),
         ));
     };
-    if ctx.principal.run().is_some() {
-        let workspace_id = info.workspace_id;
-        let method = method.to_owned();
-        let principal = ctx.principal.clone();
-        blocking(ctx, move |store, _agents| {
-            let project = store
-                .get_workspace(&workspace_id)
-                .map_err(store_error)?
-                .map(|workspace| workspace.project_id);
-            binding_scope(&principal, &method, &workspace_id, project.as_deref())
-        })
-        .await?;
-    }
-    Ok(Some(terminal))
+    Ok(Some((terminal, info.workspace_id)))
 }
 
-/// Whether `principal` may bind a terminal of `workspace` to a Run: an agent run only one in its scope.
+/// Whether `principal` may bind a terminal or session of `workspace` to a Run: an agent run only one in its scope.
 fn binding_scope(
     principal: &Principal,
     method: &str,
@@ -132,6 +119,32 @@ fn binding_scope(
     project: Option<&str>,
 ) -> Result<(), ErrorBody> {
     require_run_scope(principal, method, Some(workspace), project)
+}
+
+/// Enforces `require_run_scope` on a receipt's `run_id` for `Principal::Run`. Refuses host-wide (`run_id: None`) or
+/// missing/deleted runs fail-closed.
+fn require_receipt_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    receipt: &OrchestrationRequestRow,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let row = receipt
+        .run_id
+        .as_deref()
+        .and_then(|id| store.orchestration_run(id).ok().flatten());
+    match row {
+        Some(run) => require_run_scope(
+            principal,
+            method,
+            run.base_workspace_id.as_deref(),
+            run.project_id.as_deref(),
+        ),
+        None => require_run_scope(principal, method, None, None),
+    }
 }
 
 /// The SHA-256 of a mutation's parameters in a fixed form, so a reused id with other parameters is told apart.
@@ -207,6 +220,7 @@ fn run_answer(
     receipt: &OrchestrationRequestRow,
     repeated: bool,
     terminal: Option<String>,
+    session_id: Option<String>,
 ) -> Result<RunMutation, ErrorBody> {
     let run = store
         .orchestration_run(receipt.run_id.as_deref().unwrap_or_default())
@@ -218,6 +232,7 @@ fn run_answer(
         record_gone: run.is_none(),
         run,
         terminal,
+        session_id,
     })
 }
 
@@ -240,9 +255,17 @@ fn task_answer(
     })
 }
 
-/// The terminal a run create bound, kept in its receipt.
+/// The terminal a run create or run use bound, kept in its receipt.
 fn bound_terminal(receipt: &OrchestrationRequestRow) -> Option<String> {
     Some(receipt.detail.clone()).filter(|bound| !bound.is_empty())
+}
+
+fn bound_session_from_use(receipt: &OrchestrationRequestRow) -> Option<String> {
+    if receipt.detail.is_empty() {
+        receipt.subject_id.clone()
+    } else {
+        None
+    }
 }
 
 fn run_not_found(run: &str) -> ErrorBody {
@@ -263,6 +286,8 @@ fn run_view(row: OrchestrationRunRow) -> OrchestrationRun {
     OrchestrationRun {
         id: row.id,
         title: row.title,
+        project_id: row.project_id,
+        base_workspace_id: row.base_workspace_id,
         created_at_ms: row.created_at,
     }
 }
@@ -279,35 +304,47 @@ fn task_view(row: OrchestrationTaskRow) -> RunTask {
     }
 }
 
-fn stored_run(store: &Store, run: &str) -> Result<OrchestrationRun, ErrorBody> {
+fn stored_run_row(store: &Store, run: &str) -> Result<OrchestrationRunRow, ErrorBody> {
     store
         .orchestration_run(run)
         .map_err(store_error)?
-        .map(run_view)
         .ok_or_else(|| run_not_found(run))
 }
 
-/// The Run a selector names: `run` by id, else the Run `terminal` is bound to.
-fn selected_run(store: &Store, selector: &RunSelector) -> Result<OrchestrationRun, ErrorBody> {
+/// The Run a selector names: `run` by id, else the Run `terminal` or `session_id` is bound to.
+fn selected_run_row(
+    store: &Store,
+    selector: &RunSelector,
+) -> Result<OrchestrationRunRow, ErrorBody> {
     if let Some(run) = optional_text(selector.run.clone()) {
-        return stored_run(store, &run);
+        return stored_run_row(store, &run);
     }
-    let Some(terminal) = optional_text(selector.terminal.clone()) else {
-        return Err(ErrorBody::new(
-            codes::ORCHESTRATION_NOT_BOUND,
-            "no run named: pass a run id, or call from a terminal bound to a run",
-        ));
-    };
-    store
-        .orchestration_bound_run(&terminal)
-        .map_err(store_error)?
-        .map(run_view)
-        .ok_or_else(|| {
-            ErrorBody::new(
-                codes::ORCHESTRATION_NOT_BOUND,
-                format!("terminal `{terminal}` is bound to no orchestration run"),
-            )
-        })
+    if let Some(terminal) = optional_text(selector.terminal.clone()) {
+        return store
+            .orchestration_bound_run(&terminal)
+            .map_err(store_error)?
+            .ok_or_else(|| {
+                ErrorBody::new(
+                    codes::ORCHESTRATION_NOT_BOUND,
+                    format!("terminal `{terminal}` is bound to no orchestration run"),
+                )
+            });
+    }
+    if let Some(session_id) = optional_text(selector.session_id.clone()) {
+        return store
+            .orchestration_bound_run_by_session(&session_id)
+            .map_err(store_error)?
+            .ok_or_else(|| {
+                ErrorBody::new(
+                    codes::ORCHESTRATION_NOT_BOUND,
+                    format!("session `{session_id}` is bound to no orchestration run"),
+                )
+            });
+    }
+    Err(ErrorBody::new(
+        codes::ORCHESTRATION_NOT_BOUND,
+        "no run named: pass a run id, or call from a terminal or session bound to a run",
+    ))
 }
 
 /// A status a caller may set: one of the six, never a newer peer's word this build does not know.
@@ -322,71 +359,214 @@ fn settable(status: RunTaskStatus) -> Result<RunTaskStatus, ErrorBody> {
     Ok(status)
 }
 
+fn workspace_project(store: &Store, workspace_id: &str) -> Result<Option<String>, ErrorBody> {
+    Ok(store
+        .get_workspace(workspace_id)
+        .map_err(store_error)?
+        .map(|workspace| workspace.project_id))
+}
+
 async fn run_create(ctx: RequestCtx, params: RunCreateParams) -> Result<RunMutation, ErrorBody> {
     let request = request_id_of(params.request_id)?;
     let title = optional_text(params.title).unwrap_or_default();
     let title = capped(title, MAX_TITLE_LEN, "title")?;
+    let project_param = optional_text(params.project);
+    let workspace_param = optional_text(params.workspace);
+    let session_param = optional_text(params.session_id);
+
     // The binding is who calls, not what is asked: a retry from elsewhere is the same request.
-    let hash = params_hash(&json!({ "title": title }));
+    let mut hash_obj = serde_json::Map::from_iter([("title".to_owned(), json!(title))]);
+    if let Some(project) = &project_param {
+        hash_obj.insert("project".to_owned(), json!(project));
+    }
+    if let Some(workspace) = &workspace_param {
+        hash_obj.insert("workspace".to_owned(), json!(workspace));
+    }
+    let hash = params_hash(&Value::Object(hash_obj));
     let method = orchestration::RUN_CREATE;
+
     let (looked, looked_hash) = (request.clone(), hash.clone());
+    let principal = ctx.principal.clone();
     let first = blocking(&ctx, move |store, _agents| {
         let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
             return Ok(None);
         };
+        require_receipt_scope(store, &principal, method, &receipt)?;
         let terminal = bound_terminal(&receipt);
-        run_answer(store, looked, &receipt, true, terminal).map(Some)
+        run_answer(store, looked, &receipt, true, terminal, None).map(Some)
     })
     .await?;
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, params.terminal, method).await?;
+
+    let term_resolved = lookup_terminal(&ctx, params.terminal).await?;
+    let principal = ctx.principal.clone();
+    let workspaces = Arc::clone(&ctx.state.workspaces);
+    let host_agents = ctx.state.agents.clone();
     blocking(&ctx, move |store, _agents| {
+        let mut resolved_project: Option<String> = None;
+        let mut merge_project = |candidate: Option<String>| -> Result<(), ErrorBody> {
+            if let Some(proj) = candidate {
+                if let Some(existing) = &resolved_project {
+                    if existing != &proj {
+                        return Err(invalid(
+                            "terminal, session_id, workspace, and project must belong to the same project",
+                        ));
+                    }
+                } else {
+                    resolved_project = Some(proj);
+                }
+            }
+            Ok(())
+        };
+
+        let explicit_ws = match workspace_param {
+            Some(sel) => {
+                let ws = workspaces.show_workspace(&sel).map_err(ErrorBody::from)?;
+                require_run_scope(&principal, method, Some(&ws.id), Some(&ws.project_id))?;
+                merge_project(Some(ws.project_id.clone()))?;
+                Some(ws)
+            }
+            None => None,
+        };
+
+        if let Some(sel) = project_param {
+            let proj = workspaces.show_project(&sel).map_err(ErrorBody::from)?;
+            require_run_scope(
+                &principal,
+                method,
+                explicit_ws.as_ref().map(|ws| ws.id.as_str()),
+                Some(&proj.id),
+            )?;
+            merge_project(Some(proj.id))?;
+        }
+
+        let (terminal, term_ws) = match term_resolved {
+            Some((term_id, ws_id)) => {
+                let term_proj = workspace_project(store, &ws_id)?;
+                binding_scope(&principal, method, &ws_id, term_proj.as_deref())?;
+                merge_project(term_proj)?;
+                (Some(term_id), Some(ws_id))
+            }
+            None => (None, None),
+        };
+
+        let (session_id, sess_ws) = match session_param {
+            Some(sel) => {
+                let session = host_agents.show(&sel).map_err(ErrorBody::from)?;
+                let sess_proj = workspace_project(store, &session.workspace_id)?;
+                binding_scope(&principal, method, &session.workspace_id, sess_proj.as_deref())?;
+                merge_project(sess_proj)?;
+                (Some(session.id), Some(session.workspace_id))
+            }
+            None => (None, None),
+        };
+
+        let base_workspace_id = explicit_ws.map(|ws| ws.id).or(term_ws).or(sess_ws);
+        require_run_scope(
+            &principal,
+            method,
+            base_workspace_id.as_deref(),
+            resolved_project.as_deref(),
+        )?;
+
         let now = now_ms();
         let run = OrchestrationRunRow {
             id: new_id(),
             title,
+            project_id: resolved_project,
+            base_workspace_id,
             created_at: now,
         };
-        let change = OrchestrationChange::CreateRun { run, terminal };
+        let change = OrchestrationChange::CreateRun {
+            run,
+            terminal,
+            session_id: session_id.clone(),
+        };
         let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
         let terminal = bound_terminal(&receipt);
-        run_answer(store, request, &receipt, repeated, terminal)
+        run_answer(store, request, &receipt, repeated, terminal, session_id)
     })
     .await
 }
 
 async fn run_use(ctx: RequestCtx, params: RunUseParams) -> Result<RunMutation, ErrorBody> {
     let request = request_id_of(params.request_id)?;
-    let Some(terminal) = optional_text(Some(params.terminal)) else {
-        return Err(invalid("terminal must not be empty"));
+    let terminal_param = optional_text(params.terminal);
+    let session_param = optional_text(params.session_id);
+    if terminal_param.is_none() && session_param.is_none() {
+        return Err(invalid("either terminal or session_id must not be empty"));
+    }
+    let hash = match (&terminal_param, &session_param) {
+        (Some(terminal), None) => params_hash(&json!({ "run": params.run, "terminal": terminal })),
+        _ => params_hash(&json!({
+            "run": params.run,
+            "terminal": terminal_param,
+            "session_id": session_param,
+        })),
     };
-    let hash = params_hash(&json!({ "run": params.run, "terminal": terminal }));
     let method = orchestration::RUN_USE;
     let (looked, looked_hash) = (request.clone(), hash.clone());
+    let principal = ctx.principal.clone();
     let first = blocking(&ctx, move |store, _agents| {
         let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
             return Ok(None);
         };
-        let terminal = receipt.subject_id.clone();
-        run_answer(store, looked, &receipt, true, terminal).map(Some)
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        let terminal = bound_terminal(&receipt);
+        let session_id = bound_session_from_use(&receipt);
+        run_answer(store, looked, &receipt, true, terminal, session_id).map(Some)
     })
     .await?;
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, Some(terminal), method)
-        .await?
-        .unwrap_or_default();
+
+    let term_resolved = lookup_terminal(&ctx, terminal_param).await?;
+    let principal = ctx.principal.clone();
+    let host_agents = ctx.state.agents.clone();
     blocking(&ctx, move |store, _agents| {
+        let terminal = match term_resolved {
+            Some((term_id, ws_id)) => {
+                let term_proj = workspace_project(store, &ws_id)?;
+                binding_scope(&principal, method, &ws_id, term_proj.as_deref())?;
+                Some(term_id)
+            }
+            None => None,
+        };
+        let session_id = match session_param {
+            Some(sel) => {
+                let session = host_agents.show(&sel).map_err(ErrorBody::from)?;
+                let sess_proj = workspace_project(store, &session.workspace_id)?;
+                binding_scope(
+                    &principal,
+                    method,
+                    &session.workspace_id,
+                    sess_proj.as_deref(),
+                )?;
+                Some(session.id)
+            }
+            None => None,
+        };
+
+        let target_run = stored_run_row(store, &params.run)?;
+        require_run_scope(
+            &principal,
+            method,
+            target_run.base_workspace_id.as_deref(),
+            target_run.project_id.as_deref(),
+        )?;
+
         let change = OrchestrationChange::UseRun {
             run_id: params.run,
             terminal,
+            session_id: session_id.clone(),
         };
         let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
-        let terminal = receipt.subject_id.clone();
-        run_answer(store, request, &receipt, repeated, terminal)
+        let terminal = bound_terminal(&receipt);
+        let session_id = session_id.or_else(|| bound_session_from_use(&receipt));
+        run_answer(store, request, &receipt, repeated, terminal, session_id)
     })
     .await
 }
@@ -395,19 +575,79 @@ async fn run_current(
     ctx: RequestCtx,
     params: RunCurrentParams,
 ) -> Result<OrchestrationRun, ErrorBody> {
+    let terminal_param = optional_text(params.terminal);
+    let session_param = optional_text(params.session_id);
+    if terminal_param.is_none() && session_param.is_none() {
+        return Err(ErrorBody::new(
+            codes::ORCHESTRATION_NOT_BOUND,
+            "pass terminal or session_id to look up the bound orchestration run",
+        ));
+    }
+
+    let method = orchestration::RUN_CURRENT;
+    let term_ws = if ctx.principal.run().is_some() {
+        if let Some(ref terminal) = terminal_param {
+            match ctx.state.terminals.get_async(terminal).await {
+                Ok(info) => Some(info.workspace_id),
+                Err(_) => {
+                    require_run_scope(&ctx.principal, method, None, None)?;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let principal = ctx.principal.clone();
+    let host_agents = ctx.state.agents.clone();
     blocking(&ctx, move |store, _agents| {
+        if principal.run().is_some() {
+            if let Some(ws_id) = term_ws {
+                let proj = workspace_project(store, &ws_id)?;
+                require_run_scope(&principal, method, Some(&ws_id), proj.as_deref())?;
+            }
+            if let Some(ref sess_sel) = session_param {
+                let Ok(session) = host_agents.show(sess_sel) else {
+                    return Err(require_run_scope(&principal, method, None, None).unwrap_err());
+                };
+                let proj = workspace_project(store, &session.workspace_id)?;
+                require_run_scope(
+                    &principal,
+                    method,
+                    Some(&session.workspace_id),
+                    proj.as_deref(),
+                )?;
+            }
+        }
         let selector = RunSelector {
             run: None,
-            terminal: Some(params.terminal),
+            terminal: terminal_param,
+            session_id: session_param,
         };
-        selected_run(store, &selector)
+        let row = selected_run_row(store, &selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        Ok(run_view(row))
     })
     .await
 }
 
 async fn run_list(ctx: RequestCtx, _params: NoParams) -> Result<RunList, ErrorBody> {
-    blocking(&ctx, |store, _agents| {
-        let runs = store.orchestration_runs().map_err(store_error)?;
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, _agents| {
+        let mut runs = store.orchestration_runs().map_err(store_error)?;
+        if let Some(run_id) = principal.run() {
+            runs.retain(|row| {
+                run_id.permits(row.base_workspace_id.as_deref(), row.project_id.as_deref())
+            });
+        }
         Ok(RunList {
             runs: runs.into_iter().map(run_view).collect(),
         })
@@ -416,8 +656,16 @@ async fn run_list(ctx: RequestCtx, _params: NoParams) -> Result<RunList, ErrorBo
 }
 
 async fn run_show(ctx: RequestCtx, params: RunRef) -> Result<RunDetails, ErrorBody> {
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let run = stored_run(store, &params.run)?;
+        let row = stored_run_row(store, &params.run)?;
+        require_run_scope(
+            &principal,
+            orchestration::RUN_SHOW,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        let run = run_view(row);
         let tasks = store
             .orchestration_tasks(&run.id, None)
             .map_err(store_error)?;
@@ -433,6 +681,51 @@ async fn run_show(ctx: RequestCtx, params: RunRef) -> Result<RunDetails, ErrorBo
     .await
 }
 
+async fn check_selector_place_scope(
+    ctx: &RequestCtx,
+    selector: &RunSelector,
+    method: &str,
+) -> Result<(), ErrorBody> {
+    if ctx.principal.run().is_none() || optional_text(selector.run.clone()).is_some() {
+        return Ok(());
+    }
+    let term_ws = if let Some(terminal) = optional_text(selector.terminal.clone()) {
+        match ctx.state.terminals.get_async(&terminal).await {
+            Ok(info) => Some(info.workspace_id),
+            Err(_) => {
+                require_run_scope(&ctx.principal, method, None, None)?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sess_sel = optional_text(selector.session_id.clone());
+    let principal = ctx.principal.clone();
+    let host_agents = ctx.state.agents.clone();
+    let method = method.to_owned();
+    blocking(ctx, move |store, _agents| {
+        if let Some(ws_id) = term_ws {
+            let proj = workspace_project(store, &ws_id)?;
+            require_run_scope(&principal, &method, Some(&ws_id), proj.as_deref())?;
+        }
+        if let Some(ref sel) = sess_sel {
+            let Ok(session) = host_agents.show(sel) else {
+                return Err(require_run_scope(&principal, &method, None, None).unwrap_err());
+            };
+            let proj = workspace_project(store, &session.workspace_id)?;
+            require_run_scope(
+                &principal,
+                &method,
+                Some(&session.workspace_id),
+                proj.as_deref(),
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 async fn task_create(
     ctx: RequestCtx,
     params: RunTaskCreateParams,
@@ -444,18 +737,47 @@ async fn task_create(
     let title = capped(title, MAX_TITLE_LEN, "title")?;
     let body = capped(params.body.unwrap_or_default(), MAX_BODY_LEN, "body")?;
     let selector = params.selector;
-    let hash = params_hash(&json!({
-        "run": selector.run,
-        "terminal": selector.terminal,
-        "title": title,
-        "body": body,
-    }));
+    let hash = if selector.session_id.is_none() {
+        params_hash(&json!({
+            "run": selector.run,
+            "terminal": selector.terminal,
+            "title": title,
+            "body": body,
+        }))
+    } else {
+        params_hash(&json!({
+            "run": selector.run,
+            "terminal": selector.terminal,
+            "session_id": selector.session_id,
+            "title": title,
+            "body": body,
+        }))
+    };
     let method = orchestration::TASK_CREATE;
+    let principal = ctx.principal.clone();
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        task_answer(store, looked, &receipt, true).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+
+    check_selector_place_scope(&ctx, &selector, method).await?;
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        if let Some(receipt) = earlier(store, &request, method, &hash)? {
-            return task_answer(store, request, &receipt, true);
-        }
-        let run = selected_run(store, &selector)?;
+        let run = selected_run_row(store, &selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            run.base_workspace_id.as_deref(),
+            run.project_id.as_deref(),
+        )?;
         let now = now_ms();
         let change = OrchestrationChange::CreateTask(OrchestrationTaskRow {
             id: new_id(),
@@ -474,8 +796,18 @@ async fn task_create(
 
 async fn task_list(ctx: RequestCtx, params: RunTaskListParams) -> Result<RunTaskList, ErrorBody> {
     let status = params.status.map(settable).transpose()?;
+    let method = orchestration::TASK_LIST;
+    check_selector_place_scope(&ctx, &params.selector, method).await?;
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let run = selected_run(store, &params.selector)?;
+        let row = selected_run_row(store, &params.selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        let run = run_view(row);
         let tasks = store
             .orchestration_tasks(&run.id, status.map(RunTaskStatus::as_str))
             .map_err(store_error)?;
@@ -495,7 +827,23 @@ async fn task_update(
     let status = settable(params.status)?;
     let hash = params_hash(&json!({ "task": params.task, "status": status.as_str() }));
     let method = orchestration::TASK_UPDATE;
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
+        if let Some(receipt) = earlier(store, &request, method, &hash)? {
+            require_receipt_scope(store, &principal, method, &receipt)?;
+            return task_answer(store, request, &receipt, true);
+        }
+        let task = store
+            .orchestration_task(&params.task)
+            .map_err(store_error)?
+            .ok_or_else(|| task_not_found(&params.task))?;
+        let run = stored_run_row(store, &task.run_id)?;
+        require_run_scope(
+            &principal,
+            method,
+            run.base_workspace_id.as_deref(),
+            run.project_id.as_deref(),
+        )?;
         let change = OrchestrationChange::UpdateTaskStatus {
             task_id: params.task,
             status: status.as_str().to_owned(),
@@ -510,33 +858,38 @@ async fn request_show(
     ctx: RequestCtx,
     params: RequestShowParams,
 ) -> Result<RequestReceipt, ErrorBody> {
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
         let receipt = store
             .orchestration_request(&params.request_id)
             .map_err(store_error)?;
-        Ok(match receipt {
-            Some(row) => RequestReceipt {
-                request_id: row.request_id,
-                state: RequestState::Applied,
-                method: Some(row.method),
-                run_id: row.run_id,
-                subject_id: row.subject_id,
-                applied_at_ms: Some(row.created_at),
-            },
-            None => RequestReceipt {
+        match receipt {
+            Some(row) => {
+                require_receipt_scope(store, &principal, orchestration::REQUEST_SHOW, &row)?;
+                Ok(RequestReceipt {
+                    request_id: row.request_id,
+                    state: RequestState::Applied,
+                    method: Some(row.method),
+                    run_id: row.run_id,
+                    subject_id: row.subject_id,
+                    applied_at_ms: Some(row.created_at),
+                })
+            }
+            None => Ok(RequestReceipt {
                 request_id: params.request_id,
                 state: RequestState::Unknown,
                 method: None,
                 run_id: None,
                 subject_id: None,
                 applied_at_ms: None,
-            },
-        })
+            }),
+        }
     })
     .await
 }
 
 async fn reset(ctx: RequestCtx, params: ResetParams) -> Result<ResetResult, ErrorBody> {
+    require_run_scope(&ctx.principal, orchestration::RESET, None, None)?;
     let request = request_id_of(params.request_id)?;
     let scope = match params.scope {
         ResetScope::All => OrchestrationResetScope::All,
