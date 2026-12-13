@@ -57,16 +57,26 @@ pub struct BundledSkill {
     icon: Option<&'static str>,
 }
 
-static BUNDLED: [BundledSkill; 1] = [BundledSkill {
-    name: "massorca",
-    files: &[(
-        "SKILL.md",
-        include_bytes!("../../../../packages/skills/massorca/SKILL.md"),
-    )],
-    icon: Some(include_str!(
-        "../../../../packages/skills/massorca/media/icon.svg"
-    )),
-}];
+static BUNDLED: [BundledSkill; 2] = [
+    BundledSkill {
+        name: "massorca",
+        files: &[(
+            "SKILL.md",
+            include_bytes!("../../../../packages/skills/massorca/SKILL.md"),
+        )],
+        icon: Some(include_str!(
+            "../../../../packages/skills/massorca/media/icon.svg"
+        )),
+    },
+    BundledSkill {
+        name: "teamwork",
+        files: &[(
+            "SKILL.md",
+            include_bytes!("../../../../packages/skills/teamwork/SKILL.md"),
+        )],
+        icon: None,
+    },
+];
 
 /// Every skill this build ships.
 pub fn bundled_skills() -> &'static [BundledSkill] {

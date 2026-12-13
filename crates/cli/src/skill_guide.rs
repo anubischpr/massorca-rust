@@ -13,8 +13,13 @@ pub const SKILL_NAME: &str = "massorca";
 /// The skill text of this build: the checked-in part with this build's command reference at its marker. The host places the
 /// same text, so `skills bundled show` prints what a placed copy holds.
 pub fn massorca_skill_text() -> String {
-    let skill = find_bundled(SKILL_NAME).expect("MassOrca ships the massorca skill");
-    render_skill(skill.hand_written(), &skill_reference())
+    bundled_skill_text(SKILL_NAME).expect("MassOrca ships the massorca skill")
+}
+
+/// Renders any bundled skill `name` shipped by this build (`None` when not bundled).
+pub fn bundled_skill_text(name: &str) -> Option<String> {
+    let skill = find_bundled(name)?;
+    Some(render_skill(skill.hand_written(), &skill_reference()))
 }
 
 /// The command reference of this build: its global options and every command, from the clap definitions it runs with.
@@ -237,5 +242,18 @@ mod tests {
                 out.push(path);
             }
         }
+    }
+
+    #[test]
+    fn bundled_skill_lookup_covers_massorca_and_teamwork() {
+        assert!(bundled_skill_text("massorca").is_some());
+        let teamwork = bundled_skill_text("teamwork").expect("teamwork bundled skill");
+        assert!(teamwork.contains("name: teamwork"));
+        assert!(teamwork.contains("Phase 1"));
+        assert!(teamwork.contains("Phase 2"));
+        assert!(bundled_skill_text("nonexistent").is_none());
+
+        let teamwork_meta = find_bundled("teamwork").expect("teamwork metadata");
+        assert!(!teamwork_meta.description().is_empty());
     }
 }

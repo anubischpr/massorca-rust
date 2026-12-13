@@ -1,4 +1,4 @@
-//! Workspace slash commands (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, `/massorca:grill-me`):
+//! Workspace slash commands (`/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, `/massorca:grill-me`, `/massorca:teamwork`):
 //! - Parses leading `/massorca:*` commands from Workspace prompts (`start`, `chat_start`, `prompt`, `queue`).
 //! - Augments each command with its structured execution protocol while keeping the original command header intact
 //!   so transcript inline command pills continue to render cleanly (without parenthesized `(/massorca:...)`
@@ -20,6 +20,7 @@ pub(crate) const CMD_SWARM: &str = "/massorca:swarm";
 pub(crate) const CMD_BOOST: &str = "/massorca:boost";
 pub(crate) const CMD_PLAN: &str = "/massorca:plan";
 pub const CMD_GRILL_ME: &str = "/massorca:grill-me";
+pub(crate) const CMD_TEAMWORK: &str = "/massorca:teamwork";
 
 /// Default maximum number of concurrent child worker sessions recommended to a Workspace Swarm Coordinator.
 const SWARM_MAX_CONCURRENT_WORKERS: usize = 4;
@@ -33,6 +34,7 @@ pub(crate) enum WorkspaceCommandKind {
     Boost,
     Plan,
     GrillMe,
+    Teamwork,
 }
 
 /// Parsed command token and raw objective extracted from a user prompt.
@@ -50,7 +52,7 @@ pub(crate) struct InterceptedWorkspaceCommand {
     pub(crate) prompt: String,
 }
 
-/// Parses a leading `/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, or `/massorca:grill-me` command from `text`.
+/// Parses a leading `/massorca:swarm`, `/massorca:boost`, `/massorca:plan`, `/massorca:grill-me`, or `/massorca:teamwork` command from `text`.
 ///
 /// Only matches when the command is the first whitespace-delimited token (case-insensitive) so prose mentioning
 /// `/massorca:swarm` in the middle of a sentence is never accidentally intercepted.
@@ -69,6 +71,8 @@ pub(crate) fn parse_workspace_command(text: &str) -> Option<ParsedWorkspaceComma
         WorkspaceCommandKind::Plan
     } else if head.eq_ignore_ascii_case(CMD_GRILL_ME) {
         WorkspaceCommandKind::GrillMe
+    } else if head.eq_ignore_ascii_case(CMD_TEAMWORK) {
+        WorkspaceCommandKind::Teamwork
     } else {
         return None;
     };
@@ -173,6 +177,26 @@ multi: false\n\
 4. Strictly read-only: NEVER create, edit, or delete repository files, NEVER create commits, and NEVER implement code or run mutating commands during the interview. Reply in the user's language while keeping technical identifiers, file paths, and symbol names intact.\n\
 5. Crisp final summary: once every branch of the decision tree is resolved, conclude with a crisp summary of all agreed design decisions, accepted tradeoffs, and explicit confirmation readiness before any implementation."
         ),
+        WorkspaceCommandKind::Teamwork => format!(
+            "[MassOrca Teamwork Mode — Phase 1 Sentinel]\n\
+MassOrca activated Teamwork Mode natively for this session. Do not look for or report an uninstalled slash command; execute this two-phase protocol directly.\n\
+\n\
+Objective:\n\
+{objective_line}\n\
+\n\
+Phase 1 — Sentinel (Strictly Read-Only Planning & Approval Gate):\n\
+1. Explore read-only first: inspect the repository, schemas, and tests without editing files, creating commits, or running mutating commands.\n\
+2. Resolve ambiguities: whenever real product or architectural tradeoffs remain, ask focused questions via ```massorca-question``` cards and wait for user answers.\n\
+3. Initialize the Teamwork Run: create the Run with `massorca teamwork start --title \"<title>\" --integrity-mode balanced` (supports `fast`, `balanced` default, or `strict`, plus `--max-parallel <N>` and `--verification-command \"<cmd>\"`).\n\
+4. Build the Milestone & Task DAG: create ordered milestones with `massorca orchestration milestone-create`, and create tasks with `massorca orchestration task-create --milestone <ms_id> --role <role> --depends-on <id> --owned-path <path>` (writing `worker` tasks must declare disjoint `--owned-path` entries; include a read-only `auditor` per milestone and a final `success_auditor` in `balanced`/`strict`).\n\
+5. Persist plan & open approval gate: write the plan artifact with `massorca orchestration artifact-write --kind plan --name plan.md --content \"...\"`, open the gate with `massorca orchestration gate-create --type plan-approval --pause-run true \"Approve Teamwork plan\"`, and STOP until the operator approves it with `massorca teamwork approve <gate_id>`.\n\
+\n\
+Phase 2 — Orchestrator (Execution, Supervision & Rotation):\n\
+1. Flat role dispatches: once approved, MassOrca's durable `follow_teamwork` supervisor advances the DAG, enforces `max_parallel`, integrates Git worker branches sequentially into `teamwork/<run_slug>`, creates milestone checkpoints, and handles quota pause/auto-resume. Dispatch or inspect roles (`explorer`, `worker`, `critic`, `challenger`, `auditor`, `success_auditor`) via `massorca orchestration dispatch` / `dispatch-list`.\n\
+2. Inbox & escalation: monitor unread worker updates and 3-strike/conflict gates via `massorca orchestration message-list --unread-only` and `massorca teamwork gates <run_id>`.\n\
+3. Proactive rotation: call `massorca teamwork rotate <run_id> --summary \"...\" --next-steps \"...\"` before context exhaustion; rotation persists a durable `handoff` artifact and retires only the old Orchestrator while live workers continue uninterrupted.\n\
+4. Progress visibility: maintain a concise ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) as milestones and verification gates complete."
+        ),
     }
 }
 
@@ -229,7 +253,9 @@ pub(crate) fn register_monitored_command(
             state.swarm_wakeup.notify_one();
             trigger_bounded_usage_refresh(state);
         }
-        WorkspaceCommandKind::Plan | WorkspaceCommandKind::GrillMe => {}
+        WorkspaceCommandKind::Plan
+        | WorkspaceCommandKind::GrillMe
+        | WorkspaceCommandKind::Teamwork => {}
     }
 }
 
@@ -365,10 +391,20 @@ mod tests {
         assert_eq!(grill_empty.kind, WorkspaceCommandKind::GrillMe);
         assert_eq!(grill_empty.objective, "");
 
+        let teamwork = parse_workspace_command("  /MASSORCA:TEAMWORK  Ship billing v2 ").unwrap();
+        assert_eq!(teamwork.kind, WorkspaceCommandKind::Teamwork);
+        assert_eq!(teamwork.objective, "Ship billing v2");
+
+        let teamwork_empty = parse_workspace_command(CMD_TEAMWORK).unwrap();
+        assert_eq!(teamwork_empty.kind, WorkspaceCommandKind::Teamwork);
+        assert_eq!(teamwork_empty.objective, "");
+
         assert!(parse_workspace_command("explain /massorca:swarm please").is_none());
         assert!(parse_workspace_command("please /massorca:grill-me later").is_none());
+        assert!(parse_workspace_command("please /massorca:teamwork later").is_none());
         assert!(parse_workspace_command("/massorca:swarming extra").is_none());
         assert!(parse_workspace_command("/massorca:grill-me-harder").is_none());
+        assert!(parse_workspace_command("/massorca:teamworking").is_none());
         assert!(parse_workspace_command("/other:cmd hi").is_none());
         assert!(parse_workspace_command("normal prompt").is_none());
     }
@@ -494,6 +530,24 @@ mod tests {
                 .prompt
                 .contains("No explicit objective was supplied")
         );
+    }
+
+    #[test]
+    fn rewrites_teamwork_prompt_with_sentinel_and_orchestrator_protocol_and_no_slash_prefix() {
+        let intercepted = intercept_prompt("/massorca:teamwork build merge queue").unwrap();
+        assert_eq!(intercepted.kind, WorkspaceCommandKind::Teamwork);
+        assert_eq!(intercepted.objective, "build merge queue");
+        assert!(!intercepted.prompt.starts_with('/'));
+        assert!(!intercepted.prompt.contains("(/massorca:"));
+        assert!(intercepted.prompt.contains("Phase 1 — Sentinel"));
+        assert!(intercepted.prompt.contains("Phase 2 — Orchestrator"));
+        assert!(intercepted.prompt.contains("build merge queue"));
+        assert!(intercepted.prompt.contains("massorca teamwork start"));
+        assert!(intercepted.prompt.contains("plan-approval"));
+        assert!(intercepted.prompt.contains("massorca teamwork approve"));
+        assert!(intercepted.prompt.contains("massorca teamwork rotate"));
+        assert!(intercepted.prompt.contains("success_auditor"));
+        assert!(intercepted.prompt.contains("massorca-checklist"));
     }
 
     #[test]
