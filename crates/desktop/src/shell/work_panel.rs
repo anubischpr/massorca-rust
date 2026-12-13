@@ -49,7 +49,7 @@ use tokio::sync::watch;
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
-use super::transcript_rows::transcript_rows_with_sending;
+use super::transcript_rows::{QuestionTracking, transcript_rows_with_question_state};
 #[cfg(target_os = "windows")]
 use super::webview_host::{EnvApplier, capture_windows_env};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -699,23 +699,28 @@ impl Shell {
                                                     )
                                                 )
                                         });
+                                    let tracking = QuestionTracking {
+                                        session_id,
+                                        sending: &self.question_sending,
+                                        answered: &self.question_answered,
+                                    };
                                     self.chat_transcripts
                                         .get(session_id)
                                         .or_else(|| state.chat.get(session_id))
                                         .map(|transcript| {
-                                            transcript_rows_with_sending(
+                                            transcript_rows_with_question_state(
                                                 transcript,
                                                 &[],
                                                 session_working,
-                                                &self.question_sending,
+                                                tracking,
                                             )
                                         })
                                         .unwrap_or_else(|| {
-                                            transcript_rows_with_sending(
+                                            transcript_rows_with_question_state(
                                                 &ChatTranscript::default(),
                                                 &[],
                                                 session_working,
-                                                &self.question_sending,
+                                                tracking,
                                             )
                                         })
                                 })

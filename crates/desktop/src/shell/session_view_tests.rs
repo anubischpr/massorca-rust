@@ -2004,3 +2004,91 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
     );
     assert!(cx.debug_bounds("question-card-grill-1-q-0").is_none());
 }
+
+#[gpui::test]
+fn massorca_question_card_queues_when_working_settles_optimistically_and_recovers_on_error(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let mut running = chat_s1(false);
+    running.activity = Some(Activity {
+        state: ActivityState::Working,
+        ..crate::service::fixtures::base_activity()
+    });
+    let (mut rig, cx) = session_rig(cx, vec![kind(true)], vec![running]);
+    let item = |id: &str, position: u64, body: ChatItemBody| ChatItem {
+        id: id.to_owned(),
+        position,
+        seq: position,
+        body,
+        ..crate::service::fixtures::base_chat_item()
+    };
+    let question_markdown = "```massorca-question\nquestion: Deploy strategy?\n- (Recommended) Canary — Safer rollout\n- Big bang — Faster cutover\n```";
+    let mut transcript = crate::model::chat_transcript::ChatTranscript::default();
+    transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+        cursor: ChatCursor {
+            ..crate::service::fixtures::base_chat_cursor()
+        },
+        items: vec![item(
+            "plan-1",
+            1,
+            ChatItemBody::AssistantMessage {
+                text: question_markdown.to_owned(),
+                state: MessageState::Completed,
+            },
+        )],
+        ..crate::service::fixtures::base_chat_snapshot()
+    })));
+    rig.shell.update(cx, |shell, _| {
+        shell.chat_transcripts.insert("s1".to_owned(), transcript);
+    });
+    draw(cx);
+    cx.run_until_parked();
+
+    // First attempt fails: card recovers back to Pending and reports a session notice.
+    let rec = cx
+        .debug_bounds("button:question-recommended-plan-1-q-0")
+        .expect("recommended button bounds");
+    cx.simulate_click(rec.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
+        panic!("working session must send question answer through agent.queue");
+    };
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "Canary");
+    let _ = reply.send(Err(Refusal::Failed {
+        code: "queue.full".to_owned(),
+        message: "queue temporarily full".to_owned(),
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("question-card-plan-1-q-0").is_some());
+    assert!(
+        rig.shell
+            .read_with(cx, |shell, _| shell.session_notices.contains_key("s1"))
+    );
+
+    // Retry succeeds via agent.queue: card settles immediately without waiting for UserMessage stream echo.
+    let rec_retry = cx
+        .debug_bounds("button:question-recommended-plan-1-q-0")
+        .expect("recommended button bounds on retry");
+    cx.simulate_click(rec_retry.center(), Modifiers::none());
+    cx.run_until_parked();
+    let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
+        panic!("retry must call agent.queue");
+    };
+    assert_eq!(params.text, "Canary");
+    let _ = reply.send(Ok(queued("q1", "s1", 1)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("question-card-answered-plan-1-q-0")
+            .is_some(),
+        "queued question answer must settle immediately to prevent duplicate submissions"
+    );
+    assert!(cx.debug_bounds("question-card-plan-1-q-0").is_none());
+}

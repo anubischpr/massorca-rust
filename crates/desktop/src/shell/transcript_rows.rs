@@ -31,15 +31,32 @@ pub(super) fn transcript_rows_for_activity(
     secrets: &[SecretCard],
     session_working: bool,
 ) -> Vec<TranscriptRow> {
-    transcript_rows_with_sending(transcript, secrets, session_working, &BTreeSet::new())
+    transcript_rows_inner(transcript, secrets, session_working, None)
 }
 
-/// Builds transcript rows with in-flight `massorca-question` submission state.
-pub(super) fn transcript_rows_with_sending(
+/// Session-scoped in-flight and optimistically accepted `massorca-question` states.
+#[derive(Clone, Copy)]
+pub(super) struct QuestionTracking<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) sending: &'a BTreeSet<(String, String)>,
+    pub(super) answered: &'a HashMap<(String, String), String>,
+}
+
+/// Builds transcript rows with session-scoped `massorca-question` submission state.
+pub(super) fn transcript_rows_with_question_state(
     transcript: &ChatTranscript,
     secrets: &[SecretCard],
     session_working: bool,
-    sending_questions: &BTreeSet<String>,
+    tracking: QuestionTracking<'_>,
+) -> Vec<TranscriptRow> {
+    transcript_rows_inner(transcript, secrets, session_working, Some(tracking))
+}
+
+fn transcript_rows_inner(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    session_working: bool,
+    tracking: Option<QuestionTracking<'_>>,
 ) -> Vec<TranscriptRow> {
     let items = transcript.items();
     let mut turn_states: HashMap<&str, wire::TurnState> = HashMap::new();
@@ -101,7 +118,7 @@ pub(super) fn transcript_rows_with_sending(
                 text,
                 settle,
                 next_user_answer[index].as_deref(),
-                sending_questions,
+                tracking,
             ));
         } else {
             rows.extend(item_row(item, settle));
@@ -116,7 +133,7 @@ pub(super) fn transcript_rows_with_sending(
     rows
 }
 
-fn summarize_answer(raw: &str) -> String {
+pub(super) fn summarize_answer(raw: &str) -> String {
     let trimmed = raw.trim();
     let compact: String = trimmed
         .lines()
@@ -138,7 +155,7 @@ fn assistant_message_rows(
     text: &str,
     settle: bool,
     answered_with: Option<&str>,
-    sending_questions: &BTreeSet<String>,
+    tracking: Option<QuestionTracking<'_>>,
 ) -> Vec<TranscriptRow> {
     let segments = split_massorca_questions(text, settle);
     let has_question = segments
@@ -151,9 +168,6 @@ fn assistant_message_rows(
         }];
     }
 
-    let has_prose = segments
-        .iter()
-        .any(|seg| matches!(seg, MessageSegment::Prose(p) if !p.trim().is_empty()));
     let mut rows = Vec::with_capacity(segments.len());
     let mut prose_ix = 0usize;
     let mut question_ix = 0usize;
@@ -175,15 +189,21 @@ fn assistant_message_rows(
                 });
             }
             MessageSegment::Question(parsed) => {
-                let q_id = if !has_prose && question_ix == 0 {
-                    item_id.to_owned()
-                } else {
-                    format!("{item_id}-q-{question_ix}")
-                };
+                // Always include `-q-{ix}` so the card's GPUI state key and in-flight sending key
+                // never jump if trailing prose streams in after the closing fence.
+                let q_id = format!("{item_id}-q-{question_ix}");
                 question_ix += 1;
-                let state = if answered_with.is_some() {
+                let tracking_key = tracking.map(|t| (t.session_id.to_owned(), q_id.clone()));
+                let optimistic_answer = tracking
+                    .zip(tracking_key.as_ref())
+                    .and_then(|(t, key)| t.answered.get(key).map(String::as_str));
+                let is_sending = tracking
+                    .zip(tracking_key.as_ref())
+                    .is_some_and(|(t, key)| t.sending.contains(key));
+                let settled_summary = answered_with.or(optimistic_answer);
+                let state = if settled_summary.is_some() {
                     QuestionState::Answered
-                } else if sending_questions.contains(&q_id) {
+                } else if is_sending {
                     QuestionState::Sending
                 } else {
                     QuestionState::Pending
@@ -197,7 +217,7 @@ fn assistant_message_rows(
                         multi: parsed.multi,
                         options: parsed.options,
                         state,
-                        answer_summary: answered_with
+                        answer_summary: settled_summary
                             .filter(|summary| !summary.is_empty())
                             .map(|summary| SharedString::from(summary.to_owned())),
                     },
@@ -228,6 +248,7 @@ fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<Message
     let mut block_raw_lines: Vec<&str> = Vec::new();
     let mut block_body_lines: Vec<&str> = Vec::new();
     let mut open_fence_len: Option<usize> = None;
+    let mut outer_fence: Option<(u8, usize)> = None;
 
     let flush_prose = |prose_lines: &mut Vec<&str>, segments: &mut Vec<MessageSegment>| {
         if prose_lines.is_empty() {
@@ -263,18 +284,41 @@ fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<Message
             continue;
         }
 
-        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-        if ticks >= 3
-            && trimmed[ticks..]
-                .trim()
-                .eq_ignore_ascii_case("massorca-question")
-        {
-            open_fence_len = Some(ticks);
-            block_raw_lines.clear();
-            block_body_lines.clear();
-            block_raw_lines.push(raw_line);
+        if let Some((fence_char, fence_len)) = outer_fence {
+            let closing = trimmed.bytes().take_while(|&b| b == fence_char).count();
+            if closing >= fence_len && trimmed[closing..].trim().is_empty() {
+                outer_fence = None;
+            }
+            prose_lines.push(raw_line);
             continue;
         }
+
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let info = trimmed[ticks..].trim();
+            let first_token = info.split_whitespace().next().unwrap_or_default();
+            if first_token.eq_ignore_ascii_case("massorca-question") {
+                open_fence_len = Some(ticks);
+                block_raw_lines.clear();
+                block_body_lines.clear();
+                block_raw_lines.push(raw_line);
+                continue;
+            }
+            // Regular fenced code block in prose: ignore any `massorca-question` examples inside it.
+            if !info.contains('`') {
+                outer_fence = Some((b'`', ticks));
+            }
+            prose_lines.push(raw_line);
+            continue;
+        }
+
+        let tildes = trimmed.bytes().take_while(|&b| b == b'~').count();
+        if tildes >= 3 {
+            outer_fence = Some((b'~', tildes));
+            prose_lines.push(raw_line);
+            continue;
+        }
+
         prose_lines.push(raw_line);
     }
 
@@ -309,6 +353,7 @@ fn parse_question_json(raw: &str) -> Option<ParsedQuestion> {
     let obj = value.as_object()?;
     let prompt = obj
         .get("question")
+        .or_else(|| obj.get("pregunta"))
         .or_else(|| obj.get("prompt"))
         .or_else(|| obj.get("title"))
         .and_then(serde_json::Value::as_str)?
@@ -319,6 +364,7 @@ fn parse_question_json(raw: &str) -> Option<ParsedQuestion> {
     }
     let context = obj
         .get("context")
+        .or_else(|| obj.get("contexto"))
         .or_else(|| obj.get("rationale"))
         .or_else(|| obj.get("why"))
         .or_else(|| obj.get("description"))
@@ -328,18 +374,27 @@ fn parse_question_json(raw: &str) -> Option<ParsedQuestion> {
         .map(str::to_owned);
     let multi = obj
         .get("multi")
+        .or_else(|| obj.get("multiple"))
         .or_else(|| obj.get("multi_select"))
         .or_else(|| obj.get("is_multi_select"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let recommended_hint = obj.get("recommended").and_then(|v| {
-        v.as_str()
-            .map(str::to_owned)
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
-    });
+    let recommended_hint = obj
+        .get("recommended")
+        .or_else(|| obj.get("recomendado"))
+        .or_else(|| obj.get("recomendada"))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
 
     let mut options = Vec::new();
-    if let Some(arr) = obj.get("options").and_then(serde_json::Value::as_array) {
+    if let Some(arr) = obj
+        .get("options")
+        .or_else(|| obj.get("opciones"))
+        .and_then(serde_json::Value::as_array)
+    {
         for entry in arr {
             if let Some(s) = entry.as_str() {
                 if let Some(opt) = parse_option_text(s) {
@@ -402,12 +457,62 @@ fn parse_question_lines(body: &str) -> Option<ParsedQuestion> {
         if trimmed.is_empty() {
             continue;
         }
+        let indented = raw_line.starts_with("  ") || raw_line.starts_with('\t');
+
         if let Some(option_text) = strip_list_marker(trimmed) {
-            if let Some(option) = parse_option_text(option_text) {
+            let candidate = if let Some(("label", val)) = split_option_subkey(option_text) {
+                unquote(val.trim())
+            } else {
+                option_text
+            };
+            if let Some(option) = parse_option_text(candidate) {
                 options.push(option);
             }
             continue;
         }
+
+        // Indented YAML sub-fields under an existing option (`description:`, `recommended: true`)
+        // take precedence over top-level block keys so option-level `recommended: true` never
+        // clobbers block-level `recommended_hint`.
+        if indented && let Some(last) = options.last_mut() {
+            if let Some((subkey, value)) = split_option_subkey(trimmed) {
+                let val = unquote(value.trim());
+                match subkey {
+                    "description" => {
+                        if !val.is_empty() {
+                            match &mut last.description {
+                                Some(existing) => {
+                                    *existing = SharedString::from(format!("{existing} {val}"));
+                                }
+                                None => last.description = Some(SharedString::from(val.to_owned())),
+                            }
+                        }
+                    }
+                    "recommended" => {
+                        if is_truthy(val) {
+                            last.recommended = true;
+                        }
+                    }
+                    "label" => {
+                        if let Some(option) = parse_option_text(val) {
+                            options.push(option);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if split_key_value(trimmed).is_none() {
+                match &mut last.description {
+                    Some(existing) => {
+                        *existing = SharedString::from(format!("{existing} {trimmed}"));
+                    }
+                    None => last.description = Some(SharedString::from(trimmed.to_owned())),
+                }
+                continue;
+            }
+        }
+
         if let Some((key, value)) = split_key_value(trimmed) {
             let val = unquote(value.trim());
             match key {
@@ -422,10 +527,7 @@ fn parse_question_lines(body: &str) -> Option<ParsedQuestion> {
                     }
                 }
                 "multi" | "multi_select" | "is_multi_select" => {
-                    multi = matches!(
-                        val.to_ascii_lowercase().as_str(),
-                        "true" | "yes" | "1" | "si" | "sí"
-                    );
+                    multi = is_truthy(val);
                 }
                 "recommended" | "recommendation" => {
                     if !val.is_empty() {
@@ -438,19 +540,6 @@ fn parse_question_lines(body: &str) -> Option<ParsedQuestion> {
                         prompt = trimmed.to_owned();
                     }
                 }
-            }
-            continue;
-        }
-
-        // Indented continuation under an existing option extends its description.
-        if (raw_line.starts_with("  ") || raw_line.starts_with('\t'))
-            && let Some(last) = options.last_mut()
-        {
-            match &mut last.description {
-                Some(existing) => {
-                    *existing = SharedString::from(format!("{existing} {trimmed}"));
-                }
-                None => last.description = Some(SharedString::from(trimmed.to_owned())),
             }
             continue;
         }
@@ -475,35 +564,42 @@ fn parse_question_lines(body: &str) -> Option<ParsedQuestion> {
     })
 }
 
+fn is_truthy(val: &str) -> bool {
+    matches!(
+        val.trim().to_lowercase().as_str(),
+        "true" | "yes" | "1" | "si" | "sí"
+    )
+}
+
+fn split_option_subkey(line: &str) -> Option<(&'static str, &str)> {
+    let (raw_key, rest) = line.split_once(':')?;
+    let key = raw_key.trim().to_lowercase();
+    let canonical = match key.as_str() {
+        "label" | "text" | "title" | "opcion" | "opción" => "label",
+        "description" | "detail" | "rationale" | "descripcion" | "descripción" => "description",
+        "recommended" | "recomendado" | "recomendada" => "recommended",
+        _ => return None,
+    };
+    Some((canonical, rest))
+}
+
 fn split_key_value(line: &str) -> Option<(&'static str, &str)> {
     let (raw_key, rest) = line.split_once(':')?;
-    let key = raw_key.trim();
-    let canonical = if key.eq_ignore_ascii_case("question") {
-        "question"
-    } else if key.eq_ignore_ascii_case("prompt") {
-        "prompt"
-    } else if key.eq_ignore_ascii_case("title") {
-        "title"
-    } else if key.eq_ignore_ascii_case("context") {
-        "context"
-    } else if key.eq_ignore_ascii_case("rationale") {
-        "rationale"
-    } else if key.eq_ignore_ascii_case("why") {
-        "why"
-    } else if key.eq_ignore_ascii_case("multi") {
-        "multi"
-    } else if key.eq_ignore_ascii_case("multi_select") {
-        "multi_select"
-    } else if key.eq_ignore_ascii_case("is_multi_select") {
-        "is_multi_select"
-    } else if key.eq_ignore_ascii_case("recommended") {
-        "recommended"
-    } else if key.eq_ignore_ascii_case("recommendation") {
-        "recommendation"
-    } else if key.eq_ignore_ascii_case("options") {
-        "options"
-    } else {
-        return None;
+    let key = raw_key.trim().to_lowercase();
+    let canonical = match key.as_str() {
+        "question" | "pregunta" => "question",
+        "prompt" => "prompt",
+        "title" => "title",
+        "context" | "contexto" => "context",
+        "rationale" => "rationale",
+        "why" => "why",
+        "multi" | "multiple" | "seleccion_multiple" | "selección_múltiple" => "multi",
+        "multi_select" => "multi_select",
+        "is_multi_select" => "is_multi_select",
+        "recommended" | "recomendado" | "recomendada" => "recommended",
+        "recommendation" | "recomendacion" | "recomendación" => "recommendation",
+        "options" | "opciones" => "options",
+        _ => return None,
     };
     Some((canonical, rest))
 }
@@ -565,7 +661,7 @@ fn parse_option_text(raw: &str) -> Option<QuestionOption> {
 }
 
 fn split_option_description(text: &str) -> (&str, Option<&str>) {
-    for sep in [" — ", " – ", " :: ", " | ", " - "] {
+    for sep in [" — ", " – ", " :: ", " | ", " - ", ": "] {
         if let Some((left, right)) = text.split_once(sep)
             && !left.trim().is_empty()
             && !right.trim().is_empty()
@@ -1717,12 +1813,59 @@ mod tests {
         assert_eq!(question.options[1].label.as_ref(), "Block registration");
         assert!(!question.options[1].recommended);
 
-        // Sending state while RPC is in flight.
-        let sending = BTreeSet::from(["a1-q-0".to_owned()]);
-        let sending_rows = transcript_rows_with_sending(&pending_transcript, &[], false, &sending);
+        // Sending state while RPC is in flight (session-scoped).
+        let sending = BTreeSet::from([("s1".to_owned(), "a1-q-0".to_owned())]);
+        let answered = HashMap::new();
+        let sending_rows = transcript_rows_with_question_state(
+            &pending_transcript,
+            &[],
+            false,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &sending,
+                answered: &answered,
+            },
+        );
         assert!(matches!(
             &sending_rows[1],
             TranscriptRow::Question { question, .. } if question.state == QuestionState::Sending
+        ));
+        // A different session with the same item id must not be affected.
+        let other_session_rows = transcript_rows_with_question_state(
+            &pending_transcript,
+            &[],
+            false,
+            QuestionTracking {
+                session_id: "s2",
+                sending: &sending,
+                answered: &answered,
+            },
+        );
+        assert!(matches!(
+            &other_session_rows[1],
+            TranscriptRow::Question { question, .. } if question.state == QuestionState::Pending
+        ));
+
+        // Optimistically accepted answer (e.g., queued while session works) settles immediately.
+        let optimistic = HashMap::from([(
+            ("s1".to_owned(), "a1-q-0".to_owned()),
+            "Fallback to OTP".to_owned(),
+        )]);
+        let optimistic_rows = transcript_rows_with_question_state(
+            &pending_transcript,
+            &[],
+            true,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &BTreeSet::new(),
+                answered: &optimistic,
+            },
+        );
+        assert!(matches!(
+            &optimistic_rows[1],
+            TranscriptRow::Question { question, .. }
+                if question.state == QuestionState::Answered
+                    && question.answer_summary.as_deref() == Some("Fallback to OTP")
         ));
 
         // Once a user message follows, the question becomes Answered with a summary.
@@ -1771,7 +1914,7 @@ mod tests {
             None,
         );
         let rows = transcript_rows_for_activity(&t, &[], false);
-        assert_eq!(ids(&rows), ["j1"]);
+        assert_eq!(ids(&rows), ["j1-q-0"]);
         let TranscriptRow::Question { question, .. } = &rows[0] else {
             panic!("expected Question row from JSON block");
         };
@@ -1811,5 +1954,107 @@ mod tests {
         );
         let fallback_rows = transcript_rows_for_activity(&malformed, &[], false);
         assert!(matches!(&fallback_rows[0], TranscriptRow::Prose { .. }));
+    }
+
+    #[test]
+    fn massorca_question_keeps_stable_id_across_streaming_prose_and_handles_yaml_colon_spanish_and_nested_fences()
+     {
+        // Question-only chunk first, then trailing prose arrives: `question_id` must stay `m1-q-0`.
+        let block_only = "```massorca-question yaml\nquestion: Which auth?\n- A\n- B\n```";
+        let with_trailing = format!("{block_only}\n\nTake your time.");
+        let rows_before = transcript_rows_for_activity(
+            &transcript(
+                vec![item(
+                    "m1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: block_only.to_owned(),
+                        state: wire::MessageState::Running,
+                    },
+                )],
+                None,
+            ),
+            &[],
+            true,
+        );
+        let rows_after = transcript_rows_for_activity(
+            &transcript(
+                vec![item(
+                    "m1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: with_trailing,
+                        state: wire::MessageState::Completed,
+                    },
+                )],
+                None,
+            ),
+            &[],
+            false,
+        );
+        assert_eq!(ids(&rows_before), ["m1-q-0"]);
+        assert_eq!(ids(&rows_after), ["m1-q-0", "m1"]);
+
+        // YAML object options + Spanish keys + bold/colon descriptions.
+        let yaml_obj = "```massorca-question\npregunta: ¿Qué método de validación usamos?\ncontexto: RENIEC tiene picos de latencia.\nopciones:\n  - label: OAuth2 PKCE\n    description: Seguro para clientes públicos\n    recommended: true\n  - **API Key (Recomendada)**: Simple para scripts internos\n```";
+        let yaml_rows = transcript_rows_for_activity(
+            &transcript(
+                vec![item(
+                    "y1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: yaml_obj.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                )],
+                None,
+            ),
+            &[],
+            false,
+        );
+        let TranscriptRow::Question { question, .. } = &yaml_rows[0] else {
+            panic!("expected Question row from YAML object block");
+        };
+        assert_eq!(
+            question.prompt.as_ref(),
+            "¿Qué método de validación usamos?"
+        );
+        assert_eq!(
+            question.context.as_deref(),
+            Some("RENIEC tiene picos de latencia.")
+        );
+        assert_eq!(question.options.len(), 2);
+        assert_eq!(question.options[0].label.as_ref(), "OAuth2 PKCE");
+        assert_eq!(
+            question.options[0].description.as_deref(),
+            Some("Seguro para clientes públicos")
+        );
+        assert!(question.options[0].recommended);
+        assert_eq!(question.options[1].label.as_ref(), "API Key");
+        assert_eq!(
+            question.options[1].description.as_deref(),
+            Some("Simple para scripts internos")
+        );
+        assert!(question.options[1].recommended);
+
+        // Example `massorca-question` nested inside a ```markdown fence stays Prose.
+        let doc_example = "Example format:\n\n````markdown\n```massorca-question\nquestion: Not live\n- A\n```\n````";
+        let example_rows = transcript_rows_for_activity(
+            &transcript(
+                vec![item(
+                    "doc1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: doc_example.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                )],
+                None,
+            ),
+            &[],
+            false,
+        );
+        assert_eq!(example_rows.len(), 1);
+        assert!(matches!(&example_rows[0], TranscriptRow::Prose { .. }));
     }
 }

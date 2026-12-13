@@ -14,6 +14,7 @@ use super::Shell;
 use super::rail::agent_kind;
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::home_choice;
+use crate::model::start_page::first_workspace_of;
 use crate::model::workspace_flow::ProjectChoice;
 
 const MAX_AGENT_MENTIONS: usize = 4;
@@ -105,7 +106,11 @@ pub(super) enum ComposerMentionTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MentionFileTarget {
     Workspace(String),
-    Project { id: String, name: String },
+    Project {
+        id: String,
+        prefixes: Vec<String>,
+        fallback_workspace: Option<String>,
+    },
 }
 
 impl MentionFileTarget {
@@ -116,23 +121,29 @@ impl MentionFileTarget {
         }
     }
 
-    fn strip_project_prefix<'a>(&self, needle: &'a str) -> &'a str {
-        let Self::Project { name, .. } = self else {
-            return needle;
-        };
-        let lower_name = name.trim().to_lowercase();
-        if lower_name.is_empty() {
-            return needle;
+    /// Normalizes path separators (`\` -> `/`), strips leading `./`, and for project-root mentions
+    /// strips a leading `<project-name>/` or `<project-folder>/` prefix (including a bare trailing
+    /// slash like `@perulaunch/` so it lists the project root).
+    fn normalize_file_needle(&self, needle: &str) -> String {
+        let mut normalized = needle.replace('\\', "/");
+        while let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_owned();
         }
-        let normalized = needle.trim_start_matches("./");
-        if let Some(rest) = normalized
-            .strip_prefix(&lower_name)
-            .and_then(|s| s.strip_prefix('/'))
-            && !rest.is_empty()
-        {
-            return rest;
+        if let Self::Project { prefixes, .. } = self {
+            for prefix in prefixes {
+                if let Some(rest) = normalized
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    let mut trimmed = rest;
+                    while let Some(next) = trimmed.strip_prefix("./") {
+                        trimmed = next;
+                    }
+                    return trimmed.to_owned();
+                }
+            }
         }
-        needle
+        normalized
     }
 }
 
@@ -207,10 +218,10 @@ impl Shell {
         };
 
         let (scope, raw_needle) = parse_query_scope(&query);
-        let effective_needle = file_target
-            .as_ref()
-            .map_or(raw_needle.as_str(), |t| t.strip_project_prefix(&raw_needle))
-            .to_owned();
+        let effective_needle = file_target.as_ref().map_or_else(
+            || raw_needle.clone(),
+            |t| t.normalize_file_needle(&raw_needle),
+        );
         let (initial, fetch_kind) = {
             let state = self.store.read(cx).state();
             let git_status = file_target
@@ -269,12 +280,16 @@ impl Shell {
                     return;
                 }
             }
-            let (workspace, project) = match &file_target {
-                MentionFileTarget::Workspace(ws) => (ws.clone(), None),
-                MentionFileTarget::Project { id, .. } => (String::new(), Some(id.clone())),
+            let (workspace, project, fallback_workspace) = match &file_target {
+                MentionFileTarget::Workspace(ws) => (ws.clone(), None, None),
+                MentionFileTarget::Project {
+                    id,
+                    fallback_workspace,
+                    ..
+                } => (String::new(), Some(id.clone()), fallback_workspace.clone()),
             };
             let paths: Vec<String> = match fetch {
-                FileFetch::List => service
+                FileFetch::List => match service
                     .file_list(FileListParams {
                         workspace,
                         project,
@@ -282,18 +297,54 @@ impl Shell {
                         limit: Some(12),
                     })
                     .await
-                    .map(|list| list.entries.into_iter().map(|entry| entry.name).collect())
-                    .unwrap_or_default(),
-                FileFetch::Search(q) => service
+                {
+                    Ok(list) => list.entries.into_iter().map(|entry| entry.name).collect(),
+                    Err(refusal)
+                        if refusal.code()
+                            == Some(massorca_protocol::codes::REQUEST_INVALID_PARAMS)
+                            && fallback_workspace.is_some() =>
+                    {
+                        service
+                            .file_list(FileListParams {
+                                workspace: fallback_workspace.unwrap_or_default(),
+                                project: None,
+                                path: None,
+                                limit: Some(12),
+                            })
+                            .await
+                            .map(|list| list.entries.into_iter().map(|entry| entry.name).collect())
+                            .unwrap_or_default()
+                    }
+                    Err(_) => Vec::new(),
+                },
+                FileFetch::Search(q) => match service
                     .file_search(FileSearchParams {
                         workspace,
                         project,
-                        query: q,
+                        query: q.clone(),
                         limit: Some(12),
                     })
                     .await
-                    .map(|found| found.matches.into_iter().map(|m| m.path).collect())
-                    .unwrap_or_default(),
+                {
+                    Ok(found) => found.matches.into_iter().map(|m| m.path).collect(),
+                    Err(refusal)
+                        if refusal.code()
+                            == Some(massorca_protocol::codes::REQUEST_INVALID_PARAMS)
+                            && fallback_workspace.is_some() =>
+                    {
+                        service
+                            .file_search(FileSearchParams {
+                                workspace: fallback_workspace.unwrap_or_default(),
+                                project: None,
+                                query: q,
+                                limit: Some(12),
+                            })
+                            .await
+                            .map(|found| found.matches.into_iter().map(|m| m.path).collect())
+                            .unwrap_or_default()
+                    }
+                    Err(_) => Vec::new(),
+                },
             };
             let fetch_ctx = MentionFetchContext {
                 entity_id,
@@ -337,11 +388,9 @@ impl Shell {
                 .and_then(|res| res.as_ref().ok());
             let effective_query = match parse_query_scope(&ctx.query) {
                 (ScopedKind::File, needle) => {
-                    format!("file:{}", ctx.file_target.strip_project_prefix(&needle))
+                    format!("file:{}", ctx.file_target.normalize_file_needle(&needle))
                 }
-                (ScopedKind::All, needle) => {
-                    ctx.file_target.strip_project_prefix(&needle).to_owned()
-                }
+                (ScopedKind::All, needle) => ctx.file_target.normalize_file_needle(&needle),
                 _ => ctx.query.clone(),
             };
             build_mention_suggestions_with_origin(
@@ -379,15 +428,33 @@ impl Shell {
             ComposerMentionTarget::HomeStart => {
                 match home_choice(&state.projects, self.home_project.as_ref()) {
                     Some(ProjectChoice::Project(project_id)) => {
-                        let name = state
+                        let mut prefixes = Vec::new();
+                        if let Some(project) = state
                             .projects
                             .iter()
                             .find(|project| project.id == project_id)
-                            .map(|project| project.name.clone())
-                            .unwrap_or_default();
+                        {
+                            let name = project.name.trim().to_lowercase();
+                            if !name.is_empty() {
+                                prefixes.push(name);
+                            }
+                            let trimmed_path = project.path.trim_end_matches(['/', '\\']);
+                            if let Some(folder) = trimmed_path
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_lowercase)
+                                && !prefixes.contains(&folder)
+                            {
+                                prefixes.push(folder);
+                            }
+                        }
+                        let fallback_workspace = first_workspace_of(state, &project_id);
                         Some(MentionFileTarget::Project {
                             id: project_id,
-                            name,
+                            prefixes,
+                            fallback_workspace,
                         })
                     }
                     _ => None,

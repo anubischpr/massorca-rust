@@ -52,7 +52,9 @@ use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::transcript_rows_with_sending;
+use super::transcript_rows::{
+    QuestionTracking, summarize_answer, transcript_rows_with_question_state,
+};
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
@@ -807,25 +809,34 @@ impl Shell {
         let session_working = session_state(&session) == AgentState::Running;
         let held = {
             let state = self.store.read(cx).state();
+            let tracking = QuestionTracking {
+                session_id: &id,
+                sending: &self.question_sending,
+                answered: &self.question_answered,
+            };
             self.chat_transcripts
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
                 .map(|transcript| {
-                    transcript_rows_with_sending(
+                    transcript_rows_with_question_state(
                         transcript,
                         &secrets,
                         session_working,
-                        &self.question_sending,
+                        tracking,
                     )
                 })
         };
         let transcript = match held {
             Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => Some(transcript_rows_with_sending(
+            None if !is_terminal_arm(&session) => Some(transcript_rows_with_question_state(
                 &ChatTranscript::default(),
                 &secrets,
                 session_working,
-                &self.question_sending,
+                QuestionTracking {
+                    session_id: &id,
+                    sending: &self.question_sending,
+                    answered: &self.question_answered,
+                },
             )),
             None => None,
         };
@@ -1502,8 +1513,8 @@ impl Shell {
         let Some(service) = self.service.clone() else {
             return;
         };
-        let q_id = question_id.to_owned();
-        if !self.question_sending.insert(q_id.clone()) {
+        let key = (session.to_owned(), question_id.to_owned());
+        if self.question_answered.contains_key(&key) || !self.question_sending.insert(key.clone()) {
             return;
         }
         let should_queue = self
@@ -1515,6 +1526,7 @@ impl Shell {
             .any(|agent| agent.id == session && session_state(agent) == AgentState::Running);
         self.session_notices.remove(session);
         let id = session.to_owned();
+        let summary = summarize_answer(&answer_text);
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = if should_queue {
@@ -1542,12 +1554,17 @@ impl Shell {
                     .map(|_| ())
             };
             let _ = shell.update(cx, |shell, cx| {
-                shell.question_sending.remove(&q_id);
-                if let Err(refusal) = result {
-                    shell.session_notices.insert(
-                        id.clone(),
-                        format!("Could not send your answer: {}", refusal.sentence()),
-                    );
+                shell.question_sending.remove(&key);
+                match result {
+                    Ok(()) => {
+                        shell.question_answered.insert(key, summary);
+                    }
+                    Err(refusal) => {
+                        shell.session_notices.insert(
+                            id.clone(),
+                            format!("Could not send your answer: {}", refusal.sentence()),
+                        );
+                    }
                 }
                 cx.notify();
             });

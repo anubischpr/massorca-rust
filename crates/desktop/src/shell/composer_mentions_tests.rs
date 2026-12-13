@@ -426,3 +426,119 @@ fn home_start_composer_searches_project_root_even_without_workspaces_and_handles
         assert_eq!(c.composed_draft(cx), format!("@file:{pdf_path}"));
     });
 }
+
+#[gpui::test]
+fn home_start_normalizes_windows_separators_folder_basename_trailing_slash_and_old_host_fallback(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx);
+    // Display name differs from the folder basename (`D:\projects\perulaunch`).
+    let mut peru = project("p-peru", "Peru Launch");
+    peru.path = r"D:\projects\perulaunch".to_owned();
+    rig._updates
+        .send(StoreUpdate::Resync {
+            projects: vec![peru],
+            workspaces: vec![workspace("w-peru", "p-peru", "main", 100)],
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, _| {
+        shell.home_project = Some(crate::model::workspace_flow::ProjectChoice::Project(
+            "p-peru".to_owned(),
+        ));
+    });
+    draw(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    // 1. Bare trailing slash `@perulaunch/` strips to empty query and lists project root.
+    cx.simulate_input("@perulaunch/");
+    cx.run_until_parked();
+    let mut saw_project_list = false;
+    while let Some(cmd) = rig.script.next() {
+        if let BridgeCommand::Files(FileCommand::List { params, reply }) = cmd {
+            assert!(params.workspace.is_empty());
+            assert_eq!(params.project.as_deref(), Some("p-peru"));
+            saw_project_list = true;
+            let _ = reply.send(Ok(FileList {
+                path: String::new(),
+                entries: vec![FileEntry {
+                    name: "README.md".to_owned(),
+                    name_lossy: false,
+                    kind: FileKind::File,
+                    size: Some(10),
+                    modified_ms: None,
+                }],
+                truncated: false,
+            }));
+        }
+    }
+    assert!(
+        saw_project_list,
+        "`@perulaunch/` must trigger project-root file.list"
+    );
+
+    // 2. Windows backslash query `@perulaunch\docs\Requisitos` matches folder basename and
+    // falls back to `w-peru` if an older host refuses project-scoped search with invalid_params.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_draft("", cx);
+            composer.focus(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let pdf_path = "docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf";
+    cx.simulate_input(r"@perulaunch\docs\Requisitos");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    let mut refused_project_call = false;
+    while let Some(cmd) = rig.script.next() {
+        if let BridgeCommand::Files(FileCommand::Search { params, reply }) = cmd {
+            assert!(params.workspace.is_empty());
+            assert_eq!(params.project.as_deref(), Some("p-peru"));
+            assert_eq!(params.query, "docs/requisitos");
+            refused_project_call = true;
+            let _ = reply.send(Err(crate::service::Refusal::Failed {
+                code: massorca_protocol::codes::REQUEST_INVALID_PARAMS.to_owned(),
+                message: "workspace is required".to_owned(),
+            }));
+        }
+    }
+    assert!(refused_project_call);
+    cx.run_until_parked();
+
+    let mut saw_workspace_fallback = false;
+    while let Some(cmd) = rig.script.next() {
+        if let BridgeCommand::Files(FileCommand::Search { params, reply }) = cmd {
+            assert_eq!(params.workspace, "w-peru");
+            assert_eq!(params.project, None);
+            assert_eq!(params.query, "docs/requisitos");
+            saw_workspace_fallback = true;
+            let _ = reply.send(Ok(FileSearch {
+                matches: vec![FileMatch {
+                    path: pdf_path.to_owned(),
+                    path_lossy: false,
+                    kind: FileKind::File,
+                }],
+                truncated: false,
+            }));
+        }
+    }
+    assert!(
+        saw_workspace_fallback,
+        "older hosts rejecting project-root file.search must fall back to the first workspace"
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("composer-mention-row-0").is_some(),
+        "fallback match must appear in the mention menu"
+    );
+}

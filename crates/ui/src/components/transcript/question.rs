@@ -116,8 +116,8 @@ pub fn question_card(
             cx,
         )
     });
-    entity.update(cx, |card, _| {
-        card.sync(question, host_unreachable, on_action);
+    entity.update(cx, |card, cx| {
+        card.sync(question, host_unreachable, on_action, cx);
     });
     entity.into_any_element()
 }
@@ -141,8 +141,14 @@ impl QuestionCardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let custom_field =
-            cx.new(|cx| TextField::new(cx).placeholder("Or write a custom answer / add a note..."));
+        let initially_locked = host_unreachable.is_some()
+            || on_action.is_none()
+            || question.state != QuestionState::Pending;
+        let custom_field = cx.new(|cx| {
+            TextField::new(cx)
+                .placeholder("Or write a custom answer / add a note...")
+                .disabled(initially_locked)
+        });
         let _field_sub = cx.subscribe_in(
             &custom_field,
             window,
@@ -167,16 +173,32 @@ impl QuestionCardView {
         question: &QuestionRow,
         host_unreachable: Option<&SharedString>,
         on_action: Option<TranscriptActionHandler>,
+        cx: &mut Context<Self>,
     ) {
+        let was_locked = self.locked();
+        let changed = self.question != *question
+            || self.host_unreachable.as_ref() != host_unreachable
+            || self.on_action.is_some() != on_action.is_some();
         self.question = question.clone();
         self.host_unreachable = host_unreachable.cloned();
         self.on_action = on_action;
         let len = self.question.options.len();
         self.selected.retain(|&ix| ix < len);
+        let now_locked = self.locked();
+        if now_locked != was_locked {
+            self.custom_field.update(cx, |field, cx| {
+                field.set_disabled(now_locked, cx);
+            });
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn locked(&self) -> bool {
-        self.host_unreachable.is_some() || self.question.state != QuestionState::Pending
+        self.host_unreachable.is_some()
+            || self.on_action.is_none()
+            || self.question.state != QuestionState::Pending
     }
 
     fn toggle_option(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -221,7 +243,7 @@ impl QuestionCardView {
         if self.locked() {
             return;
         }
-        let Some((ix, opt)) = self
+        let Some((ix, _)) = self
             .question
             .options
             .iter()
@@ -232,13 +254,17 @@ impl QuestionCardView {
         };
         self.selected.clear();
         self.selected.insert(ix);
-        let answer = opt.label.clone();
+        let custom = self.custom_field.read(cx).text().to_owned();
+        let Some(answer) = format_question_answer(&self.question.options, &self.selected, &custom)
+        else {
+            return;
+        };
         cx.notify();
         if let Some(handler) = self.on_action.clone() {
             handler(
                 TranscriptAction::AnswerQuestion {
                     question_id: self.question.question_id.clone(),
-                    answer,
+                    answer: answer.into(),
                 },
                 window,
                 cx,

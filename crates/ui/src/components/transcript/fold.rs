@@ -97,7 +97,9 @@ fn settle_historical_folds(entries: &mut [Entry]) {
         match entry {
             Entry::Row(row) => {
                 match row.as_ref() {
-                    TranscriptRow::Prose { .. } | TranscriptRow::UserMessage { .. } => {
+                    TranscriptRow::Prose { .. }
+                    | TranscriptRow::Question { .. }
+                    | TranscriptRow::UserMessage { .. } => {
                         later_prose_or_turn = true;
                     }
                     TranscriptRow::Turn { state, .. }
@@ -350,5 +352,38 @@ mod tests {
             panic!("expected live fold, got {entries:?}");
         };
         assert!(live_fold.running());
+    }
+
+    #[test]
+    fn fold_before_a_question_only_assistant_row_stops_running() {
+        use crate::components::transcript::{QuestionRow, QuestionState};
+
+        let rows = [
+            TranscriptRow::Thinking {
+                id: "think-q".into(),
+                text: "analyzing".into(),
+                streaming: true,
+            },
+            step("read-q", "Read", StepState::Running),
+            TranscriptRow::Question {
+                id: "q-0".into(),
+                question: QuestionRow {
+                    question_id: "q-0".into(),
+                    prompt: "Which strategy?".into(),
+                    context: None,
+                    multi: false,
+                    options: Vec::new(),
+                    state: QuestionState::Pending,
+                    answer_summary: None,
+                },
+            },
+        ];
+
+        let entries = entries(&rows);
+        assert_eq!(shape(&entries), ["fold 2", "row q-0"]);
+        let Entry::Fold(fold) = &entries[0] else {
+            panic!("expected fold before question");
+        };
+        assert!(!fold.running());
     }
 }

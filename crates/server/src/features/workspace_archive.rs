@@ -101,7 +101,7 @@ fn archive(
     let project = domain
         .show_project(&workspace.project_id)
         .map_err(ErrorBody::from)?;
-    // As the reference does, an massorca.yaml that cannot be read counts as no archive script, so it never blocks removal.
+    // As the reference does, a massorca.yaml that cannot be read counts as no archive script, so it never blocks removal.
     let script = match read_script(Path::new(&project.path), ARCHIVE_KEY) {
         Ok(Some(script)) => script,
         Ok(None) => return Ok(None),

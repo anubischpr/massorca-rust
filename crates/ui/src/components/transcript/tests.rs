@@ -1173,9 +1173,83 @@ fn question_card_multi_select_combines_checked_options_and_respects_unreachable_
         }]
     );
 
-    // When host is unreachable, options and submit are locked.
+    // When host is unreachable, options, custom input, and submit are locked.
     let (_view2, asked2, cx2) = open(cx, vec![make_row()], Some("remote-box".into()));
     click(cx2, "question-option-q2-0");
+    click(cx2, "question-custom-q2");
+    cx2.simulate_input("blocked note");
+    cx2.simulate_keystrokes("enter");
+    draw(cx2);
     click(cx2, "button:question-submit-q2");
     assert!(asked2.borrow().is_empty());
+}
+
+#[gpui::test]
+fn question_card_custom_field_submits_on_enter_preserves_note_on_recommended_and_locks_when_sending(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::components::text_field::bind_keys);
+    let make_row = |state: QuestionState| TranscriptRow::Question {
+        id: "q3".into(),
+        question: QuestionRow {
+            question_id: "q3".into(),
+            prompt: "How should we handle retries?".into(),
+            context: None,
+            multi: false,
+            options: vec![
+                QuestionOption {
+                    label: "Exponential backoff".into(),
+                    description: Some("Reduces thundering herd".into()),
+                    recommended: true,
+                },
+                QuestionOption {
+                    label: "Fixed interval".into(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            state,
+            answer_summary: None,
+        },
+    };
+    let (view, asked, cx) = open(cx, vec![make_row(QuestionState::Pending)], None);
+
+    // Focus the custom TextField, type a custom answer, and press Enter.
+    click(cx, "question-custom-q3");
+    cx.simulate_input("Jittered backoff capped at 30s");
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[TranscriptAction::AnswerQuestion {
+            question_id: "q3".into(),
+            answer: "Jittered backoff capped at 30s".into(),
+        }]
+    );
+
+    // Clicking `Use recommended` while a note is present keeps the note attached.
+    asked.borrow_mut().clear();
+    click(cx, "button:question-recommended-q3");
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[TranscriptAction::AnswerQuestion {
+            question_id: "q3".into(),
+            answer: "Exponential backoff\n\nNote: Jittered backoff capped at 30s".into(),
+        }]
+    );
+
+    // Transitioning to `Sending` locks the custom field and blocks Enter/click submissions.
+    asked.borrow_mut().clear();
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(vec![make_row(QuestionState::Sending)]);
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "question-custom-q3");
+    cx.simulate_input(" extra");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    click(cx, "button:question-submit-q3");
+    assert!(asked.borrow().is_empty());
 }

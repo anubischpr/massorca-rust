@@ -477,7 +477,7 @@ fn check_image_src(src: &str, source: ProjectIconSource) -> Result<(), String> {
     Ok(())
 }
 
-/// An `massorca.yaml` script kind that runs only once its owner trusts its content (decision 0095).
+/// A `massorca.yaml` script kind that runs only once its owner trusts its content (decision 0095).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptKind {

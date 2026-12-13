@@ -33,8 +33,12 @@ pub(super) struct Query(String);
 
 impl Query {
     pub(super) fn new(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| Self(trimmed.to_lowercase()))
+        let mut normalized = raw.trim().replace('\\', "/");
+        while let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_owned();
+        }
+        let normalized = normalized.trim();
+        (!normalized.is_empty()).then(|| Self(normalized.to_lowercase()))
     }
 
     /// 0 for a name equal to the query, 1 starting with it, 2 holding it, 3 a path holding it; `None` otherwise.
@@ -381,6 +385,16 @@ mod tests {
         let found = search(dir.path(), "requisitos", Budget::DEFAULT);
         assert_eq!(
             paths(&found),
+            ["docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"]
+        );
+        let windows_sep = search(dir.path(), r"docs\Requisitos", Budget::DEFAULT);
+        assert_eq!(
+            paths(&windows_sep),
+            ["docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"]
+        );
+        let dot_prefix = search(dir.path(), r".\docs\Requisitos", Budget::DEFAULT);
+        assert_eq!(
+            paths(&dot_prefix),
             ["docs/Requisitos_conectividad_Validacion_Biometrica_261019_145524.pdf"]
         );
         let worktree_name = search(dir.path(), "worktrees", Budget::DEFAULT);
