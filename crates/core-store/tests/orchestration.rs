@@ -208,12 +208,12 @@ fn the_step_applies_on_a_store_that_already_has_a_later_step() {
 }
 
 #[test]
-fn migration_0250_preserves_legacy_runs_and_migrates_terminal_bindings() {
+fn migration_0251_preserves_legacy_runs_and_migrates_terminal_bindings() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("store.sqlite");
     drop(Store::open(&path).expect("a fresh store"));
     {
-        // Roll the orchestration schema back to pre-0250 (0190 shape) with existing rows.
+        // Roll the orchestration schema back to pre-0251 (0190 shape) with existing rows.
         let connection = rusqlite::Connection::open(&path).expect("open");
         connection
             .execute_batch(
@@ -263,7 +263,7 @@ fn migration_0250_preserves_legacy_runs_and_migrates_terminal_bindings() {
         }
     }
 
-    let store = Store::open(&path).expect("reopen and apply 0250");
+    let store = Store::open(&path).expect("reopen and apply 0251");
     let run = store
         .orchestration_run("legacy-run")
         .expect("query")
