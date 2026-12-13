@@ -1,0 +1,619 @@
+use std::sync::Arc;
+
+use massorca_core_store::{
+    OrchestrationChange, OrchestrationRequestRow, OrchestrationResetScope, OrchestrationRunRow,
+    new_id, now_ms,
+};
+use massorca_protocol::methods::orchestration::{
+    self, IntegrityMode, MAX_TITLE_LEN, OrchestrationMode, OrchestrationRun, PauseReason,
+    RequestReceipt, RequestShowParams, RequestState, ResetCounts, ResetParams, ResetResult,
+    ResetScope, RunCreateParams, RunCurrentParams, RunDetails, RunList, RunMutation, RunPhase,
+    RunPhaseParams, RunRef, RunSelector, RunUseParams, TeamworkConfig,
+};
+use massorca_protocol::{ErrorBody, codes};
+use serde_json::{Value, json};
+
+use crate::context::RequestCtx;
+use crate::features::NoParams;
+use crate::features::teams::{blocking, invalid, optional_text, store_error};
+use crate::permission::require_run_scope;
+
+use super::{
+    apply, artifact_view, binding_scope, capped, dispatch_view, earlier, gate_view,
+    lookup_terminal, milestone_view, params_hash, publish_run_changed, request_id_of,
+    require_receipt_scope, run_view, selected_run_row, stored_run_row, task_view,
+    workspace_project,
+};
+
+fn run_answer(
+    store: &massorca_core_store::Store,
+    request: String,
+    receipt: &OrchestrationRequestRow,
+    repeated: bool,
+    terminal: Option<String>,
+    session_id: Option<String>,
+) -> Result<RunMutation, ErrorBody> {
+    let run = store
+        .orchestration_run(receipt.run_id.as_deref().unwrap_or_default())
+        .map_err(store_error)?
+        .map(run_view);
+    Ok(RunMutation {
+        request_id: request,
+        repeated,
+        record_gone: run.is_none(),
+        run,
+        terminal,
+        session_id,
+    })
+}
+
+fn bound_terminal(receipt: &OrchestrationRequestRow) -> Option<String> {
+    Some(receipt.detail.clone()).filter(|bound| !bound.is_empty())
+}
+
+fn bound_session_from_use(receipt: &OrchestrationRequestRow) -> Option<String> {
+    if receipt.detail.is_empty() {
+        receipt.subject_id.clone()
+    } else {
+        None
+    }
+}
+
+pub(super) async fn run_create(
+    ctx: RequestCtx,
+    params: RunCreateParams,
+) -> Result<RunMutation, ErrorBody> {
+    let request = request_id_of(params.request_id)?;
+    let title = optional_text(params.title).unwrap_or_default();
+    let title = capped(title, MAX_TITLE_LEN, "title")?;
+    let project_param = optional_text(params.project);
+    let workspace_param = optional_text(params.workspace);
+    let session_param = optional_text(params.session_id);
+    let mode = params.mode.unwrap_or(OrchestrationMode::Manual);
+    if mode == OrchestrationMode::Unknown {
+        return Err(invalid("mode must be one of: manual, teamwork"));
+    }
+    let integrity_mode = params.integrity_mode.unwrap_or(IntegrityMode::Balanced);
+    if integrity_mode == IntegrityMode::Unknown {
+        return Err(invalid(
+            "integrity_mode must be one of: fast, balanced, strict",
+        ));
+    }
+    let config = params.config;
+
+    // Keep exact v1 params hash when no v2/scope fields are supplied.
+    let mut hash_obj = serde_json::Map::from_iter([("title".to_owned(), json!(title))]);
+    if let Some(project) = &project_param {
+        hash_obj.insert("project".to_owned(), json!(project));
+    }
+    if let Some(workspace) = &workspace_param {
+        hash_obj.insert("workspace".to_owned(), json!(workspace));
+    }
+    if mode != OrchestrationMode::Manual {
+        hash_obj.insert("mode".to_owned(), json!(mode.as_str()));
+    }
+    if params.integrity_mode.is_some() {
+        hash_obj.insert("integrity_mode".to_owned(), json!(integrity_mode.as_str()));
+    }
+    if let Some(cfg) = &config {
+        hash_obj.insert("config".to_owned(), json!(cfg));
+    }
+    let hash = params_hash(&Value::Object(hash_obj));
+    let method = orchestration::RUN_CREATE;
+
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let principal = ctx.principal.clone();
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        let terminal = bound_terminal(&receipt);
+        run_answer(store, looked, &receipt, true, terminal, None).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+
+    let term_resolved = lookup_terminal(&ctx, params.terminal).await?;
+    let principal = ctx.principal.clone();
+    let workspaces = Arc::clone(&ctx.state.workspaces);
+    let host_agents = ctx.state.agents.clone();
+    let mutation = blocking(&ctx, move |store, _agents| {
+        let mut resolved_project: Option<String> = None;
+        let mut merge_project = |candidate: Option<String>| -> Result<(), ErrorBody> {
+            if let Some(proj) = candidate {
+                if let Some(existing) = &resolved_project {
+                    if existing != &proj {
+                        return Err(invalid(
+                            "terminal, session_id, workspace, and project must belong to the same project",
+                        ));
+                    }
+                } else {
+                    resolved_project = Some(proj);
+                }
+            }
+            Ok(())
+        };
+
+        let explicit_ws = match workspace_param {
+            Some(sel) => {
+                let ws = workspaces.show_workspace(&sel).map_err(ErrorBody::from)?;
+                require_run_scope(&principal, method, Some(&ws.id), Some(&ws.project_id))?;
+                merge_project(Some(ws.project_id.clone()))?;
+                Some(ws)
+            }
+            None => None,
+        };
+
+        if let Some(sel) = project_param {
+            let proj = workspaces.show_project(&sel).map_err(ErrorBody::from)?;
+            require_run_scope(
+                &principal,
+                method,
+                explicit_ws.as_ref().map(|ws| ws.id.as_str()),
+                Some(&proj.id),
+            )?;
+            merge_project(Some(proj.id))?;
+        }
+
+        let (terminal, term_ws) = match term_resolved {
+            Some((term_id, ws_id)) => {
+                let term_proj = workspace_project(store, &ws_id)?;
+                binding_scope(&principal, method, &ws_id, term_proj.as_deref())?;
+                merge_project(term_proj)?;
+                (Some(term_id), Some(ws_id))
+            }
+            None => (None, None),
+        };
+
+        let (session_id, sess_ws) = match session_param {
+            Some(sel) => {
+                let session = host_agents.show(&sel).map_err(ErrorBody::from)?;
+                let sess_proj = workspace_project(store, &session.workspace_id)?;
+                binding_scope(&principal, method, &session.workspace_id, sess_proj.as_deref())?;
+                merge_project(sess_proj)?;
+                (Some(session.id), Some(session.workspace_id))
+            }
+            None => (None, None),
+        };
+
+        let base_workspace_id = explicit_ws.map(|ws| ws.id).or(term_ws).or(sess_ws);
+        require_run_scope(
+            &principal,
+            method,
+            base_workspace_id.as_deref(),
+            resolved_project.as_deref(),
+        )?;
+
+        if mode == OrchestrationMode::Teamwork
+            && (resolved_project.is_none() || base_workspace_id.is_none())
+        {
+            return Err(invalid(
+                "teamwork runs require a project and workspace (pass workspace, terminal, or session_id)",
+            ));
+        }
+
+        let phase = if mode == OrchestrationMode::Teamwork {
+            RunPhase::Planning
+        } else {
+            RunPhase::Running
+        };
+        let config_json = match config {
+            Some(mut cfg) => {
+                cfg.max_parallel = cfg.clamped_max_parallel();
+                serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_owned())
+            }
+            None => {
+                if mode == OrchestrationMode::Teamwork {
+                    serde_json::to_string(&TeamworkConfig::default())
+                        .unwrap_or_else(|_| "{}".to_owned())
+                } else {
+                    "{}".to_owned()
+                }
+            }
+        };
+
+        let now = now_ms();
+        let run = OrchestrationRunRow {
+            id: new_id(),
+            title,
+            project_id: resolved_project,
+            base_workspace_id,
+            mode: mode.as_str().to_owned(),
+            phase: phase.as_str().to_owned(),
+            pause_reason: None,
+            integrity_mode: integrity_mode.as_str().to_owned(),
+            integration_branch: None,
+            integration_workspace_id: None,
+            config_json,
+            created_at: now,
+        };
+        let change = OrchestrationChange::CreateRun {
+            run,
+            terminal,
+            session_id: session_id.clone(),
+        };
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        let terminal = bound_terminal(&receipt);
+        run_answer(store, request, &receipt, repeated, terminal, session_id)
+    })
+    .await?;
+
+    if !mutation.repeated
+        && let Some(ref run) = mutation.run
+    {
+        publish_run_changed(&ctx.state, &run.id);
+    }
+    Ok(mutation)
+}
+
+pub(super) async fn run_use(
+    ctx: RequestCtx,
+    params: RunUseParams,
+) -> Result<RunMutation, ErrorBody> {
+    let request = request_id_of(params.request_id)?;
+    let terminal_param = optional_text(params.terminal);
+    let session_param = optional_text(params.session_id);
+    if terminal_param.is_none() && session_param.is_none() {
+        return Err(invalid("either terminal or session_id must not be empty"));
+    }
+    let hash = match (&terminal_param, &session_param) {
+        (Some(terminal), None) => params_hash(&json!({ "run": params.run, "terminal": terminal })),
+        _ => params_hash(&json!({
+            "run": params.run,
+            "terminal": terminal_param,
+            "session_id": session_param,
+        })),
+    };
+    let method = orchestration::RUN_USE;
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let principal = ctx.principal.clone();
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        let terminal = bound_terminal(&receipt);
+        let session_id = bound_session_from_use(&receipt);
+        run_answer(store, looked, &receipt, true, terminal, session_id).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+
+    let term_resolved = lookup_terminal(&ctx, terminal_param).await?;
+    let principal = ctx.principal.clone();
+    let host_agents = ctx.state.agents.clone();
+    let mutation = blocking(&ctx, move |store, _agents| {
+        let terminal = match term_resolved {
+            Some((term_id, ws_id)) => {
+                let term_proj = workspace_project(store, &ws_id)?;
+                binding_scope(&principal, method, &ws_id, term_proj.as_deref())?;
+                Some(term_id)
+            }
+            None => None,
+        };
+        let session_id = match session_param {
+            Some(sel) => {
+                let session = host_agents.show(&sel).map_err(ErrorBody::from)?;
+                let sess_proj = workspace_project(store, &session.workspace_id)?;
+                binding_scope(
+                    &principal,
+                    method,
+                    &session.workspace_id,
+                    sess_proj.as_deref(),
+                )?;
+                Some(session.id)
+            }
+            None => None,
+        };
+
+        let target_run = stored_run_row(store, &params.run)?;
+        require_run_scope(
+            &principal,
+            method,
+            target_run.base_workspace_id.as_deref(),
+            target_run.project_id.as_deref(),
+        )?;
+
+        let change = OrchestrationChange::UseRun {
+            run_id: params.run,
+            terminal,
+            session_id: session_id.clone(),
+        };
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        let terminal = bound_terminal(&receipt);
+        let session_id = session_id.or_else(|| bound_session_from_use(&receipt));
+        run_answer(store, request, &receipt, repeated, terminal, session_id)
+    })
+    .await?;
+
+    if !mutation.repeated
+        && let Some(ref run) = mutation.run
+    {
+        publish_run_changed(&ctx.state, &run.id);
+    }
+    Ok(mutation)
+}
+
+pub(super) async fn run_current(
+    ctx: RequestCtx,
+    params: RunCurrentParams,
+) -> Result<OrchestrationRun, ErrorBody> {
+    let terminal_param = optional_text(params.terminal);
+    let session_param = optional_text(params.session_id);
+    if terminal_param.is_none() && session_param.is_none() {
+        return Err(ErrorBody::new(
+            codes::ORCHESTRATION_NOT_BOUND,
+            "pass terminal or session_id to look up the bound orchestration run",
+        ));
+    }
+
+    let method = orchestration::RUN_CURRENT;
+    let term_ws = if ctx.principal.run().is_some() {
+        if let Some(ref terminal) = terminal_param {
+            match ctx.state.terminals.get_async(terminal).await {
+                Ok(info) => Some(info.workspace_id),
+                Err(_) => {
+                    require_run_scope(&ctx.principal, method, None, None)?;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let principal = ctx.principal.clone();
+    let host_agents = ctx.state.agents.clone();
+    blocking(&ctx, move |store, _agents| {
+        if principal.run().is_some() {
+            if let Some(ws_id) = term_ws {
+                let proj = workspace_project(store, &ws_id)?;
+                require_run_scope(&principal, method, Some(&ws_id), proj.as_deref())?;
+            }
+            if let Some(ref sess_sel) = session_param {
+                let Ok(session) = host_agents.show(sess_sel) else {
+                    return Err(require_run_scope(&principal, method, None, None).unwrap_err());
+                };
+                let proj = workspace_project(store, &session.workspace_id)?;
+                require_run_scope(
+                    &principal,
+                    method,
+                    Some(&session.workspace_id),
+                    proj.as_deref(),
+                )?;
+            }
+        }
+        let selector = RunSelector {
+            run: None,
+            terminal: terminal_param,
+            session_id: session_param,
+        };
+        let row = selected_run_row(store, &selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        Ok(run_view(row))
+    })
+    .await
+}
+
+pub(super) async fn run_list(ctx: RequestCtx, _params: NoParams) -> Result<RunList, ErrorBody> {
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, _agents| {
+        let mut runs = store.orchestration_runs().map_err(store_error)?;
+        if let Some(run_id) = principal.run() {
+            runs.retain(|row| {
+                run_id.permits(row.base_workspace_id.as_deref(), row.project_id.as_deref())
+            });
+        }
+        Ok(RunList {
+            runs: runs.into_iter().map(run_view).collect(),
+        })
+    })
+    .await
+}
+
+pub(super) async fn run_show(ctx: RequestCtx, params: RunRef) -> Result<RunDetails, ErrorBody> {
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, _agents| {
+        let row = stored_run_row(store, &params.run)?;
+        require_run_scope(
+            &principal,
+            orchestration::RUN_SHOW,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        let run = run_view(row);
+        let tasks = store
+            .orchestration_tasks(&run.id, None)
+            .map_err(store_error)?;
+        let terminals = store
+            .orchestration_run_terminals(&run.id)
+            .map_err(store_error)?;
+        let milestones = store
+            .orchestration_milestones(&run.id, None)
+            .map_err(store_error)?;
+        let dispatches = store
+            .orchestration_dispatches(&run.id, None, None)
+            .map_err(store_error)?;
+        let gates = store
+            .orchestration_gates(&run.id, None)
+            .map_err(store_error)?;
+        let artifacts = store
+            .orchestration_artifacts(&run.id, None, None)
+            .map_err(store_error)?;
+        let unread_messages = store
+            .orchestration_unread_count(&run.id, None)
+            .map_err(store_error)?;
+        Ok(RunDetails {
+            run,
+            tasks: tasks.into_iter().map(task_view).collect(),
+            terminals,
+            milestones: milestones.into_iter().map(milestone_view).collect(),
+            dispatches: dispatches.into_iter().map(dispatch_view).collect(),
+            gates: gates.into_iter().map(gate_view).collect(),
+            artifacts: artifacts.into_iter().map(artifact_view).collect(),
+            unread_messages,
+        })
+    })
+    .await
+}
+
+pub(super) async fn run_phase(
+    ctx: RequestCtx,
+    params: RunPhaseParams,
+) -> Result<RunMutation, ErrorBody> {
+    let request = request_id_of(params.request_id)?;
+    if params.phase == RunPhase::Unknown {
+        return Err(invalid("phase is not a valid RunPhase"));
+    }
+    if params.pause_reason == Some(PauseReason::Unknown) {
+        return Err(invalid("pause_reason is not a valid PauseReason"));
+    }
+    let pause_reason = match params.phase {
+        RunPhase::Paused => Some(params.pause_reason.unwrap_or(PauseReason::User)),
+        _ => None,
+    };
+    let clear_pause_reason = params.phase != RunPhase::Paused;
+    let hash = params_hash(&json!({
+        "run": params.selector.run,
+        "terminal": params.selector.terminal,
+        "session_id": params.selector.session_id,
+        "phase": params.phase.as_str(),
+        "pause_reason": pause_reason.map(PauseReason::as_str),
+    }));
+    let method = orchestration::RUN_PHASE;
+    let principal = ctx.principal.clone();
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        run_answer(store, looked, &receipt, true, None, None).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+
+    super::check_selector_place_scope(&ctx, &params.selector, method).await?;
+    let principal = ctx.principal.clone();
+    let mutation = blocking(&ctx, move |store, _agents| {
+        let row = selected_run_row(store, &params.selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        let current = RunPhase::parse(&row.phase);
+        if matches!(
+            current,
+            RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
+        ) && current != params.phase
+        {
+            return Err(ErrorBody::new(
+                codes::ORCHESTRATION_INVALID_TRANSITION,
+                format!(
+                    "cannot transition run `{}` from terminal phase `{}` to `{}`",
+                    row.id,
+                    current.as_str(),
+                    params.phase.as_str()
+                ),
+            ));
+        }
+        let change = OrchestrationChange::UpdateRunPhase {
+            run_id: row.id,
+            phase: params.phase.as_str().to_owned(),
+            pause_reason: pause_reason.map(|r| r.as_str().to_owned()),
+            clear_pause_reason,
+            integration_branch: None,
+            integration_workspace_id: None,
+        };
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        run_answer(store, request, &receipt, repeated, None, None)
+    })
+    .await?;
+
+    if !mutation.repeated
+        && let Some(ref run) = mutation.run
+    {
+        publish_run_changed(&ctx.state, &run.id);
+    }
+    Ok(mutation)
+}
+
+pub(super) async fn request_show(
+    ctx: RequestCtx,
+    params: RequestShowParams,
+) -> Result<RequestReceipt, ErrorBody> {
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, _agents| {
+        let receipt = store
+            .orchestration_request(&params.request_id)
+            .map_err(store_error)?;
+        match receipt {
+            Some(row) => {
+                require_receipt_scope(store, &principal, orchestration::REQUEST_SHOW, &row)?;
+                Ok(RequestReceipt {
+                    request_id: row.request_id,
+                    state: RequestState::Applied,
+                    method: Some(row.method),
+                    run_id: row.run_id,
+                    subject_id: row.subject_id,
+                    applied_at_ms: Some(row.created_at),
+                })
+            }
+            None => Ok(RequestReceipt {
+                request_id: params.request_id,
+                state: RequestState::Unknown,
+                method: None,
+                run_id: None,
+                subject_id: None,
+                applied_at_ms: None,
+            }),
+        }
+    })
+    .await
+}
+
+pub(super) async fn reset(ctx: RequestCtx, params: ResetParams) -> Result<ResetResult, ErrorBody> {
+    require_run_scope(&ctx.principal, orchestration::RESET, None, None)?;
+    let request = request_id_of(params.request_id)?;
+    let scope = match params.scope {
+        ResetScope::All => OrchestrationResetScope::All,
+        ResetScope::Tasks => OrchestrationResetScope::Tasks,
+        ResetScope::Messages => OrchestrationResetScope::Messages,
+        ResetScope::Unknown => return Err(invalid("scope must be one of: all, tasks, messages")),
+    };
+    let hash = params_hash(&json!({ "scope": params.scope }));
+    blocking(&ctx, move |store, _agents| {
+        let change = OrchestrationChange::Reset(scope);
+        let (receipt, repeated) = apply(store, &request, orchestration::RESET, &hash, change)?;
+        let detail: Value = serde_json::from_str(&receipt.detail).unwrap_or(Value::Null);
+        let count = |name: &str| detail[name].as_u64().unwrap_or(0);
+        let scope = serde_json::from_value(detail["scope"].clone()).unwrap_or(params.scope);
+        Ok(ResetResult {
+            request_id: request,
+            repeated,
+            scope,
+            cleared: ResetCounts {
+                runs: count("runs"),
+                tasks: count("tasks"),
+                messages: count("messages"),
+            },
+        })
+    })
+    .await
+}

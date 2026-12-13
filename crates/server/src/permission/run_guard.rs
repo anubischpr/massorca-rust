@@ -276,6 +276,58 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the automation's old and new project",
     ),
     (
+        "orchestration.artifact_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.artifact_read",
+        "the handler resolves the artifact's run and checks it via require_run_scope",
+    ),
+    (
+        "orchestration.artifact_write",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.ask",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.gate_create",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.gate_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.gate_resolve",
+        "the handler resolves the gate's run and checks it via require_run_scope",
+    ),
+    (
+        "orchestration.message_ack",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.message_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.message_send",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.milestone_create",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.milestone_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.milestone_update",
+        "the handler resolves the milestone's run and checks it via require_run_scope",
+    ),
+    (
         "orchestration.request_show",
         "the handler checks the receipt's run via require_run_scope and refuses host-wide reset receipts for runs",
     ),
@@ -290,6 +342,10 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "orchestration.run_list",
         "the handler filters returned runs via RunIdentity::permits",
+    ),
+    (
+        "orchestration.run_phase",
+        "the handler checks the resolved run via require_run_scope",
     ),
     (
         "orchestration.run_show",
@@ -310,6 +366,10 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "orchestration.task_update",
         "the handler resolves the task's run and checks it via require_run_scope",
+    ),
+    (
+        "orchestration.worker_done",
+        "the handler checks the dispatch's run via require_run_scope and enforces dispatch session fencing",
     ),
     (
         "task.done",
@@ -1290,9 +1350,24 @@ mod tests {
             "orchestration.run_current",
             "orchestration.run_list",
             "orchestration.run_show",
+            "orchestration.run_phase",
+            "orchestration.milestone_create",
+            "orchestration.milestone_list",
+            "orchestration.milestone_update",
             "orchestration.task_create",
             "orchestration.task_list",
             "orchestration.task_update",
+            "orchestration.message_send",
+            "orchestration.message_list",
+            "orchestration.message_ack",
+            "orchestration.worker_done",
+            "orchestration.ask",
+            "orchestration.gate_create",
+            "orchestration.gate_list",
+            "orchestration.gate_resolve",
+            "orchestration.artifact_write",
+            "orchestration.artifact_read",
+            "orchestration.artifact_list",
             "orchestration.request_show",
         ] {
             assert!(

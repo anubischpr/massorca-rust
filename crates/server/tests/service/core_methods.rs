@@ -227,18 +227,133 @@ const SERVICE_METHODS: [(&str, Permission); 3] = [
     (hosted_services::DISCONNECT, Permission::HostAdmin),
 ];
 
-/// The orchestration methods (capability `orchestration/1`, decision 0190): every mutation needs `workspace`.
-const ORCHESTRATION_METHODS: [(&str, Permission); 10] = [
-    (orchestration::RUN_CREATE, Permission::Workspace),
-    (orchestration::RUN_USE, Permission::Workspace),
-    (orchestration::RUN_CURRENT, Permission::Read),
-    (orchestration::RUN_LIST, Permission::Read),
-    (orchestration::RUN_SHOW, Permission::Read),
-    (orchestration::TASK_CREATE, Permission::Workspace),
-    (orchestration::TASK_LIST, Permission::Read),
-    (orchestration::TASK_UPDATE, Permission::Workspace),
-    (orchestration::REQUEST_SHOW, Permission::Read),
-    (orchestration::RESET, Permission::Workspace),
+/// The orchestration methods (`orchestration/1`, `orchestration/2`, `teamwork/1`, decisions 0190 & 0259): every mutation needs `workspace`.
+const ORCHESTRATION_METHODS: [(&str, &str, Permission); 25] = [
+    (
+        orchestration::RUN_CREATE,
+        capabilities::ORCHESTRATION,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::RUN_USE,
+        capabilities::ORCHESTRATION,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::RUN_CURRENT,
+        capabilities::ORCHESTRATION,
+        Permission::Read,
+    ),
+    (
+        orchestration::RUN_LIST,
+        capabilities::ORCHESTRATION,
+        Permission::Read,
+    ),
+    (
+        orchestration::RUN_SHOW,
+        capabilities::ORCHESTRATION,
+        Permission::Read,
+    ),
+    (
+        orchestration::RUN_PHASE,
+        capabilities::TEAMWORK,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::MILESTONE_CREATE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::MILESTONE_LIST,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Read,
+    ),
+    (
+        orchestration::MILESTONE_UPDATE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::TASK_CREATE,
+        capabilities::ORCHESTRATION,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::TASK_LIST,
+        capabilities::ORCHESTRATION,
+        Permission::Read,
+    ),
+    (
+        orchestration::TASK_UPDATE,
+        capabilities::ORCHESTRATION,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::MESSAGE_SEND,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::MESSAGE_LIST,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Read,
+    ),
+    (
+        orchestration::MESSAGE_ACK,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::WORKER_DONE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::ASK,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::GATE_CREATE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::GATE_LIST,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Read,
+    ),
+    (
+        orchestration::GATE_RESOLVE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::ARTIFACT_WRITE,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::ARTIFACT_READ,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Read,
+    ),
+    (
+        orchestration::ARTIFACT_LIST,
+        capabilities::ORCHESTRATION_V2,
+        Permission::Read,
+    ),
+    (
+        orchestration::REQUEST_SHOW,
+        capabilities::ORCHESTRATION,
+        Permission::Read,
+    ),
+    (
+        orchestration::RESET,
+        capabilities::ORCHESTRATION,
+        Permission::Workspace,
+    ),
 ];
 
 /// The CLI command paths the command table must offer (every subcommand except `service run` and `ext`).
@@ -289,9 +404,24 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "orchestration.run-current",
     "orchestration.run-list",
     "orchestration.run-show",
+    "orchestration.run-phase",
+    "orchestration.milestone-create",
+    "orchestration.milestone-list",
+    "orchestration.milestone-update",
     "orchestration.task-create",
     "orchestration.task-list",
     "orchestration.task-update",
+    "orchestration.message-send",
+    "orchestration.message-list",
+    "orchestration.message-ack",
+    "orchestration.worker-done",
+    "orchestration.ask",
+    "orchestration.gate-create",
+    "orchestration.gate-list",
+    "orchestration.gate-resolve",
+    "orchestration.artifact-write",
+    "orchestration.artifact-read",
+    "orchestration.artifact-list",
     "orchestration.request-show",
     "orchestration.reset",
 ];
@@ -467,14 +597,14 @@ async fn core_methods_named_extension_are_not_under_the_reserved_prefix() {
         assert_eq!(info.capability, capabilities::SERVICES, "{method}");
         assert_eq!(info.permission, permission, "{method}");
     }
-    for (method, permission) in ORCHESTRATION_METHODS {
+    for (method, capability, permission) in ORCHESTRATION_METHODS {
         let info = methods
             .methods()
             .into_iter()
             .find(|info| info.method == method)
             .unwrap_or_else(|| panic!("{method} is registered"));
         assert_eq!(info.owner, Owner::Core, "{method}");
-        assert_eq!(info.capability, capabilities::ORCHESTRATION, "{method}");
+        assert_eq!(info.capability, capability, "{method}");
         assert_eq!(info.permission, permission, "{method}");
     }
     stop(running).await;
@@ -529,7 +659,7 @@ async fn every_core_method_has_a_command_descriptor() {
         .chain(EXTENSION_METHODS.iter().map(|(method, _)| method))
         .chain(SKILL_METHODS.iter().map(|(method, _, _)| method))
         .chain(SERVICE_METHODS.iter().map(|(method, _)| method))
-        .chain(ORCHESTRATION_METHODS.iter().map(|(method, _)| method))
+        .chain(ORCHESTRATION_METHODS.iter().map(|(method, _, _)| method))
     {
         assert!(
             commands.iter().any(|command| command.method == *method),
