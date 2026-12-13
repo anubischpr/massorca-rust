@@ -129,6 +129,17 @@ impl TaskProfile {
             "inspect",
             "explore",
             "explorar",
+            "explora",
+            "lee",
+            "leer",
+            "describe",
+            "describir",
+            "resume",
+            "resumir",
+            "summarize",
+            "extrae",
+            "extraer",
+            "lectura",
             "revisa",
             "revisar",
             "review",
@@ -256,13 +267,25 @@ impl TaskProfile {
             "deadlock",
             "race",
         ];
-        let multi_clause = prompt.contains('\n') || prompt.contains(';') || prompt.len() >= 350;
+        let non_empty_lines = prompt.lines().filter(|l| !l.trim().is_empty()).count();
+        let multi_clause = if read_only {
+            non_empty_lines >= 4 || prompt.len() >= 600
+        } else {
+            non_empty_lines >= 3 || prompt.len() >= 450
+        };
         let complexity = if has_any(&high_complexity_cues)
             || contains_any(&["root cause", "end-to-end", "state machine"])
             || multi_clause
         {
             TaskLevel::High
-        } else if prompt.len() <= 120 && error_impact == TaskLevel::Low && !multi_clause {
+        } else if error_impact == TaskLevel::Low
+            && !multi_clause
+            && (prompt.len() <= 120
+                || (read_only
+                    && prompt.len() <= 350
+                    && !has_any(&open_ended_cues)
+                    && ambiguity != TaskLevel::High))
+        {
             TaskLevel::Low
         } else {
             TaskLevel::Medium
@@ -505,10 +528,43 @@ pub(super) fn route_agent_delegate_smart(
 }
 
 /// [`route_agent_delegate_smart`] with optional Swarm member `role` and excluded kinds for quota failover.
+#[allow(
+    dead_code,
+    reason = "convenience wrapper for non-swarm callers that assess params.prompt directly"
+)]
 pub(super) fn route_agent_delegate_smart_with_role(
     agents: &Agents,
     store: &Store,
     params: &AgentDelegateParams,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    role: Option<&str>,
+    exclude_kinds: &[&str],
+) -> Result<DelegatedSelection, ErrorBody> {
+    route_agent_delegate_smart_with_brief(
+        agents,
+        store,
+        params,
+        &params.prompt,
+        snapshots,
+        now_ms,
+        role,
+        exclude_kinds,
+    )
+}
+
+/// [`route_agent_delegate_smart`] assessing `assessment_text` (e.g. a clean Swarm brief without wrapper banners),
+/// narrowing candidates when an explicit `model` is requested without `kind`, and filling any omitted `kind`,
+/// `model`, and `effort` from the routing criteria.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes caller params alongside clean assessment_text, role context, usage snapshots, and failover exclusions"
+)]
+pub(super) fn route_agent_delegate_smart_with_brief(
+    agents: &Agents,
+    store: &Store,
+    params: &AgentDelegateParams,
+    assessment_text: &str,
     snapshots: &[AccountUsage],
     now_ms: i64,
     role: Option<&str>,
@@ -529,6 +585,22 @@ pub(super) fn route_agent_delegate_smart_with_role(
             account: entry.account,
         })
         .collect();
+    let candidates = if params.kind.is_none()
+        && let Some(explicit_model) = params.model.as_deref()
+    {
+        let narrowed: Vec<KindCandidate> = candidates
+            .iter()
+            .filter(|c| kind_offers_model(agents, &c.kind, c.account.as_deref(), explicit_model))
+            .cloned()
+            .collect();
+        if narrowed.is_empty() {
+            candidates
+        } else {
+            narrowed
+        }
+    } else {
+        candidates
+    };
     let loads = compute_active_loads(agents, store, &params.parent);
     let (_, mut decision) = decide_for_kinds_with_loads(
         &candidates,
@@ -543,7 +615,7 @@ pub(super) fn route_agent_delegate_smart_with_role(
         .iter()
         .find(|c| c.kind == decision.chosen_kind)
         .and_then(|c| c.account.as_deref());
-    let profile = TaskProfile::assess(&params.prompt, role, params.read_only);
+    let profile = TaskProfile::assess(assessment_text, role, params.read_only);
     let (model, effort) = match agents.declared_kind(&decision.chosen_kind) {
         Ok(decl) => select_model_and_effort_for_agents(
             agents,
@@ -561,6 +633,41 @@ pub(super) fn route_agent_delegate_smart_with_role(
         model,
         effort,
         _reservation: Some(reservation),
+    })
+}
+
+fn kind_offers_model(agents: &Agents, kind: &str, account: Option<&str>, model_id: &str) -> bool {
+    if let Ok(view) = agents.agent_models(kind, account, false)
+        && !view.models.is_empty()
+    {
+        let has_discovered = view
+            .models
+            .iter()
+            .any(|m| m.source == ModelSource::Discovered);
+        let authoritative = has_discovered
+            && agents
+                .declared_kind(kind)
+                .ok()
+                .and_then(|d| d.model)
+                .and_then(|m| m.discover)
+                .is_some_and(|d| d.format == ListingFormat::CodexAppServer);
+        if view.models.iter().any(|m| {
+            (!authoritative || m.source == ModelSource::Discovered)
+                && (m.id == model_id || m.variants.iter().any(|v| v.id == model_id))
+        }) {
+            return true;
+        }
+        if authoritative {
+            return false;
+        }
+    }
+    agents.declared_kind(kind).ok().is_some_and(|decl| {
+        decl.model.as_ref().is_some_and(|m| {
+            m.choices.iter().any(|c| c.id == model_id)
+                || m.discover
+                    .as_ref()
+                    .is_some_and(|d| d.variant_planners.iter().any(|vp| vp.variant == model_id))
+        })
     })
 }
 
@@ -874,7 +981,9 @@ fn is_heavy_model(id: &str, label: &str) -> bool {
     has_model_token(
         id,
         label,
-        &["opus", "astra", "ultra", "pro", "fable", "max"],
+        &[
+            "opus", "astra", "ultra", "pro", "fable", "max", "neon", "hydrogen",
+        ],
     )
 }
 
@@ -894,6 +1003,7 @@ fn choose_model_from_choices<T>(
         TaskTier::Lightweight => choices
             .iter()
             .find(|c| is_lightweight_model(id(c), label(c), efforts(c)))
+            .or_else(|| choices.iter().find(|c| !is_heavy_model(id(c), label(c))))
             .or(default_choice)
             .or_else(|| choices.last()),
         TaskTier::Balanced => default_choice
@@ -1002,6 +1112,21 @@ fn choose_model_for_tier(decl: &KindDecl, listed: &[AgentModel], tier: TaskTier)
                 .collect();
             if !discovered.is_empty() {
                 standalone = discovered;
+            }
+        }
+        if let Some(prefix) = model_decl
+            .discover
+            .as_ref()
+            .and_then(|discover| discover.featured_prefix.as_deref())
+        {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let featured: Vec<&AgentModel> = standalone
+                .iter()
+                .copied()
+                .filter(|m| m.id.to_ascii_lowercase().starts_with(&prefix_lower))
+                .collect();
+            if !featured.is_empty() {
+                standalone = featured;
             }
         }
         if let Some(chosen) = choose_model_from_choices(

@@ -594,13 +594,51 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
         )
     );
 
-    // Antigravity: grouped variant container row is skipped in favor of standalone models,
-    // and a model with `efforts: Some([])` clears effort to `None`.
+    // Antigravity: grouped variant container row is skipped, native featured models (`gemini-*`) take
+    // precedence over `More models` (`claude-opus-5-5` / `claude-sonnet-5-5`), `gemini-4-neon` wins Heavy
+    // with `xhigh`, `gemini-4-carbon` wins Balanced, and `gemini-3-flash` (`efforts: Some([])`) wins Lightweight.
     let agy: KindDecl = KindDecl::from_json(include_str!(
         "../../../../core-agents/kinds/antigravity.json"
     ))
     .expect("antigravity kind");
     let agy_models = vec![
+        AgentModel {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: Some("high".into()),
+        },
+        AgentModel {
+            id: "gemini-4-carbon".into(),
+            label: "Gemini 4 Carbon".into(),
+            default: false,
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: Some("medium".into()),
+        },
+        AgentModel {
+            id: "gemini-4-hydrogen".into(),
+            label: "Gemini 4 Hydrogen".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: Some("high".into()),
+        },
         AgentModel {
             id: "gemini-pro-orchestrator-neon".into(),
             label: "Orchestrator".into(),
@@ -615,37 +653,29 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
             default_effort: None,
         },
         AgentModel {
-            id: "gemini-3-flash".into(),
-            label: "Gemini 3 Flash".into(),
-            default: false,
-            efforts: Some(Vec::new()),
-            source: ModelSource::Discovered,
-            variants: Vec::new(),
-            default_effort: None,
-        },
-        AgentModel {
-            id: "gemini-4-carbon".into(),
-            label: "Gemini 4 Carbon".into(),
+            id: "claude-opus-5-5".into(),
+            label: "Claude Opus 5.5".into(),
             default: false,
             efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
             source: ModelSource::Discovered,
             variants: Vec::new(),
-            default_effort: None,
+            default_effort: Some("low".into()),
         },
         AgentModel {
-            id: "claude-opus-5-5".into(),
-            label: "Claude Opus 5.5".into(),
+            id: "claude-sonnet-5-5".into(),
+            label: "Claude Sonnet 5.5".into(),
             default: false,
-            efforts: Some(vec!["low".into(), "high".into()]),
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
             source: ModelSource::Discovered,
             variants: Vec::new(),
-            default_effort: None,
+            default_effort: Some("low".into()),
         },
     ];
 
+    // Without a Flash model in the live list, Lightweight picks non-heavy native `gemini-4-carbon` (`low`).
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, light, None, None),
-        (Some("gemini-3-flash".to_owned()), None)
+        (Some("gemini-4-carbon".to_owned()), Some("low".to_owned()))
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, balanced, None, None),
@@ -656,7 +686,49 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, heavy, None, None),
+        (Some("gemini-4-neon".to_owned()), Some("xhigh".to_owned()))
+    );
+
+    // Partial-specification matrix: preserving caller model or effort while routing the omitted attribute.
+    assert_eq!(
+        super::select_model_and_effort_with_listed(
+            &agy,
+            &agy_models,
+            heavy,
+            Some("claude-opus-5-5"),
+            None
+        ),
         (Some("claude-opus-5-5".to_owned()), Some("high".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(
+            &agy,
+            &agy_models,
+            light,
+            Some("gemini-4-neon"),
+            None
+        ),
+        (Some("gemini-4-neon".to_owned()), Some("low".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, heavy, None, Some("medium")),
+        (Some("gemini-4-neon".to_owned()), Some("medium".to_owned()))
+    );
+
+    // When `gemini-3-flash` is also offered, Lightweight selects it with no effort.
+    let mut agy_with_flash = agy_models;
+    agy_with_flash.push(AgentModel {
+        id: "gemini-3-flash".into(),
+        label: "Gemini 3 Flash".into(),
+        default: false,
+        efforts: Some(Vec::new()),
+        source: ModelSource::Discovered,
+        variants: Vec::new(),
+        default_effort: None,
+    });
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_with_flash, light, None, None),
+        (Some("gemini-3-flash".to_owned()), None)
     );
 
     // CodexAppServer: restrict selection to ModelSource::Discovered when live account models exist,
@@ -711,4 +783,64 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
         super::select_model_and_effort_with_listed(&codex, &codex_mixed, light, None, None),
         (Some("gpt-6.1-sol".to_owned()), Some("low".to_owned()))
     );
+}
+
+#[test]
+fn simple_spanish_read_only_swarm_brief_classifies_as_lightweight_not_heavy() {
+    let gitignore_brief = "Solo .atl/.gitignore: lee el archivo y explica la regla en una línea. Solo lectura en D:\\projects\\duwest. No edites archivos, no delegues. Comunica el resultado en español en tu respuesta final.";
+    let profile = TaskProfile::assess(gitignore_brief, Some("worker"), true);
+    assert_eq!(profile.error_impact, TaskLevel::Low);
+    assert_eq!(profile.complexity, TaskLevel::Low);
+    assert_eq!(profile.tier(), TaskTier::Lightweight);
+
+    let html_brief = "Solo los 2 HTML de la raíz. Lee y describe en una línea por archivo el contenido principal.";
+    let html_profile = TaskProfile::assess(html_brief, Some("worker"), true);
+    assert_eq!(html_profile.tier(), TaskTier::Lightweight);
+}
+
+#[test]
+fn kind_offers_model_filters_declared_choices_and_authoritative_codex_listings() {
+    use std::sync::Arc;
+
+    use massorca_core_agents::{
+        Agents, AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+    };
+    use massorca_core_git::Git;
+    use massorca_core_store::Store;
+    use massorca_core_terminal::{
+        ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+    };
+    use massorca_core_workspace::Workspaces;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("in-memory store");
+    let agents = Agents::new(AgentsConfig {
+        store: store.clone(),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
+        workspaces: Arc::new(Workspaces::new(
+            store,
+            Git::with_binary("git"),
+            dir.path().join("workspaces"),
+        )),
+        profile_dir: dir.path().join("profile"),
+        massorca_bin: std::path::PathBuf::from("massorca"),
+        conversations_default: dir.path().join("conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::current()),
+        kind_settings: Some(KindSettingsStore::in_memory()),
+    });
+
+    assert!(super::kind_offers_model(&agents, "claude", None, "opus"));
+    assert!(super::kind_offers_model(&agents, "claude", None, "haiku"));
+    assert!(!super::kind_offers_model(
+        &agents,
+        "claude",
+        None,
+        "gemini-4-neon"
+    ));
 }

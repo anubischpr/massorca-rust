@@ -543,8 +543,17 @@ impl PickerState {
     }
 
     /// Syncs the list highlight to the row matching the current choice, or `0` when absent.
+    /// When the current choice lives under an agent's "More models" fold, expands the fold
+    /// automatically so the active model is shown and highlighted rather than falling back to row 0.
     pub fn sync_highlight_to_choice(&mut self) {
         self.unset_highlighted = false;
+        if let Some(row) = self.locate(self.choice.model.as_ref())
+            && self.query.is_empty()
+            && self.view == PickerView::Agent(row.agent)
+            && row.model >= self.featured_count(row.agent)
+        {
+            self.expanded = true;
+        }
         self.highlight = self
             .locate(self.choice.model.as_ref())
             .and_then(|row| self.rows().iter().position(|candidate| *candidate == row))
@@ -1410,5 +1419,71 @@ mod tests {
         let grouped = RowRef { agent: 0, model: 1 };
         assert!(state.select_variant(grouped, 1));
         assert_eq!(state.highlight(), 1);
+    }
+
+    #[test]
+    fn sync_highlight_auto_expands_more_models_when_active_choice_is_hidden() {
+        let mut antigravity = agent(
+            AgentKind::Antigravity,
+            vec![
+                model("gemini-4-neon", "Gemini 4 Neon", &["Low", "High"], 1, false),
+                model(
+                    "gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    &["Low", "High"],
+                    0,
+                    false,
+                ),
+                model(
+                    "gemini-4-hydrogen",
+                    "Gemini 4 Hydrogen",
+                    &["Low", "High"],
+                    1,
+                    false,
+                ),
+                orchestrator_row(),
+                model(
+                    "claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    &["Low", "High"],
+                    0,
+                    false,
+                ),
+                model(
+                    "claude-sonnet-5-5",
+                    "Claude Sonnet 5.5",
+                    &["Low", "High"],
+                    0,
+                    false,
+                ),
+            ],
+        );
+        antigravity.featured_rows = Some(4);
+
+        let hidden_state = PickerState::new(
+            vec![antigravity.clone()],
+            Choice {
+                model: "claude-opus-5-5".into(),
+                effort: Some(1),
+                fast: false,
+            },
+        );
+        assert!(hidden_state.expanded());
+        assert_eq!(hidden_state.highlight(), 4);
+        assert_eq!(
+            hidden_state.highlighted_row(),
+            hidden_state.locate("claude-opus-5-5")
+        );
+
+        let featured_state = PickerState::new(
+            vec![antigravity],
+            Choice {
+                model: "gemini-4-neon".into(),
+                effort: Some(1),
+                fast: false,
+            },
+        );
+        assert!(!featured_state.expanded());
+        assert_eq!(featured_state.highlight(), 0);
     }
 }

@@ -514,6 +514,7 @@ async fn add_handler(
     let explicit_effort = params.effort.clone();
     let coord_id = mission.coordinator_session_id.clone();
     let mission_id = mission.id.clone();
+    let routing_brief = brief.clone();
 
     let (delegated, chosen_kind, chosen_model, chosen_effort) = tokio::task::spawn_blocking({
         let store = ctx.state.store.clone();
@@ -543,7 +544,7 @@ async fn add_handler(
                     let (model, effort) = agent_routing::select_options_for_kind(
                         &agents,
                         kind,
-                        &params.prompt,
+                        &routing_brief,
                         Some(role_str),
                         params.read_only,
                         params.model.as_deref(),
@@ -569,10 +570,11 @@ async fn add_handler(
             let mut last_error: Option<ErrorBody> = None;
             for _ in 0..4 {
                 let excluded_refs: Vec<&str> = excluded.iter().map(String::as_str).collect();
-                let selection = agent_routing::route_agent_delegate_smart_with_role(
+                let selection = agent_routing::route_agent_delegate_smart_with_brief(
                     &agents,
                     &store,
                     &base_params,
+                    &routing_brief,
                     &snapshots,
                     now_ms(),
                     Some(role_str),
@@ -1845,5 +1847,18 @@ mod tests {
         let prompt = format_worker_prompt("verifier", "verifier", "m-1", "Audit the diff");
         assert!(prompt.contains("massorca swarm post"));
         assert!(prompt.contains("Audit the diff"));
+
+        // Ensure assessment runs on the raw brief rather than the multi-line wrapped prompt.
+        let brief = "Solo .atl/.gitignore: lee el archivo y explica la regla en una línea.";
+        let wrapped = format_worker_prompt("gitignore", "worker", "m-1", brief);
+        assert!(wrapped.lines().count() >= 5);
+        assert_eq!(
+            super::agent_routing::TaskProfile::assess(brief, Some("worker"), true).tier(),
+            super::agent_routing::TaskTier::Lightweight
+        );
+        assert_eq!(
+            super::agent_routing::TaskProfile::assess(&wrapped, Some("worker"), true).tier(),
+            super::agent_routing::TaskTier::Heavy
+        );
     }
 }
