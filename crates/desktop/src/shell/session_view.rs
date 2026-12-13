@@ -657,7 +657,7 @@ impl RenderOnce for SessionPageView {
 
 impl Shell {
     /// The open session when it is a chat: its transcript is what the bridge follows while the view shows it.
-    fn open_chat_session(&self, cx: &App) -> Option<String> {
+    pub(super) fn open_chat_session(&self, cx: &App) -> Option<String> {
         if !matches!(self.model.canvas(), Canvas::Session(_)) {
             return None;
         }
@@ -1081,13 +1081,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
         let queueing = self.store.read(cx).state().agent_queues.is_some();
-        let (draft, prev_chat_context) = match self.session_composers.get(session) {
+        let (draft, annotations, prev_chat_context) = match self.session_composers.get(session) {
             Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
             Some(kept) => (
-                Some(kept.entity.read(cx).composed_draft(cx)),
+                Some(kept.entity.read(cx).draft(cx)),
+                kept.entity.read(cx).element_annotations().to_vec(),
                 kept.chat_context.borrow().clone(),
             ),
-            None => (None, None),
+            None => (None, Vec::new(), None),
         };
         let built = self.build_session_composer(session, queueing, cx);
         if let Some(prev) = prev_chat_context {
@@ -1097,6 +1098,11 @@ impl Shell {
             built
                 .entity
                 .update(cx, |composer, cx| composer.set_draft(&draft, cx));
+        }
+        if !annotations.is_empty() {
+            built.entity.update(cx, |composer, cx| {
+                composer.set_element_annotations(annotations, cx);
+            });
         }
         let entity = built.entity.clone();
         self.session_composers.insert(session.to_owned(), built);

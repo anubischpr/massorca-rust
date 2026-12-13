@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, ElementId, Entity, Focusable, SharedString, Subscription,
-    Task, WeakEntity, Window, div, px,
+    AnyElement, App, AsyncApp, ClipboardItem, Context, ElementId, Entity, Focusable, SharedString,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::agents::{ActivityState, AgentSession, AgentStartParams};
@@ -22,11 +22,13 @@ use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::browser_chrome::{BrowserAction, BrowserChrome, resolve_address};
 use massorca_ui::components::button::{Button, ButtonVariant};
-use massorca_ui::components::composer::{Composer, ComposerEvent};
+use massorca_ui::components::composer::{
+    Composer, ComposerEvent, ElementAnnotation, ElementBounds,
+};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
-use massorca_ui::components::menu::{MenuEntry, MenuItem};
+use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::model_picker::{Choice, PickerState};
-use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::popover::{OverlayLayer, TriggerBounds};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
@@ -42,7 +44,7 @@ use massorca_ui::tokens::{
     LAYOUT_WORKPANEL_DEFAULT, RADIUS_FULL, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2,
     SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
 };
-use massorca_ui::{ActiveTheme, TextStyled, Theme};
+use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -50,11 +52,20 @@ use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
 use super::transcript_rows::{QuestionTracking, transcript_rows_with_question_state};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::webview_host::{
+    BROWSER_BRIDGE_INIT_SCRIPT, HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview,
+};
 #[cfg(target_os = "windows")]
 use super::webview_host::{EnvApplier, capture_windows_env};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use super::webview_host::{HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview};
+use super::webview_host::{
+    script_clear_annotations, script_clear_find, script_find_in_page, script_reload_ignoring_cache,
+    script_set_picker_active,
+};
 use crate::model::agent_queue::queued_items;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::model::browser_navigation::parse_browser_ipc_message;
+use crate::model::browser_navigation::{BrowserIpcMessage, BrowserMoreAction};
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::regions::Region;
 use crate::model::remote_sessions::host_label_of_session;
@@ -153,6 +164,7 @@ pub(super) enum BrowserEngineEvent {
     LoadStarted(String),
     LoadFinished(String),
     OpenTabRequested(String),
+    Ipc(BrowserIpcMessage),
 }
 
 /// Rebindable event sender passed into a mounted child `wry::WebView` so recycled hosts can
@@ -199,6 +211,8 @@ pub(super) struct BrowserHostSync {
     pub(super) reload_count: u32,
     pub(super) stop_count: u32,
     pub(super) loaded_urls: Vec<String>,
+    pub(super) scripts_run: Vec<String>,
+    pub(super) picker_active: bool,
     pending_url: Option<String>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     mounted_host: Option<RecycledBrowserWebView>,
@@ -221,6 +235,8 @@ impl std::fmt::Debug for BrowserHostSync {
             .field("reload_count", &self.reload_count)
             .field("stop_count", &self.stop_count)
             .field("loaded_urls", &self.loaded_urls)
+            .field("scripts_run", &self.scripts_run.len())
+            .field("picker_active", &self.picker_active)
             .finish_non_exhaustive()
     }
 }
@@ -298,6 +314,34 @@ impl BrowserHostSync {
         self.eval_script("window.stop();");
     }
 
+    fn reload_ignoring_cache(&mut self) {
+        self.reload_count += 1;
+        let script = script_reload_ignoring_cache();
+        self.eval_script(&script);
+    }
+
+    fn set_picker_active(&mut self, active: bool) {
+        self.picker_active = active;
+        let script = script_set_picker_active(active);
+        self.eval_script(&script);
+    }
+
+    fn find_in_page(&mut self, query: &str, direction: i32) {
+        let script = script_find_in_page(query, direction);
+        self.eval_script(&script);
+    }
+
+    fn clear_find(&mut self) {
+        let script = script_clear_find();
+        self.eval_script(&script);
+    }
+
+    fn clear_annotations(&mut self) {
+        self.picker_active = false;
+        let script = script_clear_annotations();
+        self.eval_script(&script);
+    }
+
     fn history_state(&self) -> Option<(bool, bool)> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(webview) = self.webview() {
@@ -308,13 +352,12 @@ impl BrowserHostSync {
         None
     }
 
-    fn eval_script(&self, script: &str) {
+    fn eval_script(&mut self, script: &str) {
+        self.scripts_run.push(script.to_owned());
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(webview) = self.webview() {
             let _ = webview.evaluate_script(script);
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let _ = script;
     }
 
     fn set_zoom(&self, zoom_percent: u32) {
@@ -342,9 +385,13 @@ impl BrowserHostSync {
 #[derive(Debug)]
 pub(super) struct BrowserView {
     pub(super) address: Entity<TextField>,
+    pub(super) find_input: Entity<TextField>,
+    pub(super) more_trigger: TriggerBounds,
+    pub(super) more_menu: Option<(Entity<MenuView>, Subscription)>,
     pub(super) host_sync: Rc<RefCell<BrowserHostSync>>,
     pub(super) events_tx: UnboundedSender<BrowserEngineEvent>,
     _address_sub: Subscription,
+    _find_sub: Subscription,
     _events_task: Task<()>,
 }
 
@@ -456,19 +503,24 @@ enum WorkBody {
         size: Rc<Cell<Option<(f32, f32)>>>,
     },
     /// The selected browser tab's chrome and `wry` child WebView slot.
-    Browser {
-        tab: BrowserTabModel,
-        address: Entity<TextField>,
-        host_sync: Rc<RefCell<BrowserHostSync>>,
-        events_tx: UnboundedSender<BrowserEngineEvent>,
-        visibility: WebViewVisibility,
-        page_rect: Rc<Cell<Option<LogicalRect>>>,
-        pane_size: Rc<Cell<Option<(f32, f32)>>>,
-    },
+    Browser(Box<BrowserFrame>),
     /// An ephemeral read-only side-question chat session opened from a main transcript selection.
     SideQuestion(Box<SideQuestionFrame>),
     /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
     Swarm(AnyElement),
+}
+
+struct BrowserFrame {
+    tab: BrowserTabModel,
+    address: Entity<TextField>,
+    find_input: Entity<TextField>,
+    more_trigger: TriggerBounds,
+    more_menu: Option<Entity<MenuView>>,
+    host_sync: Rc<RefCell<BrowserHostSync>>,
+    events_tx: UnboundedSender<BrowserEngineEvent>,
+    visibility: WebViewVisibility,
+    page_rect: Rc<Cell<Option<LogicalRect>>>,
+    pane_size: Rc<Cell<Option<(f32, f32)>>>,
 }
 
 struct SideQuestionFrame {
@@ -552,6 +604,10 @@ impl Shell {
         active_browser_id: Option<&str>,
         occluded: bool,
     ) {
+        let more_menu_open = active_browser_id
+            .and_then(|id| browser.views.get(id))
+            .is_some_and(|view| view.more_menu.is_some());
+        let occluded = occluded || more_menu_open;
         browser.active_browser_id = if occluded {
             None
         } else {
@@ -560,7 +616,10 @@ impl Shell {
         if active_browser_id.is_none() || occluded {
             browser.active_page_rect.set(None);
         }
-        for (id, view) in &browser.views {
+        for (id, view) in &mut browser.views {
+            if active_browser_id != Some(id.as_str()) {
+                view.more_menu = None;
+            }
             if occluded || active_browser_id != Some(id.as_str()) {
                 view.host_sync.borrow_mut().hide_and_return_focus();
             }
@@ -571,7 +630,8 @@ impl Shell {
     pub(super) fn hide_browser_webviews_for_overlay(&mut self) {
         self.browser.active_browser_id = None;
         self.browser.active_page_rect.set(None);
-        for view in self.browser.views.values() {
+        for view in self.browser.views.values_mut() {
+            view.more_menu = None;
             view.host_sync.borrow_mut().hide_and_return_focus();
         }
     }
@@ -611,8 +671,15 @@ impl Shell {
         let state = self.store.read(cx).state();
         let workspace = self.model.current_workspace().map(str::to_owned);
         let strip = self.workspace_work_strip(state, workspace.as_deref());
-        let unavailable =
-            work_tab_unavailable(workspace.is_some(), state.connection.is_connected());
+        let has_side_question_parent = workspace
+            .as_deref()
+            .and_then(|ws| self.active_side_question_parent(ws, cx))
+            .is_some();
+        let unavailable = work_tab_unavailable_with_session(
+            workspace.is_some(),
+            state.connection.is_connected(),
+            has_side_question_parent,
+        );
         let session_terminal = self.session_mounted_terminal(cx);
         let body = if self.pane_waits > 0 {
             WorkBody::Measuring {
@@ -659,18 +726,23 @@ impl Shell {
                             let visibility = resolve_webview_visibility(WebViewVisibilityInput {
                                 work_panel_visible: true,
                                 browser_tab_selected: true,
+                                popover_over_page: overlay_visibility.popover_over_page
+                                    || view.more_menu.is_some(),
                                 bounds_non_empty,
                                 ..overlay_visibility
                             });
-                            WorkBody::Browser {
+                            WorkBody::Browser(Box::new(BrowserFrame {
                                 tab: tab.clone(),
                                 address: view.address.clone(),
+                                find_input: view.find_input.clone(),
+                                more_trigger: view.more_trigger.clone(),
+                                more_menu: view.more_menu.as_ref().map(|(menu, _)| menu.clone()),
                                 host_sync: view.host_sync.clone(),
                                 events_tx: view.events_tx.clone(),
                                 visibility,
                                 page_rect: self.browser.active_page_rect.clone(),
                                 pane_size: self.work_panel_size.clone(),
-                            }
+                            }))
                         }
                         None => WorkBody::Empty,
                     }
@@ -815,6 +887,25 @@ impl Shell {
         }
     }
 
+    /// Finds the active (or most recent) non-unlisted session to scope a clean side question to.
+    pub(super) fn active_side_question_parent(&self, workspace: &str, cx: &App) -> Option<String> {
+        let state = self.store.read(cx).state();
+        if let Some(active) = self.model.snapshot().active_session.as_deref()
+            && state
+                .agents
+                .iter()
+                .any(|session| session.id == active && !session.unlisted)
+        {
+            return Some(active.to_owned());
+        }
+        state
+            .agents
+            .iter()
+            .rev()
+            .find(|session| session.workspace_id == workspace && !session.unlisted)
+            .map(|session| session.id.clone())
+    }
+
     /// Opens a blank ephemeral read-only side-question tab in the Work panel inheriting `kind`, `model`,
     /// `effort`, and `workspace` from `parent_session_id`. The backend chat session starts lazily on the first
     /// user question so no priming turn or context dump appears in the transcript.
@@ -830,7 +921,41 @@ impl Shell {
         if trimmed.is_empty() {
             return;
         }
-        let (workspace_id, kind, model, effort, assistant_name, pending_context, queueing) = {
+        self.open_side_question_tab(
+            parent_session_id,
+            Some((speaker, trimmed.to_owned())),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens a clean ephemeral read-only side-question tab scoped to `parent_session_id` without a pre-selected excerpt.
+    pub(super) fn open_clean_side_question(
+        &mut self,
+        parent_session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_side_question_tab(parent_session_id, None, window, cx);
+    }
+
+    fn open_side_question_tab(
+        &mut self,
+        parent_session_id: &str,
+        excerpt: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (
+            workspace_id,
+            kind,
+            model,
+            effort,
+            assistant_name,
+            parent_label,
+            pending_context,
+            queueing,
+        ) = {
             let state = self.store.read(cx).state();
             let Some(parent) = state
                 .agents
@@ -843,23 +968,42 @@ impl Shell {
                 .chat_transcripts
                 .get(parent_session_id)
                 .or_else(|| state.chat.get(parent_session_id));
-            let context = build_side_question_context(transcript, &speaker, trimmed);
+            let assistant = kind_name(&parent.kind, &state.agent_kinds);
+            let parent_label = parent
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| assistant.clone(), str::to_owned);
+            let context = build_side_question_context(
+                transcript,
+                excerpt
+                    .as_ref()
+                    .map(|(speaker, text)| (speaker.as_str(), text.as_str())),
+            );
             (
                 parent.workspace_id.clone(),
                 parent.kind.clone(),
                 parent.meta.model.clone(),
                 parent.meta.effort.clone(),
-                kind_name(&parent.kind, &state.agent_kinds),
+                assistant,
+                parent_label,
                 context,
                 state.agent_queues.is_some(),
             )
         };
         let tab_id = self.side_questions.next_tab_id();
-        let preview = clamp_preview(
-            trimmed,
-            SIDE_QUESTION_PREVIEW_MAX_LINES,
-            SIDE_QUESTION_PREVIEW_MAX_CHARS,
-        );
+        let (excerpt_speaker, excerpt_preview) = match excerpt {
+            Some((speaker, text)) => (
+                speaker,
+                clamp_preview(
+                    &text,
+                    SIDE_QUESTION_PREVIEW_MAX_LINES,
+                    SIDE_QUESTION_PREVIEW_MAX_CHARS,
+                ),
+            ),
+            None => (parent_label, String::new()),
+        };
         let (composer, dock, events, dock_events) =
             self.build_side_question_composer(&tab_id, queueing, cx);
         let has_service = self.service.is_some();
@@ -873,8 +1017,8 @@ impl Shell {
             effort,
             title: "Side question".to_owned(),
             assistant_name,
-            excerpt_speaker: speaker,
-            excerpt_preview: preview,
+            excerpt_speaker,
+            excerpt_preview,
             pending_context: Some(pending_context),
             session_id: None,
             starting: false,
@@ -1536,6 +1680,11 @@ impl Shell {
             WorkTabsAction::New(WorkTabKind::Browser) => {
                 self.open_browser_tab(&workspace, None, window, cx);
             }
+            WorkTabsAction::New(WorkTabKind::SideQuestion) => {
+                if let Some(parent_id) = self.active_side_question_parent(&workspace, cx) {
+                    self.open_clean_side_question(&parent_id, window, cx);
+                }
+            }
             WorkTabsAction::Move { from, to } => {
                 let terminal_count = strip
                     .tabs
@@ -1698,11 +1847,19 @@ impl Shell {
             host_sync.loaded_urls.push(model.url.clone());
         }
         let address = cx.new(|cx| {
-            let mut field = TextField::new(cx).placeholder("Search or enter an address");
+            let mut field = TextField::new(cx)
+                .borderless()
+                .placeholder("Search or enter an address");
             if !model.url.is_empty() {
                 field.set_text(&model.url, window, cx);
             }
             field
+        });
+        let find_input = cx.new(|cx| {
+            TextField::new(cx)
+                .borderless()
+                .search()
+                .placeholder("Find in page")
         });
         if model.url.is_empty() {
             let focus = address.read(cx).focus_handle(cx);
@@ -1722,6 +1879,20 @@ impl Shell {
                         window,
                         cx,
                     );
+                }
+            },
+        );
+        let find_tab_id = id.clone();
+        let find_sub = cx.subscribe_in(
+            &find_input,
+            window,
+            move |shell, field, event: &TextFieldEvent, window, cx| match event {
+                TextFieldEvent::Changed => {
+                    let query = field.read(cx).text().to_owned();
+                    shell.update_browser_find_query(&find_tab_id, query, cx);
+                }
+                TextFieldEvent::Submitted => {
+                    shell.browser_action(&find_tab_id, BrowserAction::FindNext, window, cx);
                 }
             },
         );
@@ -1746,9 +1917,13 @@ impl Shell {
             id.clone(),
             BrowserView {
                 address,
+                find_input,
+                more_trigger: TriggerBounds::default(),
+                more_menu: None,
                 host_sync: Rc::new(RefCell::new(host_sync)),
                 events_tx,
                 _address_sub: address_sub,
+                _find_sub: find_sub,
                 _events_task: events_task,
             },
         );
@@ -1816,6 +1991,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, BrowserAction::More) {
+            self.toggle_browser_more_menu(tab_id, window, cx);
+            return;
+        }
         let BrowserTabsState {
             tabs_by_workspace,
             views,
@@ -1827,9 +2006,10 @@ impl Shell {
         else {
             return;
         };
-        let Some(view) = views.get(tab_id) else {
+        let Some(view) = views.get_mut(tab_id) else {
             return;
         };
+        view.more_menu = None;
         match action {
             BrowserAction::Navigate(intent) => {
                 let target = navigation_url(&intent);
@@ -1874,12 +2054,250 @@ impl Shell {
             BrowserAction::FocusPage => {
                 view.host_sync.borrow_mut().focus_page();
             }
-            BrowserAction::Find
-            | BrowserAction::Grab
-            | BrowserAction::More
-            | BrowserAction::TakeOver => {}
+            BrowserAction::Find => {
+                if tab.find_open {
+                    tab.find_open = false;
+                    tab.find_match_current = 0;
+                    tab.find_match_total = 0;
+                    let mut sync = view.host_sync.borrow_mut();
+                    sync.clear_find();
+                    sync.focus_page();
+                } else {
+                    tab.find_open = true;
+                    view.host_sync.borrow_mut().return_focus_to_parent();
+                    let query = view.find_input.read(cx).text().to_owned();
+                    view.find_input.update(cx, |field, cx| {
+                        field.select_all_text(cx);
+                        field.focus(window, cx);
+                    });
+                    if !query.trim().is_empty() {
+                        tab.find_query = query.clone();
+                        view.host_sync.borrow_mut().find_in_page(&query, 0);
+                    }
+                }
+            }
+            BrowserAction::FindNext => {
+                let query = view.find_input.read(cx).text().to_owned();
+                tab.find_query = query.clone();
+                if !query.trim().is_empty() {
+                    view.host_sync.borrow_mut().find_in_page(&query, 1);
+                }
+            }
+            BrowserAction::FindPrev => {
+                let query = view.find_input.read(cx).text().to_owned();
+                tab.find_query = query.clone();
+                if !query.trim().is_empty() {
+                    view.host_sync.borrow_mut().find_in_page(&query, -1);
+                }
+            }
+            BrowserAction::CloseFind => {
+                tab.find_open = false;
+                tab.find_match_current = 0;
+                tab.find_match_total = 0;
+                let mut sync = view.host_sync.borrow_mut();
+                sync.clear_find();
+                sync.focus_page();
+            }
+            BrowserAction::Grab => {
+                tab.picker_active = !tab.picker_active;
+                let mut sync = view.host_sync.borrow_mut();
+                sync.set_picker_active(tab.picker_active);
+                if tab.picker_active {
+                    sync.focus_page();
+                }
+            }
+            BrowserAction::More | BrowserAction::TakeOver => {}
         }
         cx.notify();
+    }
+
+    fn update_browser_find_query(&mut self, tab_id: &str, query: String, cx: &mut Context<Self>) {
+        let BrowserTabsState {
+            tabs_by_workspace,
+            views,
+            ..
+        } = &mut self.browser;
+        let Some(tab) = tabs_by_workspace
+            .values_mut()
+            .find_map(|tabs| tabs.iter_mut().find(|tab| tab.id == tab_id))
+        else {
+            return;
+        };
+        let Some(view) = views.get(tab_id) else {
+            return;
+        };
+        tab.find_query = query.clone();
+        if query.trim().is_empty() {
+            tab.find_match_current = 0;
+            tab.find_match_total = 0;
+            view.host_sync.borrow_mut().clear_find();
+        } else {
+            view.host_sync.borrow_mut().find_in_page(&query, 0);
+        }
+        cx.notify();
+    }
+
+    fn toggle_browser_more_menu(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_open = self
+            .browser
+            .views
+            .get(tab_id)
+            .is_some_and(|view| view.more_menu.is_some());
+        if already_open {
+            if let Some(view) = self.browser.views.get_mut(tab_id) {
+                view.more_menu = None;
+            }
+            cx.notify();
+            return;
+        }
+        let Some((url, picker_active)) = self
+            .browser
+            .tabs_by_workspace
+            .values()
+            .find_map(|tabs| tabs.iter().find(|tab| tab.id == tab_id))
+            .map(|tab| (tab.url.clone(), tab.picker_active))
+        else {
+            return;
+        };
+        let pane_width = self
+            .work_panel_size
+            .get()
+            .map_or(LAYOUT_WORKPANEL_DEFAULT, |(width, _)| width);
+        let compact = pane_width < 400.0;
+        let (entries, actions) = browser_more_menu_entries(&url, compact, picker_active);
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx));
+        let target_tab_id = tab_id.to_owned();
+        let sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |shell, _, event: &MenuEvent, window, cx| {
+                if let Some(view) = shell.browser.views.get_mut(&target_tab_id) {
+                    view.more_menu = None;
+                }
+                if let MenuEvent::Chosen(choice) = event
+                    && let Some(action) = actions.get(choice.row).copied().flatten()
+                {
+                    shell.run_browser_more_action(&target_tab_id, action, window, cx);
+                }
+                cx.notify();
+            },
+        );
+        if let Some(view) = self.browser.views.get_mut(tab_id) {
+            view.host_sync.borrow_mut().hide_and_return_focus();
+            view.more_menu = Some((menu, sub));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn run_browser_more_action(
+        &mut self,
+        tab_id: &str,
+        action: BrowserMoreAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BrowserMoreAction::FindInPage => {
+                self.browser_action(tab_id, BrowserAction::Find, window, cx);
+            }
+            BrowserMoreAction::ToggleElementPicker => {
+                self.browser_action(tab_id, BrowserAction::Grab, window, cx);
+            }
+            BrowserMoreAction::OpenExternal => {
+                if let Some(url) = self
+                    .find_browser_tab_mut(tab_id)
+                    .map(|tab| tab.url.clone())
+                    .filter(|url| !url.trim().is_empty())
+                {
+                    cx.open_url(&url);
+                }
+            }
+            BrowserMoreAction::CopyUrl => {
+                if let Some(url) = self
+                    .find_browser_tab_mut(tab_id)
+                    .map(|tab| tab.url.clone())
+                    .filter(|url| !url.trim().is_empty())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                }
+            }
+            BrowserMoreAction::ReloadIgnoringCache => {
+                let BrowserTabsState {
+                    tabs_by_workspace,
+                    views,
+                    ..
+                } = &mut self.browser;
+                if let Some(tab) = tabs_by_workspace
+                    .values_mut()
+                    .find_map(|tabs| tabs.iter_mut().find(|tab| tab.id == tab_id))
+                    && !tab.url.trim().is_empty()
+                    && let Some(view) = views.get(tab_id)
+                {
+                    tab.loading = true;
+                    tab.error = None;
+                    view.host_sync.borrow_mut().reload_ignoring_cache();
+                }
+            }
+            BrowserMoreAction::ClearAnnotations => {
+                let workspace = self.workspace_of_browser_tab(tab_id).map(str::to_owned);
+                if let Some(tab) = self.find_browser_tab_mut(tab_id) {
+                    tab.picker_active = false;
+                }
+                if let Some(view) = self.browser.views.get(tab_id) {
+                    view.host_sync.borrow_mut().clear_annotations();
+                }
+                if let Some(workspace) = workspace
+                    && let Some(composer) = self.target_composer_for_annotation(&workspace, cx)
+                {
+                    composer.update(cx, |composer, cx| {
+                        composer.clear_element_annotations(cx);
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Resolves the active session's chat composer (or workspace start composer) that should receive
+    /// DOM element annotations captured from the Work panel browser.
+    pub(super) fn target_composer_for_annotation(
+        &mut self,
+        workspace: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Composer>> {
+        if let Some(session_id) = self.open_chat_session(cx) {
+            return Some(self.session_composer(&session_id, cx));
+        }
+        if let Some(active_session) = self.model.snapshot().active_session.clone() {
+            let exists = self
+                .store
+                .read(cx)
+                .state()
+                .agents
+                .iter()
+                .any(|session| session.id == active_session);
+            if exists {
+                return Some(self.session_composer(&active_session, cx));
+            }
+        }
+        if let Some(start) = self.start_composers.get(workspace) {
+            return Some(start.entity.clone());
+        }
+        let fallback_session = self
+            .store
+            .read(cx)
+            .state()
+            .agents
+            .iter()
+            .rev()
+            .find(|session| session.workspace_id == workspace && !session.unlisted)
+            .map(|session| session.id.clone());
+        fallback_session.map(|id| self.session_composer(&id, cx))
     }
 
     fn apply_browser_event(
@@ -1897,6 +2315,10 @@ impl Shell {
             }
             return;
         }
+        if let BrowserEngineEvent::Ipc(msg) = event {
+            self.apply_browser_ipc(tab_id, msg, window, cx);
+            return;
+        }
         let history_state = self
             .browser
             .views
@@ -1906,6 +2328,7 @@ impl Shell {
             return;
         };
         let previous_url = tab.url.clone();
+        let mut rerun_find: Option<String> = None;
         match event {
             BrowserEngineEvent::TitleChanged(title) => {
                 if !title.trim().is_empty() {
@@ -1915,26 +2338,150 @@ impl Shell {
             BrowserEngineEvent::LoadStarted(url) => {
                 tab.record_engine_navigation(&url);
                 tab.loading = true;
+                tab.picker_active = false;
             }
             BrowserEngineEvent::LoadFinished(url) => {
                 tab.record_engine_navigation(&url);
                 tab.loading = false;
+                tab.picker_active = false;
+                if tab.find_open && !tab.find_query.trim().is_empty() {
+                    rerun_find = Some(tab.find_query.clone());
+                }
             }
-            BrowserEngineEvent::OpenTabRequested(_) => return,
+            BrowserEngineEvent::OpenTabRequested(_) | BrowserEngineEvent::Ipc(_) => return,
         }
         if let Some((can_back, can_forward)) = history_state {
             tab.apply_engine_history_flags(can_back, can_forward);
         }
         let next_url = tab.url.clone();
-        if !next_url.is_empty()
-            && next_url != previous_url
-            && let Some(view) = self.browser.views.get(tab_id)
-        {
-            let is_focused = view.address.read(cx).focus_handle(cx).is_focused(window);
-            let field_text = view.address.read(cx).text().to_owned();
-            if !is_focused || field_text == previous_url || field_text.is_empty() {
-                view.address
-                    .update(cx, |field, cx| field.set_text(&next_url, window, cx));
+        if let Some(view) = self.browser.views.get(tab_id) {
+            if let Some(query) = rerun_find {
+                view.host_sync.borrow_mut().find_in_page(&query, 0);
+            }
+            if !next_url.is_empty() && next_url != previous_url {
+                let is_focused = view.address.read(cx).focus_handle(cx).is_focused(window);
+                let field_text = view.address.read(cx).text().to_owned();
+                if !is_focused || field_text == previous_url || field_text.is_empty() {
+                    view.address
+                        .update(cx, |field, cx| field.set_text(&next_url, window, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_browser_ipc(
+        &mut self,
+        tab_id: &str,
+        msg: BrowserIpcMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match msg {
+            BrowserIpcMessage::ElementAnnotated {
+                tag,
+                selector,
+                element_id,
+                classes,
+                text_snippet,
+                x,
+                y,
+                width,
+                height,
+                page_url,
+                page_title,
+                comment,
+            } => {
+                let workspace = self.workspace_of_browser_tab(tab_id).map(str::to_owned);
+                let (fallback_url, fallback_title) = match self.find_browser_tab_mut(tab_id) {
+                    Some(tab) => {
+                        tab.picker_active = false;
+                        (tab.url.clone(), tab.title.clone())
+                    }
+                    None => return,
+                };
+                if let Some(view) = self.browser.views.get(tab_id) {
+                    let mut sync = view.host_sync.borrow_mut();
+                    sync.picker_active = false;
+                    sync.return_focus_to_parent();
+                }
+                let annotation = ElementAnnotation {
+                    id: 0,
+                    tag: tag.into(),
+                    selector: selector.into(),
+                    element_id: element_id.filter(|s| !s.trim().is_empty()).map(Into::into),
+                    classes: classes.into_iter().map(Into::into).collect(),
+                    text_snippet: text_snippet.into(),
+                    bounds: ElementBounds {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    page_url: if page_url.trim().is_empty() {
+                        fallback_url.into()
+                    } else {
+                        page_url.into()
+                    },
+                    page_title: if page_title.trim().is_empty() {
+                        fallback_title.into()
+                    } else {
+                        page_title.into()
+                    },
+                    comment: comment.into(),
+                };
+                if let Some(workspace) = workspace
+                    && let Some(composer) = self.target_composer_for_annotation(&workspace, cx)
+                {
+                    composer.update(cx, |composer, cx| {
+                        composer.add_element_annotation(annotation, cx);
+                        composer.focus(window, cx);
+                    });
+                }
+            }
+            BrowserIpcMessage::PickerCancelled => {
+                if let Some(tab) = self.find_browser_tab_mut(tab_id) {
+                    tab.picker_active = false;
+                }
+                if let Some(view) = self.browser.views.get(tab_id) {
+                    view.host_sync.borrow_mut().picker_active = false;
+                }
+            }
+            BrowserIpcMessage::FindResult { current, total } => {
+                if let Some(tab) = self.find_browser_tab_mut(tab_id) {
+                    tab.find_match_current = current;
+                    tab.find_match_total = total;
+                }
+            }
+            BrowserIpcMessage::UrlChanged { url, title } => {
+                let history_state = self
+                    .browser
+                    .views
+                    .get(tab_id)
+                    .and_then(|view| view.host_sync.borrow().history_state());
+                let Some(tab) = self.find_browser_tab_mut(tab_id) else {
+                    return;
+                };
+                let previous_url = tab.url.clone();
+                tab.record_engine_navigation(&url);
+                if !title.trim().is_empty() {
+                    tab.title = title;
+                }
+                if let Some((can_back, can_forward)) = history_state {
+                    tab.apply_engine_history_flags(can_back, can_forward);
+                }
+                let next_url = tab.url.clone();
+                if !next_url.is_empty()
+                    && next_url != previous_url
+                    && let Some(view) = self.browser.views.get(tab_id)
+                {
+                    let is_focused = view.address.read(cx).focus_handle(cx).is_focused(window);
+                    let field_text = view.address.read(cx).text().to_owned();
+                    if !is_focused || field_text == previous_url || field_text.is_empty() {
+                        view.address
+                            .update(cx, |field, cx| field.set_text(&next_url, window, cx));
+                    }
+                }
             }
         }
         cx.notify();
@@ -1961,7 +2508,16 @@ impl Shell {
     /// Opens the "+" menu of core Work panel tab kinds anchored at the pointer.
     fn open_work_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connected = self.store.read(cx).state().connection.is_connected();
-        let entries = work_add_menu_entries(&work_tab_unavailable(true, connected));
+        let has_session = self
+            .model
+            .current_workspace()
+            .and_then(|ws| self.active_side_question_parent(ws, cx))
+            .is_some();
+        let entries = work_add_menu_entries(&work_tab_unavailable_with_session(
+            true,
+            connected,
+            has_session,
+        ));
         self.open_menu(
             entries,
             super::workspace_dialogs::MenuTarget::WorkAdd(WorkTabKind::ALL.to_vec()),
@@ -2448,15 +3004,19 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
         WorkBody::Swarm(panel) => panel,
-        WorkBody::Browser {
-            tab,
-            address,
-            host_sync,
-            events_tx,
-            visibility,
-            page_rect,
-            pane_size,
-        } => {
+        WorkBody::Browser(frame) => {
+            let BrowserFrame {
+                tab,
+                address,
+                find_input,
+                more_trigger,
+                more_menu,
+                host_sync,
+                events_tx,
+                visibility,
+                page_rect,
+                pane_size,
+            } = *frame;
             let pane_width = pane_size
                 .get()
                 .map_or(LAYOUT_WORKPANEL_DEFAULT, |(width, _)| width);
@@ -2473,7 +3033,7 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
                 pane_size,
                 theme,
             );
-            let chrome = BrowserChrome::new(
+            let mut chrome = BrowserChrome::new(
                 ElementId::Name(format!("browser-chrome-{}", tab.id).into()),
                 address,
                 tab.url.clone(),
@@ -2483,12 +3043,18 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
             .history(tab.can_back, tab.can_forward)
             .zoom(tab.zoom_percent)
             .compact(compact)
+            .picker_active(tab.picker_active)
+            .more_trigger(more_trigger)
+            .more_menu(more_menu)
             .content(page_slot)
             .on_action(move |action, window, cx| {
                 let _ = action_shell.update(cx, |shell, cx| {
                     shell.browser_action(&tab_id, action, window, cx);
                 });
             });
+            if tab.find_open {
+                chrome = chrome.find_bar(find_input, tab.find_match_current, tab.find_match_total);
+            }
             pane.child(chrome).into_any_element()
         }
     }
@@ -2761,6 +3327,7 @@ fn build_child_webview(
     let title_sink = Rc::clone(events_sink);
     let load_sink = Rc::clone(events_sink);
     let popup_sink = Rc::clone(events_sink);
+    let ipc_sink = Rc::clone(events_sink);
     let mut builder = match web_context {
         Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
         None => wry::WebViewBuilder::new(),
@@ -2780,6 +3347,12 @@ fn build_child_webview(
         .with_bounds(to_wry_rect(physical))
         .with_visible(visible)
         .with_focused(false)
+        .with_initialization_script(BROWSER_BRIDGE_INIT_SCRIPT)
+        .with_ipc_handler(move |request| {
+            if let Some(msg) = parse_browser_ipc_message(request.body()) {
+                let _ = ipc_sink.borrow().send(BrowserEngineEvent::Ipc(msg));
+            }
+        })
         .with_document_title_changed_handler(move |title| {
             let _ = title_sink
                 .borrow()
@@ -2841,11 +3414,10 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Builds a bounded read-only context block containing recent main-session messages plus the selected excerpt.
+/// Builds a bounded read-only context block containing recent main-session messages plus an optional selected excerpt.
 pub(super) fn build_side_question_context(
     transcript: Option<&ChatTranscript>,
-    speaker: &str,
-    excerpt: &str,
+    excerpt: Option<(&str, &str)>,
 ) -> String {
     let mut recent: Vec<String> = Vec::new();
     if let Some(transcript) = transcript {
@@ -2875,7 +3447,6 @@ pub(super) fn build_side_question_context(
         }
     }
 
-    let bounded_excerpt = clamp_preview(excerpt, 12, SIDE_QUESTION_EXCERPT_MAX_CHARS);
     let mut prompt = String::from(
         "You are answering a read-only ephemeral side question about a separate main conversation.\n\
          Do not edit files, run mutating commands, or modify the workspace. Answer concisely based on the context below.\n",
@@ -2887,9 +3458,14 @@ pub(super) fn build_side_question_context(
             prompt.push('\n');
         }
     }
-    prompt.push_str(&format!(
-        "\nSelected excerpt (from {speaker}):\n{bounded_excerpt}"
-    ));
+    if let Some((speaker, text)) = excerpt
+        && !text.trim().is_empty()
+    {
+        let bounded_excerpt = clamp_preview(text, 12, SIDE_QUESTION_EXCERPT_MAX_CHARS);
+        prompt.push_str(&format!(
+            "\nSelected excerpt (from {speaker}):\n{bounded_excerpt}"
+        ));
+    }
     if prompt.len() > SIDE_QUESTION_PROMPT_MAX_BYTES {
         let trimmed = truncate_utf8_bytes(&prompt, SIDE_QUESTION_PROMPT_MAX_BYTES);
         return trimmed.to_owned();
@@ -2949,7 +3525,11 @@ fn side_question_body(
                     div()
                         .text_style(TYPE_CAPTION)
                         .text_color(p.text.secondary)
-                        .child(sq.excerpt_preview),
+                        .child(if sq.excerpt_preview.is_empty() {
+                            "Read-only side conversation — won't modify the main thread.".to_owned()
+                        } else {
+                            sq.excerpt_preview
+                        }),
                 ),
         );
 
@@ -3078,10 +3658,87 @@ fn unreachable_banner(message: &'static str) -> impl IntoElement {
         ))
 }
 
+/// Builds the rows and action mapping for the browser toolbar's overflow (`...`) menu.
+pub(super) fn browser_more_menu_entries(
+    url: &str,
+    compact: bool,
+    picker_active: bool,
+) -> (Vec<MenuEntry>, Vec<Option<BrowserMoreAction>>) {
+    let mut entries = Vec::new();
+    let mut actions = Vec::new();
+    if compact {
+        entries.push(MenuItem::new("Find in page").icon(IconName::Search).into());
+        actions.push(Some(BrowserMoreAction::FindInPage));
+        let picker_label = if picker_active {
+            "Cancel element picker"
+        } else {
+            "Pick element to annotate"
+        };
+        entries.push(MenuItem::new(picker_label).icon(IconName::Crosshair).into());
+        actions.push(Some(BrowserMoreAction::ToggleElementPicker));
+        entries.push(MenuEntry::Separator);
+        actions.push(None);
+    }
+    let has_url = !url.trim().is_empty();
+    let open_external = MenuItem::new("Open in external browser").icon(IconName::ExternalLink);
+    entries.push(
+        if has_url {
+            open_external
+        } else {
+            open_external.disabled("Open a page first.")
+        }
+        .into(),
+    );
+    actions.push(Some(BrowserMoreAction::OpenExternal));
+
+    let copy_url = MenuItem::new("Copy URL").icon(IconName::Copy);
+    entries.push(
+        if has_url {
+            copy_url
+        } else {
+            copy_url.disabled("Open a page first.")
+        }
+        .into(),
+    );
+    actions.push(Some(BrowserMoreAction::CopyUrl));
+
+    let hard_reload = MenuItem::new("Reload ignoring cache").icon(IconName::RefreshCw);
+    entries.push(
+        if has_url {
+            hard_reload
+        } else {
+            hard_reload.disabled("Open a page first.")
+        }
+        .into(),
+    );
+    actions.push(Some(BrowserMoreAction::ReloadIgnoringCache));
+
+    entries.push(MenuEntry::Separator);
+    actions.push(None);
+
+    entries.push(
+        MenuItem::new("Clear annotations")
+            .icon(IconName::Trash2)
+            .into(),
+    );
+    actions.push(Some(BrowserMoreAction::ClearAnnotations));
+    (entries, actions)
+}
+
 /// The unavailable Work panel tab kinds and the reason each is disabled.
+#[cfg(test)]
 pub(super) fn work_tab_unavailable(
     has_workspace: bool,
     connected: bool,
+) -> Vec<(WorkTabKind, &'static str)> {
+    work_tab_unavailable_with_session(has_workspace, connected, has_workspace && connected)
+}
+
+/// The unavailable Work panel tab kinds, factoring in whether an active session exists for side questions.
+pub(super) fn work_tab_unavailable_with_session(
+    has_workspace: bool,
+    connected: bool,
+    has_session: bool,
 ) -> Vec<(WorkTabKind, &'static str)> {
     let mut unavailable = Vec::new();
     if let Some(reason) = terminal_unavailable(has_workspace, connected) {
@@ -3089,6 +3746,13 @@ pub(super) fn work_tab_unavailable(
     }
     if !has_workspace {
         unavailable.push((WorkTabKind::Browser, "Choose a workspace first."));
+    }
+    if !has_workspace {
+        unavailable.push((WorkTabKind::SideQuestion, "Choose a workspace first."));
+    } else if !connected {
+        unavailable.push((WorkTabKind::SideQuestion, "The service is not connected."));
+    } else if !has_session {
+        unavailable.push((WorkTabKind::SideQuestion, "Open a session first."));
     }
     unavailable.extend([
         (WorkTabKind::Markdown, MARKDOWN_LATER),

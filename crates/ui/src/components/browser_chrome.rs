@@ -7,17 +7,19 @@ use crate::components::agent_icon::NameTooltip;
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::{IconButton, IconButtonVariant};
+use crate::components::menu::{MenuOrigin, MenuView, menu_overlay};
+use crate::components::popover::TriggerBounds;
 use crate::components::text_field::TextField;
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, Palette, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_DEFAULT, SIZE_TOOLBAR,
-    SPACE_1, SPACE_2, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, Palette, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMPACT,
+    SIZE_CONTROL_DEFAULT, SIZE_TOOLBAR, SPACE_1, SPACE_2, TYPE_CAPTION, TYPE_LABEL,
 };
 use gpui::{
-    AnyElement, App, AppContext, ElementId, Entity, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px, relative,
+    AnyElement, App, AppContext, ElementId, Entity, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px, relative,
 };
 use std::rc::Rc;
 
@@ -36,7 +38,10 @@ pub fn resolve_address(input: &str) -> Option<AddressIntent> {
         None
     } else if text.contains("://") {
         Some(AddressIntent::Open(text.to_owned()))
-    } else if text.starts_with("localhost") || text.starts_with("127.0.0.1") {
+    } else if text.starts_with("localhost")
+        || text.starts_with("127.0.0.1")
+        || text.starts_with("[::1]")
+    {
         Some(AddressIntent::Open(format!("http://{text}")))
     } else if text.contains('.') && !text.contains(char::is_whitespace) {
         Some(AddressIntent::Open(format!("https://{text}")))
@@ -74,6 +79,9 @@ pub enum BrowserAction {
     Reload,
     Stop,
     Find,
+    FindNext,
+    FindPrev,
+    CloseFind,
     Grab,
     More,
     ResetZoom,
@@ -107,6 +115,14 @@ fn wrapped(selector: &'static str, control: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// State of the compact find-in-page strip shown below the toolbar while searching.
+#[derive(Clone, Debug)]
+pub struct BrowserFindBar {
+    pub field: Entity<TextField>,
+    pub match_current: usize,
+    pub match_total: usize,
+}
+
 /// The toolbar of one browser tab, with the page's slot below it.
 #[derive(IntoElement)]
 pub struct BrowserChrome {
@@ -122,6 +138,10 @@ pub struct BrowserChrome {
     zoom_percent: u32,
     agent: bool,
     compact: bool,
+    picker_active: bool,
+    find_bar: Option<BrowserFindBar>,
+    more_trigger: Option<TriggerBounds>,
+    more_menu: Option<Entity<MenuView>>,
     content: Option<AnyElement>,
     on_action: Option<ActionHandler>,
 }
@@ -157,6 +177,10 @@ impl BrowserChrome {
             zoom_percent: 100,
             agent: false,
             compact: false,
+            picker_active: false,
+            find_bar: None,
+            more_trigger: None,
+            more_menu: None,
             content: None,
             on_action: None,
         }
@@ -201,6 +225,39 @@ impl BrowserChrome {
     /// A narrow tab: find and grab move into More, and the zoom chip is hidden.
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    /// Highlights the crosshair element-picker toggle while inspection mode is active.
+    pub fn picker_active(mut self, active: bool) -> Self {
+        self.picker_active = active;
+        self
+    }
+
+    /// Shows the compact find-in-page bar directly below the toolbar.
+    pub fn find_bar(
+        mut self,
+        field: Entity<TextField>,
+        match_current: usize,
+        match_total: usize,
+    ) -> Self {
+        self.find_bar = Some(BrowserFindBar {
+            field,
+            match_current,
+            match_total,
+        });
+        self
+    }
+
+    /// Tracks the More (`...`) button's window bounds so its dropdown menu anchors cleanly below it.
+    pub fn more_trigger(mut self, trigger: TriggerBounds) -> Self {
+        self.more_trigger = Some(trigger);
+        self
+    }
+
+    /// Renders an open overflow dropdown menu anchored to the More (`...`) button.
+    pub fn more_menu(mut self, menu: Option<Entity<MenuView>>) -> Self {
+        self.more_menu = menu;
         self
     }
 
@@ -251,12 +308,13 @@ fn site_indicator(id: &ElementId, security: SiteSecurity, p: &Palette) -> Option
 }
 
 impl RenderOnce for BrowserChrome {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
         let id = self.id.clone();
         let handler = self.on_action.clone();
         let address = self.address.clone();
+        let address_focused = address.read(cx).focus_handle(cx).is_focused(window);
 
         let reload_or_stop = if self.loading {
             wrapped(
@@ -296,7 +354,11 @@ impl RenderOnce for BrowserChrome {
             .rounded(px(RADIUS_MD))
             .bg(p.surface.sunken)
             .border_1()
-            .border_color(p.border.strong)
+            .border_color(if address_focused {
+                p.border.focus
+            } else {
+                p.border.strong
+            })
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "enter" => {
@@ -330,9 +392,10 @@ impl RenderOnce for BrowserChrome {
                     .glyph(IconName::Server),
             );
         }
-        bar = bar.child(address.clone());
+        bar = bar.child(div().flex_1().min_w_0().child(address.clone()));
 
         let focus_address = address.clone();
+        let shortcut_handler = handler.clone();
         let mut row = div()
             .id((id.clone(), "toolbar"))
             .role(Role::Toolbar)
@@ -348,9 +411,23 @@ impl RenderOnce for BrowserChrome {
             .border_color(p.border.subtle)
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
-                if (modifiers.control || modifiers.platform) && event.keystroke.key == "l" {
-                    cx.stop_propagation();
-                    focus_address.update(cx, |field, cx| field.focus(window, cx));
+                if modifiers.control || modifiers.platform {
+                    match event.keystroke.key.as_str() {
+                        "l" => {
+                            cx.stop_propagation();
+                            focus_address.update(cx, |field, cx| {
+                                field.select_all_text(cx);
+                                field.focus(window, cx);
+                            });
+                        }
+                        "f" => {
+                            cx.stop_propagation();
+                            if let Some(handler) = &shortcut_handler {
+                                handler(BrowserAction::Find, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             })
             .child(wrapped(
@@ -391,24 +468,27 @@ impl RenderOnce for BrowserChrome {
             );
         }
         if !self.compact {
+            let grab_label = if self.picker_active {
+                "Cancel element picker"
+            } else {
+                "Pick element to annotate"
+            };
             row = row
                 .child(wrapped(
                     "find",
                     IconButton::new((id.clone(), "find"), IconName::Search, "Find in page")
                         .variant(IconButtonVariant::Ghost)
                         .size(ButtonSize::Default)
+                        .toggle(self.find_bar.is_some())
                         .on_click(emit(&handler, BrowserAction::Find)),
                 ))
                 .child(wrapped(
                     "grab",
-                    IconButton::new(
-                        (id.clone(), "grab"),
-                        IconName::Crosshair,
-                        "Grab and annotate",
-                    )
-                    .variant(IconButtonVariant::Ghost)
-                    .size(ButtonSize::Default)
-                    .on_click(emit(&handler, BrowserAction::Grab)),
+                    IconButton::new((id.clone(), "grab"), IconName::Crosshair, grab_label)
+                        .variant(IconButtonVariant::Ghost)
+                        .size(ButtonSize::Default)
+                        .toggle(self.picker_active)
+                        .on_click(emit(&handler, BrowserAction::Grab)),
                 ));
         }
         if self.agent {
@@ -440,13 +520,17 @@ impl RenderOnce for BrowserChrome {
                     ),
             );
         }
-        row = row.child(wrapped(
-            "more",
+        let more_button = div().debug_selector(|| "more".into()).child(
             IconButton::new((id.clone(), "more"), IconName::Ellipsis, "More")
                 .variant(IconButtonVariant::Ghost)
                 .size(ButtonSize::Default)
+                .toggle(self.more_menu.is_some())
                 .on_click(emit(&handler, BrowserAction::More)),
-        ));
+        );
+        row = row.child(match &self.more_trigger {
+            Some(trigger) => trigger.track(more_button).into_any_element(),
+            None => more_button.into_any_element(),
+        });
         if self.loading {
             let fraction = self.progress.unwrap_or(0.3);
             row = row.child(
@@ -460,20 +544,145 @@ impl RenderOnce for BrowserChrome {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .child(row)
-            .child(
-                div()
-                    .id((id.clone(), "content"))
-                    .debug_selector(|| "browser-content".into())
-                    .flex_1()
-                    .min_h_0()
-                    .children(self.content),
-            )
+        let find_strip = self.find_bar.map(|find| {
+            let query_empty = find.field.read(cx).text().trim().is_empty();
+            let find_focused = find.field.read(cx).focus_handle(cx).is_focused(window);
+            let find_key_handler = handler.clone();
+            let count_text = if query_empty {
+                String::new()
+            } else if find.match_total == 0 {
+                "0 / 0".to_owned()
+            } else {
+                format!("{} / {}", find.match_current, find.match_total)
+            };
+            let mut strip = div()
+                .id((id.clone(), "find-bar"))
+                .debug_selector(|| "browser-find-bar".into())
+                .flex_none()
+                .h(px(SIZE_CONTROL_DEFAULT + SPACE_2))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .px(px(SPACE_2))
+                .bg(p.surface.canvas)
+                .border_b_1()
+                .border_color(p.border.subtle)
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            cx.stop_propagation();
+                            if let Some(handler) = &find_key_handler {
+                                let action = if event.keystroke.modifiers.shift {
+                                    BrowserAction::FindPrev
+                                } else {
+                                    BrowserAction::FindNext
+                                };
+                                handler(action, window, cx);
+                            }
+                        }
+                        "escape" => {
+                            cx.stop_propagation();
+                            if let Some(handler) = &find_key_handler {
+                                handler(BrowserAction::CloseFind, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+                .child(
+                    div()
+                        .debug_selector(|| "browser-find-input".into())
+                        .flex_1()
+                        .min_w(px(120.))
+                        .h(px(SIZE_CONTROL_COMPACT))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .px(px(SPACE_2))
+                        .rounded(px(RADIUS_MD))
+                        .bg(p.surface.sunken)
+                        .border_1()
+                        .border_color(if find_focused {
+                            p.border.focus
+                        } else {
+                            p.border.default
+                        })
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(IconSize::XSmall)
+                                .color(p.text.tertiary),
+                        )
+                        .child(div().flex_1().min_w_0().child(find.field)),
+                );
+            if !count_text.is_empty() {
+                strip = strip.child(
+                    div()
+                        .debug_selector(|| "browser-find-count".into())
+                        .flex_none()
+                        .px(px(SPACE_1))
+                        .text_style(TYPE_CAPTION)
+                        .text_color(if find.match_total == 0 {
+                            p.status.danger_fg
+                        } else {
+                            p.text.secondary
+                        })
+                        .child(count_text),
+                );
+            }
+            strip
+                .child(wrapped(
+                    "browser-find-prev",
+                    IconButton::new(
+                        (id.clone(), "find-prev"),
+                        IconName::ChevronUp,
+                        "Previous match",
+                    )
+                    .variant(IconButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .disabled(query_empty)
+                    .on_click(emit(&handler, BrowserAction::FindPrev)),
+                ))
+                .child(wrapped(
+                    "browser-find-next",
+                    IconButton::new(
+                        (id.clone(), "find-next"),
+                        IconName::ChevronDown,
+                        "Next match",
+                    )
+                    .variant(IconButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .disabled(query_empty)
+                    .on_click(emit(&handler, BrowserAction::FindNext)),
+                ))
+                .child(wrapped(
+                    "browser-find-close",
+                    IconButton::new((id.clone(), "find-close"), IconName::X, "Close find")
+                        .variant(IconButtonVariant::Ghost)
+                        .size(ButtonSize::Compact)
+                        .on_click(emit(&handler, BrowserAction::CloseFind)),
+                ))
+        });
+
+        let mut root = div().flex().flex_col().size_full().min_h_0().child(row);
+        if let Some(strip) = find_strip {
+            root = root.child(strip);
+        }
+        root = root.child(
+            div()
+                .id((id.clone(), "content"))
+                .debug_selector(|| "browser-content".into())
+                .flex_1()
+                .min_h_0()
+                .children(self.content),
+        );
+        if let Some(menu) = self.more_menu {
+            let origin = match self.more_trigger.as_ref().and_then(TriggerBounds::get) {
+                Some(bounds) => MenuOrigin::Below(bounds),
+                None => MenuOrigin::At(window.mouse_position()),
+            };
+            root = root.child(menu_overlay(&menu, origin, cx));
+        }
+        root
     }
 }
 
@@ -501,6 +710,10 @@ mod tests {
         assert_eq!(
             resolve_address("localhost:3000"),
             Some(AddressIntent::Open("http://localhost:3000".into()))
+        );
+        assert_eq!(
+            resolve_address("[::1]:3000/app"),
+            Some(AddressIntent::Open("http://[::1]:3000/app".into()))
         );
         assert_eq!(
             resolve_address("docs.rs/tokio"),
@@ -542,6 +755,58 @@ mod tests {
         let reload = cx.debug_bounds("reload").expect("reload is drawn").center();
         cx.simulate_click(reload, gpui::Modifiers::none());
         assert_eq!(*seen.borrow(), vec![BrowserAction::Reload]);
+    }
+
+    #[gpui::test]
+    fn find_bar_and_toolbar_controls_dispatch_expected_actions(cx: &mut gpui::TestAppContext) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, cx| FindHarness::new(cx, seen.clone()));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("browser-find-bar").is_some());
+        assert!(cx.debug_bounds("browser-find-count").is_some());
+
+        for (selector, expected) in [
+            ("browser-find-prev", BrowserAction::FindPrev),
+            ("browser-find-next", BrowserAction::FindNext),
+            ("browser-find-close", BrowserAction::CloseFind),
+            ("find", BrowserAction::Find),
+            ("grab", BrowserAction::Grab),
+            ("more", BrowserAction::More),
+        ] {
+            let center = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .center();
+            cx.simulate_click(center, gpui::Modifiers::none());
+            assert_eq!(seen.borrow().last(), Some(&expected));
+        }
+    }
+
+    struct FindHarness {
+        address: Entity<TextField>,
+        find: Entity<TextField>,
+        seen: Rc<RefCell<Vec<BrowserAction>>>,
+    }
+
+    impl FindHarness {
+        fn new(cx: &mut gpui::Context<Self>, seen: Rc<RefCell<Vec<BrowserAction>>>) -> Self {
+            Self {
+                address: cx.new(|cx| TextField::new(cx).borderless()),
+                find: cx.new(|cx| TextField::new(cx).borderless().with_text("tokio")),
+                seen,
+            }
+        }
+    }
+
+    impl gpui::Render for FindHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            BrowserChrome::new("chrome-find", self.address.clone(), "https://docs.rs/tokio")
+                .picker_active(true)
+                .find_bar(self.find.clone(), 2, 5)
+                .on_action(move |action, _, _| seen.borrow_mut().push(action))
+        }
     }
 
     /// Hosts one chrome with an address field and no history, recording its actions.

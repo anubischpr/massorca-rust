@@ -2106,3 +2106,83 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
     );
     assert!(cx.debug_bounds("question-card-plan-1-q-0").is_none());
 }
+
+#[gpui::test]
+fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_clears_on_accept(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::{ElementAnnotation, ElementBounds};
+
+    let mut chat = s1(false, None);
+    chat.run = RunType::Chat;
+    chat.terminal_id = None;
+    let (mut rig, cx) = session_rig(cx, vec![kind(true)], vec![chat]);
+    let composer = composer_of(&rig, cx);
+
+    // Attach an element annotation, edit its comment, and type a message.
+    composer.update(cx, |c, cx| {
+        let id = c.add_element_annotation(
+            ElementAnnotation {
+                id: 0,
+                tag: "a".into(),
+                selector: "header > a.nav-docs".into(),
+                element_id: None,
+                classes: vec!["nav-docs".into()],
+                text_snippet: "Docs".into(),
+                bounds: ElementBounds {
+                    x: 80,
+                    y: 12,
+                    width: 48,
+                    height: 24,
+                },
+                page_url: "http://localhost:3000/".into(),
+                page_title: "Landing".into(),
+                comment: "Old note".into(),
+            },
+            cx,
+        );
+        c.update_element_annotation_comment(id, "Open docs in a new tab", cx);
+        c.set_draft("Please update this nav link.", cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("composer-annotation-chip-1").is_some());
+
+    // Queueing mode toggle rebuilds the composer while preserving both draft and element annotations.
+    rig.updates
+        .send(StoreUpdate::AgentQueuesResync(s1_queue(Vec::new())))
+        .expect("store listens");
+    cx.run_until_parked();
+    let rebuilt = composer_of(&rig, cx);
+    rebuilt.read_with(cx, |c, cx| {
+        assert_eq!(c.draft(cx), "Please update this nav link.");
+        assert_eq!(c.element_annotations().len(), 1);
+        assert_eq!(c.element_annotations()[0].comment, "Open docs in a new tab");
+    });
+
+    // Clicking Send delivers the serialized annotation block + user message.
+    click(cx, "composer-primary");
+    let (params, reply) = prompt_call(&mut rig.script).expect("prompt sent with annotations");
+    assert_eq!(params.session, "s1");
+    assert!(params.text.contains("[Browser Element Annotations]"));
+    assert!(params.text.contains("header > a.nav-docs"));
+    assert!(params.text.contains("http://localhost:3000/"));
+    assert!(params.text.contains("Comment: Open docs in a new tab"));
+    assert!(params.text.ends_with("Please update this nav link."));
+
+    // Accepting the prompt clears both draft text and attached annotations.
+    reply
+        .send(Ok(PromptReceipt {
+            receipt: ReceiptKind::HandedToTerminal,
+            bytes: params.text.len() as u64,
+        }))
+        .expect("shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    rebuilt.read_with(cx, |c, cx| {
+        assert_eq!(c.draft(cx), "");
+        assert!(c.element_annotations().is_empty());
+    });
+    assert!(cx.debug_bounds("composer-annotation-chip-1").is_none());
+}

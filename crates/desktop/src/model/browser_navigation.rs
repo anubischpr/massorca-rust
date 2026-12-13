@@ -14,8 +14,70 @@ pub struct BrowserTabModel {
     pub can_forward: bool,
     pub zoom_percent: u32,
     pub error: Option<String>,
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_match_current: usize,
+    pub find_match_total: usize,
+    pub picker_active: bool,
     history: Vec<String>,
     history_index: Option<usize>,
+}
+
+/// Messages sent from the embedded `wry` WebView's injected bridge script via `window.ipc.postMessage`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BrowserIpcMessage {
+    /// The user selected a DOM element and submitted its floating comment card.
+    ElementAnnotated {
+        tag: String,
+        selector: String,
+        #[serde(default)]
+        element_id: Option<String>,
+        #[serde(default)]
+        classes: Vec<String>,
+        #[serde(default)]
+        text_snippet: String,
+        #[serde(default)]
+        x: i32,
+        #[serde(default)]
+        y: i32,
+        #[serde(default)]
+        width: i32,
+        #[serde(default)]
+        height: i32,
+        #[serde(default)]
+        page_url: String,
+        #[serde(default)]
+        page_title: String,
+        #[serde(default)]
+        comment: String,
+    },
+    /// The user cancelled element-inspection mode (e.g. via Escape or card Cancel).
+    PickerCancelled,
+    /// Updated match position and count reported by in-page search.
+    FindResult { current: usize, total: usize },
+    /// SPA/history URL update (`pushState`, `replaceState`, `popstate`, `hashchange`).
+    UrlChanged {
+        url: String,
+        #[serde(default)]
+        title: String,
+    },
+}
+
+/// Parses a raw JSON IPC payload from `window.ipc.postMessage`, ignoring unknown or malformed frames.
+pub fn parse_browser_ipc_message(raw: &str) -> Option<BrowserIpcMessage> {
+    serde_json::from_str::<BrowserIpcMessage>(raw.trim()).ok()
+}
+
+/// Actions offered inside the browser toolbar's overflow (`...`) menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserMoreAction {
+    FindInPage,
+    ToggleElementPicker,
+    OpenExternal,
+    CopyUrl,
+    ReloadIgnoringCache,
+    ClearAnnotations,
 }
 
 impl BrowserTabModel {
@@ -29,6 +91,11 @@ impl BrowserTabModel {
             can_forward: false,
             zoom_percent: 100,
             error: None,
+            find_open: false,
+            find_query: String::new(),
+            find_match_current: 0,
+            find_match_total: 0,
+            picker_active: false,
             history: Vec::new(),
             history_index: None,
         }
@@ -47,6 +114,9 @@ impl BrowserTabModel {
         self.title = target;
         self.loading = true;
         self.error = None;
+        self.picker_active = false;
+        self.find_match_current = 0;
+        self.find_match_total = 0;
         self.sync_history_flags();
     }
 
@@ -89,6 +159,7 @@ impl BrowserTabModel {
             self.title = target.clone();
         }
         self.error = None;
+        self.picker_active = false;
         self.sync_history_flags();
         Some(target)
     }
@@ -107,6 +178,7 @@ impl BrowserTabModel {
             self.title = target.clone();
         }
         self.error = None;
+        self.picker_active = false;
         self.sync_history_flags();
         Some(target)
     }
@@ -328,5 +400,51 @@ mod tests {
         let b = std::path::Path::new("/tmp/profiles/work/desktop/browser");
         assert_eq!(profile_data_store_id(a), profile_data_store_id(a));
         assert_ne!(profile_data_store_id(a), profile_data_store_id(b));
+    }
+
+    #[test]
+    fn parse_browser_ipc_message_handles_all_supported_variants_and_rejects_noise() {
+        let annotated = parse_browser_ipc_message(
+            r#"{"type":"element_annotated","tag":"button","selector":"header > button#cta","element_id":"cta","classes":["primary"],"text_snippet":"Deploy","x":12,"y":34,"width":100,"height":32,"page_url":"http://localhost:3000","page_title":"App","comment":"Make brighter"}"#,
+        );
+        assert_eq!(
+            annotated,
+            Some(BrowserIpcMessage::ElementAnnotated {
+                tag: "button".to_owned(),
+                selector: "header > button#cta".to_owned(),
+                element_id: Some("cta".to_owned()),
+                classes: vec!["primary".to_owned()],
+                text_snippet: "Deploy".to_owned(),
+                x: 12,
+                y: 34,
+                width: 100,
+                height: 32,
+                page_url: "http://localhost:3000".to_owned(),
+                page_title: "App".to_owned(),
+                comment: "Make brighter".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_browser_ipc_message(r#"{"type":"picker_cancelled"}"#),
+            Some(BrowserIpcMessage::PickerCancelled)
+        );
+        assert_eq!(
+            parse_browser_ipc_message(r#"{"type":"find_result","current":2,"total":5}"#),
+            Some(BrowserIpcMessage::FindResult {
+                current: 2,
+                total: 5
+            })
+        );
+        assert_eq!(
+            parse_browser_ipc_message(
+                r#"{"type":"url_changed","url":"https://docs.rs/gpui","title":"gpui"}"#
+            ),
+            Some(BrowserIpcMessage::UrlChanged {
+                url: "https://docs.rs/gpui".to_owned(),
+                title: "gpui".to_owned(),
+            })
+        );
+        assert_eq!(parse_browser_ipc_message("not json"), None);
+        assert_eq!(parse_browser_ipc_message(r#"{"type":"unknown"}"#), None);
     }
 }

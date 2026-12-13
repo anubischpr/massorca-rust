@@ -35,11 +35,10 @@ pub enum WorkTabKind {
 
 impl WorkTabKind {
     /// User-creatable tab kinds offered by the empty state and the "+" menu.
-    /// `WorkTabKind::SideQuestion` is intentionally excluded because side questions are opened
-    /// from chat context rather than the "+" menu.
-    pub const ALL: [WorkTabKind; 4] = [
+    pub const ALL: [WorkTabKind; 5] = [
         WorkTabKind::Terminal,
         WorkTabKind::Browser,
+        WorkTabKind::SideQuestion,
         WorkTabKind::Markdown,
         WorkTabKind::MobileEmulator,
     ];
@@ -51,7 +50,7 @@ impl WorkTabKind {
             Self::Browser => "New browser tab",
             Self::Markdown => "New Markdown",
             Self::MobileEmulator => "New mobile emulator",
-            Self::SideQuestion => "Side question",
+            Self::SideQuestion => "New side question",
             Self::Swarm => "Swarm",
         }
     }
@@ -497,6 +496,7 @@ mod tests {
             [
                 "New terminal",
                 "New browser tab",
+                "New side question",
                 "New Markdown",
                 "New mobile emulator"
             ]
@@ -586,19 +586,17 @@ mod tests {
     }
 
     #[test]
-    fn side_question_has_clean_metadata_and_is_excluded_from_all() {
+    fn side_question_has_clean_metadata_and_is_included_in_all() {
         assert!(
-            !WorkTabKind::ALL.contains(&WorkTabKind::SideQuestion),
-            "SideQuestion must not appear in WorkTabKind::ALL or the '+' menu"
+            WorkTabKind::ALL.contains(&WorkTabKind::SideQuestion),
+            "SideQuestion must appear in WorkTabKind::ALL and the '+' menu"
         );
-        assert_eq!(WorkTabKind::SideQuestion.label(), "Side question");
+        assert_eq!(WorkTabKind::SideQuestion.label(), "New side question");
         assert_eq!(WorkTabKind::SideQuestion.icon(), IconName::MessageSquare);
     }
 
     #[gpui::test]
-    fn side_question_is_omitted_from_empty_state_and_renders_as_a_tab(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn side_question_is_offered_in_empty_state_and_renders_as_a_tab(cx: &mut gpui::TestAppContext) {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let (_, empty_cx) = cx.add_window_view(|_, _| StripHarness {
             seen: seen.clone(),
@@ -606,10 +604,16 @@ mod tests {
             unavailable: Vec::new(),
         });
         empty_cx.run_until_parked();
-        assert!(
-            empty_cx.debug_bounds("Side question").is_none(),
-            "empty state must not list SideQuestion"
+        let side_question_btn = empty_cx
+            .debug_bounds("New side question")
+            .expect("empty state lists New side question")
+            .center();
+        empty_cx.simulate_click(side_question_btn, gpui::Modifiers::none());
+        assert_eq!(
+            *seen.borrow(),
+            vec![WorkTabsAction::New(WorkTabKind::SideQuestion)]
         );
+        seen.borrow_mut().clear();
 
         struct SideQuestionHarness {
             seen: Rc<RefCell<Vec<WorkTabsAction>>>,

@@ -24,15 +24,20 @@ use crate::components::model_picker::{
 };
 use crate::components::popover::TriggerBounds;
 use crate::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
+use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::IconName;
 use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
+pub use self::policy::{
+    ElementAnnotation, ElementBounds, MentionCharacter, MentionChip, MentionItem, MentionKind,
+    serialize_element_annotations,
+};
 use self::policy::{
     EnterAction, EscapeAction, PrimaryAction, SentHistory, Situation, compose_inline_draft,
-    composer_query_at, enter_action, escape_action, primary_action,
+    compose_prompt_with_annotations, composer_query_at, enter_action, escape_action,
+    primary_action,
 };
-pub use self::policy::{MentionCharacter, MentionChip, MentionItem, MentionKind};
 
 actions!(composer, [OpenModelPicker]);
 
@@ -109,6 +114,13 @@ pub enum ComposerEvent {
     MentionInserted(MentionChip),
     /// A typed mention chip was removed from the composer.
     MentionRemoved(u64),
+    /// An attached browser element annotation's comment was edited.
+    UpdateElementAnnotation {
+        id: u64,
+        comment: SharedString,
+    },
+    /// An attached browser element annotation was removed from the composer.
+    RemoveElementAnnotation(u64),
 }
 
 /// The session composer. The owner keeps the session state and tells the composer about it
@@ -118,6 +130,9 @@ pub struct Composer {
     text: Entity<TextArea>,
     picker: Entity<ModelPicker>,
     attachments: Vec<Attachment>,
+    annotations: Vec<ElementAnnotation>,
+    next_annotation_id: u64,
+    editing_annotation: Option<(u64, Entity<TextField>, Subscription)>,
     access: Vec<AccessMode>,
     access_index: usize,
     /// A caption after the access chip, such as a mode waiting for the next resume.
@@ -218,6 +233,9 @@ impl Composer {
             text,
             picker,
             attachments: Vec::new(),
+            annotations: Vec::new(),
+            next_annotation_id: 1,
+            editing_annotation: None,
             access,
             access_index: 0,
             access_note: None,
@@ -315,21 +333,180 @@ impl Composer {
         self.text.read(cx).text().to_owned()
     }
 
-    /// The draft text combined with any inline mention tokens, ready to send.
+    /// The draft text combined with any inline mention tokens and browser element annotations, ready to send.
     pub fn composed_draft(&self, cx: &App) -> String {
-        compose_inline_draft(&self.draft(cx), !self.mention_chips.is_empty())
+        let inline = compose_inline_draft(&self.draft(cx), !self.mention_chips.is_empty());
+        compose_prompt_with_annotations(&inline, &self.annotations)
     }
 
     /// Replaces the draft, for example when the user returns to a session.
-    /// Clearing the draft (`""`) also clears inserted mention pills and closes the `@` menu.
+    /// Clearing the draft (`""`) also clears inserted mention pills, element annotations, and closes the `@` menu.
     pub fn set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() {
             self.mention_chips.clear();
+            self.annotations.clear();
+            self.editing_annotation = None;
         }
         self.close_mention_menu(false, cx);
         self.text
             .update(cx, |area, cx| area.set_text_in_place(text, cx));
         self.sync_mention_chips_from_text(cx);
+    }
+
+    /// Attaches a browser DOM element annotation chip to this composer and returns its assigned id.
+    pub fn add_element_annotation(
+        &mut self,
+        mut annotation: ElementAnnotation,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = if annotation.id == 0 {
+            let assigned = self.next_annotation_id;
+            self.next_annotation_id += 1;
+            assigned
+        } else {
+            self.next_annotation_id = self.next_annotation_id.max(annotation.id + 1);
+            annotation.id
+        };
+        annotation.id = id;
+        self.annotations.push(annotation);
+        self.clear_hint();
+        cx.emit(ComposerEvent::DraftChanged);
+        cx.notify();
+        id
+    }
+
+    /// Attached browser DOM element annotations currently pending on this composer.
+    pub fn element_annotations(&self) -> &[ElementAnnotation] {
+        &self.annotations
+    }
+
+    /// Replaces all attached browser DOM element annotations (for example across composer rebuilds).
+    pub fn set_element_annotations(
+        &mut self,
+        annotations: Vec<ElementAnnotation>,
+        cx: &mut Context<Self>,
+    ) {
+        let max_id = annotations.iter().map(|ann| ann.id).max().unwrap_or(0);
+        self.next_annotation_id = self.next_annotation_id.max(max_id + 1);
+        self.annotations = annotations;
+        self.editing_annotation = None;
+        cx.notify();
+    }
+
+    /// Updates the comment text on an attached browser element annotation.
+    pub fn update_element_annotation_comment(
+        &mut self,
+        id: u64,
+        comment: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let comment: SharedString = comment.into();
+        let Some(existing) = self.annotations.iter_mut().find(|ann| ann.id == id) else {
+            return false;
+        };
+        existing.comment = comment.clone();
+        cx.emit(ComposerEvent::UpdateElementAnnotation { id, comment });
+        cx.emit(ComposerEvent::DraftChanged);
+        cx.notify();
+        true
+    }
+
+    /// Removes an attached browser element annotation by id.
+    pub fn remove_element_annotation(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(pos) = self.annotations.iter().position(|ann| ann.id == id) else {
+            return false;
+        };
+        self.annotations.remove(pos);
+        if self
+            .editing_annotation
+            .as_ref()
+            .is_some_and(|(edit_id, _, _)| *edit_id == id)
+        {
+            self.editing_annotation = None;
+        }
+        cx.emit(ComposerEvent::RemoveElementAnnotation(id));
+        cx.emit(ComposerEvent::DraftChanged);
+        cx.notify();
+        true
+    }
+
+    /// Removes all attached browser element annotations from this composer.
+    pub fn clear_element_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.annotations.is_empty() && self.editing_annotation.is_none() {
+            return;
+        }
+        let ids: Vec<u64> = self.annotations.iter().map(|ann| ann.id).collect();
+        self.annotations.clear();
+        self.editing_annotation = None;
+        for id in ids {
+            cx.emit(ComposerEvent::RemoveElementAnnotation(id));
+        }
+        cx.emit(ComposerEvent::DraftChanged);
+        cx.notify();
+    }
+
+    pub(super) fn start_editing_annotation(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .editing_annotation
+            .as_ref()
+            .is_some_and(|(edit_id, _, _)| *edit_id == id)
+        {
+            self.cancel_editing_annotation(window, cx);
+            return;
+        }
+        let Some(current) = self
+            .annotations
+            .iter()
+            .find(|ann| ann.id == id)
+            .map(|ann| ann.comment.clone())
+        else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            TextField::new(cx)
+                .placeholder("Add a comment about this element…")
+                .with_text(current.as_ref())
+        });
+        field.update(cx, |input, cx| {
+            input.select_all_text(cx);
+            input.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(
+            &field,
+            window,
+            move |this, _, event: &TextFieldEvent, window, cx| {
+                if matches!(event, TextFieldEvent::Submitted) {
+                    this.save_editing_annotation(window, cx);
+                }
+            },
+        );
+        self.editing_annotation = Some((id, field, sub));
+        cx.notify();
+    }
+
+    pub(super) fn save_editing_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, field, _)) = self.editing_annotation.take() else {
+            return;
+        };
+        let updated = field.read(cx).text().trim().to_owned();
+        self.update_element_annotation_comment(id, updated, cx);
+        self.focus(window, cx);
+    }
+
+    pub(super) fn cancel_editing_annotation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_annotation.take().is_some() {
+            self.focus(window, cx);
+            cx.notify();
+        }
     }
 
     /// The id of the open menu's current query. It changes with each new query and not when the
@@ -573,6 +750,7 @@ impl Composer {
                 || self.no_agents_installed(cx),
             text_empty: area.text().is_empty()
                 && self.mention_chips.is_empty()
+                && self.annotations.is_empty()
                 && !self.sends_empty,
             composing: area.is_composing(),
             queueing: self.queueing_offered,
@@ -750,7 +928,11 @@ impl Composer {
     /// Sends or queues the draft, clears it and remembers it for Up.
     fn submit(&mut self, queue: bool, cx: &mut Context<Self>) {
         let raw_text = self.draft(cx);
-        if raw_text.trim().is_empty() && self.mention_chips.is_empty() && !self.sends_empty {
+        if raw_text.trim().is_empty()
+            && self.mention_chips.is_empty()
+            && self.annotations.is_empty()
+            && !self.sends_empty
+        {
             return;
         }
         let text = self.composed_draft(cx);
@@ -2386,5 +2568,113 @@ mod tests {
                 "/massorca:grill-me review auth architecture"
             );
         });
+    }
+
+    #[gpui::test]
+    fn element_annotation_chips_render_edit_remove_and_serialize_into_send(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        let id = composer.update(cx, |c, cx| {
+            c.add_element_annotation(
+                ElementAnnotation {
+                    id: 0,
+                    tag: "button".into(),
+                    selector: "main > button#submit-btn".into(),
+                    element_id: Some("submit-btn".into()),
+                    classes: vec!["primary".into()],
+                    text_snippet: "Save".into(),
+                    bounds: ElementBounds {
+                        x: 20,
+                        y: 40,
+                        width: 120,
+                        height: 36,
+                    },
+                    page_url: "http://localhost:3000/form".into(),
+                    page_title: "Form".into(),
+                    comment: "Increase padding".into(),
+                },
+                cx,
+            )
+        });
+        assert_eq!(id, 1);
+        cx.run_until_parked();
+
+        // Chip is drawn and Send is enabled even without extra typed text.
+        assert!(cx.debug_bounds("composer-annotation-chip-1").is_some());
+        assert_eq!(
+            composer.read_with(cx, |c, cx| c.primary_action(cx)),
+            PrimaryAction::Send
+        );
+
+        // Clicking the chip opens the inline comment editor; typing & clicking Save updates it.
+        let chip = cx
+            .debug_bounds("composer-annotation-chip-1")
+            .expect("annotation chip is drawn")
+            .center();
+        cx.simulate_click(chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-annotation-editor").is_some());
+
+        cx.simulate_input("Make button pill-shaped");
+        let save = cx
+            .debug_bounds("composer-annotation-edit-save")
+            .expect("save button drawn")
+            .center();
+        cx.simulate_click(save, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("composer-annotation-editor").is_none());
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::UpdateElementAnnotation {
+                    id: 1,
+                    comment: "Make button pill-shaped".into(),
+                })
+        );
+        let composed = composer.read_with(cx, |c, cx| c.composed_draft(cx));
+        assert!(composed.contains("[Browser Element Annotations]"));
+        assert!(composed.contains("main > button#submit-btn"));
+        assert!(composed.contains("Comment: Make button pill-shaped"));
+
+        // Sending emits the serialized prompt containing the annotation and comment.
+        let primary = cx
+            .debug_bounds("composer-primary")
+            .expect("send button drawn")
+            .center();
+        cx.simulate_click(primary, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            events.borrow().iter().any(|ev| matches!(
+                ev,
+                ComposerEvent::Send(text)
+                    if text.contains("[Browser Element Annotations]")
+                        && text.contains("Make button pill-shaped")
+            )),
+            "expected Send with serialized annotation: {:?}",
+            events.borrow()
+        );
+
+        // Removing the chip via its X button drops it cleanly and disables Send on empty draft.
+        let remove = cx
+            .debug_bounds("annotation-remove-1")
+            .expect("remove button drawn")
+            .center();
+        cx.simulate_click(remove, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-annotation-chip-1").is_none());
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::RemoveElementAnnotation(1))
+        );
+        assert_eq!(
+            composer.read_with(cx, |c, cx| c.primary_action(cx)),
+            PrimaryAction::Disabled
+        );
     }
 }

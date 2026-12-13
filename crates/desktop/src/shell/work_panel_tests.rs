@@ -697,7 +697,7 @@ fn work_panel_does_not_mount_terminal_already_shown_in_active_session(cx: &mut T
 }
 
 #[test]
-fn work_add_menu_entries_list_all_four_kinds_with_unavailable_reasons() {
+fn work_add_menu_entries_list_all_five_kinds_with_unavailable_reasons() {
     let unavailable = super::work_panel::work_tab_unavailable(true, true);
     let entries = super::work_panel::work_add_menu_entries(&unavailable);
     let rows: Vec<(&str, bool)> = entries
@@ -712,9 +712,21 @@ fn work_add_menu_entries_list_all_four_kinds_with_unavailable_reasons() {
         vec![
             ("New terminal", false),
             ("New browser tab", false),
+            ("New side question", false),
             ("New Markdown", true),
             ("New mobile emulator", true),
         ]
+    );
+
+    let without_session = super::work_panel::work_tab_unavailable_with_session(true, true, false);
+    let entries_without_session = super::work_panel::work_add_menu_entries(&without_session);
+    let sq_disabled = match &entries_without_session[2] {
+        MenuEntry::Item(item) => item.is_disabled(),
+        _ => panic!("expected MenuEntry::Item"),
+    };
+    assert!(
+        sq_disabled,
+        "New side question is disabled when no session is open"
     );
 }
 
@@ -745,7 +757,13 @@ fn add_action_opens_tab_kind_menu_and_choosing_terminal_creates_one(cx: &mut Tes
             "WorkTabsAction::Add opens the Work panel + menu"
         );
     });
-    for selector in ["menu-item-0", "menu-item-1", "menu-item-2", "menu-item-3"] {
+    for selector in [
+        "menu-item-0",
+        "menu-item-1",
+        "menu-item-2",
+        "menu-item-3",
+        "menu-item-4",
+    ] {
         assert!(
             cx.debug_bounds(selector).is_some(),
             "{selector} should be rendered"
@@ -1905,4 +1923,390 @@ fn should_keep_recycled_webview_caps_pool_at_limit() {
     assert!(should_keep_recycled_webview(1));
     assert!(!should_keep_recycled_webview(2));
     assert!(!should_keep_recycled_webview(3));
+}
+
+#[gpui::test]
+fn add_action_menu_choosing_side_question_opens_clean_tab_scoped_to_active_session(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    parent.title = Some("Auth refactor".to_owned());
+    parent.meta.model = Some("claude-sonnet-4-6".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.open_started_session("s1".to_owned());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    // Open the Work Panel "+" menu and click "New side question" (index 2).
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.work_action(WorkTabsAction::Add, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "menu-item-2");
+    draw(cx);
+
+    assert!(cx.debug_bounds("work-side-question-sq-1").is_some());
+    assert!(cx.debug_bounds("work-side-question-composer").is_some());
+    assert!(
+        rig.script.next().is_none(),
+        "clean side question stays lazy until the user asks a question"
+    );
+
+    let (sq_composer, pending_ctx) = rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 opened");
+        assert_eq!(sq.parent_session_id, "s1");
+        assert_eq!(sq.excerpt_preview, "");
+        assert_eq!(sq.excerpt_speaker, "Auth refactor");
+        (
+            sq.composer.clone(),
+            sq.pending_context
+                .clone()
+                .expect("clean side question carries read-only context"),
+        )
+    });
+    assert!(
+        !pending_ctx.contains("Selected excerpt"),
+        "clean side question must not include a fake selected excerpt"
+    );
+
+    // Asking a question starts the unlisted read-only session scoped to `s1`.
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("Summarize the auth boundary", cx);
+        cx.emit(ComposerEvent::Send(
+            "Summarize the auth boundary".to_owned(),
+        ));
+    });
+    cx.run_until_parked();
+
+    let (start_params, _reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
+            Some((params, reply))
+        }
+        _ => None,
+    })
+    .expect("first question calls agent.chat.start");
+    assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
+    assert!(start_params.read_only);
+    assert!(start_params.unlisted);
+    assert_eq!(
+        start_params.prompt.as_deref(),
+        Some("Summarize the auth boundary")
+    );
+}
+
+#[gpui::test]
+fn browser_find_in_page_toggles_bar_runs_search_scripts_and_updates_match_counts(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::browser_navigation::BrowserIpcMessage;
+
+    let (mut rig, cx) = start_page(cx);
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    assert!(cx.debug_bounds("browser-find-bar").is_none());
+
+    // Clicking Find toggles the compact find-in-page bar open and focuses its input.
+    click(cx, "find");
+    draw(cx);
+    assert!(cx.debug_bounds("browser-find-bar").is_some());
+
+    cx.simulate_input("tokio");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        let scripts = &shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .scripts_run;
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.find(\"tokio\", 0)")),
+            "typing in find bar must search in webview"
+        );
+    });
+
+    // Deliver match count IPC from the webview.
+    let events_tx = rig.shell.read_with(cx, |shell, _| {
+        shell.browser.views[&browser_id].events_tx.clone()
+    });
+    events_tx
+        .send(BrowserEngineEvent::Ipc(BrowserIpcMessage::FindResult {
+            current: 2,
+            total: 5,
+        }))
+        .expect("events channel open");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("browser-find-count").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        let tab = &shell.browser.tabs_by_workspace["w1"][0];
+        assert_eq!((tab.find_match_current, tab.find_match_total), (2, 5));
+    });
+
+    // Next and Prev step forward and backward; Close clears highlights and hides the bar.
+    click(cx, "browser-find-next");
+    click(cx, "browser-find-prev");
+    click(cx, "browser-find-close");
+    draw(cx);
+
+    assert!(cx.debug_bounds("browser-find-bar").is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        let scripts = &shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .scripts_run;
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.find(\"tokio\", 1)"))
+        );
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.find(\"tokio\", -1)"))
+        );
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.clearFind()"))
+        );
+    });
+}
+
+#[gpui::test]
+fn browser_overflow_menu_hides_webview_copies_url_hard_reloads_and_clears_annotations(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::browser_navigation::BrowserMoreAction;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::{ElementAnnotation, ElementBounds};
+
+    let (mut rig, cx) = start_page(cx);
+    let mut session = crate::service::fixtures::agent("s1", "w1", 10);
+    session.run = RunType::Chat;
+    session.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.open_started_session("s1".to_owned());
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.browser_action(
+                &browser_id,
+                BrowserAction::Navigate(
+                    massorca_ui::components::browser_chrome::AddressIntent::Open(
+                        "https://example.com/app".to_owned(),
+                    ),
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    draw(cx);
+
+    // Opening the overflow menu hides the native child WebView behind the placeholder.
+    click(cx, "more");
+    draw(cx);
+    assert!(cx.debug_bounds("browser-placeholder").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].more_menu.is_some());
+        assert!(!shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+
+    // Clicking "Copy URL" (row 1) writes the active URL to clipboard and closes the menu.
+    click(cx, "menu-item-1");
+    draw(cx);
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text().map(|s| s.to_owned())),
+        Some("https://example.com/app".to_owned())
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].more_menu.is_none());
+        assert!(shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+
+    // Hard reload and Clear annotations actions execute against the WebView and active composer.
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            let composer = shell.session_composer("s1", cx);
+            composer.update(cx, |c, cx| {
+                c.add_element_annotation(
+                    ElementAnnotation {
+                        id: 0,
+                        tag: "div".into(),
+                        selector: "#banner".into(),
+                        element_id: Some("banner".into()),
+                        classes: Vec::new(),
+                        text_snippet: "Hero".into(),
+                        bounds: ElementBounds::default(),
+                        page_url: "https://example.com/app".into(),
+                        page_title: "App".into(),
+                        comment: "Tighten spacing".into(),
+                    },
+                    cx,
+                );
+            });
+            shell.run_browser_more_action(
+                &browser_id,
+                BrowserMoreAction::ReloadIgnoringCache,
+                window,
+                cx,
+            );
+            shell.run_browser_more_action(
+                &browser_id,
+                BrowserMoreAction::ClearAnnotations,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    rig.shell.read_with(cx, |shell, cx| {
+        let scripts = &shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .scripts_run;
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.reloadIgnoringCache()"))
+        );
+        assert!(
+            scripts
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.clearAnnotations()"))
+        );
+        assert!(
+            shell.session_composers["s1"]
+                .entity
+                .read(cx)
+                .element_annotations()
+                .is_empty()
+        );
+    });
+}
+
+#[gpui::test]
+fn browser_element_picker_toggles_and_attaches_annotation_to_active_session_composer(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::browser_navigation::BrowserIpcMessage;
+    use massorca_protocol::methods::chat::RunType;
+
+    let (mut rig, cx) = start_page(cx);
+    let mut session = crate::service::fixtures::agent("s1", "w1", 10);
+    session.run = RunType::Chat;
+    session.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.open_started_session("s1".to_owned());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    // Click the crosshair button to activate element inspection mode.
+    click(cx, "grab");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let tab = &shell.browser.tabs_by_workspace["w1"][0];
+        assert!(tab.picker_active);
+        let sync = shell.browser.views[&browser_id].host_sync.borrow();
+        assert!(sync.picker_active);
+        assert!(
+            sync.scripts_run
+                .iter()
+                .any(|s| s.contains("window.__massorcaBrowser.setPickerActive(true)"))
+        );
+    });
+
+    // Escape cancellation from the WebView turns inspection mode off.
+    let events_tx = rig.shell.read_with(cx, |shell, _| {
+        shell.browser.views[&browser_id].events_tx.clone()
+    });
+    events_tx
+        .send(BrowserEngineEvent::Ipc(BrowserIpcMessage::PickerCancelled))
+        .expect("events channel open");
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.browser.tabs_by_workspace["w1"][0].picker_active);
+    });
+
+    // Re-activate picker and deliver a submitted DOM element annotation over wry IPC.
+    click(cx, "grab");
+    draw(cx);
+    events_tx
+        .send(BrowserEngineEvent::Ipc(
+            BrowserIpcMessage::ElementAnnotated {
+                tag: "button".to_owned(),
+                selector: "nav > button#login-cta.primary".to_owned(),
+                element_id: Some("login-cta".to_owned()),
+                classes: vec!["primary".to_owned()],
+                text_snippet: "Sign in".to_owned(),
+                x: 420,
+                y: 24,
+                width: 96,
+                height: 36,
+                page_url: "http://localhost:3000/home".to_owned(),
+                page_title: "Home".to_owned(),
+                comment: "Increase contrast in dark mode".to_owned(),
+            },
+        ))
+        .expect("events channel open");
+    cx.run_until_parked();
+    draw(cx);
+
+    // Picker turns off and the annotation chip is attached to active session `s1`'s composer.
+    assert!(cx.debug_bounds("composer-annotation-chip-1").is_some());
+    rig.shell.read_with(cx, |shell, cx| {
+        assert!(!shell.browser.tabs_by_workspace["w1"][0].picker_active);
+        let composer = shell.session_composers["s1"].entity.read(cx);
+        let anns = composer.element_annotations();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].selector, "nav > button#login-cta.primary");
+        assert_eq!(anns[0].comment, "Increase contrast in dark mode");
+        assert_eq!(anns[0].page_url, "http://localhost:3000/home");
+    });
 }

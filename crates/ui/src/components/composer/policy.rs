@@ -246,6 +246,145 @@ pub fn compose_prompt_with_mentions(text: &str, chips: &[MentionChip]) -> String
     }
 }
 
+/// Bounding box of an annotated DOM element in viewport CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ElementBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// A DOM element captured from the embedded browser with an editable user comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElementAnnotation {
+    pub id: u64,
+    pub tag: SharedString,
+    pub selector: SharedString,
+    pub element_id: Option<SharedString>,
+    pub classes: Vec<SharedString>,
+    pub text_snippet: SharedString,
+    pub bounds: ElementBounds,
+    pub page_url: SharedString,
+    pub page_title: SharedString,
+    pub comment: SharedString,
+}
+
+impl ElementAnnotation {
+    /// Compact DOM identity such as `button#save.primary`.
+    pub fn element_badge(&self) -> String {
+        let tag = if self.tag.trim().is_empty() {
+            "element"
+        } else {
+            self.tag.trim()
+        };
+        let mut badge = tag.to_owned();
+        if let Some(el_id) = self
+            .element_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            badge.push('#');
+            badge.push_str(el_id);
+        }
+        for class in self
+            .classes
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .take(2)
+        {
+            badge.push('.');
+            badge.push_str(class);
+        }
+        badge
+    }
+
+    /// Concise label shown on the composer chip.
+    pub fn chip_label(&self) -> String {
+        let badge = self.element_badge();
+        let comment = self.comment.trim();
+        if comment.is_empty() {
+            truncate_name(&badge, 32)
+        } else {
+            format!(
+                "{}: {}",
+                truncate_name(&badge, 20),
+                truncate_name(comment, 28)
+            )
+        }
+    }
+
+    /// Detailed tooltip text for hovering the chip.
+    pub fn tooltip_text(&self) -> String {
+        let mut lines = vec![format!("Element: {}", self.selector)];
+        if !self.page_url.trim().is_empty() {
+            lines.push(format!("Page: {}", self.page_url.trim()));
+        }
+        if !self.text_snippet.trim().is_empty() {
+            lines.push(format!("Text: \"{}\"", self.text_snippet.trim()));
+        }
+        if !self.comment.trim().is_empty() {
+            lines.push(format!("Comment: {}", self.comment.trim()));
+        }
+        lines.push("Click to edit comment".to_owned());
+        lines.join("\n")
+    }
+}
+
+/// Serializes attached browser element annotations into a structured context block for the agent.
+pub fn serialize_element_annotations(annotations: &[ElementAnnotation]) -> String {
+    if annotations.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[Browser Element Annotations]\n");
+    for (index, ann) in annotations.iter().enumerate() {
+        let badge = ann.element_badge();
+        let selector = ann.selector.trim();
+        if selector.is_empty() || selector == badge {
+            out.push_str(&format!("{}. `<{badge}>`\n", index + 1));
+        } else {
+            out.push_str(&format!("{}. `<{badge}>` (`{selector}`)\n", index + 1));
+        }
+        let title = ann.page_title.trim();
+        let url = ann.page_url.trim();
+        match (title.is_empty(), url.is_empty()) {
+            (false, false) => out.push_str(&format!("   - Page: {title} ({url})\n")),
+            (true, false) => out.push_str(&format!("   - Page: {url}\n")),
+            (false, true) => out.push_str(&format!("   - Page: {title}\n")),
+            (true, true) => {}
+        }
+        if !ann.text_snippet.trim().is_empty() {
+            out.push_str(&format!("   - Text: \"{}\"\n", ann.text_snippet.trim()));
+        }
+        if ann.bounds.width > 0 || ann.bounds.height > 0 {
+            out.push_str(&format!(
+                "   - Bounds: x={}, y={}, {}x{}\n",
+                ann.bounds.x, ann.bounds.y, ann.bounds.width, ann.bounds.height
+            ));
+        }
+        if !ann.comment.trim().is_empty() {
+            out.push_str(&format!("   - Comment: {}\n", ann.comment.trim()));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Combines attached browser element annotations with the composer's draft text when sending.
+pub fn compose_prompt_with_annotations(text: &str, annotations: &[ElementAnnotation]) -> String {
+    if annotations.is_empty() {
+        return text.to_owned();
+    }
+    let block = serialize_element_annotations(annotations);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{trimmed}")
+    }
+}
+
 /// Finalizes a draft containing inline mention tokens for sending, trimming surrounding
 /// whitespace added for cursor comfort while preserving plain drafts verbatim.
 pub fn compose_inline_draft(text: &str, has_inline_mentions: bool) -> String {
@@ -608,5 +747,40 @@ mod tests {
             "@agent:claude @file:src/main.rs"
         );
         assert_eq!(compose_prompt_with_mentions("plain", &[]), "plain");
+    }
+
+    #[test]
+    fn element_annotation_formats_badge_chip_and_serialized_prompt() {
+        let ann = ElementAnnotation {
+            id: 1,
+            tag: "button".into(),
+            selector: "main > button#save-btn.primary".into(),
+            element_id: Some("save-btn".into()),
+            classes: vec!["primary".into(), "cta".into(), "extra".into()],
+            text_snippet: "Save changes".into(),
+            bounds: ElementBounds {
+                x: 120,
+                y: 480,
+                width: 140,
+                height: 36,
+            },
+            page_url: "http://localhost:3000/settings".into(),
+            page_title: "Settings".into(),
+            comment: "Make this button larger".into(),
+        };
+        assert_eq!(ann.element_badge(), "button#save-btn.primary.cta");
+        assert!(ann.chip_label().contains("Make this button larger"));
+
+        let prompt = compose_prompt_with_annotations("Please update the button style.", &[ann]);
+        assert!(prompt.contains("[Browser Element Annotations]"));
+        assert!(prompt.contains("`<button#save-btn.primary.cta>`"));
+        assert!(prompt.contains("`main > button#save-btn.primary`"));
+        assert!(prompt.contains("Page: Settings (http://localhost:3000/settings)"));
+        assert!(prompt.contains("Text: \"Save changes\""));
+        assert!(prompt.contains("Bounds: x=120, y=480, 140x36"));
+        assert!(prompt.contains("Comment: Make this button larger"));
+        assert!(prompt.ends_with("Please update the button style."));
+
+        assert_eq!(compose_prompt_with_annotations("plain", &[]), "plain");
     }
 }

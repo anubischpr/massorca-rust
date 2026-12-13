@@ -5,12 +5,14 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px, relative,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
+    relative,
 };
 
 use super::policy::{
-    MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name, visible_attachments,
+    ElementAnnotation, MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name,
+    visible_attachments,
 };
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize};
@@ -404,12 +406,207 @@ impl Composer {
         )
     }
 
-    /// The attachment chip row; collapses past four. Inline `@` mentions render directly inside `TextArea`.
+    fn annotation_chip(
+        &self,
+        annotation: &ElementAnnotation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.theme().palette;
+        let id = annotation.id;
+        let editing = self
+            .editing_annotation
+            .as_ref()
+            .is_some_and(|(edit_id, _, _)| *edit_id == id);
+        let label = annotation.chip_label();
+        let tooltip = SharedString::from(annotation.tooltip_text());
+        let composer = cx.entity();
+        let edit_composer = composer.clone();
+        let remove_focus = window
+            .use_keyed_state(("composer-annotation-remove", id as usize), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let border_color = if editing {
+            p.accent.default
+        } else {
+            p.border.subtle
+        };
+        let fill_color = if editing {
+            p.accent.subtle_canvas
+        } else {
+            p.surface.sunken
+        };
+        div()
+            .id(("composer-annotation-chip", id as usize))
+            .debug_selector(move || format!("composer-annotation-chip-{id}"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(SPACE_1))
+            .h(px(SIZE_CONTROL_COMPACT))
+            .pl(px(SPACE_2))
+            .pr(px(SPACE_1))
+            .rounded(px(RADIUS_FULL))
+            .bg(fill_color)
+            .border_1()
+            .border_color(border_color)
+            .text_style(TYPE_LABEL)
+            .text_color(p.text.primary)
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.fill.hover_raised))
+            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+            .tooltip(tooltip_view(Tooltip::new(tooltip)))
+            .on_click(move |_, window, cx| {
+                edit_composer.update(cx, |this, cx| {
+                    this.start_editing_annotation(id, window, cx);
+                });
+            })
+            .child(
+                Icon::new(IconName::Crosshair)
+                    .size(IconSize::XSmall)
+                    .color(p.accent.fg),
+            )
+            .child(div().min_w_0().child(label))
+            .child(
+                div()
+                    .id(("composer-annotation-remove-wrap", id as usize))
+                    .debug_selector(move || format!("annotation-remove-{id}"))
+                    .flex_none()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        IconButton::new(
+                            ("composer-annotation-remove", id as usize),
+                            IconName::X,
+                            "Remove annotation",
+                        )
+                        .size(ButtonSize::Compact)
+                        .focus_handle(remove_focus)
+                        .on_click(move |window, cx| {
+                            composer.update(cx, |this, cx| {
+                                this.remove_element_annotation(id, cx);
+                                this.focus(window, cx);
+                            });
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Inline comment editor opened when the user clicks an element annotation chip.
+    fn annotation_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (edit_id, field, _) = self.editing_annotation.as_ref()?;
+        let annotation = self.annotations.iter().find(|ann| ann.id == *edit_id)?;
+        let p = cx.theme().palette;
+        let save_composer = cx.entity();
+        let cancel_composer = cx.entity();
+        let key_composer = cx.entity();
+        let badge = annotation.element_badge();
+        let selector = annotation.selector.clone();
+
+        Some(
+            div()
+                .debug_selector(|| "composer-annotation-editor".to_owned())
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .p(px(SPACE_2))
+                .rounded(px(RADIUS_MD))
+                .bg(p.surface.sunken)
+                .border_1()
+                .border_color(p.border.default)
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        key_composer.update(cx, |this, cx| {
+                            this.cancel_editing_annotation(window, cx);
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Crosshair)
+                                .size(IconSize::XSmall)
+                                .color(p.accent.fg),
+                        )
+                        .child(
+                            div()
+                                .text_style(TYPE_LABEL)
+                                .text_color(p.text.primary)
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(selector),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .child(
+                            div()
+                                .debug_selector(|| "composer-annotation-edit-input".to_owned())
+                                .flex_1()
+                                .min_w_0()
+                                .child(field.clone()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "composer-annotation-edit-cancel".to_owned())
+                                .child(
+                                    Button::new("composer-annotation-cancel", "Cancel")
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Compact)
+                                        .on_click(move |window, cx| {
+                                            cancel_composer.update(cx, |this, cx| {
+                                                this.cancel_editing_annotation(window, cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "composer-annotation-edit-save".to_owned())
+                                .child(
+                                    Button::new("composer-annotation-save", "Save")
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ButtonSize::Compact)
+                                        .on_click(move |window, cx| {
+                                            save_composer.update(cx, |this, cx| {
+                                                this.save_editing_annotation(window, cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The attachment and browser-annotation chip row; collapses file attachments past four.
+    /// Inline `@` mentions render directly inside `TextArea`.
     fn chips(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.attachments.is_empty() {
+        if self.attachments.is_empty() && self.annotations.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_wrap().gap(px(SPACE_1));
+        for annotation in &self.annotations {
+            row = row.child(self.annotation_chip(annotation, window, cx));
+        }
         let (shown, hidden) = visible_attachments(self.attachments.len());
         for attachment in self.attachments.iter().take(shown) {
             row = row.child(self.attachment_chip(attachment, window, cx));
@@ -828,6 +1025,9 @@ impl Render for Composer {
         }
         if let Some(chips) = self.chips(window, cx) {
             column = column.child(chips);
+        }
+        if let Some(editor) = self.annotation_editor(cx) {
+            column = column.child(editor);
         }
         if let Some(error) = self.error_line(cx) {
             column = column.child(error);
