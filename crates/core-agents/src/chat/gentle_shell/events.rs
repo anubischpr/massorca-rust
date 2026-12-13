@@ -360,6 +360,7 @@ impl GentleShellAdapter {
             return Vec::new();
         };
         let (input_summary, truncated) = bounded(&format_args(&record["args"]));
+        let background = tool_is_background(name, &record["args"]);
         let item = ToolUse {
             tool_use_id: id.to_owned(),
             name: bounded_name(name),
@@ -367,7 +368,7 @@ impl GentleShellAdapter {
             status: ToolStatus::Started,
             output_summary: None,
             truncated,
-            background: false,
+            background,
         };
         let key = tool_key(&self.run, id);
         self.tools.insert(
@@ -393,6 +394,9 @@ impl GentleShellAdapter {
         };
         entry.item.status = ToolStatus::Updated;
         if let Some(text) = result_text(&record["partialResult"]) {
+            if output_indicates_background(&text) {
+                entry.item.background = true;
+            }
             let (summary, cut) = bounded(&text);
             entry.item.output_summary = Some(summary);
             entry.item.truncated |= cut;
@@ -426,6 +430,9 @@ impl GentleShellAdapter {
             ToolStatus::Completed
         };
         if let Some(text) = result_text(&record["result"]) {
+            if output_indicates_background(&text) {
+                entry.item.background = true;
+            }
             let (summary, cut) = bounded(&text);
             entry.item.output_summary = Some(summary);
             entry.item.truncated |= cut;
@@ -513,4 +520,60 @@ fn parse_usage(usage: &Value) -> Option<TokenUsage> {
         reasoning_output_tokens: 0,
         total_tokens: total,
     })
+}
+
+fn tool_is_background(name: &str, args: &Value) -> bool {
+    let lower_name = name.trim().to_ascii_lowercase();
+    let normalized = lower_name.strip_prefix("run ").unwrap_or(&lower_name);
+    if matches!(
+        normalized,
+        "monitor"
+            | "schedule"
+            | "schedulewakeup"
+            | "background"
+            | "background_task"
+            | "backgroundtask"
+            | "run_background"
+            | "start_background"
+    ) {
+        return true;
+    }
+    if args["background"].as_bool().unwrap_or(false)
+        || args["run_in_background"].as_bool().unwrap_or(false)
+        || args["isBackground"].as_bool().unwrap_or(false)
+        || args["is_background"].as_bool().unwrap_or(false)
+        || args["IsDaemon"].as_bool().unwrap_or(false)
+        || args["isDaemon"].as_bool().unwrap_or(false)
+        || args["WaitMsBeforeAsync"]
+            .as_u64()
+            .or_else(|| args["waitMsBeforeAsync"].as_u64())
+            .or_else(|| args["wait_ms_before_async"].as_u64())
+            .is_some_and(|ms| ms <= 1_000)
+    {
+        return true;
+    }
+    if matches!(normalized, "bash" | "shell" | "exec" | "run_command")
+        && let Some(cmd) = args["command"]
+            .as_str()
+            .or_else(|| args["CommandLine"].as_str())
+    {
+        let trimmed = cmd.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        return lower.contains("start-job")
+            || lower.contains("start-process")
+            || lower.starts_with("nohup ")
+            || lower.contains(" nohup ")
+            || (trimmed.ends_with('&') && !trimmed.ends_with("&&"));
+    }
+    false
+}
+
+fn output_indicates_background(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("running in the background")
+        || lower.contains("running in background")
+        || lower.contains("running as a background task")
+        || lower.contains("launched in background")
+        || lower.contains("background task")
+        || (lower.contains("task id") && lower.contains("task-"))
 }

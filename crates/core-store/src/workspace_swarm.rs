@@ -308,9 +308,9 @@ impl Store {
                    role NOT IN ('coordinator', 'monitor') \
                    AND state = 'done' \
                    AND ( \
-                       ?3 IN ('stopped', 'waiting') \
+                       ?3 IN ('stopped', 'waiting', 'killed') \
                        OR ( \
-                           ?3 IN ('working', 'killed') \
+                           ?3 = 'working' \
                            AND EXISTS ( \
                                SELECT 1 FROM workspace_swarm_missions m \
                                WHERE m.id = workspace_swarm_members.mission_id \
@@ -664,17 +664,20 @@ mod tests {
             })
             .unwrap();
 
-        // While active, an idle/exited session must not downgrade `done` to `waiting` or `stopped`.
-        assert!(
-            !store
-                .update_workspace_swarm_member_state(&mission.id, "pdf-reader", "waiting", 1_100)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .update_workspace_swarm_member_state(&mission.id, "pdf-reader", "stopped", 1_200)
-                .unwrap()
-        );
+        // While active, an idle/exited/killed cleanup must not downgrade `done` to `waiting`, `stopped`, or `killed`.
+        for forbidden in ["waiting", "stopped", "killed"] {
+            assert!(
+                !store
+                    .update_workspace_swarm_member_state(
+                        &mission.id,
+                        "pdf-reader",
+                        forbidden,
+                        1_100
+                    )
+                    .unwrap(),
+                "active mission must preserve done against {forbidden}"
+            );
+        }
         assert_eq!(
             store
                 .get_workspace_swarm_member(&mission.id, "pdf-reader")

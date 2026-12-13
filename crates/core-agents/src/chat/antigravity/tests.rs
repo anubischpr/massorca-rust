@@ -767,3 +767,169 @@ fn server_cancelled_prompt_emits_interrupted_turn_with_cancelled_outcome() {
         }]
     );
 }
+
+#[test]
+fn backgrounded_run_command_with_short_wait_or_async_duration_is_flagged_background() {
+    let mut adapter = AntigravityAdapter::new();
+    adapter.session = Session::Open("agy-bg".to_owned());
+
+    // 1) Intentional async background command (WaitMsBeforeAsync: 500 -> task-53 shape).
+    let start_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bg",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-bg-53",
+                    "title": "$start = Get-Date; Start-Sleep -Seconds 30",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "CommandLine": "$start = Get-Date; Start-Sleep -Seconds 30",
+                        "IsDaemon": false,
+                        "NotificationTimeoutSeconds": 45,
+                        "WaitMsBeforeAsync": 500,
+                        "toolSummary": "Background 30-second wait task"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let Some(JournalOp::Add {
+        body: ChatItemBody::ToolUse(started_tool),
+        ..
+    }) = start_ops.first()
+    else {
+        panic!("expected ToolUse Add, got {start_ops:?}");
+    };
+    assert!(
+        started_tool.background,
+        "WaitMsBeforeAsync <= 1000 must flag background immediately"
+    );
+
+    let done_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bg",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-bg-53",
+                    "status": "completed",
+                    "rawOutput": {
+                        "output": "Duration: 30s\nCommand exited with code 0.\n",
+                        "exit_code": 0
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let Some(JournalOp::Replace {
+        body: ChatItemBody::ToolUse(done_tool),
+        ..
+    }) = done_ops.first()
+    else {
+        panic!("expected ToolUse Replace, got {done_ops:?}");
+    };
+    assert!(done_tool.background);
+    assert_eq!(done_tool.status, ToolStatus::Completed);
+
+    // 2) Command that started with WaitMsBeforeAsync: 5000 but exceeded it and finished with Duration: 12s.
+    let overflow_start = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bg",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-bg-overflow",
+                    "title": "cargo test",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "CommandLine": "cargo test",
+                        "WaitMsBeforeAsync": 5000
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let Some(JournalOp::Add {
+        body: ChatItemBody::ToolUse(overflow_initial),
+        ..
+    }) = overflow_start.first()
+    else {
+        panic!("expected ToolUse Add");
+    };
+    assert!(!overflow_initial.background);
+
+    let overflow_done = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bg",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-bg-overflow",
+                    "status": "completed",
+                    "rawOutput": {
+                        "output": "Duration: 12s\nCommand exited with code 0.\n",
+                        "exit_code": 0
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let Some(JournalOp::Replace {
+        body: ChatItemBody::ToolUse(overflow_final),
+        ..
+    }) = overflow_done.first()
+    else {
+        panic!("expected ToolUse Replace");
+    };
+    assert!(
+        overflow_final.background,
+        "run_command that exceeded WaitMsBeforeAsync and reported Duration must be flagged background"
+    );
+
+    // 3) Synchronous foreground command (WaitMsBeforeAsync: 5000, no Duration line) stays background: false.
+    let fg_ops = adapter.translate(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-bg",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-fg-1",
+                    "title": "git status",
+                    "status": "completed",
+                    "rawInput": {
+                        "CommandLine": "git status",
+                        "WaitMsBeforeAsync": 5000
+                    },
+                    "rawOutput": {
+                        "output": "Command exited with code 0.\n",
+                        "exit_code": 0
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let Some(JournalOp::Add {
+        body: ChatItemBody::ToolUse(fg_tool),
+        ..
+    }) = fg_ops.first()
+    else {
+        panic!("expected ToolUse Add");
+    };
+    assert!(!fg_tool.background);
+}

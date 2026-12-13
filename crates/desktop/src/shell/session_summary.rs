@@ -377,19 +377,23 @@ fn collect_background_tasks(
             Some(BackgroundTask {
                 name: background_task_label(tool).into(),
                 state,
-                duration: None,
+                duration: background_task_duration(tool).map(Into::into),
             })
         })
         .collect()
 }
+
+/// Threshold (in ms) at or below which Antigravity `WaitMsBeforeAsync` indicates an async background command.
+const ASYNC_BACKGROUND_WAIT_MS_MAX: u64 = 1_000;
 
 fn is_background_tool_call(tool: &wire::ToolUse) -> bool {
     if tool.background {
         return true;
     }
     let name_lower = tool.name.trim().to_ascii_lowercase();
+    let normalized_name = name_lower.strip_prefix("run ").unwrap_or(&name_lower);
     if matches!(
-        name_lower.as_str(),
+        normalized_name,
         "monitor"
             | "schedule"
             | "schedulewakeup"
@@ -404,20 +408,49 @@ fn is_background_tool_call(tool: &wire::ToolUse) -> bool {
     if has_legacy_background_flag(&tool.input_summary) {
         return true;
     }
+    let input_has_async_wait = {
+        let lower_in = tool.input_summary.to_ascii_lowercase();
+        lower_in.contains("waitmsbeforeasync") || lower_in.contains("wait_ms_before_async")
+    };
     tool.output_summary.as_deref().is_some_and(|out| {
         let lower = out.to_ascii_lowercase();
         lower.contains("running in background")
             || lower.contains("running in the background")
+            || lower.contains("running as a background task")
             || lower.contains("launched in background")
             || lower.contains("background task")
+            || (lower.contains("task id") && lower.contains("task-"))
+            || (input_has_async_wait
+                && lower.contains("duration:")
+                && lower.contains("command exited"))
     })
 }
 
 fn has_legacy_background_flag(input_summary: &str) -> bool {
-    if input_summary.trim().is_empty() {
+    let trimmed = input_summary.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let compact: String = input_summary
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if json["run_in_background"].as_bool().unwrap_or(false)
+            || json["IsDaemon"].as_bool().unwrap_or(false)
+            || json["isDaemon"].as_bool().unwrap_or(false)
+            || json["background"].as_bool().unwrap_or(false)
+            || json["isBackground"].as_bool().unwrap_or(false)
+            || json["is_background"].as_bool().unwrap_or(false)
+        {
+            return true;
+        }
+        if json["WaitMsBeforeAsync"]
+            .as_u64()
+            .or_else(|| json["waitMsBeforeAsync"].as_u64())
+            .or_else(|| json["wait_ms_before_async"].as_u64())
+            .is_some_and(|ms| ms <= ASYNC_BACKGROUND_WAIT_MS_MAX)
+        {
+            return true;
+        }
+    }
+    let compact: String = trimmed
         .chars()
         .filter(|ch| !ch.is_ascii_whitespace())
         .map(|ch| ch.to_ascii_lowercase())
@@ -425,12 +458,21 @@ fn has_legacy_background_flag(input_summary: &str) -> bool {
     compact.contains("\"run_in_background\":true")
         || compact.contains("\"isdaemon\":true")
         || compact.contains("\"background\":true")
+        || compact.contains("\"isbackground\":true")
+        || compact.contains("\"is_background\":true")
 }
 
 fn background_task_label(tool: &wire::ToolUse) -> String {
     let trimmed_input = tool.input_summary.trim();
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed_input) {
-        for key in ["command", "description", "prompt"] {
+        for key in [
+            "toolSummary",
+            "command",
+            "description",
+            "CommandLine",
+            "prompt",
+            "Prompt",
+        ] {
             if let Some(val) = json.get(key).and_then(|v| v.as_str()) {
                 let candidate = val.trim();
                 if !candidate.is_empty() {
@@ -448,6 +490,31 @@ fn background_task_label(tool: &wire::ToolUse) -> String {
     } else {
         "Background task".to_owned()
     }
+}
+
+fn background_task_duration(tool: &wire::ToolUse) -> Option<String> {
+    let raw = tool.output_summary.as_deref()?;
+    let text = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|val| {
+            val.get("output")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        });
+    let haystack = text.as_deref().unwrap_or(raw);
+    for line in haystack.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Duration:")
+            .or_else(|| trimmed.strip_prefix("duration:"))
+        {
+            let value = rest.trim();
+            if !value.is_empty() && value.len() <= 24 {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_checklist(items: &[wire::ChatItem]) -> Vec<ChecklistItem> {
@@ -3381,6 +3448,101 @@ mod tests {
         assert_eq!(summary.background.len(), 2);
         assert_eq!(summary.background[0].name.as_ref(), long_command);
         assert_eq!(summary.background[1].name.as_ref(), multiline_command);
+    }
+
+    #[test]
+    fn antigravity_async_wait_and_duration_background_task_appears_in_session_summary() {
+        let mut state = connected_state();
+        let mut session = agent("s-agy-bg", "w1", 10);
+        session.kind = "antigravity".into();
+        session.execution.state = TerminalState::Live;
+        state.agents.push(session);
+
+        // Exact shape recorded by Antigravity ACP for a 30s backgrounded run_command (task-53).
+        let input_json = serde_json::json!({
+            "CommandLine": "$start = Get-Date; Start-Sleep -Seconds 30; Write-Output 'done'",
+            "IsDaemon": false,
+            "NotificationTimeoutSeconds": 45,
+            "WaitMsBeforeAsync": 500,
+            "toolSummary": "Background 30-second wait task"
+        })
+        .to_string();
+        let output_json = serde_json::json!({
+            "output": "Duration: 30s\nCommand exited with code 0.\n\nCommand output:\nBackground task completed\n",
+            "exit_code": 0
+        })
+        .to_string();
+
+        // A normal synchronous command (WaitMsBeforeAsync: 5000, no Duration line) must NOT appear.
+        let fg_input_json = serde_json::json!({
+            "CommandLine": "git status",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Git status check"
+        })
+        .to_string();
+        let fg_output_json = serde_json::json!({
+            "output": "Command exited with code 0.\n\nCommand output:\nOn branch main\n",
+            "exit_code": 0
+        })
+        .to_string();
+
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e-agy".into(),
+                seq: 2,
+            },
+            has_older: false,
+            latest_turn: None,
+            items: vec![
+                chat_item(
+                    "fg-1",
+                    1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "fg-1".into(),
+                        name: "git status".into(),
+                        input_summary: fg_input_json,
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some(fg_output_json),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                chat_item(
+                    "task-53",
+                    2,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "call_11573320281335627535".into(),
+                        name: "$start = Get-Date; Start-Sleep -Seconds 30".into(),
+                        input_summary: input_json,
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some(output_json),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+            ],
+            activity: None,
+        })));
+
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-agy-bg"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        assert!(summary.has(CardKind::BackgroundTasks));
+        assert_eq!(
+            summary.background,
+            vec![BackgroundTask {
+                name: "Background 30-second wait task".into(),
+                state: UiAgentState::Done,
+                duration: Some("30s".into()),
+            }]
+        );
     }
 
     #[gpui::test]

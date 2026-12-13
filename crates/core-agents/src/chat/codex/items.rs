@@ -227,9 +227,11 @@ impl CodexAdapter {
         let background = item["background"].as_bool().unwrap_or(false)
             || item["isBackground"].as_bool().unwrap_or(false)
             || item["inBackground"].as_bool().unwrap_or(false)
+            || item["run_in_background"].as_bool().unwrap_or(false)
             || self.tools.get(id).is_some_and(|prev| prev.tool.background)
             || (kind == "commandExecution"
-                && command_runs_in_background(input.as_deref().unwrap_or_default()));
+                && command_runs_in_background(input.as_deref().unwrap_or_default()))
+            || output.as_deref().is_some_and(output_indicates_background);
         let (input_summary, input_cut) = bounded(&input.unwrap_or_default());
         let (output_summary, output_cut) = match output {
             Some(output) => {
@@ -304,6 +306,9 @@ impl CodexAdapter {
         };
         let cut = append_bounded(&mut tool.output, delta);
         let before = tool.tool.clone();
+        if output_indicates_background(&tool.output) {
+            tool.tool.background = true;
+        }
         tool.tool.output_summary = Some(tool.output.clone());
         tool.tool.truncated |= cut;
         tool.tool.status = ToolStatus::Updated;
@@ -361,4 +366,13 @@ fn command_runs_in_background(cmd: &str) -> bool {
         || lower.starts_with("nohup ")
         || lower.contains(" nohup ")
         || (trimmed.ends_with('&') && !trimmed.ends_with("&&"))
+}
+
+fn output_indicates_background(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("running in the background")
+        || lower.contains("running in background")
+        || lower.contains("running as a background task")
+        || lower.contains("launched in background")
+        || lower.contains("background task")
 }

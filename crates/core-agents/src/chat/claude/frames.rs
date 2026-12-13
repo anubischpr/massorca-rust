@@ -179,6 +179,8 @@ impl ClaudeAdapter {
         let key = tool_key(id);
         let (input_summary, truncated) = bounded(&input_text(name, &input));
         let is_background = input["run_in_background"].as_bool().unwrap_or(false)
+            || input["background"].as_bool().unwrap_or(false)
+            || input["is_background"].as_bool().unwrap_or(false)
             || matches!(name, "Monitor" | "ScheduleWakeup");
         let tool = ToolUse {
             tool_use_id: id.to_owned(),
@@ -279,8 +281,8 @@ impl ClaudeAdapter {
                     what: CallKind::Tool(tool),
                     ..
                 }) = self.calls.get_mut(id)
-                && tool.background
             {
+                tool.background = true;
                 let (summary, cut) = bounded(&output_text);
                 tool.status = ToolStatus::Updated;
                 if !summary.is_empty() {
@@ -316,9 +318,12 @@ impl ClaudeAdapter {
             ToolStatus::Completed
         };
         let finished = |mut tool: ToolUse| {
-            let (output, cut) = bounded(output);
+            let (summary, cut) = bounded(output);
+            if is_async_background_launch(structured, output) {
+                tool.background = true;
+            }
             tool.status = status;
-            tool.output_summary = Some(output);
+            tool.output_summary = Some(summary);
             tool.truncated |= cut;
             tool
         };

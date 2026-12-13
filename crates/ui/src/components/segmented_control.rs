@@ -14,8 +14,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
     Color, DURATION_TOOLTIP_DELAY, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SPACE_1,
-    SPACE_2, SPACE_HALF, TYPE_BODY, TYPE_LABEL, TextStyleToken,
+    SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2,
+    SPACE_HALF, TYPE_BODY, TYPE_LABEL, TextStyleToken,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -452,22 +452,18 @@ impl RenderOnce for SegmentedControl {
                 );
             }
             if let Some(label) = segment.label.clone() {
-                // The label keeps its width down to the segment floor, so a segment grows to fit it and
-                // a short label never truncates (SegmentedControl.md; the floor is measured inside the label).
-                let icon_width = if segment.icon.is_some() {
-                    SIZE_ICON_SM + SPACE_1
-                } else {
-                    0.0
-                };
-                let floor = SEGMENT_MIN_WIDTH - 2.0 * SPACE_2 - icon_width;
-                content.push(
-                    div()
-                        .debug_selector(move || format!("segment-label-{index}"))
-                        .min_w(px(floor))
-                        .truncate()
-                        .child(label)
-                        .into_any_element(),
-                );
+                // Keep the label at its natural width (truncating only if a segment truly runs out
+                // of horizontal space) and center text-only labels so short words like "Board"
+                // never sit left-aligned inside a wider min-width box.
+                let mut label_el = div()
+                    .debug_selector(move || format!("segment-label-{index}"))
+                    .flex_shrink_0()
+                    .truncate()
+                    .child(label);
+                if segment.icon.is_none() {
+                    label_el = label_el.text_center();
+                }
+                content.push(label_el.into_any_element());
             }
             let mut element = div()
                 .id(segment_id(&self.id, index))
@@ -476,6 +472,7 @@ impl RenderOnce for SegmentedControl {
                 .aria_label(segment.name.clone())
                 .aria_toggled(Toggled::from(is_selected))
                 .flex_1()
+                .min_w(px(SEGMENT_MIN_WIDTH))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -488,9 +485,6 @@ impl RenderOnce for SegmentedControl {
                 .text_style(label_style)
                 .text_color(ink.label)
                 .children(content);
-            if segment.label.is_none() {
-                element = element.min_w(px(SEGMENT_MIN_WIDTH));
-            }
             if is_enabled {
                 element = element
                     .track_focus(&handles[index])
@@ -758,6 +752,76 @@ mod tests {
         assert!(
             (wide - narrow).abs() < 0.5,
             "the label was cut from {wide} to {narrow} px"
+        );
+    }
+
+    /// Hosts the 3-tab Swarm Pill toggle (`Overview`, `Board`, `Members`) at compact size.
+    struct PillCenterHarness;
+
+    impl Render for PillCenterHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().w(px(300.)).child(
+                SegmentedControl::new(
+                    "swarm-tabs",
+                    "Workspace swarm tabs",
+                    vec![
+                        Segment::text("Overview"),
+                        Segment::text("Board"),
+                        Segment::text("Members"),
+                    ],
+                )
+                .selected(1)
+                .style(SegmentedStyle::Pill)
+                .size(SegmentedSize::Compact),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pill_segment_labels_are_centered_horizontally_and_vertically_without_min_width_bias(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_view, cx) = cx.add_window_view(|_, _| PillCenterHarness);
+        cx.run_until_parked();
+
+        for (seg_sel, label_sel, name) in [
+            ("segment-0", "segment-label-0", "Overview"),
+            ("segment-1", "segment-label-1", "Board"),
+            ("segment-2", "segment-label-2", "Members"),
+        ] {
+            let seg = cx.debug_bounds(seg_sel).expect("segment is drawn");
+            let label = cx.debug_bounds(label_sel).expect("label is drawn");
+            let seg_cx = f32::from(seg.origin.x) + f32::from(seg.size.width) * 0.5;
+            let label_cx = f32::from(label.origin.x) + f32::from(label.size.width) * 0.5;
+            let seg_cy = f32::from(seg.origin.y) + f32::from(seg.size.height) * 0.5;
+            let label_cy = f32::from(label.origin.y) + f32::from(label.size.height) * 0.5;
+            assert!(
+                (seg_cx - label_cx).abs() <= 0.5,
+                "{name} label horizontal center {label_cx} must match segment center {seg_cx}"
+            );
+            assert!(
+                (seg_cy - label_cy).abs() <= 0.5,
+                "{name} label vertical center {label_cy} must match segment center {seg_cy}"
+            );
+        }
+
+        // The short "Board" label must measure narrower than "Overview" (not inflated to a 48 px
+        // floor box that leaves right-hand dead space and pushes glyphs left of center).
+        let overview_w = f32::from(
+            cx.debug_bounds("segment-label-0")
+                .expect("overview label")
+                .size
+                .width,
+        );
+        let board_w = f32::from(
+            cx.debug_bounds("segment-label-1")
+                .expect("board label")
+                .size
+                .width,
+        );
+        assert!(
+            board_w < overview_w,
+            "Board label ({board_w} px) must shrink to its own text width rather than inflate to Overview ({overview_w} px)"
         );
     }
 

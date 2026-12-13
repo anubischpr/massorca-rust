@@ -444,3 +444,74 @@ fn get_state_and_thinking_level_changed_learn_model_and_effort() {
         }]
     );
 }
+
+#[test]
+fn gentle_shell_flags_background_tools_from_args_shell_command_and_output() {
+    let mut adapter = GentleShellAdapter::new();
+    let ops = adapter.translate(
+        &json!({
+            "type": "tool_execution_start",
+            "toolCallId": "gs-bg-1",
+            "toolName": "bash",
+            "args": { "command": "nohup sleep 30 &" }
+        })
+        .to_string(),
+    );
+    let [
+        JournalOp::Add {
+            body: ChatItemBody::ToolUse(tool),
+            ..
+        },
+    ] = ops.as_slice()
+    else {
+        panic!("expected ToolUse Add, got {ops:?}");
+    };
+    assert!(
+        tool.background,
+        "background shell command must set background: true"
+    );
+
+    let ops2 = adapter.translate(
+        &json!({
+            "type": "tool_execution_start",
+            "toolCallId": "gs-bg-2",
+            "toolName": "bash",
+            "args": { "command": "echo hi" }
+        })
+        .to_string(),
+    );
+    let [
+        JournalOp::Add {
+            body: ChatItemBody::ToolUse(fg_tool),
+            ..
+        },
+    ] = ops2.as_slice()
+    else {
+        panic!("expected ToolUse Add");
+    };
+    assert!(!fg_tool.background);
+
+    let end_ops = adapter.translate(
+        &json!({
+            "type": "tool_execution_end",
+            "toolCallId": "gs-bg-2",
+            "toolName": "bash",
+            "isError": false,
+            "result": { "content": [{ "type": "text", "text": "Launched in background as task-53" }] }
+        })
+        .to_string(),
+    );
+    let [
+        JournalOp::Replace {
+            body: ChatItemBody::ToolUse(done_tool),
+            ..
+        },
+    ] = end_ops.as_slice()
+    else {
+        panic!("expected ToolUse Replace");
+    };
+    assert!(
+        done_tool.background,
+        "background output phrase must set background: true on tool_execution_end"
+    );
+}

@@ -1476,8 +1476,8 @@ impl Agents {
     }
 
     /// Refuses a start that names an effort for a model the kind's last listing gives no levels (a `group_levels` kind's
-    /// ungrouped row, such as an orchestrator): the level would become part of the id and name no model. Only a listing
-    /// the cache holds is read; a kind that was never listed passes.
+    /// ungrouped row), or an effort not offered by a planned variant's planner model (such as Antigravity's Orchestrator
+    /// variants, decision 0211). Only a listing the cache holds is read; a kind that was never listed passes.
     pub(crate) fn check_grouped_effort(
         &self,
         decl: &KindDecl,
@@ -1501,6 +1501,30 @@ impl Agents {
         let Some(listed) = self.model_cache().last_listing(&key) else {
             return Ok(());
         };
+        if let Some(planner) = decl.planner_of(Some(model)) {
+            if let Some(planner_row) = listed.iter().find(|row| row.id == planner)
+                && let Some(efforts) = planner_row.efforts.as_ref()
+            {
+                if efforts.is_empty() {
+                    return Err(AgentError::new(
+                        codes::REQUEST_INVALID_PARAMS,
+                        format!(
+                            "model {model} takes no effort, so effort {effort} cannot be passed"
+                        ),
+                    ));
+                }
+                if !efforts.iter().any(|allowed| allowed == effort) {
+                    return Err(AgentError::new(
+                        codes::REQUEST_INVALID_PARAMS,
+                        format!(
+                            "model {model} does not offer effort {effort} (available: {})",
+                            efforts.join(", ")
+                        ),
+                    ));
+                }
+            }
+            return Ok(());
+        }
         match listed.iter().find(|row| row.id == model) {
             Some(row) if row.efforts.as_ref().is_some_and(Vec::is_empty) => Err(AgentError::new(
                 codes::REQUEST_INVALID_PARAMS,

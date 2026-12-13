@@ -79,6 +79,66 @@ fn value_summary(value: &Value) -> Option<String> {
     (serialized != "{}" && serialized != "[]").then_some(serialized)
 }
 
+/// Threshold (in ms) at or below which Antigravity `WaitMsBeforeAsync` signals intentional backgrounding.
+const ASYNC_BACKGROUND_WAIT_MS_MAX: u64 = 1_000;
+
+fn is_background_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let normalized = lower.strip_prefix("run ").unwrap_or(&lower);
+    matches!(
+        normalized,
+        "monitor"
+            | "schedule"
+            | "schedulewakeup"
+            | "background"
+            | "background_task"
+            | "backgroundtask"
+            | "run_background"
+            | "start_background"
+    )
+}
+
+fn raw_input_is_background(raw_input: &Value) -> bool {
+    if raw_input["IsDaemon"].as_bool().unwrap_or(false)
+        || raw_input["isDaemon"].as_bool().unwrap_or(false)
+        || raw_input["background"].as_bool().unwrap_or(false)
+        || raw_input["run_in_background"].as_bool().unwrap_or(false)
+    {
+        return true;
+    }
+    raw_input["WaitMsBeforeAsync"]
+        .as_u64()
+        .or_else(|| raw_input["waitMsBeforeAsync"].as_u64())
+        .or_else(|| raw_input["wait_ms_before_async"].as_u64())
+        .is_some_and(|ms| ms <= ASYNC_BACKGROUND_WAIT_MS_MAX)
+}
+
+fn input_has_async_wait(input_summary: &str) -> bool {
+    let lower = input_summary.to_ascii_lowercase();
+    lower.contains("waitmsbeforeasync") || lower.contains("wait_ms_before_async")
+}
+
+fn output_has_async_duration(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("duration:") && lower.contains("command exited")
+}
+
+fn output_indicates_background(output: &str, input_summary: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("running in the background")
+        || lower.contains("running in background")
+        || lower.contains("running as a background task")
+        || lower.contains("launched in background")
+        || lower.contains("background task")
+    {
+        return true;
+    }
+    if input_has_async_wait(input_summary) && output_has_async_duration(&lower) {
+        return true;
+    }
+    lower.contains("task id") && lower.contains("task-")
+}
+
 impl AntigravityAdapter {
     /// Translates one ACP `session/update` notification into journal operations.
     pub(super) fn session_update(&mut self, params: &Value) -> Vec<JournalOp> {
@@ -194,15 +254,8 @@ impl AntigravityAdapter {
         if let Some(title) = text_of(&update["title"]).or_else(|| text_of(&update["kind"])) {
             entry.item.name = bounded_name(title);
         }
-        let raw_bg = update["rawInput"]["IsDaemon"].as_bool().unwrap_or(false)
-            || update["rawInput"]["background"].as_bool().unwrap_or(false)
-            || update["rawInput"]["run_in_background"]
-                .as_bool()
-                .unwrap_or(false)
-            || matches!(
-                entry.item.name.to_ascii_lowercase().as_str(),
-                "monitor" | "schedule" | "schedulewakeup"
-            );
+        let raw_bg = raw_input_is_background(&update["rawInput"])
+            || is_background_tool_name(&entry.item.name);
         entry.item.background |= raw_bg;
         if let Some(raw_input) = value_summary(&update["rawInput"]) {
             let (summary, cut) = bounded(&raw_input);
@@ -217,11 +270,7 @@ impl AntigravityAdapter {
         if let Some(output) =
             value_summary(&update["rawOutput"]).or_else(|| content_text(&update["content"]))
         {
-            let lower_out = output.to_ascii_lowercase();
-            if lower_out.contains("running in the background")
-                || lower_out.contains("running in background")
-                || lower_out.contains("background task")
-            {
+            if output_indicates_background(&output, &entry.item.input_summary) {
                 entry.item.background = true;
             }
             let (summary, cut) = bounded(&output);

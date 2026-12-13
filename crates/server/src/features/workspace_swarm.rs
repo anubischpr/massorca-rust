@@ -406,11 +406,18 @@ fn session_activity_done_ok(session: &AgentSession) -> bool {
     ) && !session_has_failure(session)
 }
 
+fn is_synthetic_stop_notice(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.ends_with("ended: stopped.") || lower.contains("stopped and removed from active swarm")
+}
+
 fn board_shows_member_done(
     member_name: &str,
+    member_role: &str,
     messages: &[WorkspaceSwarmMessageRow],
     allow_plain_report: bool,
 ) -> bool {
+    let is_verifier = member_role.eq_ignore_ascii_case("verifier");
     let mut explicitly_done = false;
     let mut posted_report = false;
     for msg in messages {
@@ -420,11 +427,16 @@ fn board_shows_member_done(
                     explicitly_done = true;
                     posted_report = true;
                 }
+                Some("changes-requested") if is_verifier => {
+                    explicitly_done = true;
+                    posted_report = true;
+                }
+                Some("blocked") if is_synthetic_stop_notice(&msg.text) => {}
                 Some("blocked") => {
                     explicitly_done = false;
                     posted_report = false;
                 }
-                _ if !msg.text.trim().is_empty() => {
+                _ if !msg.text.trim().is_empty() && !is_synthetic_stop_notice(&msg.text) => {
                     posted_report = true;
                 }
                 _ => {}
@@ -444,13 +456,19 @@ fn board_shows_member_done(
     explicitly_done || (allow_plain_report && posted_report)
 }
 
-fn board_shows_member_blocked(member_name: &str, messages: &[WorkspaceSwarmMessageRow]) -> bool {
+fn board_shows_member_blocked(
+    member_name: &str,
+    member_role: &str,
+    messages: &[WorkspaceSwarmMessageRow],
+) -> bool {
+    let is_verifier = member_role.eq_ignore_ascii_case("verifier");
     let mut blocked = false;
     for msg in messages {
         if msg.sender.eq_ignore_ascii_case(member_name) {
             match msg.signal.as_deref() {
-                Some("blocked") => blocked = true,
+                Some("blocked") if !is_synthetic_stop_notice(&msg.text) => blocked = true,
                 Some("done") | Some("ready-for-review") => blocked = false,
+                Some("changes-requested") if is_verifier => blocked = false,
                 _ => {}
             }
         }
@@ -463,10 +481,13 @@ fn member_completed_before_kill(
     messages: &[WorkspaceSwarmMessageRow],
     session: Option<&AgentSession>,
 ) -> bool {
+    let failed = session.is_some_and(session_has_failure);
+    let blocked = board_shows_member_blocked(&member.name, &member.role, messages);
     member.state == "done"
-        || (board_shows_member_done(&member.name, messages, false)
-            && !session.is_some_and(session_has_failure))
-        || session.is_some_and(session_activity_done_ok)
+        || (!failed
+            && !blocked
+            && board_shows_member_done(&member.name, &member.role, messages, true))
+        || (!blocked && session.is_some_and(session_activity_done_ok))
 }
 
 fn finalize_member_state_on_close(
@@ -483,22 +504,279 @@ fn finalize_member_state_on_close(
     if member.state == "done" {
         return "done";
     }
-    if member.state == "killed" {
-        return "killed";
-    }
     let failed = session.is_some_and(session_has_failure);
-    let blocked = board_shows_member_blocked(&member.name, messages);
+    let blocked = board_shows_member_blocked(&member.name, &member.role, messages);
     if !failed
         && !blocked
-        && (board_shows_member_done(&member.name, messages, true)
+        && (board_shows_member_done(&member.name, &member.role, messages, true)
             || session.is_some_and(session_activity_done_ok))
     {
         return "done";
     }
-    if failed || blocked {
+    if failed || blocked || member.state == "killed" {
         "killed"
     } else {
         "stopped"
+    }
+}
+
+fn normalize_optional_selector(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+}
+
+fn strip_swarm_brief_boilerplate(brief: &str) -> String {
+    let mut kept = Vec::new();
+    let mut in_heredoc = false;
+    for raw_line in brief.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.ends_with("@'") || trimmed.ends_with("@\"") {
+            in_heredoc = true;
+            continue;
+        }
+        if in_heredoc {
+            if trimmed == "'@" || trimmed == "\"@" {
+                in_heredoc = false;
+            }
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("massorca swarm")
+            || lower.contains("massorca agent")
+            || lower.starts_with("reglas:")
+            || lower.starts_with("rules:")
+            || lower.starts_with("reporta en el swarm board")
+            || lower.starts_with("report progress")
+            || lower.starts_with("propiedad estricta")
+            || lower.starts_with("strict ownership")
+            || lower.contains("@coordinator")
+            || lower.contains("@verifier")
+            || lower.contains("[done]")
+            || lower.contains("[ready-for-review]")
+            || lower.contains("[blocked]")
+            || lower.starts_with("no edites ")
+            || lower.starts_with("do not edit ")
+            || lower.starts_with("solo lectura")
+            || lower.starts_with("read-only:")
+        {
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    if kept.is_empty() {
+        brief.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// Classifies a Workspace Swarm worker assignment into a [`TaskProfile`] based on its semantic
+/// brief, task title, role, and read-only mode — without escalating clean multi-line exploration
+/// briefs to `Heavy` (`opus`/`high`) merely because they contain formatted rules.
+pub(super) fn assess_swarm_task_profile(
+    brief: &str,
+    task_title: Option<&str>,
+    role: &str,
+    read_only: bool,
+) -> agent_routing::TaskProfile {
+    use agent_routing::{TaskLevel, TaskProfile};
+
+    let cleaned = strip_swarm_brief_boilerplate(brief);
+    let combined = match task_title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => format!("{title} {cleaned}"),
+        None => cleaned,
+    };
+    let lower = combined.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_any = |needles: &[&str]| tokens.iter().any(|t| needles.contains(t));
+    let contains_any = |phrases: &[&str]| phrases.iter().any(|p| lower.contains(p));
+
+    let heavy_tokens = [
+        "architecture",
+        "arquitectura",
+        "redesign",
+        "rediseñar",
+        "redisenar",
+        "deadlock",
+        "concurrency",
+        "concurrencia",
+        "mutex",
+        "security",
+        "seguridad",
+        "vulnerability",
+        "vulnerabilidad",
+        "oauth",
+        "encrypt",
+        "encryption",
+        "migration",
+        "migracion",
+        "migración",
+        "schema",
+        "protocol",
+        "protocolo",
+        "distributed",
+        "distribuido",
+        "systemic",
+        "corruption",
+        "corrupt",
+    ];
+    let heavy_phrases = [
+        "race condition",
+        "state machine",
+        "root cause",
+        "root-cause",
+        "causa raiz",
+        "causa raíz",
+        "memory leak",
+        "async ordering",
+        "cross-crate",
+        "multi-crate",
+        "deep architecture",
+        "complex debugging",
+    ];
+    let write_heavy_tokens = ["refactor", "refactorizar", "rewrite", "reescribir"];
+
+    let is_heavy = has_any(&heavy_tokens)
+        || contains_any(&heavy_phrases)
+        || (!read_only && has_any(&write_heavy_tokens));
+
+    if is_heavy {
+        return TaskProfile {
+            complexity: TaskLevel::High,
+            error_impact: TaskLevel::Medium,
+            verifiability: TaskLevel::Medium,
+            ambiguity: TaskLevel::Medium,
+        };
+    }
+
+    let is_verifier = role.eq_ignore_ascii_case("verifier");
+    if is_verifier {
+        return TaskProfile {
+            complexity: TaskLevel::Medium,
+            error_impact: TaskLevel::Medium,
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
+        };
+    }
+
+    let simple_explore_tokens = [
+        "read",
+        "lee",
+        "leer",
+        "inspect",
+        "inspecciona",
+        "inspeccionar",
+        "explore",
+        "explora",
+        "explorar",
+        "list",
+        "lista",
+        "listar",
+        "summarize",
+        "summary",
+        "resume",
+        "resumen",
+        "resumir",
+        "describe",
+        "describir",
+        "analyze",
+        "analiza",
+        "analizar",
+        "extract",
+        "extrae",
+        "extraer",
+        "count",
+        "cuenta",
+        "inventory",
+        "inventario",
+        "explain",
+        "explica",
+        "explicar",
+        "search",
+        "busca",
+        "buscar",
+        "docs",
+        "readme",
+        "typo",
+        "typos",
+        "comment",
+        "comments",
+        "status",
+    ];
+    let code_edit_tokens = [
+        "implement",
+        "implementa",
+        "implementar",
+        "fix",
+        "corrige",
+        "corregir",
+        "bug",
+        "bugfix",
+        "feature",
+        "add",
+        "build",
+        "create",
+        "edit",
+        "write",
+        "patch",
+        "endpoint",
+        "handler",
+        "component",
+        "test",
+        "tests",
+        "regression",
+    ];
+
+    if read_only || (has_any(&simple_explore_tokens) && !has_any(&code_edit_tokens)) {
+        return TaskProfile {
+            complexity: TaskLevel::Low,
+            error_impact: TaskLevel::Low,
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
+        };
+    }
+
+    TaskProfile {
+        complexity: TaskLevel::Medium,
+        error_impact: TaskLevel::Medium,
+        verifiability: TaskLevel::High,
+        ambiguity: TaskLevel::Low,
+    }
+}
+
+fn select_swarm_model_and_effort(
+    agents: &Agents,
+    kind: &str,
+    account: Option<&str>,
+    profile: agent_routing::TaskProfile,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if explicit_model.is_some() && explicit_effort.is_some() {
+        return (
+            explicit_model.map(str::to_owned),
+            explicit_effort.map(str::to_owned),
+        );
+    }
+    match agents.declared_kind(kind) {
+        Ok(decl) => agent_routing::select_model_and_effort_for_agents(
+            agents,
+            &decl,
+            account,
+            profile,
+            explicit_model,
+            explicit_effort,
+        ),
+        Err(_) => (
+            explicit_model.map(str::to_owned),
+            explicit_effort.map(str::to_owned),
+        ),
     }
 }
 
@@ -648,12 +926,15 @@ async fn add_handler(
     ));
 
     let token = params.token.clone();
-    let explicit_kind = params.kind.clone();
-    let explicit_model = params.model.clone();
-    let explicit_effort = params.effort.clone();
+    let explicit_kind = normalize_optional_selector(params.kind.clone());
+    let explicit_model = normalize_optional_selector(params.model.clone());
+    let explicit_effort = normalize_optional_selector(params.effort.clone());
     let coord_id = mission.coordinator_session_id.clone();
     let mission_id = mission.id.clone();
     let routing_brief = brief.clone();
+    let swarm_profile =
+        assess_swarm_task_profile(&routing_brief, task_title.as_deref(), role_str, read_only);
+    let routing_summary = strip_swarm_brief_boilerplate(&routing_brief);
 
     let (delegated, chosen_kind, chosen_model, chosen_effort) = tokio::task::spawn_blocking({
         let store = ctx.state.store.clone();
@@ -680,12 +961,11 @@ async fn add_handler(
             if let Some(kind) = explicit_kind.as_deref() {
                 let mut params = base_params;
                 if params.model.is_none() || params.effort.is_none() {
-                    let (model, effort) = agent_routing::select_options_for_kind(
+                    let (model, effort) = select_swarm_model_and_effort(
                         &agents,
                         kind,
-                        &routing_brief,
-                        Some(role_str),
-                        params.read_only,
+                        None,
+                        swarm_profile,
                         params.model.as_deref(),
                         params.effort.as_deref(),
                     );
@@ -713,7 +993,7 @@ async fn add_handler(
                     &agents,
                     &store,
                     &base_params,
-                    &routing_brief,
+                    &routing_summary,
                     &snapshots,
                     now_ms(),
                     Some(role_str),
@@ -722,20 +1002,30 @@ async fn add_handler(
                 let mut attempt = base_params.clone();
                 let picked_kind = selection.decision.chosen_kind.clone();
                 attempt.kind = Some(picked_kind.clone());
+                let (smart_model, smart_effort) = select_swarm_model_and_effort(
+                    &agents,
+                    &picked_kind,
+                    None,
+                    swarm_profile,
+                    attempt.model.as_deref(),
+                    attempt.effort.as_deref(),
+                );
                 if attempt.model.is_none() {
-                    attempt.model = selection.model.clone();
+                    attempt.model = smart_model.or_else(|| selection.model.clone());
                 }
                 if attempt.effort.is_none() {
-                    attempt.effort = selection.effort.clone();
+                    attempt.effort = smart_effort.or_else(|| selection.effort.clone());
                 }
+                let fallback_model = attempt.model.clone();
+                let fallback_effort = attempt.effort.clone();
                 match agents.delegate(attempt, grant) {
                     Ok(mut delegated) => {
                         let note = agent_routing::decision_note(&selection.decision);
                         agents.record_run_note(&delegated.session.id, &note);
                         delegated.session.notes.push(note);
                         let kind_out = delegated.session.kind.clone();
-                        let model_out = delegated.session.meta.model.clone().or(selection.model);
-                        let effort_out = delegated.session.meta.effort.clone().or(selection.effort);
+                        let model_out = delegated.session.meta.model.clone().or(fallback_model);
+                        let effort_out = delegated.session.meta.effort.clone().or(fallback_effort);
                         return Ok((delegated, kind_out, model_out, effort_out));
                     }
                     Err(err) => {
@@ -837,7 +1127,20 @@ async fn post_handler(
         let members = store
             .list_workspace_swarm_members(&mission.id)
             .map_err(store_error)?;
-        let sender = resolve_sender_name(&caller_sender, run_session.as_deref(), &members);
+        let caller_session = run_session.clone().or_else(|| {
+            params
+                .coordinator_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sel| {
+                    agents
+                        .show(sel)
+                        .map(|s| s.id)
+                        .unwrap_or_else(|_| sel.to_owned())
+                })
+        });
+        let sender = resolve_sender_name(&caller_sender, caller_session.as_deref(), &members);
         let mentions = parse_mentions(&text, &members);
         let signal = extract_signal(&text);
         let mentions_json = serde_json::to_string(&mentions).unwrap_or_else(|_| "[]".to_owned());
@@ -853,7 +1156,16 @@ async fn post_handler(
             )
             .map_err(store_error)?;
 
-        if signal.as_deref() == Some("done") {
+        let sender_is_verifier = members
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&sender) && m.role == "verifier");
+        let marks_done = signal.as_deref() == Some("done")
+            || (sender_is_verifier
+                && matches!(
+                    signal.as_deref(),
+                    Some("ready-for-review") | Some("changes-requested")
+                ));
+        if marks_done {
             let _ = store.update_workspace_swarm_member_state(&mission.id, &sender, "done", now);
         }
 
@@ -1119,32 +1431,36 @@ async fn kill_handler(
     };
     let already_done =
         member_completed_before_kill(&target, &board_messages, target_session.as_ref());
+    let failed = target_session.as_ref().is_some_and(session_has_failure);
+    let blocked = board_shows_member_blocked(&target.name, &target.role, &board_messages);
+    let next_state = if already_done {
+        "done"
+    } else if failed || blocked {
+        "killed"
+    } else {
+        "stopped"
+    };
 
-    if let Some(session_id) = target.session_id.clone() {
-        let _ = on_agents(&ctx, move |agents| match agents.stop(&session_id, true) {
-            Ok(_) => Ok(()),
-            Err(err) if err.code == codes::AGENT_NOT_LIVE => Ok(()),
-            Err(err) => Err(err),
-        })
-        .await;
-    }
-
+    // Persist the settled member state BEFORE stopping the child session so the session exit hook
+    // never races to overwrite a completed/stopped worker or append a bogus `[blocked]` message.
     let now = now_ms();
     let updated = run_store(&ctx.state, {
         let mission_id = mission.id.clone();
         let name = target.name.clone();
         move |store| {
-            let next_state = if already_done { "done" } else { "killed" };
             store
                 .update_workspace_swarm_member_state(&mission_id, &name, next_state, now)
                 .map_err(store_error)?;
-            let (notice, signal) = if already_done {
-                (format!("@{name} finished and session stopped."), None)
-            } else {
-                (
-                    format!("@{name} stopped and removed from active swarm."),
+            let (notice, signal) = match next_state {
+                "done" => (format!("@{name} finished and session stopped."), None),
+                "killed" => (
+                    format!("@{name} failed and removed from active swarm."),
                     Some("blocked"),
-                )
+                ),
+                _ => (
+                    format!("@{name} stopped and removed from active swarm."),
+                    None,
+                ),
             };
             let _ = store.insert_workspace_swarm_message(
                 &mission_id,
@@ -1161,6 +1477,15 @@ async fn kill_handler(
         }
     })
     .await?;
+
+    if let Some(session_id) = target.session_id.clone() {
+        let _ = on_agents(&ctx, move |agents| match agents.stop(&session_id, true) {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == codes::AGENT_NOT_LIVE => Ok(()),
+            Err(err) => Err(err),
+        })
+        .await;
+    }
 
     publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
     Ok(member_to_wire(updated))
@@ -2421,5 +2746,221 @@ mod tests {
                 "closed mission snapshot must keep {name} done"
             );
         }
+    }
+
+    #[test]
+    fn swarm_smart_profile_picks_lightweight_for_multiline_exploration_and_heavy_for_architecture()
+    {
+        use massorca_core_agents::BuiltInPackages;
+        use massorca_core_agents::Catalog;
+        use massorca_protocol::methods::agents::{AgentModel, ModelSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog = Catalog::load(&BuiltInPackages, dir.path());
+        let claude = catalog
+            .find("claude")
+            .and_then(|e| e.valid())
+            .expect("claude decl");
+        let gentle = catalog
+            .find("gentle-shell")
+            .and_then(|e| e.valid())
+            .expect("gentle-shell decl");
+
+        // Real multi-line Swarm brief shape for `txt-worker` (`Analyze .txt files`) with rules + post heredoc.
+        let txt_brief = "\
+Analiza SOLO los archivos .txt en el workspace.\n\
+Reglas:\n\
+1. Solo lectura: no edites ningún archivo.\n\
+2. Extrae título, propósito y métricas clave de cada .txt.\n\
+3. Reporta en el Swarm Board ejecutando:\n\
+$msg = @'\n\
+@coordinator [done] Resumen de archivos .txt\n\
+'@\n\
+massorca swarm post $msg";
+        let txt_profile =
+            assess_swarm_task_profile(txt_brief, Some("Analyze .txt files"), "worker", true);
+        assert_eq!(txt_profile.tier(), agent_routing::TaskTier::Lightweight);
+        assert_eq!(txt_profile.desired_effort(), "low");
+
+        // Claude selects `haiku` (never `opus` + `high`) for simple exploration.
+        let (claude_model, claude_effort) = agent_routing::select_model_and_effort_with_listed(
+            claude,
+            &[],
+            txt_profile,
+            None,
+            None,
+        );
+        assert_eq!(claude_model.as_deref(), Some("haiku"));
+        assert_eq!(claude_effort, None);
+
+        // Gentle Shell selects `flash` + `low` (never `pro` + `high`) for simple exploration.
+        let gentle_models = vec![
+            AgentModel {
+                id: "nan/deepseek-v4-pro".to_owned(),
+                label: "DeepSeek V4 Pro".to_owned(),
+                source: ModelSource::Discovered,
+                default: true,
+                efforts: None,
+                default_effort: None,
+                variants: Vec::new(),
+            },
+            AgentModel {
+                id: "nan/deepseek-v4-flash".to_owned(),
+                label: "DeepSeek V4 Flash".to_owned(),
+                source: ModelSource::Discovered,
+                default: false,
+                efforts: None,
+                default_effort: None,
+                variants: Vec::new(),
+            },
+        ];
+        let (gentle_model, gentle_effort) = agent_routing::select_model_and_effort_with_listed(
+            gentle,
+            &gentle_models,
+            txt_profile,
+            None,
+            None,
+        );
+        assert_eq!(gentle_model.as_deref(), Some("nan/deepseek-v4-flash"));
+        assert_eq!(gentle_effort.as_deref(), Some("low"));
+
+        // Verifier / standard coding tasks pick Balanced + medium effort.
+        let verifier_profile = assess_swarm_task_profile(
+            "Verify worker summaries against actual files in the workspace.",
+            Some("Verify summaries"),
+            "verifier",
+            true,
+        );
+        assert_eq!(verifier_profile.tier(), agent_routing::TaskTier::Balanced);
+        let (ver_model, ver_effort) = agent_routing::select_model_and_effort_with_listed(
+            claude,
+            &[],
+            verifier_profile,
+            None,
+            None,
+        );
+        assert_eq!(ver_model.as_deref(), Some("sonnet"));
+        assert_eq!(ver_effort.as_deref(), Some("medium"));
+
+        // Deep architecture / concurrency debugging tasks escalate to Heavy + high effort.
+        let arch_profile = assess_swarm_task_profile(
+            "Redesign the distributed lock architecture and fix the async race condition causing deadlocks.",
+            Some("Fix deadlock architecture"),
+            "worker",
+            false,
+        );
+        assert_eq!(arch_profile.tier(), agent_routing::TaskTier::Heavy);
+        let (arch_model, arch_effort) = agent_routing::select_model_and_effort_with_listed(
+            claude,
+            &[],
+            arch_profile,
+            None,
+            None,
+        );
+        assert_eq!(arch_model.as_deref(), Some("opus"));
+        assert_eq!(arch_effort.as_deref(), Some("high"));
+
+        // Explicit "auto" is normalized to omitted so smart selection runs.
+        assert_eq!(normalize_optional_selector(Some("auto".to_owned())), None);
+        assert_eq!(normalize_optional_selector(Some(" AUTO ".to_owned())), None);
+        assert_eq!(
+            normalize_optional_selector(Some("sonnet".to_owned())),
+            Some("sonnet".to_owned())
+        );
+    }
+
+    #[test]
+    fn pdf_worker_and_verifier_complete_cleanly_without_false_killed_state() {
+        let members = vec![
+            member("coordinator", "coordinator", Some("s-coord"), "working"),
+            member("txt-worker", "worker", Some("s-txt"), "done"),
+            member("py-worker", "worker", Some("s-py"), "done"),
+            member("html-worker", "worker", Some("s-html"), "done"),
+            member("pdf-worker", "worker", Some("s-pdf"), "working"),
+            member("verifier", "verifier", Some("s-ver"), "working"),
+        ];
+
+        // Worker posts with empty sender + its own session id must attribute to the worker, NOT coordinator.
+        assert_eq!(
+            resolve_sender_name("", Some("s-pdf"), &members),
+            "pdf-worker"
+        );
+        assert_eq!(resolve_sender_name("", Some("s-ver"), &members), "verifier");
+        assert_eq!(
+            resolve_sender_name("", Some("s-coord"), &members),
+            "coordinator"
+        );
+
+        let messages = vec![
+            WorkspaceSwarmMessageRow {
+                seq: 1,
+                mission_id: "m1".to_owned(),
+                sender: "pdf-worker".to_owned(),
+                text: "@coordinator [done] Summarized 3 PDFs cleanly.".to_owned(),
+                signal: Some("done".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_100,
+            },
+            // Synthetic stop message that used to poison `pdf-worker` when `swarm kill` raced `agents.stop`.
+            WorkspaceSwarmMessageRow {
+                seq: 2,
+                mission_id: "m1".to_owned(),
+                sender: "pdf-worker".to_owned(),
+                text: "@coordinator [blocked] pdf-worker (s-pdf) ended: stopped.".to_owned(),
+                signal: Some("blocked".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_150,
+            },
+            WorkspaceSwarmMessageRow {
+                seq: 3,
+                mission_id: "m1".to_owned(),
+                sender: "verifier".to_owned(),
+                text: "@coordinator [changes-requested] Found 1 minor PDF typo.".to_owned(),
+                signal: Some("changes-requested".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_200,
+            },
+            WorkspaceSwarmMessageRow {
+                seq: 4,
+                mission_id: "m1".to_owned(),
+                sender: "verifier".to_owned(),
+                text: "@coordinator [blocked] verifier (s-ver) ended: stopped.".to_owned(),
+                signal: Some("blocked".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_250,
+            },
+        ];
+
+        let pdf_worker = &members[4];
+        let verifier = &members[5];
+
+        assert!(
+            !board_shows_member_blocked(&pdf_worker.name, &pdf_worker.role, &messages),
+            "synthetic ended: stopped notice must not mark pdf-worker blocked"
+        );
+        assert!(
+            !board_shows_member_blocked(&verifier.name, &verifier.role, &messages),
+            "synthetic ended: stopped notice must not mark verifier blocked"
+        );
+        assert!(member_completed_before_kill(pdf_worker, &messages, None));
+        assert!(
+            member_completed_before_kill(verifier, &messages, None),
+            "verifier posting [changes-requested] completed its audit"
+        );
+
+        // Even if an earlier stale kill marked pdf-worker/verifier `killed`, close recovers them to `done`
+        // when the board shows completion and no real failure/block occurred.
+        let mut stale_killed_pdf = pdf_worker.clone();
+        stale_killed_pdf.state = "killed".to_owned();
+        let mut stale_killed_ver = verifier.clone();
+        stale_killed_ver.state = "killed".to_owned();
+        assert_eq!(
+            finalize_member_state_on_close(&stale_killed_pdf, &messages, None),
+            "done"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&stale_killed_ver, &messages, None),
+            "done"
+        );
     }
 }

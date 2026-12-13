@@ -285,6 +285,11 @@ impl AntigravityAdapter {
             ));
         }
         if let Some(effort) = self.plan.effort.clone()
+            && !self
+                .plan
+                .model
+                .as_deref()
+                .is_some_and(|model| model.starts_with("gemini-pro-orchestrator"))
             && let Some(config_id) = effort_config_id(&result["configOptions"])
         {
             outbound.extend(self.send(

@@ -1190,13 +1190,14 @@ fn agent_models_pi_table_is_stopped_at_the_on_demand_limit() {
 
 #[test]
 fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_listing_is_read() {
+    const NO_LEVELS_TOKEN: &str = r#"{"fake":true,"email":"nolevels@example.com","refresh":"fake-secret-value","listing":["gemini-4-neon-high:Gemini 4 Neon (High)","gemini-4-neon-xhigh:Gemini 4 Neon (XHigh)","gemini-plain:Gemini Plain"]}"#;
     let sandbox = Sandbox::new();
     let dir = sandbox.profile_dir("default").join("agents").join("kinds");
     sandbox.prepare_profile("default");
     fs::create_dir_all(&dir).expect("create the kinds directory");
     fs::write(dir.join("grouped.json"), grouped_kind_json()).expect("write the grouped kind");
     let _service = start_service(&sandbox, &[]);
-    import(&sandbox, "grouped", "alpha", GROUPED_TOKEN);
+    import(&sandbox, "grouped", "alpha", NO_LEVELS_TOKEN);
     let alpha = account_id(&sandbox, "grouped", "alpha");
     main_workspace(&sandbox);
     // Reading the listing fills the cache the start checks.
@@ -1211,7 +1212,7 @@ fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_l
             "--workspace",
             "main",
             "--model",
-            "gemini-pro-orchestrator-neon",
+            "gemini-plain",
             "--effort",
             "high",
         ],
@@ -1227,6 +1228,75 @@ fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_l
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(text.contains("takes no effort"), "{text}");
+}
+
+#[test]
+fn orchestrator_neon_accepts_xhigh_effort_while_carbon_and_argon_refuse_xhigh() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("grouped.json"), grouped_kind_json()).expect("write the grouped kind");
+    let _service = start_service(&sandbox, &[]);
+    import(&sandbox, "grouped", "alpha", GROUPED_TOKEN);
+    let alpha = account_id(&sandbox, "grouped", "alpha");
+    main_workspace(&sandbox);
+    // Populate the model listing cache before starting sessions.
+    models_of(&sandbox, "grouped", &alpha, &[]);
+
+    // Orchestrator (Neon) has planner `gemini-4-neon` which offers `high` and `xhigh`.
+    let neon_ok = sandbox.json_ok(
+        "default",
+        &[
+            "agent",
+            "start",
+            "grouped",
+            "--workspace",
+            "main",
+            "--model",
+            "gemini-pro-orchestrator-neon",
+            "--effort",
+            "xhigh",
+        ],
+    );
+    assert_eq!(
+        neon_ok["model"].as_str(),
+        Some("gemini-pro-orchestrator-neon"),
+        "{neon_ok}"
+    );
+    assert_eq!(neon_ok["effort"].as_str(), Some("xhigh"), "{neon_ok}");
+
+    // Carbon (`gemini-4-carbon`: medium/high) and Argon (`claude-opus-5-5`: low/high) must refuse `xhigh`.
+    for variant in ["gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"] {
+        let outcome = sandbox.run(
+            "default",
+            &[
+                "agent",
+                "start",
+                "grouped",
+                "--workspace",
+                "main",
+                "--model",
+                variant,
+                "--effort",
+                "xhigh",
+            ],
+        );
+        assert!(
+            !outcome.get_output().status.success(),
+            "{variant} must refuse xhigh effort"
+        );
+        let output = outcome.get_output();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("does not offer effort xhigh"),
+            "unexpected error for {variant}: {text}"
+        );
+    }
 }
 
 #[test]

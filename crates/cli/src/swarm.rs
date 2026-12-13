@@ -93,13 +93,13 @@ pub struct SwarmAddArgs {
     /// Member role (`worker` or `verifier`). `verifier` implies `--read-only`.
     #[arg(long, value_enum, default_value_t = SwarmRoleArg::Worker)]
     pub role: SwarmRoleArg,
-    /// Agent kind (`claude`, `codex`, ...). Omit to auto-route across healthy labs by quota, reset horizon, load, and profile.
+    /// Agent kind (`claude`, `codex`, ...). Omit or pass `auto` to route across healthy labs by quota, reset horizon, and load.
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
-    /// Explicit model id; omit to select automatically from the task profile.
+    /// Explicit model id; omit or pass `auto` to select automatically by task complexity (lightweight for read/explore, balanced for coding/review, heavy for architecture).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// Explicit reasoning effort level; omit to select automatically from the task profile.
+    /// Explicit reasoning effort level; omit or pass `auto` to select automatically (`low` for simple read/explore, `medium` for coding/review, `high` for deep architecture).
     #[arg(long, value_name = "EFFORT")]
     pub effort: Option<String>,
     /// Run the worker read-only in the coordinator's workspace.

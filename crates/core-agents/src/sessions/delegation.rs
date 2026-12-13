@@ -1455,8 +1455,22 @@ impl Agents {
         let (notice_text, is_internal, notify_coordinator) = if let Some((mission, member)) =
             swarm_member
         {
+            if mission.status != "active" {
+                return Some(parent.id);
+            }
+            let is_clean_stop = outcome == "stopped";
+            let already_settled = matches!(member.state.as_str(), "done" | "stopped" | "killed");
+            if outcome != "done" && already_settled {
+                return Some(parent.id);
+            }
             let new_state = if outcome == "done" { "done" } else { "stopped" };
-            let signal = if outcome == "done" { "done" } else { "blocked" };
+            let signal = if outcome == "done" {
+                Some("done")
+            } else if is_clean_stop {
+                None
+            } else {
+                Some("blocked")
+            };
             let now = now_ms();
             let _ = self.store().update_workspace_swarm_member_state(
                 &mission.id,
@@ -1469,6 +1483,8 @@ impl Agents {
                     "@coordinator [done] {} ({}) finished turn.",
                     member.name, child.id
                 )
+            } else if is_clean_stop {
+                format!("@coordinator {} ({}) stopped.", member.name, child.id)
             } else {
                 format!(
                     "@coordinator [blocked] {} ({}) ended: {outcome}.",
@@ -1479,22 +1495,23 @@ impl Agents {
                 &mission.id,
                 &member.name,
                 &board_text,
-                Some(signal),
+                signal,
                 r#"["coordinator"]"#,
                 now,
             );
             self.notify(Change::SwarmChanged(mission.coordinator_session_id.clone()));
-            if mission.status != "active" {
+            if is_clean_stop {
                 return Some(parent.id);
             }
+            let signal_tag = signal.unwrap_or("stopped");
             let wakeup = match posted {
                 Ok(msg) => format!(
                     "[Swarm Board #{}] {} [{}] ({}) — {outcome}. Inspect via `massorca agent status {} --json` or `massorca swarm read`.",
-                    msg.seq, member.name, signal, child.id, child.id
+                    msg.seq, member.name, signal_tag, child.id, child.id
                 ),
                 Err(_) => format!(
                     "[Swarm Board] {} [{}] ({}) — {outcome}. Inspect via `massorca agent status {} --json` or `massorca swarm read`.",
-                    member.name, signal, child.id, child.id
+                    member.name, signal_tag, child.id, child.id
                 ),
             };
             (wakeup, true, true)

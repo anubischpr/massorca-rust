@@ -131,8 +131,8 @@ pub fn options_to_set(
     (params.model.is_some() || params.effort.is_some() || params.fast.is_some()).then_some(params)
 }
 
-/// A pick of a variant sends the variant's whole id as the model and no effort: the session then runs that model. Its
-/// planner level is sent at the session's next launch, not to the running session.
+/// A pick of a variant sends the variant's whole id when the model changed, and the picked
+/// planner effort when the reasoning level changed (applied via launch settings on resume).
 fn variant_options_to_set(
     owner: &DeclaredModel,
     current: &SessionOptions,
@@ -140,13 +140,17 @@ fn variant_options_to_set(
     choice: &Choice,
 ) -> Option<AgentSetOptionsParams> {
     let variant = owner.variant(choice.model.as_ref())?;
+    let picked_effort = choice
+        .effort
+        .and_then(|index| variant.efforts.get(index))
+        .map(|effort| effort.id.clone());
     let params = AgentSetOptionsParams {
         session: record.id.clone(),
         model: (current.model != variant.id).then(|| variant.id.clone()),
-        effort: None,
+        effort: picked_effort.filter(|effort| current.effort.as_ref() != Some(effort)),
         fast: (choice.fast != current.fast).then_some(choice.fast),
     };
-    (params.model.is_some() || params.fast.is_some()).then_some(params)
+    (params.model.is_some() || params.effort.is_some() || params.fast.is_some()).then_some(params)
 }
 
 /// The note for the options the service kept for the next resume, e.g. "Model and effort apply when the session
@@ -332,7 +336,7 @@ mod tests {
         };
         let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
         kind.effort = Some(KindEffort {
-            levels: ["low", "medium", "high"]
+            levels: ["low", "medium", "high", "xhigh"]
                 .into_iter()
                 .map(|id| KindEffortLevel {
                     id: id.into(),
@@ -354,7 +358,7 @@ mod tests {
                     ],
                     ..base_kind_model_choice()
                 },
-                listed("gemini-4-neon", &["low", "high"]),
+                listed("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
                 listed("gemini-4-carbon", &["low", "medium", "high"]),
                 listed("claude-opus-5-5", &["low", "high"]),
             ],
@@ -389,16 +393,40 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_of_a_variant_sends_its_whole_id_and_no_effort() {
+    fn a_pick_of_a_variant_sends_its_whole_id_and_changed_planner_effort() {
         let on_neon = running(Some("gemini-pro-orchestrator-neon"), None);
+        // Switching from Neon (default High) to Carbon at High sends only the model.
         let set = options_to_set(
             &orchestrator(),
             &on_neon,
-            &pick("gemini-pro-orchestrator", Some(1), false),
+            &pick("gemini-pro-orchestrator", Some(2), false),
         )
         .expect("a change");
         assert_eq!(set.model.as_deref(), Some("gemini-pro-orchestrator"));
         assert_eq!((set.effort, set.fast), (None, None));
+
+        // Selecting Extra high (`xhigh`, index 3) on Orchestrator (Neon) sends effort = Some("xhigh").
+        let neon_xhigh = options_to_set(
+            &orchestrator(),
+            &on_neon,
+            &pick("gemini-pro-orchestrator-neon", Some(3), false),
+        )
+        .expect("Neon must allow selecting xhigh");
+        assert_eq!(neon_xhigh.model, None);
+        assert_eq!(neon_xhigh.effort.as_deref(), Some("xhigh"));
+        assert_eq!(neon_xhigh.fast, None);
+
+        // Carbon has only 3 levels [low, medium, high], so index 3 does not produce an invalid effort.
+        let on_carbon = running(Some("gemini-pro-orchestrator"), Some("high"));
+        assert_eq!(
+            options_to_set(
+                &orchestrator(),
+                &on_carbon,
+                &pick("gemini-pro-orchestrator", Some(3), false)
+            ),
+            None,
+            "Carbon must not send out-of-bounds xhigh"
+        );
 
         let on_argon = running(Some("gemini-pro-orchestrator-argon"), None);
         assert_eq!(
