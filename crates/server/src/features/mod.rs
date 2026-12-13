@@ -59,6 +59,7 @@ pub(crate) use agent_restart::resume_after_restart;
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use hosted_review::follow_review_refresh;
+pub(crate) use orchestration::follow_teamwork;
 pub(crate) use service::info_of;
 pub(crate) use teams::{follow_routines, follow_swarm_monitor, follow_task_outcomes};
 pub(crate) use usage::{UsageBook, follow_usage};
