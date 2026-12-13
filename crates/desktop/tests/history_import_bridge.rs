@@ -28,6 +28,7 @@ const SERVE_HOME: &str = "MASSORCA_HISTORY_BRIDGE_SERVE_HOME";
 const VENDOR_ENV: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"];
 const CLAUDE_SESSION: &str = "0195c0de-0000-7000-8000-0000000001a1";
 const AGY_CONVERSATION: &str = "0195c0de-0000-7000-8000-0000000001a2";
+const AGY_IDE_CONVERSATION: &str = "0195c0de-0000-7000-8000-0000000001a3";
 
 fn profile(home: &Path) -> Profile {
     Profile::resolve_with(Some(home.to_path_buf()), Some("default".to_owned()), |_| {
@@ -102,6 +103,44 @@ fn fake_user_home(root: &Path) -> PathBuf {
             "title": "Antigravity ref session",
             "timestamp": "2026-11-27T10:05:00Z"
         })],
+    );
+    let agy_ide_dir = user.join(".gemini/antigravity");
+    massorca_core_agents::history::write_antigravity_summaries_db_fixture(
+        &agy_ide_dir,
+        &[massorca_core_agents::history::AntigravitySummaryFixture {
+            conversation_id: AGY_IDE_CONVERSATION,
+            title: "PeruLaunch Local Admin",
+            preview: "PeruLaunch Local Admin",
+            step_count: 42,
+            last_modified_time: "2026-12-12 05:43:10.760748+00:00",
+            workspace_uris: r#"["file:///d%3A/projects/perulaunch"]"#,
+            last_user_input_time: "2026-12-12 05:30:00+00:00",
+            parent_conversation_id: "",
+            nesting_depth: 0,
+        }],
+    );
+    let transcript = agy_ide_dir
+        .join("brain")
+        .join(AGY_IDE_CONVERSATION)
+        .join(".system_generated/logs/transcript.jsonl");
+    write_lines(
+        &transcript,
+        &[
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-12T05:30:00Z",
+                "content": "<USER_REQUEST>\nDeploy local PeruLaunch admin\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-12T05:31:00Z",
+                "content": "Admin stack started successfully."
+            }),
+        ],
     );
     user
 }
@@ -213,7 +252,7 @@ async fn history_capabilities_list_show_and_idempotent_import_flow_through_the_b
         .history_list(HistoryListParams::default())
         .await
         .expect("history.list succeeds");
-    assert_eq!(list.conversations.len(), 2, "{list:?}");
+    assert_eq!(list.conversations.len(), 3, "{list:?}");
 
     let claude_conv = list
         .conversations
@@ -223,8 +262,38 @@ async fn history_capabilities_list_show_and_idempotent_import_flow_through_the_b
     let agy_conv = list
         .conversations
         .iter()
-        .find(|conv| conv.kind == "antigravity")
-        .expect("antigravity conversation listed");
+        .find(|conv| conv.id.ends_with(AGY_CONVERSATION))
+        .expect("antigravity cli conversation listed");
+    let agy_ide_conv = list
+        .conversations
+        .iter()
+        .find(|conv| conv.id.ends_with(AGY_IDE_CONVERSATION))
+        .expect("antigravity IDE conversation listed");
+    assert_eq!(
+        agy_ide_conv.title.as_deref(),
+        Some("PeruLaunch Local Admin")
+    );
+    assert_eq!(
+        agy_ide_conv.project.as_deref(),
+        Some(r"D:\projects\perulaunch")
+    );
+
+    let agy_shown = handle
+        .history_show(HistoryShowParams {
+            id: agy_ide_conv.id.clone(),
+            offset: None,
+            limit: Some(50),
+        })
+        .await
+        .expect("antigravity IDE history.show succeeds");
+    assert_eq!(agy_shown.messages.len(), 2);
+    assert_eq!(agy_shown.messages[0].role, Role::User);
+    assert_eq!(agy_shown.messages[0].text, "Deploy local PeruLaunch admin");
+    assert_eq!(agy_shown.messages[1].role, Role::Assistant);
+    assert_eq!(
+        agy_shown.messages[1].text,
+        "Admin stack started successfully."
+    );
 
     let shown = handle
         .history_show(HistoryShowParams {
@@ -287,11 +356,34 @@ async fn history_capabilities_list_show_and_idempotent_import_flow_through_the_b
         Some(AGY_CONVERSATION)
     );
 
+    let agy_ide_imported = handle
+        .history_import(HistoryImportParams {
+            id: agy_ide_conv.id.clone(),
+            workspace: workspace.id.clone(),
+            title: None,
+        })
+        .await
+        .expect("antigravity IDE reference import succeeds");
+    assert!(!agy_ide_imported.already_imported);
+    assert_eq!(agy_ide_imported.imported_messages, 0);
+    assert_eq!(agy_ide_imported.session.run, RunType::Terminal);
+    assert_eq!(
+        agy_ide_imported.session.agent_ref.as_deref(),
+        Some(AGY_IDE_CONVERSATION)
+    );
+    assert_eq!(
+        agy_ide_imported.session.title.as_deref(),
+        Some("PeruLaunch Local Admin")
+    );
+
     fold_until(
         &mut updates,
         &mut state,
-        "antigravity session in store",
-        |s| s.agents.iter().any(|a| a.id == agy_imported.session.id),
+        "antigravity sessions in store",
+        |s| {
+            s.agents.iter().any(|a| a.id == agy_imported.session.id)
+                && s.agents.iter().any(|a| a.id == agy_ide_imported.session.id)
+        },
     )
     .await;
     assert_eq!(
@@ -303,7 +395,7 @@ async fn history_capabilities_list_show_and_idempotent_import_flow_through_the_b
         1,
         "re-importing must not duplicate sessions in StoreState"
     );
-    assert_eq!(state.agents.len(), 2);
+    assert_eq!(state.agents.len(), 3);
 
     drop(bridge);
     drop(service.stdin.take());

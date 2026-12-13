@@ -1,15 +1,18 @@
-//! State and actions behind the local conversation history import modal (HIST-18).
+//! State and actions behind the project-level local conversation history import modal (HIST-18).
 
 use gpui::{AppContext, Context, Entity, Subscription};
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::history::{
     HistoryImportResult, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
 };
+use massorca_protocol::methods::projects::ProjectFolderList;
 use massorca_ui::IconName;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 
 use super::Shell;
-use crate::model::history_import::{AgentFilter, HistoryImportModel};
+use crate::model::history_import::{
+    AgentFilter, HistoryImportModel, ProjectWorkspaceTarget, ScopeFilter,
+};
 use crate::service::Refusal;
 
 /// State of the open History Import dialog on the shell.
@@ -22,22 +25,64 @@ pub(super) struct HistoryImportDialog {
 }
 
 impl Shell {
-    /// Opens the History Import modal for `workspace_id`, fetching local conversations via `history.list`.
+    /// Opens the project-scoped History Import modal from `workspace_id`, fetching local
+    /// conversations via `history.list` and any additional registered project folders.
     pub(super) fn open_history_import(&mut self, workspace_id: String, cx: &mut Context<Self>) {
         if self.service.is_none() {
             return;
         }
-        let (workspace_name, offered) = {
+        let (project_id, project_name, project_paths, workspaces, offered) = {
             let state = self.store.read(cx).state();
             let Some(ws) = state.workspace(&workspace_id) else {
                 return;
             };
-            (
-                ws.name.clone(),
-                state.connection.is_connected()
-                    && state.history_offered
-                    && state.history_import_offered,
-            )
+            let offered = state.connection.is_connected()
+                && state.history_offered
+                && state.history_import_offered;
+            let project = state.project(&ws.project_id);
+            let project_id = project
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| ws.project_id.clone());
+            let project_name = project
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| ws.name.clone());
+            let mut project_paths = Vec::new();
+            if let Some(p) = project {
+                if !p.path.trim().is_empty() {
+                    project_paths.push(p.path.clone());
+                }
+                if !p.workspaces_root.trim().is_empty() {
+                    project_paths.push(p.workspaces_root.clone());
+                }
+            }
+            let mut workspaces = Vec::new();
+            for candidate in state
+                .workspaces
+                .iter()
+                .filter(|candidate| candidate.project_id == project_id)
+            {
+                if !candidate.path.trim().is_empty() {
+                    project_paths.push(candidate.path.clone());
+                }
+                workspaces.push(ProjectWorkspaceTarget {
+                    id: candidate.id.clone(),
+                    name: candidate.name.clone(),
+                    path: candidate.path.clone(),
+                    in_place: candidate.in_place,
+                });
+            }
+            if workspaces.is_empty() {
+                if !ws.path.trim().is_empty() {
+                    project_paths.push(ws.path.clone());
+                }
+                workspaces.push(ProjectWorkspaceTarget {
+                    id: ws.id.clone(),
+                    name: ws.name.clone(),
+                    path: ws.path.clone(),
+                    in_place: ws.in_place,
+                });
+            }
+            (project_id, project_name, project_paths, workspaces, offered)
         };
         if !offered {
             return;
@@ -63,17 +108,25 @@ impl Shell {
                 shell.submit_history_import(cx);
             }
         });
+        let folders_project_id = project_id.clone();
         self.history_import = Some(HistoryImportDialog {
-            model: HistoryImportModel::new(workspace_id, workspace_name),
+            model: HistoryImportModel::for_project(
+                project_id,
+                project_name,
+                workspace_id,
+                project_paths,
+                workspaces,
+            ),
             search,
             title,
             _subscriptions: vec![search_sub, title_sub],
         });
         self.reload_history_list(cx);
+        self.load_history_project_folders(folders_project_id, cx);
         cx.notify();
     }
 
-    /// Opens the History Import modal for the currently active workspace, if any.
+    /// Opens the History Import modal for the currently active workspace's project, if any.
     pub(super) fn open_history_import_for_current_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(workspace_id) = self.model.current_workspace().map(str::to_owned) else {
             return;
@@ -83,6 +136,52 @@ impl Shell {
 
     pub(super) fn close_history_import(&mut self, cx: &mut Context<Self>) {
         self.history_import = None;
+        cx.notify();
+    }
+
+    fn load_history_project_folders(&self, project_id: String, cx: &mut Context<Self>) {
+        if project_id.is_empty() {
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = service.project_folders_list(project_id.clone()).await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.finish_history_project_folders(&project_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_history_project_folders(
+        &mut self,
+        project_id: &str,
+        result: Result<ProjectFolderList, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(list) = result else {
+            return;
+        };
+        let fetch = {
+            let Some(dialog) = self.history_import.as_mut() else {
+                return;
+            };
+            if dialog.model.project_id != project_id {
+                return;
+            }
+            let local_paths = list
+                .folders
+                .into_iter()
+                .filter(|folder| folder.host_id.is_none())
+                .map(|folder| folder.path);
+            dialog.model.add_project_paths(local_paths)
+        };
+        if let Some(id) = fetch {
+            self.fetch_history_preview(&id, cx);
+        }
         cx.notify();
     }
 
@@ -115,6 +214,19 @@ impl Shell {
                 return;
             };
             dialog.model.set_list_result(result)
+        };
+        if let Some(id) = fetch {
+            self.fetch_history_preview(&id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_history_import_scope(&mut self, scope: ScopeFilter, cx: &mut Context<Self>) {
+        let fetch = {
+            let Some(dialog) = self.history_import.as_mut() else {
+                return;
+            };
+            dialog.model.set_scope(scope)
         };
         if let Some(id) = fetch {
             self.fetch_history_preview(&id, cx);
@@ -165,6 +277,37 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn toggle_history_conversation_checked(
+        &mut self,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let fetch = {
+            let Some(dialog) = self.history_import.as_mut() else {
+                return;
+            };
+            dialog.model.toggle_checked(&id)
+        };
+        if let Some(id) = fetch {
+            self.fetch_history_preview(&id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_select_all_history_conversations(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.history_import.as_mut() {
+            dialog.model.toggle_select_all_visible();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_history_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.history_import.as_mut() {
+            dialog.model.clear_checked();
+            cx.notify();
+        }
+    }
+
     fn fetch_history_preview(&self, id: &str, cx: &mut Context<Self>) {
         let Some(service) = self.service.clone() else {
             return;
@@ -205,43 +348,86 @@ impl Shell {
             return;
         };
         let title_input = dialog.title.read(cx).text().to_owned();
-        let Some(params) = dialog.model.import_params(&title_input) else {
-            return;
-        };
-        if !dialog.model.begin_import() {
+        let params_list = dialog.model.import_params_batch(&title_input);
+        let total = params_list.len();
+        if total == 0 || !dialog.model.begin_import(total) {
             return;
         }
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let result = service.history_import(params).await;
+            let mut succeeded_ids = Vec::new();
+            let mut last_imported: Option<HistoryImportResult> = None;
+            let mut first_error: Option<Refusal> = None;
+
+            for (index, params) in params_list.into_iter().enumerate() {
+                let conv_id = params.id.clone();
+                match service.history_import(params).await {
+                    Ok(imported) => {
+                        succeeded_ids.push(conv_id);
+                        last_imported = Some(imported);
+                        let completed = index + 1;
+                        let _ = shell.update(cx, |shell, cx| {
+                            if let Some(dialog) = shell.history_import.as_mut() {
+                                dialog.model.advance_import_progress(completed, total);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Err(refusal) => {
+                        first_error = Some(refusal);
+                        break;
+                    }
+                }
+            }
+
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_history_import(result, cx);
+                shell.finish_history_import_batch(
+                    succeeded_ids,
+                    last_imported,
+                    first_error,
+                    total,
+                    cx,
+                );
             });
         })
         .detach();
         cx.notify();
     }
 
-    pub(super) fn finish_history_import(
+    pub(super) fn finish_history_import_batch(
         &mut self,
-        result: Result<HistoryImportResult, Refusal>,
+        succeeded_ids: Vec<String>,
+        last_imported: Option<HistoryImportResult>,
+        first_error: Option<Refusal>,
+        total: usize,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(imported) => {
+        match first_error {
+            None => {
                 self.note_refusal(None);
                 self.history_import = None;
                 // Idempotent imports (`already_imported: true`) and fresh imports both open the
-                // resulting session in the workspace without duplicating it in the store.
-                if imported.session.run == RunType::Chat {
-                    self.focus_started_chat = Some(imported.session.id.clone());
+                // resulting session without duplicating it in the store.
+                if let Some(imported) = last_imported {
+                    if imported.session.run == RunType::Chat {
+                        self.focus_started_chat = Some(imported.session.id.clone());
+                    }
+                    self.model.open_started_session(imported.session.id);
                 }
-                self.model.open_started_session(imported.session.id);
             }
-            Err(refusal) => {
+            Some(refusal) => {
                 self.note_refusal(Some(&refusal));
+                let message = if succeeded_ids.is_empty() {
+                    refusal.sentence()
+                } else {
+                    format!(
+                        "Imported {} of {total} conversations before an error: {}",
+                        succeeded_ids.len(),
+                        refusal.sentence()
+                    )
+                };
                 if let Some(dialog) = self.history_import.as_mut() {
-                    dialog.model.import_failed(&refusal);
+                    dialog.model.batch_import_failed(&succeeded_ids, message);
                 }
             }
         }

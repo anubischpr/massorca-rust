@@ -12,6 +12,10 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[cfg(feature = "test-hooks")]
+pub use antigravity::{
+    AntigravitySummaryFixture, write_summaries_db_fixture as write_antigravity_summaries_db_fixture,
+};
 pub use import::{ImportedConversation, ImportedTurn, read_for_import};
 
 use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow, Message, Role};
@@ -193,7 +197,6 @@ pub(crate) fn list_within(
     let (found, mut truncated) = find(homes, kind, limits.files);
     let mut budget = limits.bytes;
     let mut conversations = Vec::new();
-    let mut out_of_budget = false;
     for log in &found {
         let Some(reader) = reader(&log.kind) else {
             continue;
@@ -203,7 +206,6 @@ pub(crate) fn list_within(
             ScanEnd::Complete => {}
             ScanEnd::OutOfBudget => {
                 truncated = true;
-                out_of_budget = true;
                 break;
             }
             ScanEnd::Unavailable => continue,
@@ -212,11 +214,12 @@ pub(crate) fn list_within(
             conversations.push(conversation(log, &read.summary));
         }
     }
-    if !out_of_budget && kind.is_none_or(|wanted| wanted == antigravity::KIND) {
+    if kind.is_none_or(|wanted| wanted == antigravity::KIND) {
+        let mut antigravity_budget = limits.bytes;
         antigravity::list_into(
             homes,
             limits,
-            &mut budget,
+            &mut antigravity_budget,
             &mut conversations,
             &mut truncated,
         );
