@@ -7,6 +7,8 @@ use crate::support::*;
 const MENTION: &str = "utiliza @fakeb en una sesión hija para explorar la lista de archivos";
 /// The job the receiving run hands to the child.
 const JOB: &str = "explorar la lista de archivos";
+/// The read-only delegation discipline instruction prepended unconditionally by `delegated_child_prompt`.
+const READ_ONLY_DELEGATION_INSTRUCTION: &str = "[MassOrca read-only delegation: inspect and analyze only; do not modify, create, or delete workspace files, and do not run git write commands.]";
 
 #[test]
 fn a_mention_starts_nothing_and_the_parent_run_starts_the_child_with_massorca() {
@@ -68,5 +70,9 @@ fn a_mention_starts_nothing_and_the_parent_run_starts_the_child_with_massorca() 
             UNTIL_SECS,
         ],
     );
-    assert_eq!(done["result"], format!("done: {JOB}").as_str(), "{done}");
+    assert_eq!(
+        done["result"],
+        format!("done: {READ_ONLY_DELEGATION_INSTRUCTION}\n\n{JOB}").as_str(),
+        "{done}"
+    );
 }

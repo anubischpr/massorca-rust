@@ -39,6 +39,9 @@ impl Agents {
             if self.store().agent_session_archived_at(&row.id)?.is_some() {
                 continue;
             }
+            if self.store().is_orchestration_dispatch_session(&row.id)? {
+                continue;
+            }
             if self.resume_of(&row, true, Some(&catalog)).available {
                 ids.push(row.id);
             }
@@ -579,5 +582,130 @@ mod tests {
         agents.stop(&child.session.id, true).unwrap();
         agents.stop(&parent.id, true).unwrap();
         terminals.shutdown();
+    }
+
+    #[test]
+    fn teamwork_dispatch_sessions_are_excluded_from_restart_resume() {
+        let profile = tempfile::tempdir().unwrap();
+        let db_path = profile.path().join("store.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+        let ws_dir = profile.path().join("work");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let ws_path = ws_dir.to_string_lossy().into_owned();
+        let project_id = new_id();
+        store
+            .insert_project(&ProjectRow {
+                id: project_id.clone(),
+                kind: ProjectKind::Folder,
+                path: ws_path.clone(),
+                path_key: ws_path.clone(),
+                name: "app".to_owned(),
+                workspaces_root: profile
+                    .path()
+                    .join("workspaces")
+                    .to_string_lossy()
+                    .into_owned(),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        let workspace_id = new_id();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: workspace_id.clone(),
+                project_id,
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: ws_path.clone(),
+                path_key: ws_path,
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+
+        let log_path = profile.path().join("probe.log");
+        let program = write_probe_program(profile.path(), &log_path);
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        fs::create_dir_all(&kinds_dir).unwrap();
+        let kind = json!({
+            "id": "fake",
+            "name": "Fake",
+            "program": [program.to_string_lossy()],
+            "prompt": { "mode": "argv" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"]
+        });
+        fs::write(kinds_dir.join("fake.json"), kind.to_string()).unwrap();
+
+        let terminals = TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test"));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(terminals.clone()),
+            workspaces: Arc::new(Workspaces::new(
+                store,
+                Git::with_binary("git"),
+                profile.path().join("workspaces"),
+            )),
+            profile_dir: profile.path().to_path_buf(),
+            massorca_bin: PathBuf::from("massorca"),
+            conversations_default: profile.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(crate::KindSettingsStore::in_memory()),
+        });
+
+        let start_params: AgentStartParams = serde_json::from_value(json!({
+            "workspace": workspace_id,
+            "kind": "fake",
+            "read_only": true
+        }))
+        .unwrap();
+        let normal = agents
+            .start(start_params.clone(), SecretGrant::Withhold("test"))
+            .unwrap();
+        let worker = agents
+            .start(start_params, SecretGrant::Withhold("test"))
+            .unwrap();
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {}", normal.agent_ref.as_deref().unwrap()),
+        );
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {}", worker.agent_ref.as_deref().unwrap()),
+        );
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS orchestration_dispatches (
+                id TEXT PRIMARY KEY,
+                session_id TEXT UNIQUE
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_dispatches (id, session_id) VALUES ('disp-1', ?1)",
+            [&worker.id],
+        )
+        .unwrap();
+
+        terminals.shutdown();
+        assert_eq!(agents.mark_stale_on_startup().unwrap(), 2);
+        let to_resume = agents.sessions_to_resume_after_restart().unwrap();
+        assert!(to_resume.contains(&normal.id), "to_resume={to_resume:?}");
+        assert!(
+            !to_resume.contains(&worker.id),
+            "Teamwork dispatch session must be excluded from auto-resume: {to_resume:?}"
+        );
     }
 }
