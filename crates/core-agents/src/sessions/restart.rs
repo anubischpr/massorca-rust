@@ -686,16 +686,17 @@ mod tests {
         );
 
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS orchestration_dispatches (
-                id TEXT PRIMARY KEY,
-                session_id TEXT UNIQUE
-            );",
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO orchestration_runs (id, title, created_at) VALUES ('run-1', 'run', ?1)",
+            [now],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO orchestration_dispatches (id, session_id) VALUES ('disp-1', ?1)",
-            [&worker.id],
+            "INSERT INTO orchestration_dispatches (id, run_id, role, session_id, kind, started_at)
+             VALUES ('disp-1', 'run-1', 'worker', ?1, 'fake', ?2)",
+            rusqlite::params![&worker.id, now],
         )
         .unwrap();
 
