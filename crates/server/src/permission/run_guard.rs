@@ -292,6 +292,14 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the resolved run via require_run_scope",
     ),
     (
+        "orchestration.dispatch",
+        "the handler checks the resolved run via require_run_scope and enforces path-overlap and read-only lock",
+    ),
+    (
+        "orchestration.dispatch_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
         "orchestration.gate_create",
         "the handler checks the resolved run via require_run_scope",
     ),
@@ -330,6 +338,10 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "orchestration.request_show",
         "the handler checks the receipt's run via require_run_scope and refuses host-wide reset receipts for runs",
+    ),
+    (
+        "orchestration.rotate",
+        "the handler checks the resolved run via require_run_scope",
     ),
     (
         "orchestration.run_create",
@@ -1368,6 +1380,9 @@ mod tests {
             "orchestration.artifact_write",
             "orchestration.artifact_read",
             "orchestration.artifact_list",
+            "orchestration.dispatch",
+            "orchestration.dispatch_list",
+            "orchestration.rotate",
             "orchestration.request_show",
         ] {
             assert!(

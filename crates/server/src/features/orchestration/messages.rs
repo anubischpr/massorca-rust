@@ -12,7 +12,7 @@ use massorca_protocol::methods::orchestration::{
     MessageList, MessageListParams, MessageSendParams, MessageSendResult, OrchestrationRole,
     RunMessage, WorkerDoneParams, WorkerDoneResult,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::context::RequestCtx;
 use crate::features::teams::{blocking, invalid, optional_text, store_error};
@@ -426,32 +426,50 @@ pub(super) async fn message_ack(
     Ok(result)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct WorkerDoneOutcome {
+    #[serde(default)]
+    dispatch_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    gate_id: Option<String>,
+    #[serde(default)]
+    attempt_count: Option<i64>,
+}
+
 fn worker_done_result(
     store: &Store,
     request_id: String,
     repeated: bool,
     receipt: &OrchestrationRequestRow,
-) -> Result<WorkerDoneResult, ErrorBody> {
-    let detail: Value = serde_json::from_str(&receipt.detail).unwrap_or(Value::Null);
-    let dispatch = detail["dispatch_id"]
-        .as_str()
+) -> Result<(WorkerDoneResult, WorkerDoneOutcome), ErrorBody> {
+    let outcome: WorkerDoneOutcome = serde_json::from_str(&receipt.detail).unwrap_or_default();
+    let dispatch = outcome
+        .dispatch_id
+        .as_deref()
         .and_then(|id| store.orchestration_dispatch(id).ok().flatten())
         .map(dispatch_view);
-    let task = detail["task_id"]
-        .as_str()
+    let task = outcome
+        .task_id
+        .as_deref()
         .and_then(|id| store.orchestration_task(id).ok().flatten())
         .map(task_view);
-    let gate = detail["gate_id"]
-        .as_str()
+    let gate = outcome
+        .gate_id
+        .as_deref()
         .and_then(|id| store.orchestration_gate(id).ok().flatten())
         .map(gate_view);
-    Ok(WorkerDoneResult {
-        request_id,
-        repeated,
-        dispatch,
-        task,
-        gate,
-    })
+    Ok((
+        WorkerDoneResult {
+            request_id,
+            repeated,
+            dispatch,
+            task,
+            gate,
+        },
+        outcome,
+    ))
 }
 
 pub(super) async fn worker_done(
@@ -484,7 +502,7 @@ pub(super) async fn worker_done(
             return Ok(None);
         };
         require_receipt_scope(store, &principal, method, &receipt)?;
-        worker_done_result(store, looked, true, &receipt).map(Some)
+        worker_done_result(store, looked, true, &receipt).map(|(res, _)| Some(res))
     })
     .await?;
     if let Some(repeated) = first {
@@ -492,7 +510,7 @@ pub(super) async fn worker_done(
     }
 
     let principal = ctx.principal.clone();
-    let (run_id, outcome_msg, result) = blocking(&ctx, move |store, _agents| {
+    let (run_id, outcome_msg, outcome_attempts, result) = blocking(&ctx, move |store, _agents| {
         let dispatch = match dispatch_id_param {
             Some(ref id) => store
                 .orchestration_dispatch(id)
@@ -536,7 +554,8 @@ pub(super) async fn worker_done(
             milestone_id: None,
             task_id: dispatch.task_id.clone(),
             gate_type: GateType::Escalation.as_str().to_owned(),
-            title: format!("Task failed {} consecutive attempts", dispatch.attempt),
+            // Store fills `"Task failed {next_attempt} consecutive attempts"` atomically from `task.attempt_count`.
+            title: String::new(),
             body: body.clone(),
             options_json: serde_json::to_string(&["retry", "skip", "abort"])
                 .unwrap_or_else(|_| "[]".to_owned()),
@@ -573,15 +592,19 @@ pub(super) async fn worker_done(
             message: Some(message),
         };
         let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
-        let res = worker_done_result(store, request, repeated, &receipt)?;
-        Ok((run.id, body, res))
+        let (res, outcome) = worker_done_result(store, request, repeated, &receipt)?;
+        Ok((run.id, body, outcome.attempt_count, res))
     })
     .await?;
 
     if !result.repeated {
         publish_run_changed(&ctx.state, &run_id);
+        let attempt_suffix = match (params.success, outcome_attempts) {
+            (false, Some(n)) => format!(" (attempt {n})"),
+            _ => String::new(),
+        };
         let wake_text = format!(
-            "[Teamwork worker_done ({status}) for run {run_id}]: {outcome_msg}",
+            "[Teamwork worker_done ({status}{attempt_suffix}) for run {run_id}]: {outcome_msg}",
             status = if params.success {
                 "completed"
             } else {

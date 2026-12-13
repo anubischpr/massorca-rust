@@ -228,7 +228,7 @@ const SERVICE_METHODS: [(&str, Permission); 3] = [
 ];
 
 /// The orchestration methods (`orchestration/1`, `orchestration/2`, `teamwork/1`, decisions 0190 & 0259): every mutation needs `workspace`.
-const ORCHESTRATION_METHODS: [(&str, &str, Permission); 25] = [
+const ORCHESTRATION_METHODS: [(&str, &str, Permission); 28] = [
     (
         orchestration::RUN_CREATE,
         capabilities::ORCHESTRATION,
@@ -345,6 +345,21 @@ const ORCHESTRATION_METHODS: [(&str, &str, Permission); 25] = [
         Permission::Read,
     ),
     (
+        orchestration::DISPATCH,
+        capabilities::TEAMWORK,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::DISPATCH_LIST,
+        capabilities::TEAMWORK,
+        Permission::Read,
+    ),
+    (
+        orchestration::ROTATE,
+        capabilities::TEAMWORK,
+        Permission::Workspace,
+    ),
+    (
         orchestration::REQUEST_SHOW,
         capabilities::ORCHESTRATION,
         Permission::Read,
@@ -411,6 +426,9 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "orchestration.task-create",
     "orchestration.task-list",
     "orchestration.task-update",
+    "orchestration.dispatch",
+    "orchestration.dispatch-list",
+    "orchestration.rotate",
     "orchestration.message-send",
     "orchestration.message-list",
     "orchestration.message-ack",
