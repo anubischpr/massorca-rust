@@ -943,12 +943,25 @@ impl Agents {
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
         let caller_args = standing.args_with(&params.args);
         let run_env = standing.env_for(grant, &params.env);
-        let mode = modes::plan_start(
-            &decl,
-            params.permission_mode.as_deref(),
-            Some(program.as_path()),
-        )?
-        .with_caller_args(&caller_args);
+        let requested_mode = if parent.is_none() && params.read_only {
+            match params.permission_mode.as_deref() {
+                Some(mode) => {
+                    modes::declared(&decl, mode)?;
+                    if !modes::is_read_only_mode(&decl.id, mode, Some(&decl)) {
+                        return Err(AgentError::new(
+                            codes::AGENT_MODE_UNAVAILABLE,
+                            format!("a read-only session cannot start in writing mode {mode}"),
+                        ));
+                    }
+                    Some(mode.to_owned())
+                }
+                None => modes::preferred_read_only_mode(&decl),
+            }
+        } else {
+            params.permission_mode.clone()
+        };
+        let mode = modes::plan_start(&decl, requested_mode.as_deref(), Some(program.as_path()))?
+            .with_caller_args(&caller_args);
         // The model and effort the kind's declared flags take (decision 0094), after the mode's own arguments.
         let mode_args = [
             mode.args.clone(),
@@ -1419,13 +1432,40 @@ impl Agents {
         // unconfirmed, as at a start; standing variables reach a host-admin caller's run only, which then holds secrets.
         let standing_args = standing.args_with(&[]);
         let standing_env = standing.env_for(grant, &BTreeMap::new());
-        let (mode, still_pending) = modes::plan_resume(
+        if row.read_only
+            && let Some(requested) = permission_mode
+        {
+            modes::declared(&decl, requested)?;
+            if !modes::is_read_only_mode(&decl.id, requested, Some(&decl)) {
+                return Err(AgentError::new(
+                    codes::AGENT_MODE_UNAVAILABLE,
+                    format!(
+                        "read-only session {} cannot resume in writing mode {requested}",
+                        row.id
+                    ),
+                ));
+            }
+        }
+        let (mut mode, mut still_pending) = modes::plan_resume(
             &decl,
             permission_mode,
             &row.mode,
             row.pending_permission_mode.as_deref(),
             Some(program.as_path()),
         )?;
+        if row.read_only
+            && permission_mode.is_none()
+            && mode
+                .mode
+                .permission_mode
+                .as_deref()
+                .is_none_or(|id| !modes::is_read_only_mode(&decl.id, id, Some(&decl)))
+        {
+            mode = modes::preferred_read_only_mode(&decl)
+                .and_then(|ro| modes::plan_start(&decl, Some(&ro), Some(program.as_path())).ok())
+                .unwrap_or_else(|| modes::ModePlan::vendor_default(&decl));
+            still_pending = None;
+        }
         let mode = mode.with_caller_args(&standing_args);
         let workspace = self
             .inner
@@ -2313,6 +2353,15 @@ impl Agents {
         let row = self.resolve(selector)?;
         let decl = self.declared_kind(&row.kind)?;
         let declared = modes::declared(&decl, mode)?;
+        if row.read_only && !modes::is_read_only_mode(&decl.id, mode, Some(&decl)) {
+            return Err(AgentError::new(
+                codes::AGENT_MODE_UNAVAILABLE,
+                format!(
+                    "read-only session {} cannot switch to writing mode {mode}",
+                    row.id
+                ),
+            ));
+        }
         if self.run_type_of(&row.id)? == RunType::Chat {
             match self.set_chat_mode(&row.id, declared, row.mode.clone())? {
                 Some(chat::ChatModeSwitch::Sent) => {
@@ -7408,5 +7457,169 @@ mod extension_runtime_tests {
             "graceful retirement must preserve Done/Success"
         );
         let _ = agents.terminals().close(&term.id);
+    }
+
+    #[test]
+    fn read_only_flat_start_defaults_to_read_only_mode_and_refuses_writing_modes_on_start_set_mode_and_resume()
+     {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, workspace_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+
+        #[cfg(windows)]
+        let prog = {
+            let ps_path = profile.path().join("gro-worker.ps1");
+            std::fs::write(&ps_path, "Start-Sleep -Seconds 30").unwrap();
+            let cmd = profile.path().join("gro-worker.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            let sh_path = profile.path().join("gro-worker.sh");
+            std::fs::write(&sh_path, "#!/bin/sh\nsleep 30\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        let transcripts = profile.path().join("transcripts");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        std::fs::write(
+            kinds_dir.join("codex.json"),
+            json!({
+                "id": "codex",
+                "name": "Codex",
+                "program": [prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" },
+                "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+                "resume": ["--resume", "{ref}"],
+                "resume_transcript": {
+                    "dir": transcripts.to_string_lossy(),
+                    "glob": "{ref}.jsonl"
+                },
+                "permission_modes": [
+                    { "id": "auto", "label": "Auto", "args": ["--sandbox", "workspace-write"] },
+                    { "id": "read-only", "label": "Read-only", "args": ["--sandbox", "read-only"] },
+                    { "id": "read-only-never", "label": "Read-only never", "args": ["--sandbox", "read-only", "--ask-for-approval", "never"] },
+                    { "id": "full-access", "label": "Full access", "args": ["--dangerously-bypass-approvals-and-sandbox"], "bypass": true }
+                ],
+                "default_permission_mode": "auto"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let make_start = |mode: Option<&str>| AgentStartParams {
+            account: None,
+            workspace: Some(workspace_id.clone()),
+            kind: "codex".to_owned(),
+            prompt: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            read_only: true,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: mode.map(str::to_owned),
+            model: None,
+            effort: None,
+            fast: None,
+            trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
+            wire_prompt: None,
+        };
+
+        // 1. Flat start with read_only: true refuses explicit writing/bypass modes.
+        for writing in ["auto", "full-access"] {
+            let err = agents
+                .start(make_start(Some(writing)), SecretGrant::Withhold("test"))
+                .unwrap_err();
+            assert_eq!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{writing}: {err}");
+        }
+
+        // 2. Flat start with read_only: true and permission_mode: None picks preferred_read_only_mode ("read-only").
+        let started = agents
+            .start(make_start(None), SecretGrant::Withhold("test"))
+            .expect("read-only start chooses preferred read-only mode");
+        assert!(started.read_only);
+        assert_eq!(started.permission_mode.as_deref(), Some("read-only"));
+
+        // 3. set_mode refuses switching a read-only session to writing/bypass modes, allows read-only modes.
+        for writing in ["auto", "full-access"] {
+            let err = agents.set_mode(&started.id, writing, false).unwrap_err();
+            assert_eq!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{writing}: {err}");
+        }
+        let switched = agents
+            .set_mode(&started.id, "read-only-never", false)
+            .expect("switching between read-only modes is allowed");
+        assert_eq!(switched.applied, ModeApplied::NextResume);
+        assert_eq!(
+            switched.session.pending_permission_mode.as_deref(),
+            Some("read-only-never")
+        );
+
+        // Stop session and create its transcript so resume_at can run.
+        agents.stop(&started.id, true).unwrap();
+        let agent_ref = started.agent_ref.clone().unwrap();
+        std::fs::write(transcripts.join(format!("{agent_ref}.jsonl")), "{}\n").unwrap();
+
+        // 4. resume_at refuses explicit writing/bypass modes on a read-only session.
+        for writing in ["auto", "full-access"] {
+            let err = agents
+                .resume_at(
+                    &started.id,
+                    Some(writing),
+                    SecretGrant::Withhold("test"),
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, codes::AGENT_MODE_UNAVAILABLE, "{writing}: {err}");
+        }
+
+        // 5. resume_at with permission_mode: None forces preferred_read_only_mode even if stored/pending mode was writing/none.
+        agents
+            .store()
+            .set_agent_session_mode(
+                &started.id,
+                &RunMode {
+                    permission_mode: Some("auto".to_owned()),
+                    source: Some(modes::SOURCE_CHOSEN.to_owned()),
+                    confirmed: true,
+                },
+            )
+            .unwrap();
+        agents
+            .store()
+            .set_agent_session_pending_mode(&started.id, Some("full-access"))
+            .unwrap();
+        let resumed = agents
+            .resume_at(&started.id, None, SecretGrant::Withhold("test"), None, None)
+            .expect("resume forces preferred read-only mode");
+        assert_eq!(resumed.permission_mode.as_deref(), Some("read-only"));
+        assert_eq!(resumed.pending_permission_mode, None);
+        agents.stop(&resumed.id, true).unwrap();
     }
 }

@@ -269,6 +269,39 @@ pub(crate) fn declared<'a>(
     Err(error)
 }
 
+/// Whether `mode_id` of `kind` is a read-only / plan mode (never a bypass or writing mode).
+pub(crate) fn is_read_only_mode(kind: &str, mode_id: &str, decl: Option<&KindDecl>) -> bool {
+    if decl
+        .and_then(|d| d.permission_mode(mode_id))
+        .is_some_and(|m| m.bypass)
+    {
+        return false;
+    }
+    if matches!(
+        (kind, mode_id),
+        ("claude", "plan") | ("codex", "read-only" | "read-only-never") | ("antigravity", "plan")
+    ) {
+        return true;
+    }
+    let lower = mode_id.to_ascii_lowercase();
+    lower.contains("plan") || lower.contains("read-only") || lower.contains("readonly")
+}
+
+/// The preferred read-only mode declared by `decl`, if any.
+pub(crate) fn preferred_read_only_mode(decl: &KindDecl) -> Option<String> {
+    for candidate in ["plan", "read-only", "read-only-never"] {
+        if decl.permission_mode(candidate).is_some()
+            && is_read_only_mode(&decl.id, candidate, Some(decl))
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    decl.permission_modes
+        .iter()
+        .find(|mode| is_read_only_mode(&decl.id, &mode.id, Some(decl)))
+        .map(|mode| mode.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -610,5 +643,69 @@ mod tests {
             "default",
             "an unreadable help keeps the first spelling"
         );
+    }
+
+    #[test]
+    fn read_only_mode_helpers_classify_and_prefer_read_only_modes() {
+        let claude =
+            KindDecl::from_json(include_str!("../kinds/claude.json")).expect("claude parses");
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
+            .expect("antigravity parses");
+        let gentle = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
+            .expect("gentle-shell parses");
+
+        assert!(is_read_only_mode("claude", "plan", Some(&claude)));
+        assert!(!is_read_only_mode("claude", "auto", Some(&claude)));
+        assert!(!is_read_only_mode("claude", "acceptEdits", Some(&claude)));
+        assert!(!is_read_only_mode(
+            "claude",
+            "bypassPermissions",
+            Some(&claude)
+        ));
+        assert!(is_read_only_mode("codex", "read-only", Some(&codex)));
+        assert!(is_read_only_mode("codex", "read-only-never", Some(&codex)));
+        assert!(!is_read_only_mode("codex", "auto", Some(&codex)));
+        assert!(!is_read_only_mode("codex", "full-access", Some(&codex)));
+        assert!(is_read_only_mode("custom", "ReadOnlyReview", None));
+        assert!(is_read_only_mode("custom", "safe-plan", None));
+
+        // Even if a mode name contains "plan", a bypass declaration is never read-only.
+        let weird_bypass = KindDecl::from_json(
+            &json!({
+                "id": "weird", "name": "Weird", "program": ["weird"],
+                "permission_modes": [
+                    { "id": "plan-bypass", "label": "Plan Bypass", "args": ["--bypass"], "bypass": true },
+                    { "id": "audit-readonly", "label": "Audit", "args": ["--audit"] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!is_read_only_mode(
+            "weird",
+            "plan-bypass",
+            Some(&weird_bypass)
+        ));
+        assert!(is_read_only_mode(
+            "weird",
+            "audit-readonly",
+            Some(&weird_bypass)
+        ));
+        assert_eq!(
+            preferred_read_only_mode(&weird_bypass).as_deref(),
+            Some("audit-readonly")
+        );
+
+        assert_eq!(preferred_read_only_mode(&claude).as_deref(), Some("plan"));
+        assert_eq!(
+            preferred_read_only_mode(&codex).as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            preferred_read_only_mode(&antigravity).as_deref(),
+            Some("plan")
+        );
+        assert_eq!(preferred_read_only_mode(&gentle), None);
     }
 }

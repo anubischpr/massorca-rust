@@ -822,6 +822,27 @@ impl Store {
         transaction.commit()?;
         Ok(removed)
     }
+
+    /// Whether `session_id` belongs to a Teamwork `orchestration_dispatches` row.
+    ///
+    /// Returns `Ok(false)` when `orchestration_dispatches` does not yet exist (pre-migration `0251` schemas).
+    pub fn is_orchestration_dispatch_session(&self, session_id: &str) -> Result<bool, StoreError> {
+        let connection = self.lock();
+        let has_table: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_dispatches')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(false);
+        }
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_dispatches WHERE session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
 }
 
 #[cfg(test)]
@@ -914,5 +935,33 @@ mod tests {
         let removed = store.delete_agent_sessions(&order).unwrap();
         assert_eq!(removed, 4);
         assert!(store.list_agent_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn is_orchestration_dispatch_session_handles_missing_and_present_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.sqlite3");
+        let store = Store::open(&db_path).unwrap();
+
+        // Pre-0251 databases without `orchestration_dispatches` return Ok(false) cleanly.
+        assert!(!store.is_orchestration_dispatch_session("sess-1").unwrap());
+
+        // When `orchestration_dispatches` exists, only matching `session_id` rows return Ok(true).
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS orchestration_dispatches (
+                id TEXT PRIMARY KEY,
+                session_id TEXT UNIQUE
+            );
+            INSERT INTO orchestration_dispatches (id, session_id) VALUES ('disp-1', 'sess-1');",
+        )
+        .unwrap();
+
+        assert!(store.is_orchestration_dispatch_session("sess-1").unwrap());
+        assert!(
+            !store
+                .is_orchestration_dispatch_session("sess-other")
+                .unwrap()
+        );
     }
 }
