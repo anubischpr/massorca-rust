@@ -54,6 +54,7 @@ fn classify_mention_token(token: &str) -> Option<InlineMentionKind> {
     if token.starts_with("@agent:") && token.len() > "@agent:".len() {
         Some(InlineMentionKind::Agent)
     } else if token.starts_with("@file:") && token.len() > "@file:".len()
+        || token.starts_with("@folder:") && token.len() > "@folder:".len()
         || token.starts_with("@project:") && token.len() > "@project:".len()
     {
         Some(InlineMentionKind::File)
@@ -94,13 +95,18 @@ impl TextArea {
                         InlinePillIcon::File(chip.label.clone()),
                         Some(format!("composer-inline-mention-file-icon-{id}").into()),
                     )
+                } else if chip.kind == MentionKind::Folder {
+                    (
+                        InlinePillIcon::Icon(IconName::Folder),
+                        Some(format!("composer-inline-mention-folder-icon-{id}").into()),
+                    )
                 } else {
                     let icon_name = match chip.kind {
                         MentionKind::Agent | MentionKind::Bot(_) => IconName::Bot,
                         MentionKind::File => IconName::File,
+                        MentionKind::Folder | MentionKind::Project => IconName::Folder,
                         MentionKind::Session => IconName::MessageSquare,
                         MentionKind::Team => IconName::Users,
-                        MentionKind::Project => IconName::Folder,
                         MentionKind::Command => IconName::Command,
                     };
                     (
@@ -113,7 +119,9 @@ impl TextArea {
                     MentionKind::Session | MentionKind::Team | MentionKind::Command => {
                         InlinePillTone::Info
                     }
-                    MentionKind::File | MentionKind::Project => InlinePillTone::Neutral,
+                    MentionKind::File | MentionKind::Folder | MentionKind::Project => {
+                        InlinePillTone::Neutral
+                    }
                 };
                 InlinePillSpec {
                     range: mention.range.clone(),

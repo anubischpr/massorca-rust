@@ -883,6 +883,7 @@ fn mention_kind_icon(
     match kind {
         MentionKind::Agent | MentionKind::Bot(_) => (IconName::Bot, palette.accent.fg.into()),
         MentionKind::File => (IconName::File, palette.text.secondary.into()),
+        MentionKind::Folder => (IconName::Folder, palette.text.secondary.into()),
         MentionKind::Session => (IconName::MessageSquare, palette.status.info_fg.into()),
         MentionKind::Team => (IconName::Users, palette.status.info_fg.into()),
         MentionKind::Project => (IconName::Folder, palette.text.secondary.into()),
@@ -893,7 +894,7 @@ fn mention_kind_icon(
 fn mention_kind_tone(kind: MentionKind) -> BadgeTone {
     match kind {
         MentionKind::Agent | MentionKind::Bot(_) => BadgeTone::Accent,
-        MentionKind::File | MentionKind::Project => BadgeTone::Neutral,
+        MentionKind::File | MentionKind::Folder | MentionKind::Project => BadgeTone::Neutral,
         MentionKind::Session | MentionKind::Team | MentionKind::Command => BadgeTone::Info,
     }
 }
@@ -929,6 +930,16 @@ fn mention_menu_row(
             .debug_selector(move || format!("composer-mention-file-icon-{index}"))
             .flex_none()
             .child(file_icon::file_glyph(&item.label, p))
+            .into_any_element()
+    } else if item.kind == MentionKind::Folder {
+        div()
+            .debug_selector(move || format!("composer-mention-folder-icon-{index}"))
+            .flex_none()
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(p.text.secondary),
+            )
             .into_any_element()
     } else {
         let (icon, icon_color) = mention_kind_icon(item.kind, p);

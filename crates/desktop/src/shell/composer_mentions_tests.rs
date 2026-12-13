@@ -542,3 +542,79 @@ fn home_start_normalizes_windows_separators_folder_basename_trailing_slash_and_o
         "fallback match must appear in the mention menu"
     );
 }
+
+#[gpui::test]
+fn folder_matches_from_file_search_render_folder_icon_and_folder_chip(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx);
+    let mut peru = project("p-peru", "perulaunch");
+    peru.path = r"D:\projects\perulaunch".to_owned();
+    rig._updates
+        .send(StoreUpdate::Resync {
+            projects: vec![peru],
+            workspaces: Vec::new(),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, _| {
+        shell.home_project = Some(crate::model::workspace_flow::ProjectChoice::Project(
+            "p-peru".to_owned(),
+        ));
+    });
+    draw(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    cx.simulate_input("@identia");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    let mut answered = false;
+    while let Some(cmd) = rig.script.next() {
+        if let BridgeCommand::Files(FileCommand::Search { params, reply }) = cmd {
+            assert_eq!(params.project.as_deref(), Some("p-peru"));
+            assert_eq!(params.query, "identia");
+            answered = true;
+            let _ = reply.send(Ok(FileSearch {
+                matches: vec![FileMatch {
+                    path: "docs/identia".to_owned(),
+                    path_lossy: false,
+                    kind: FileKind::Dir,
+                }],
+                truncated: false,
+            }));
+        }
+    }
+    assert!(answered, "file.search should run for @identia");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("composer-mention-folder-icon-0").is_some());
+    assert!(cx.debug_bounds("composer-mention-file-icon-0").is_none());
+
+    let row = cx
+        .debug_bounds("composer-mention-row-0")
+        .expect("folder suggestion row")
+        .center();
+    cx.simulate_click(row, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("composer-inline-mention-folder-icon-1")
+            .is_some()
+    );
+    rig.shell.update(cx, |shell, cx| {
+        let composer = shell.start_composer(crate::model::home_start::HOME_START, cx);
+        let c = composer.read(cx);
+        let chips = c.mention_chips();
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].kind, MentionKind::Folder);
+        assert_eq!(chips[0].detail.as_deref(), Some("Project folder"));
+        assert_eq!(c.composed_draft(cx), "@folder:docs/identia");
+    });
+}

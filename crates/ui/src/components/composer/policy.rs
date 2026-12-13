@@ -40,6 +40,7 @@ impl Ord for MentionCharacter {
 pub enum MentionKind {
     Agent,
     File,
+    Folder,
     Session,
     Bot(Option<MentionCharacter>),
     Team,
@@ -53,6 +54,7 @@ impl MentionKind {
         match self {
             Self::Agent => "Agent",
             Self::File => "File",
+            Self::Folder => "Folder",
             Self::Session => "Session",
             Self::Bot(_) => "Bot",
             Self::Team => "Team",
@@ -65,6 +67,7 @@ impl MentionKind {
         match self {
             Self::Agent => (0, None),
             Self::File => (1, None),
+            Self::Folder => (1, None),
             Self::Session => (2, None),
             Self::Bot(character) => (3, character),
             Self::Team => (4, None),

@@ -41,6 +41,7 @@ const BUBBLE_QUOTE_MAX_CHARS: usize = 180;
 pub enum UserInlineTokenKind {
     Agent(AgentKind),
     File,
+    Folder,
     Session,
     Bot,
     Project,
@@ -219,6 +220,9 @@ fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind, Option<
     }
     if let Some(path) = strip_prefix_ascii_ci(body, "file:").filter(|v| !v.is_empty()) {
         return Some((path.to_owned(), UserInlineTokenKind::File, None));
+    }
+    if let Some(path) = strip_prefix_ascii_ci(body, "folder:").filter(|v| !v.is_empty()) {
+        return Some((path.to_owned(), UserInlineTokenKind::Folder, None));
     }
     if let Some(id) = strip_prefix_ascii_ci(body, "session:").filter(|v| !v.is_empty()) {
         return Some((id.to_owned(), UserInlineTokenKind::Session, None));
@@ -423,6 +427,15 @@ fn build_inline_token_pill(
                 "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
             ))),
             "File",
+            InlinePillTone::Neutral,
+            None,
+        ),
+        UserInlineTokenKind::Folder => (
+            InlinePillIcon::Icon(IconName::Folder),
+            Some(SharedString::from(format!(
+                "transcript-inline-pill-folder-icon-{msg_id}-{pill_index}"
+            ))),
+            "Folder",
             InlinePillTone::Neutral,
             None,
         ),

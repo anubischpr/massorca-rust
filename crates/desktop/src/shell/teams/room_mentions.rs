@@ -460,9 +460,16 @@ pub(in crate::shell) fn room_mention_to_item(
         )
         .detail("Project"),
         RoomMentionKind::File | RoomMentionKind::Unknown => {
+            let kind = if mention.kind == RoomMentionKind::File
+                && (mention.insert.ends_with('/') || mention.label.ends_with('/'))
+            {
+                MentionKind::Folder
+            } else {
+                MentionKind::File
+            };
             let mut item = MentionItem::new(
                 mention.id.clone(),
-                MentionKind::File,
+                kind,
                 mention.label.clone(),
                 mention.insert.clone(),
             );

@@ -548,7 +548,7 @@ fn a_file_change_in_a_fold_opens_to_its_diff(cx: &mut TestAppContext) {
 fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
     cx: &mut TestAppContext,
 ) {
-    let sample = "Ask @agent:claude about @file:src/main.rs, @session:s-42, @bot:Mara, @project:alpha with /boost /swarm /gentle:mode; ignore https://example.com/a/b, /usr/bin/env, and foo@bar.com.";
+    let sample = "Ask @agent:claude about @file:src/main.rs, @folder:docs/identia, @session:s-42, @bot:Mara, @project:alpha with /boost /swarm /gentle:mode; ignore https://example.com/a/b, /usr/bin/env, and foo@bar.com.";
     let tokens = cards::parse_user_inline_tokens(sample);
     let summary: Vec<(cards::UserInlineTokenKind, &str, &str)> = tokens
         .iter()
@@ -566,6 +566,11 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
                 cards::UserInlineTokenKind::File,
                 "src/main.rs",
                 "@file:src/main.rs"
+            ),
+            (
+                cards::UserInlineTokenKind::Folder,
+                "docs/identia",
+                "@folder:docs/identia"
             ),
             (cards::UserInlineTokenKind::Session, "s-42", "@session:s-42"),
             (cards::UserInlineTokenKind::Bot, "Mara", "@bot:Mara"),
@@ -600,6 +605,7 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
         "transcript-inline-pill-ask-5",
         "transcript-inline-pill-ask-6",
         "transcript-inline-pill-ask-7",
+        "transcript-inline-pill-ask-8",
     ] {
         assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
     }
@@ -612,14 +618,18 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
             .is_some()
     );
     assert!(
-        cx.debug_bounds("transcript-inline-pill-icon-ask-2")
+        cx.debug_bounds("transcript-inline-pill-folder-icon-ask-2")
             .is_some()
     );
     assert!(
-        cx.debug_bounds("transcript-inline-pill-icon-ask-5")
+        cx.debug_bounds("transcript-inline-pill-icon-ask-3")
             .is_some()
     );
-    assert!(cx.debug_bounds("transcript-inline-pill-ask-8").is_none());
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-icon-ask-6")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("transcript-inline-pill-ask-9").is_none());
 
     // Selecting across inline pills and pressing Ctrl+C copies clean original text.
     let bounds = cx

@@ -2028,6 +2028,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn folder_mention_renders_folder_icon_in_menu_and_inline_pill(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("@identia");
+        cx.run_until_parked();
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(
+                vec![
+                    MentionItem::new(
+                        "docs/identia",
+                        MentionKind::Folder,
+                        "docs/identia",
+                        "@folder:docs/identia",
+                    )
+                    .detail("Project folder"),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("composer-mention-folder-icon-0").is_some());
+        assert!(cx.debug_bounds("composer-mention-file-icon-0").is_none());
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("composer-inline-mention-folder-icon-1")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("composer-inline-mention-file-icon-1")
+                .is_none()
+        );
+        composer.read_with(cx, |c, cx| {
+            let chips = c.mention_chips();
+            assert_eq!(chips.len(), 1);
+            assert_eq!(chips[0].kind, MentionKind::Folder);
+            assert_eq!(c.composed_draft(cx), "@folder:docs/identia");
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::Send("@folder:docs/identia".to_owned()))
+        );
+    }
+
+    #[gpui::test]
     fn room_configured_composer_has_no_receiver_dropdown_and_routes_via_at_mentions(
         cx: &mut TestAppContext,
     ) {

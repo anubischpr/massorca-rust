@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use gpui::{Context, Entity, EntityId};
 use massorca_protocol::methods::agents::{AgentKind, AgentSession};
-use massorca_protocol::methods::files::{FileListParams, FileSearchParams};
+use massorca_protocol::methods::files::{FileKind, FileListParams, FileSearchParams};
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_ui::components::composer::{Composer, MentionItem, MentionKind};
 
@@ -156,11 +156,18 @@ struct MentionFetchContext {
     query: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MentionFileEntry {
+    path: String,
+    is_dir: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScopedKind {
     All,
     Agent,
     File,
+    Folder,
     Session,
 }
 
@@ -171,6 +178,8 @@ fn parse_query_scope(query: &str) -> (ScopedKind, String) {
         (ScopedKind::Agent, rest.trim().to_owned())
     } else if let Some(rest) = lower.strip_prefix("file:") {
         (ScopedKind::File, rest.trim().to_owned())
+    } else if let Some(rest) = lower.strip_prefix("folder:") {
+        (ScopedKind::Folder, rest.trim().to_owned())
     } else if let Some(rest) = lower.strip_prefix("session:") {
         (ScopedKind::Session, rest.trim().to_owned())
     } else {
@@ -238,7 +247,10 @@ impl Shell {
                 exclude_session.as_deref(),
                 &query,
             );
-            let wants_files = matches!(scope, ScopedKind::All | ScopedKind::File);
+            let wants_files = matches!(
+                scope,
+                ScopedKind::All | ScopedKind::File | ScopedKind::Folder
+            );
             let fetch = if wants_files
                 && self.service.is_some()
                 && state.connection.is_connected()
@@ -288,7 +300,7 @@ impl Shell {
                     ..
                 } => (String::new(), Some(id.clone()), fallback_workspace.clone()),
             };
-            let paths: Vec<String> = match fetch {
+            let entries: Vec<MentionFileEntry> = match fetch {
                 FileFetch::List => match service
                     .file_list(FileListParams {
                         workspace,
@@ -298,7 +310,14 @@ impl Shell {
                     })
                     .await
                 {
-                    Ok(list) => list.entries.into_iter().map(|entry| entry.name).collect(),
+                    Ok(list) => list
+                        .entries
+                        .into_iter()
+                        .map(|entry| MentionFileEntry {
+                            path: entry.name,
+                            is_dir: entry.kind == FileKind::Dir,
+                        })
+                        .collect(),
                     Err(refusal)
                         if refusal.code()
                             == Some(massorca_protocol::codes::REQUEST_INVALID_PARAMS)
@@ -312,7 +331,15 @@ impl Shell {
                                 limit: Some(12),
                             })
                             .await
-                            .map(|list| list.entries.into_iter().map(|entry| entry.name).collect())
+                            .map(|list| {
+                                list.entries
+                                    .into_iter()
+                                    .map(|entry| MentionFileEntry {
+                                        path: entry.name,
+                                        is_dir: entry.kind == FileKind::Dir,
+                                    })
+                                    .collect()
+                            })
                             .unwrap_or_default()
                     }
                     Err(_) => Vec::new(),
@@ -326,7 +353,14 @@ impl Shell {
                     })
                     .await
                 {
-                    Ok(found) => found.matches.into_iter().map(|m| m.path).collect(),
+                    Ok(found) => found
+                        .matches
+                        .into_iter()
+                        .map(|m| MentionFileEntry {
+                            path: m.path,
+                            is_dir: m.kind == FileKind::Dir,
+                        })
+                        .collect(),
                     Err(refusal)
                         if refusal.code()
                             == Some(massorca_protocol::codes::REQUEST_INVALID_PARAMS)
@@ -340,7 +374,16 @@ impl Shell {
                                 limit: Some(12),
                             })
                             .await
-                            .map(|found| found.matches.into_iter().map(|m| m.path).collect())
+                            .map(|found| {
+                                found
+                                    .matches
+                                    .into_iter()
+                                    .map(|m| MentionFileEntry {
+                                        path: m.path,
+                                        is_dir: m.kind == FileKind::Dir,
+                                    })
+                                    .collect()
+                            })
                             .unwrap_or_default()
                     }
                     Err(_) => Vec::new(),
@@ -355,7 +398,7 @@ impl Shell {
                 query,
             };
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_composer_mention_files(&fetch_ctx, &paths, composer, cx);
+                shell.finish_composer_mention_files(&fetch_ctx, &entries, composer, cx);
             });
         })
         .detach();
@@ -364,7 +407,7 @@ impl Shell {
     fn finish_composer_mention_files(
         &mut self,
         ctx: &MentionFetchContext,
-        service_files: &[String],
+        service_files: &[MentionFileEntry],
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
@@ -390,18 +433,23 @@ impl Shell {
                 (ScopedKind::File, needle) => {
                     format!("file:{}", ctx.file_target.normalize_file_needle(&needle))
                 }
+                (ScopedKind::Folder, needle) => {
+                    format!("folder:{}", ctx.file_target.normalize_file_needle(&needle))
+                }
                 (ScopedKind::All, needle) => ctx.file_target.normalize_file_needle(&needle),
                 _ => ctx.query.clone(),
+            };
+            let (file_origin, folder_origin) = match ctx.file_target {
+                MentionFileTarget::Workspace(_) => ("Workspace file", "Workspace folder"),
+                MentionFileTarget::Project { .. } => ("Project file", "Project folder"),
             };
             build_mention_suggestions_with_origin(
                 &state.agent_kinds,
                 &state.agents,
                 git_status,
                 service_files,
-                match ctx.file_target {
-                    MentionFileTarget::Workspace(_) => "Workspace file",
-                    MentionFileTarget::Project { .. } => "Project file",
-                },
+                file_origin,
+                folder_origin,
                 ctx.exclude_session.as_deref(),
                 &effective_query,
             )
@@ -489,12 +537,12 @@ pub(super) fn build_slash_command_suggestions(query: &str) -> Vec<MentionItem> {
         .collect()
 }
 
-/// Builds typed `@` mention suggestions across agents, workspace/project files, and past/active sessions.
-pub(super) fn build_mention_suggestions(
+/// Builds typed `@` mention suggestions across agents, workspace/project files & folders, and past/active sessions.
+fn build_mention_suggestions(
     kinds: &[AgentKind],
     sessions: &[AgentSession],
     git_status: Option<&GitStatus>,
-    service_files: &[String],
+    service_files: &[MentionFileEntry],
     exclude_session: Option<&str>,
     query: &str,
 ) -> Vec<MentionItem> {
@@ -504,17 +552,23 @@ pub(super) fn build_mention_suggestions(
         git_status,
         service_files,
         "Workspace file",
+        "Workspace folder",
         exclude_session,
         query,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps pure mention suggestion builder decoupled from Shell state"
+)]
 fn build_mention_suggestions_with_origin(
     kinds: &[AgentKind],
     sessions: &[AgentSession],
     git_status: Option<&GitStatus>,
-    service_files: &[String],
+    service_files: &[MentionFileEntry],
     file_origin: &'static str,
+    folder_origin: &'static str,
     exclude_session: Option<&str>,
     query: &str,
 ) -> Vec<MentionItem> {
@@ -549,34 +603,48 @@ fn build_mention_suggestions_with_origin(
         }
     }
 
-    if matches!(scope, ScopedKind::All | ScopedKind::File) {
+    if matches!(
+        scope,
+        ScopedKind::All | ScopedKind::File | ScopedKind::Folder
+    ) {
         let mut seen_files = BTreeSet::new();
-        let mut file_candidates: Vec<(&str, &'static str)> = Vec::new();
-        for path in service_files {
-            if seen_files.insert(path.as_str()) {
-                file_candidates.push((path.as_str(), file_origin));
+        let mut file_candidates: Vec<(&str, &'static str, bool)> = Vec::new();
+        for entry in service_files {
+            if seen_files.insert(entry.path.as_str()) {
+                let origin = if entry.is_dir {
+                    folder_origin
+                } else {
+                    file_origin
+                };
+                file_candidates.push((entry.path.as_str(), origin, entry.is_dir));
             }
         }
         if let Some(status) = git_status {
             for entry in &status.entries {
                 if seen_files.insert(entry.path.as_str()) {
-                    file_candidates.push((entry.path.as_str(), "Changed file"));
+                    let is_dir = entry.path.ends_with('/');
+                    let origin = if is_dir {
+                        folder_origin
+                    } else {
+                        "Changed file"
+                    };
+                    file_candidates.push((entry.path.as_str(), origin, is_dir));
                 }
             }
         }
-        for (path, origin) in file_candidates
+        for (path, origin, is_dir) in file_candidates
             .into_iter()
-            .filter(|(path, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
+            .filter(|(_, _, is_dir)| scope != ScopedKind::Folder || *is_dir)
+            .filter(|(path, _, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
             .take(MAX_FILE_MENTIONS)
         {
+            let (kind, insert) = if is_dir {
+                (MentionKind::Folder, format!("@folder:{path}"))
+            } else {
+                (MentionKind::File, format!("@file:{path}"))
+            };
             items.push(
-                MentionItem::new(
-                    path.to_owned(),
-                    MentionKind::File,
-                    path.to_owned(),
-                    format!("@file:{path}"),
-                )
-                .detail(origin),
+                MentionItem::new(path.to_owned(), kind, path.to_owned(), insert).detail(origin),
             );
         }
     }
@@ -651,7 +719,20 @@ mod tests {
         archived.archived = true;
         archived.title = Some("Old auth".to_owned());
 
-        let files = vec!["src/auth.rs".to_owned(), "README.md".to_owned()];
+        let files = vec![
+            MentionFileEntry {
+                path: "src/auth.rs".to_owned(),
+                is_dir: false,
+            },
+            MentionFileEntry {
+                path: "docs/identia".to_owned(),
+                is_dir: true,
+            },
+            MentionFileEntry {
+                path: "README.md".to_owned(),
+                is_dir: false,
+            },
+        ];
         let all = build_mention_suggestions(
             &kinds,
             &[s1.clone(), s2.clone(), archived.clone()],
@@ -669,6 +750,12 @@ mod tests {
             all.iter()
                 .any(|item| item.kind == MentionKind::File && item.id == "src/auth.rs")
         );
+        assert!(all.iter().any(|item| {
+            item.kind == MentionKind::Folder
+                && item.id == "docs/identia"
+                && item.insert == "@folder:docs/identia"
+                && item.detail.as_deref() == Some("Workspace folder")
+        }));
         assert!(
             all.iter()
                 .any(|item| item.kind == MentionKind::Session && item.id == "s-auth")
@@ -690,7 +777,7 @@ mod tests {
 
         let scoped_file = build_mention_suggestions(
             &kinds,
-            &[s1, s2, archived],
+            &[s1.clone(), s2.clone(), archived.clone()],
             None,
             &files,
             Some("s-current"),
@@ -699,6 +786,19 @@ mod tests {
         assert_eq!(scoped_file.len(), 1);
         assert_eq!(scoped_file[0].kind, MentionKind::File);
         assert_eq!(scoped_file[0].id, "src/auth.rs");
+
+        let scoped_folder = build_mention_suggestions(
+            &kinds,
+            &[s1, s2, archived],
+            None,
+            &files,
+            Some("s-current"),
+            "folder:identia",
+        );
+        assert_eq!(scoped_folder.len(), 1);
+        assert_eq!(scoped_folder[0].kind, MentionKind::Folder);
+        assert_eq!(scoped_folder[0].id, "docs/identia");
+        assert_eq!(scoped_folder[0].insert, "@folder:docs/identia");
     }
 
     #[test]
