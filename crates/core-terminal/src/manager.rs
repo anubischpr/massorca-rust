@@ -178,6 +178,7 @@ pub struct TerminalInfo {
     pub shell: String,
     pub cwd: String,
     pub created_at_ms: i64,
+    pub last_output_at_ms: Option<i64>,
     pub exit: Option<ExitRecord>,
     /// Set at creation for a run that got vault secrets, and never cleared.
     pub holds_secrets: bool,
@@ -954,6 +955,8 @@ struct Core {
     held: VecDeque<HeldQuery>,
     /// Set by `close` before the kill, so a waiter reports the terminal gone rather than exited.
     closing: bool,
+    /// Timestamp (`now_ms()`) of the last non-empty PTY output chunk ingested.
+    last_output_at_ms: Option<i64>,
 }
 
 /// A cursor query an attached client may still answer.
@@ -977,6 +980,7 @@ impl Core {
             queries: QueryScanner::default(),
             held: VecDeque::new(),
             closing: false,
+            last_output_at_ms: None,
         }
     }
 
@@ -1013,6 +1017,9 @@ impl Core {
     /// replies to queries no attached emulator can answer, colours from `theme`; they are
     /// written after the lock is released.
     fn ingest(&mut self, chunk: &[u8], theme: TerminalTheme) -> Vec<u8> {
+        if !chunk.is_empty() {
+            self.last_output_at_ms = Some(now_ms());
+        }
         let mut replies = Vec::new();
         let mut fed = 0;
         for (index, &byte) in chunk.iter().enumerate() {
@@ -1190,6 +1197,7 @@ impl Terminal {
             shell: self.shell.clone(),
             cwd: self.cwd.clone(),
             created_at_ms: self.created_at_ms,
+            last_output_at_ms: core.last_output_at_ms,
             exit,
             holds_secrets: self.holds_secrets,
             git_credential_guard: self.git_credential_guard,
@@ -1860,6 +1868,17 @@ mod tests {
         }
         assert_eq!(seen.last().copied().flatten(), Some(true), "{seen:?}");
         manager.kill(&info.id, true).expect("kill");
+    }
+
+    #[test]
+    fn core_last_output_at_ms_starts_none_and_updates_on_non_empty_ingest() {
+        use super::TerminalTheme;
+        let mut core = core_with(&[]);
+        assert_eq!(core.last_output_at_ms, None);
+        assert!(core.ingest(b"", TerminalTheme::Dark).is_empty());
+        assert_eq!(core.last_output_at_ms, None);
+        assert!(core.ingest(b"hello", TerminalTheme::Dark).is_empty());
+        assert!(core.last_output_at_ms.is_some());
     }
 
     /// A shell that exits while a background process still holds its terminal: the reader

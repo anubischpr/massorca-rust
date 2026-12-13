@@ -213,6 +213,8 @@ pub struct WireTerminalInfo {
     pub cwd: String,
     pub created_at_ms: i64,
     #[serde(default)]
+    pub last_output_at_ms: Option<i64>,
+    #[serde(default)]
     pub exit: Option<WireExitRecord>,
     #[serde(default)]
     pub holds_secrets: bool,
@@ -234,6 +236,7 @@ impl From<TerminalInfo> for WireTerminalInfo {
             shell: v.shell,
             cwd: v.cwd,
             created_at_ms: v.created_at_ms,
+            last_output_at_ms: v.last_output_at_ms,
             exit: v.exit.map(Into::into),
             holds_secrets: v.holds_secrets,
             git_credential_guard: v.git_credential_guard,
@@ -255,6 +258,7 @@ impl From<WireTerminalInfo> for TerminalInfo {
             shell: v.shell,
             cwd: v.cwd,
             created_at_ms: v.created_at_ms,
+            last_output_at_ms: v.last_output_at_ms,
             exit: v.exit.map(Into::into),
             holds_secrets: v.holds_secrets,
             git_credential_guard: v.git_credential_guard,
@@ -590,5 +594,37 @@ pub fn body_to_error(body: ErrorBody) -> TerminalError {
             TerminalError::Spawn(str_field("detail").unwrap_or(body.message))
         }
         _ => TerminalError::Io(io::Error::other(body.message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_terminal_info_defaults_last_output_at_ms_for_older_peers() {
+        let legacy_json = serde_json::json!({
+            "id": "term-1",
+            "workspace_id": "ws-1",
+            "state": "live",
+            "cols": 80,
+            "rows": 24,
+            "shell": "sh",
+            "cwd": "/tmp",
+            "created_at_ms": 1000,
+            "path_source": "inherited"
+        });
+        let decoded: WireTerminalInfo =
+            serde_json::from_value(legacy_json).expect("decode legacy wire terminal info");
+        assert_eq!(decoded.last_output_at_ms, None);
+        let info: TerminalInfo = decoded.into();
+        assert_eq!(info.last_output_at_ms, None);
+
+        let mut with_ts = info;
+        with_ts.last_output_at_ms = Some(2345);
+        let wire = WireTerminalInfo::from(with_ts);
+        let roundtrip: WireTerminalInfo =
+            serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(roundtrip.last_output_at_ms, Some(2345));
     }
 }

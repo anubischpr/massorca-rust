@@ -789,6 +789,7 @@ mod tests {
             shell: "sh".to_owned(),
             cwd: String::new(),
             created_at_ms: 0,
+            last_output_at_ms: None,
             exit: None,
             holds_secrets: false,
             git_credential_guard: false,
