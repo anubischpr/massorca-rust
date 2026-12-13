@@ -300,14 +300,8 @@ impl Render for QuestionCardView {
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(pill_radius))
-                        .border_1()
-                        .border_color(if checked {
-                            p.border.strong
-                        } else {
-                            TRANSPARENT
-                        })
                         .bg(if checked {
-                            p.fill.selected_raised
+                            p.accent.subtle_raised
                         } else {
                             TRANSPARENT
                         })
@@ -315,7 +309,7 @@ impl Render for QuestionCardView {
                             row.cursor(CursorStyle::PointingHand)
                                 .hover(|style| {
                                     if checked {
-                                        style.bg(p.fill.selected_raised)
+                                        style.bg(p.accent.subtle_raised)
                                     } else {
                                         style.bg(p.fill.hover_raised)
                                     }
@@ -394,14 +388,8 @@ impl Render for QuestionCardView {
                     .px(px(12.0))
                     .py(px(2.0))
                     .rounded(px(RADIUS_FULL))
-                    .border_1()
-                    .border_color(if custom_non_empty {
-                        p.border.strong
-                    } else {
-                        TRANSPARENT
-                    })
                     .bg(if custom_non_empty {
-                        p.fill.selected_raised
+                        p.accent.subtle_raised
                     } else {
                         TRANSPARENT
                     })
@@ -605,12 +593,12 @@ fn number_badge(number: usize, show_check: bool, active: bool, p: Palette) -> Di
         .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(if active {
-            p.border.strong
+            p.accent.r#default
         } else {
             p.border.subtle
         })
         .bg(if active {
-            p.accent.subtle_raised
+            p.accent.r#default
         } else {
             p.surface.sunken
         })
@@ -622,12 +610,12 @@ fn number_badge(number: usize, show_check: bool, active: bool, p: Palette) -> Di
         badge.child(
             Icon::new(IconName::Check)
                 .size(IconSize::XSmall)
-                .color(p.accent.fg),
+                .color(p.text.on_accent),
         )
     } else {
         badge
             .text_color(if active {
-                p.accent.fg
+                p.text.on_accent
             } else {
                 p.text.secondary
             })
