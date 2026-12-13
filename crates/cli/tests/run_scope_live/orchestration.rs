@@ -257,6 +257,7 @@ fn teamwork_run_scope_refuses_cross_project_dispatch_rotate_and_phase() {
             "teamwork",
             "--workspace",
             &ws_a_id,
+            "--no-auto-dispatch",
         ],
     );
     let run_a_id = id_of(&created_a["run"]);

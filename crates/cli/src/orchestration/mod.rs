@@ -133,6 +133,9 @@ pub struct RunCreateArgs {
     /// Integrity mode (`fast`, `balanced`, or `strict`).
     #[arg(long, value_enum, value_name = "INTEGRITY")]
     pub integrity_mode: Option<IntegrityArg>,
+    /// Disable automatic supervisor task dispatch for this Run.
+    #[arg(long)]
+    pub no_auto_dispatch: bool,
     #[command(flatten)]
     pub request: RequestArgs,
 }
@@ -634,6 +637,7 @@ impl From<IntegrityArg> for IntegrityMode {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum PhaseArg {
     Planning,
+    #[value(alias = "awaiting_plan_approval")]
     AwaitingPlanApproval,
     Running,
     Paused,
@@ -661,6 +665,7 @@ pub enum PauseReasonArg {
     User,
     Quota,
     Gate,
+    #[value(alias = "circuit_breaker")]
     CircuitBreaker,
 }
 
@@ -706,6 +711,7 @@ pub enum RoleArg {
     Critic,
     Challenger,
     Auditor,
+    #[value(alias = "success_auditor")]
     SuccessAuditor,
 }
 
@@ -726,6 +732,7 @@ impl From<RoleArg> for OrchestrationRole {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum MessageKindArg {
     Chat,
+    #[value(alias = "worker_done")]
     WorkerDone,
     Question,
     Answer,
@@ -750,10 +757,13 @@ impl From<MessageKindArg> for MessageKind {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum GateTypeArg {
+    #[value(alias = "plan_approval")]
     PlanApproval,
     Escalation,
+    #[value(alias = "merge_conflict")]
     MergeConflict,
     Ask,
+    #[value(alias = "success_audit")]
     SuccessAudit,
 }
 
@@ -795,8 +805,11 @@ pub enum ArtifactKindArg {
     Plan,
     Spec,
     Handoff,
+    #[value(alias = "audit_report")]
     AuditReport,
+    #[value(alias = "success_audit")]
     SuccessAudit,
+    #[value(alias = "diff_summary")]
     DiffSummary,
     Note,
 }
@@ -1007,6 +1020,7 @@ pub async fn execute(
                 mode: args.mode.map(OrchestrationMode::from),
                 integrity_mode: args.integrity_mode.map(IntegrityMode::from),
                 config: None,
+                auto_dispatch: args.no_auto_dispatch.then_some(false),
                 request_id: Some(request.clone()),
             };
             let created = client
