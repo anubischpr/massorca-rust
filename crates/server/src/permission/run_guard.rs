@@ -101,8 +101,6 @@ const SCOPED: &[&str] = &[
     "git.unstage",
     // Hosted reviews (pull or merge requests), by `workspace`.
     "hosted_review.create",
-    // Orchestration bindings, by `terminal`.
-    "orchestration.run_use",
     // Projects, by `project`.
     "project.init_git",
     "project.remove",
@@ -195,11 +193,6 @@ const READS: &[&str] = &[
     "marketplace.catalog.audit",
     "marketplace.service.status",
     "network.status",
-    "orchestration.request_show",
-    "orchestration.run_current",
-    "orchestration.run_list",
-    "orchestration.run_show",
-    "orchestration.task_list",
     "project.components.list",
     "project.folders.list",
     "project.inspect",
@@ -283,8 +276,40 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the automation's old and new project",
     ),
     (
+        "orchestration.request_show",
+        "the handler checks the receipt's run via require_run_scope and refuses host-wide reset receipts for runs",
+    ),
+    (
         "orchestration.run_create",
-        "the handler checks the terminal it binds, when it names one",
+        "the handler resolves project/workspace from params, terminal, or session_id and checks require_run_scope",
+    ),
+    (
+        "orchestration.run_current",
+        "the handler checks the terminal/session_id and bound run via require_run_scope",
+    ),
+    (
+        "orchestration.run_list",
+        "the handler filters returned runs via RunIdentity::permits",
+    ),
+    (
+        "orchestration.run_show",
+        "the handler checks the run via require_run_scope",
+    ),
+    (
+        "orchestration.run_use",
+        "the handler checks both the target run and the terminal/session_id via require_run_scope",
+    ),
+    (
+        "orchestration.task_create",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.task_list",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
+        "orchestration.task_update",
+        "the handler resolves the task's run and checks it via require_run_scope",
     ),
     (
         "task.done",
@@ -483,6 +508,7 @@ const HOST_WIDE: &[&str] = &[
     "marketplace.service.disconnect",
     "marketplace.service.gh_accounts",
     "marketplace.service.gh_switch",
+    "orchestration.reset",
     "project.add",
     "project.clone",
     "project.components.set",
@@ -518,18 +544,6 @@ const OPEN: &[(&str, &str)] = &[
     (
         "browser.navigate",
         "navigates the user's open MassOrca Desktop embedded browser tab",
-    ),
-    (
-        "orchestration.reset",
-        "Runs and their tasks are records with no workspace; they start nothing",
-    ),
-    (
-        "orchestration.task_create",
-        "a Run's task is a record with no workspace; it starts nothing",
-    ),
-    (
-        "orchestration.task_update",
-        "a Run's task is a record with no workspace; it starts nothing",
     ),
     (
         "task.create",
@@ -1255,6 +1269,35 @@ mod tests {
             assert!(
                 matches!(run_guard(method), Some(RunGuard::Handler(_))),
                 "{method}"
+            );
+        }
+    }
+
+    /// G4: orchestration.reset is host-wide (refused for runs) and every other orchestration.* method is Handler-checked.
+    #[test]
+    fn orchestration_reset_is_refused_and_other_orchestration_methods_are_handler_checked() {
+        assert_eq!(
+            run_guard("orchestration.reset"),
+            Some(RunGuard::Refused),
+            "orchestration.reset must be HOST_WIDE"
+        );
+        let err = refused("orchestration.reset", serde_json::json!({ "scope": "all" }));
+        assert_eq!(err.code, codes::PERMISSION_RUN_SCOPE);
+
+        for method in [
+            "orchestration.run_create",
+            "orchestration.run_use",
+            "orchestration.run_current",
+            "orchestration.run_list",
+            "orchestration.run_show",
+            "orchestration.task_create",
+            "orchestration.task_list",
+            "orchestration.task_update",
+            "orchestration.request_show",
+        ] {
+            assert!(
+                matches!(run_guard(method), Some(RunGuard::Handler(_))),
+                "{method} must be Handler-checked"
             );
         }
     }

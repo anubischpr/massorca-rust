@@ -28,6 +28,8 @@ use crate::target::Target;
 
 /// The variable the service sets to a terminal's id in every terminal it starts.
 pub const TERMINAL_ENV: &str = "MASSORCA_TERMINAL_ID";
+/// The variable the service sets to an agent session's id in every agent run it starts.
+pub const SESSION_ENV: &str = "MASSORCA_AGENT_SESSION";
 
 /// What the retired coordinator commands print instead of acting.
 pub const RETIRED_MESSAGE: &str = "this command is retired and does nothing; the orchestration skill is now the section Starting a child session of the massorca skill: load it and drive the run with `massorca orchestration run-create`, `task-create` and `task-update`";
@@ -78,6 +80,12 @@ pub struct RunCreateArgs {
     /// What the Run is for.
     #[arg(long, value_name = "TEXT")]
     pub title: Option<String>,
+    /// Project id, name, or path for scoping the Run.
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    /// Workspace id, name, or path for scoping the Run.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
     #[command(flatten)]
     pub request: RequestArgs,
 }
@@ -220,16 +228,40 @@ fn calling_terminal(target: &Target) -> Option<String> {
     )
 }
 
+fn calling_session(target: &Target) -> Option<String> {
+    terminal_for(
+        target,
+        std::env::var(SESSION_ENV).ok(),
+        std::env::var("MASSORCA_HOME").ok(),
+        std::env::var("MASSORCA_PROFILE").ok(),
+    )
+}
+
+fn calling_place(target: &Target) -> (Option<String>, Option<String>) {
+    let terminal = calling_terminal(target);
+    let session_id = if terminal.is_none() {
+        calling_session(target)
+    } else {
+        None
+    };
+    (terminal, session_id)
+}
+
 fn selector(target: &Target, run: RunArg) -> RunSelector {
     match run.run {
         Some(run) => RunSelector {
             run: Some(run),
             terminal: None,
+            session_id: None,
         },
-        None => RunSelector {
-            run: None,
-            terminal: calling_terminal(target),
-        },
+        None => {
+            let (terminal, session_id) = calling_place(target);
+            RunSelector {
+                run: None,
+                terminal,
+                session_id,
+            }
+        }
     }
 }
 
@@ -237,7 +269,7 @@ fn not_in_terminal(what: &str) -> CliError {
     CliError::new(
         codes::ORCHESTRATION_NOT_BOUND,
         format!(
-            "{what} needs a terminal of this service ({TERMINAL_ENV} is not set, or names another service's terminal); pass the run id instead"
+            "{what} needs a terminal or agent session of this service ({TERMINAL_ENV} and {SESSION_ENV} are not set, or name another service); pass the run id instead"
         ),
         exit::ERROR,
     )
@@ -321,9 +353,13 @@ pub async fn execute(
     match command {
         OrchestrationCommand::RunCreate(args) => {
             let request = request_id(args.request);
+            let (terminal, session_id) = calling_place(target);
             let params = RunCreateParams {
                 title: args.title,
-                terminal: calling_terminal(target),
+                terminal,
+                session_id,
+                project: args.project,
+                workspace: args.workspace,
                 request_id: Some(request.clone()),
             };
             let created = client
@@ -333,11 +369,15 @@ pub async fn execute(
             output.success(&created, &text::run_mutation(&created, "created"));
         }
         OrchestrationCommand::RunUse(args) => {
-            let terminal = calling_terminal(target).ok_or_else(|| not_in_terminal("run-use"))?;
+            let (terminal, session_id) = calling_place(target);
+            if terminal.is_none() && session_id.is_none() {
+                return Err(not_in_terminal("run-use"));
+            }
             let request = request_id(args.request);
             let params = RunUseParams {
                 run: args.run,
                 terminal,
+                session_id,
                 request_id: Some(request.clone()),
             };
             let used = client
@@ -347,10 +387,15 @@ pub async fn execute(
             output.success(&used, &text::run_mutation(&used, "bound to"));
         }
         OrchestrationCommand::RunCurrent => {
-            let terminal =
-                calling_terminal(target).ok_or_else(|| not_in_terminal("run-current"))?;
+            let (terminal, session_id) = calling_place(target);
+            if terminal.is_none() && session_id.is_none() {
+                return Err(not_in_terminal("run-current"));
+            }
             let run = client
-                .orchestration_run_current(&RunCurrentParams { terminal })
+                .orchestration_run_current(&RunCurrentParams {
+                    terminal,
+                    session_id,
+                })
                 .await
                 .map_err(call_error)?;
             output.success(&run, &[text::run_line(&run)]);

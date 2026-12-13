@@ -60,3 +60,178 @@ fn a_coordinator_run_binds_its_own_terminal_to_a_run_and_not_another_projects() 
     assert_eq!(bound["ok"], true, "{bound}");
     assert_eq!(bound["result"]["terminal"], other.as_str(), "{bound}");
 }
+
+#[test]
+fn g4_run_scope_blocks_cross_project_wipe_read_mutation_and_allows_session_fallback() {
+    let sandbox = sandbox();
+    folder_project(&sandbox, "alpha");
+    workspace(&sandbox, "alpha", "ws-alpha");
+    folder_project(&sandbox, "beta");
+    workspace(&sandbox, "beta", "ws-beta");
+
+    let run_alpha = start_run(&sandbox, KIND, "ws-alpha");
+
+    // Owner creates a run, task, and host-wide reset receipt in Project Beta.
+    let beta_term = id_of(&sandbox.json_ok("default", &["terminal", "create", "ws-beta"]));
+    let mut beta_create = sandbox.command("default");
+    beta_create
+        .env(TERMINAL_ENV, &beta_term)
+        .env("MASSORCA_PROFILE", "default")
+        .args([
+            "--json",
+            "orchestration",
+            "run-create",
+            "--title",
+            "beta-run",
+            "--request-id",
+            "req-beta-run",
+        ]);
+    let beta_run_id = id_of(&single_document(&execute(&mut beta_create))["result"]["run"]);
+    let beta_task = sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "task-create",
+            "beta-secret-task",
+            "--run",
+            &beta_run_id,
+        ],
+    );
+    let beta_task_id = id_of(&beta_task["task"]);
+    sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "reset",
+            "--scope",
+            "messages",
+            "--request-id",
+            "req-host-reset",
+        ],
+    );
+
+    // Project Alpha run operating WITHOUT MASSORCA_TERMINAL_ID falls back to MASSORCA_AGENT_SESSION.
+    let created = run_ok(
+        &sandbox,
+        &run_alpha,
+        &[
+            "orchestration",
+            "run-create",
+            "--title",
+            "alpha-session-run",
+        ],
+    );
+    assert!(
+        created.get("terminal").is_none(),
+        "no terminal bound on session fallback: {created}"
+    );
+    let alpha_run_id = id_of(&created["run"]);
+
+    let current = run_ok(&sandbox, &run_alpha, &["orchestration", "run-current"]);
+    assert_eq!(current["id"], alpha_run_id.as_str(), "{current}");
+
+    let alpha_task = run_ok(
+        &sandbox,
+        &run_alpha,
+        &["orchestration", "task-create", "alpha-task"],
+    );
+    assert_eq!(alpha_task["task"]["run_id"], alpha_run_id.as_str());
+    let listed_tasks = run_ok(&sandbox, &run_alpha, &["orchestration", "task-list"]);
+    assert_eq!(listed_tasks["tasks"].as_array().map(Vec::len), Some(1));
+
+    // run-list only surfaces Project Alpha runs.
+    let listed_runs = run_ok(&sandbox, &run_alpha, &["orchestration", "run-list"]);
+    let run_ids: Vec<&str> = listed_runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(run_ids, vec![alpha_run_id.as_str()], "{listed_runs}");
+
+    // Project Alpha run cannot wipe, show, bind, or mutate Project Beta runs/tasks/receipts.
+    let reset_err = run_refused(
+        &sandbox,
+        &run_alpha,
+        &["orchestration", "reset", "--scope", "all"],
+    );
+    assert_eq!(reset_err["code"], "permission.run_scope", "{reset_err}");
+    assert!(
+        message_of(&reset_err).contains(&run_alpha.session),
+        "{reset_err}"
+    );
+    assert!(message_of(&reset_err).contains("whole host"), "{reset_err}");
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &["orchestration", "run-show", &beta_run_id],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &["orchestration", "run-use", &beta_run_id],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &[
+                "orchestration",
+                "task-create",
+                "hijack",
+                "--run",
+                &beta_run_id,
+            ],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &["orchestration", "task-list", "--run", &beta_run_id],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &[
+                "orchestration",
+                "task-update",
+                &beta_task_id,
+                "--status",
+                "failed",
+            ],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &["orchestration", "request-show", "req-beta-run"],
+        ),
+        &run_alpha,
+    );
+    assert_scope_refusal(
+        &run_refused(
+            &sandbox,
+            &run_alpha,
+            &["orchestration", "request-show", "req-host-reset"],
+        ),
+        &run_alpha,
+    );
+
+    // Owner still sees Project Beta run and task intact.
+    let beta_shown = sandbox.json_ok("default", &["orchestration", "run-show", &beta_run_id]);
+    assert_eq!(beta_shown["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(beta_shown["tasks"][0]["status"], "pending");
+}
