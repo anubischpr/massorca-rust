@@ -9,16 +9,17 @@ use massorca_protocol::methods::agents::RunAuth;
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ORCHESTRATION_CHANGED};
 use massorca_protocol::methods::orchestration::{
     self, ArtifactKind, ArtifactList, ArtifactListParams, ArtifactMutation, ArtifactReadParams,
-    ArtifactWriteParams, AskParams, AskResult, DispatchStatus, GateCreateParams, GateList,
-    GateListParams, GateMutation, GateResolveParams, GateStatus, GateType, IntegrityMode,
+    ArtifactWriteParams, AskParams, AskResult, DispatchList, DispatchListParams, DispatchParams,
+    DispatchResult, DispatchStatus, GateCreateParams, GateList, GateListParams, GateMutation,
+    GateResolveParams, GateStatus, GateType, IntegrityMode, MAX_POINTER_PROMPT_BYTES,
     MessageAckParams, MessageKind, MessageList, MessageListParams, MessageSendParams,
     MessageSendResult, MilestoneCreateParams, MilestoneList, MilestoneListParams,
     MilestoneMutation, MilestoneStatus, MilestoneUpdateParams, OrchestrationMode,
     OrchestrationRole, OrchestrationRun, RequestReceipt, RequestShowParams, RequestState,
-    ResetParams, ResetScope, RunArtifact, RunCreateParams, RunCurrentParams, RunDetails, RunList,
-    RunMutation, RunPhase, RunPhaseParams, RunRef, RunSelector, RunTaskCreateParams, RunTaskList,
-    RunTaskListParams, RunTaskMutation, RunTaskStatus, RunTaskUpdateParams, RunUseParams,
-    WorkerDoneParams, WorkerDoneResult,
+    ResetParams, ResetScope, RotateParams, RotateResult, RunArtifact, RunCreateParams,
+    RunCurrentParams, RunDetails, RunList, RunMutation, RunPhase, RunPhaseParams, RunRef,
+    RunSelector, RunTaskCreateParams, RunTaskList, RunTaskListParams, RunTaskMutation,
+    RunTaskStatus, RunTaskUpdateParams, RunUseParams, WorkerDoneParams, WorkerDoneResult,
 };
 use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
 use massorca_protocol::{capabilities, codes};
@@ -1386,6 +1387,1042 @@ async fn teamwork_v1_and_orchestration_v2_rpcs_work_and_enforce_g4_and_fencing()
         .await;
     drop(client_a);
     drop(client_b);
+    drop(owner);
+    stop(running).await;
+}
+
+fn write_m2_kind(
+    prof: &massorca_profile::Profile,
+    name: &str,
+    log_dir: &std::path::Path,
+    gate_file: &std::path::Path,
+) {
+    let kinds_dir = prof.dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    std::fs::create_dir_all(log_dir).expect("log dir");
+    let (program, args) = if cfg!(windows) {
+        let ps_log = log_dir.to_string_lossy().replace('\'', "''");
+        let ps_gate = gate_file.to_string_lossy().replace('\'', "''");
+        let script = prof.dir().join(format!("{name}.ps1"));
+        std::fs::write(
+            &script,
+            format!(
+                "$sid = $env:MASSORCA_AGENT_SESSION\r\n\
+                 $line = $sid + '|' + $env:MASSORCA_AGENT_TOKEN + '|' + $env:MASSORCA_RUN_ID + '|' + $env:MASSORCA_TASK_ID + '|' + $env:MASSORCA_DISPATCH_ID + '|' + $env:MASSORCA_ROLE + '|' + ($args -join ' ')\r\n\
+                 Set-Content -NoNewline -LiteralPath (Join-Path '{ps_log}' ($sid + '.txt')) $line\r\n\
+                 while (-not (Test-Path -LiteralPath '{ps_gate}')) {{ Start-Sleep -Milliseconds 25 }}\r\n"
+            ),
+        )
+        .expect("ps1 script");
+        (
+            json!(["powershell"]),
+            json!(["-NoProfile", "-File", script.to_string_lossy()]),
+        )
+    } else {
+        let script = prof.dir().join(format!("{name}.sh"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s|%s|%s|%s' \"$MASSORCA_AGENT_SESSION\" \"$MASSORCA_AGENT_TOKEN\" \"$MASSORCA_RUN_ID\" \"$MASSORCA_TASK_ID\" \"$MASSORCA_DISPATCH_ID\" \"$MASSORCA_ROLE\" \"$*\" > \"{}/$MASSORCA_AGENT_SESSION.txt\"\nwhile [ ! -f \"{}\" ]; do sleep 0.025; done\n",
+                log_dir.to_string_lossy(),
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("sh script");
+        (json!(["sh"]), json!([script.to_string_lossy()]))
+    };
+    let kind = json!({
+        "id": name,
+        "name": name,
+        "program": program,
+        "args": args,
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "permission_modes": [
+            { "id": "plan", "label": "Plan", "args": ["--mode", "plan"] },
+            { "id": "auto", "label": "Auto", "args": ["--mode", "auto"] }
+        ],
+        "default_permission_mode": "auto"
+    });
+    std::fs::write(kinds_dir.join(format!("{name}.json")), kind.to_string()).expect("kind json");
+}
+
+async fn wait_for_session_log(log_dir: &std::path::Path, session_id: &str) -> String {
+    let path = log_dir.join(format!("{session_id}.txt"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && raw.contains('|')
+        {
+            return raw;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session log {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn m2_dispatch_isolation_routing_circuit_breaker_and_rotation() {
+    let home = temp_home();
+    let prof = profile(home.path(), "default");
+    let log_dir = prof.dir().join("m2_logs");
+    let gate_file = prof.dir().join("m2_gate.txt");
+    write_m2_kind(&prof, "orch-m2-kind", &log_dir, &gate_file);
+
+    let repo_dir = home.path().join("git-repo");
+    let other_dir = home.path().join("other-folder");
+    super::workspaces::git_repo(&repo_dir);
+    std::fs::create_dir_all(&other_dir).expect("other folder");
+
+    let running = start(home.path(), "default").await;
+    let owner = connect(home.path(), "default").await;
+
+    let proj_git = owner
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().into_owned(),
+            name: Some("git-repo".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("git project");
+    let proj_other = owner
+        .project_add(&ProjectAddParams {
+            path: other_dir.to_string_lossy().into_owned(),
+            name: Some("other-folder".to_owned()),
+            kind: Some(ProjectKind::Folder),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("other project");
+
+    let ws_base = owner
+        .workspace_create(&create_params(&proj_git.id, "base-ws"))
+        .await
+        .expect("base ws");
+    let ws_other = owner
+        .workspace_create(&create_params(&proj_other.id, "other-ws"))
+        .await
+        .expect("other ws");
+
+    // Start initial Orchestrator session in ws_base and connect as Principal::Run.
+    let orch_started: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-m2-kind", "workspace": ws_base.id }),
+        )
+        .await
+        .expect("start orch");
+    let orch_sid = orch_started["id"].as_str().expect("orch sid").to_owned();
+    let orch_log = wait_for_session_log(&log_dir, &orch_sid).await;
+    let orch_token = orch_log.split('|').nth(1).expect("token").to_owned();
+
+    let mut opts = client_options();
+    opts.auth = Some(RunAuth::new(orch_sid.clone(), orch_token).to_auth());
+    let coord_client = Client::connect(&prof, opts).await.expect("coord connects");
+
+    // Start an agent in other_dir to verify G4 cross-project refusal on M2 RPCs.
+    let other_started: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-m2-kind", "workspace": ws_other.id }),
+        )
+        .await
+        .expect("start other");
+    let other_sid = other_started["id"].as_str().expect("other sid").to_owned();
+    let other_log = wait_for_session_log(&log_dir, &other_sid).await;
+    let other_token = other_log.split('|').nth(1).expect("token").to_owned();
+    let mut other_opts = client_options();
+    other_opts.auth = Some(RunAuth::new(other_sid.clone(), other_token).to_auth());
+    let other_client = Client::connect(&prof, other_opts)
+        .await
+        .expect("other connects");
+
+    let run = coord_client
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("m2-run".to_owned()),
+            session_id: Some(orch_sid.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            ..Default::default()
+        })
+        .await
+        .expect("run create")
+        .run
+        .expect("run row");
+
+    coord_client
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: Some("req-m2-phase-running".to_owned()),
+        })
+        .await
+        .expect("transition m2 run to running");
+
+    let ms = coord_client
+        .orchestration_milestone_create(&MilestoneCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "M2".to_owned(),
+            goal: Some("Parallel worktrees + rotation".to_owned()),
+            seq: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("milestone")
+        .milestone
+        .expect("ms row");
+
+    let t1 = coord_client
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Implement module A".to_owned(),
+            body: Some("Write src/a.rs".to_owned()),
+            milestone_id: Some(ms.id.clone()),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/a.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("t1")
+        .task
+        .expect("t1 row");
+
+    let t2 = coord_client
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Implement module B".to_owned(),
+            body: Some("Write src/b.rs".to_owned()),
+            milestone_id: Some(ms.id.clone()),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/b.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("t2")
+        .task
+        .expect("t2 row");
+
+    let t_overlap = coord_client
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Overlap A".to_owned(),
+            milestone_id: Some(ms.id.clone()),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/a.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("t_overlap")
+        .task
+        .expect("t_overlap row");
+
+    let t_ro = coord_client
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Explore repo".to_owned(),
+            milestone_id: Some(ms.id.clone()),
+            role: Some(OrchestrationRole::Explorer),
+            ..Default::default()
+        })
+        .await
+        .expect("t_ro")
+        .task
+        .expect("t_ro row");
+
+    let t_cb = coord_client
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Flaky task".to_owned(),
+            milestone_id: Some(ms.id.clone()),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/flaky.rs".to_owned()],
+            max_attempts: Some(3),
+            ..Default::default()
+        })
+        .await
+        .expect("t_cb")
+        .task
+        .expect("t_cb row");
+
+    // 1. Dry-run & preview-preamble return DispatchPreview without creating dispatches or sessions.
+    let preview: DispatchResult = coord_client
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t1.id.clone(),
+            kind: Some("auto".to_owned()),
+            dry_run: true,
+            preview_preamble: true,
+            ..Default::default()
+        })
+        .await
+        .expect("dry run");
+    assert!(preview.dry_run);
+    assert!(preview.dispatch.is_none());
+    let prev = preview.preview.expect("preview");
+    assert_eq!(prev.kind, "orch-m2-kind");
+    let pointer = prev.pointer_prompt.expect("pointer");
+    assert!(pointer.len() < MAX_POINTER_PROMPT_BYTES);
+    assert!(!pointer.contains(['\r', '\n', '\0']));
+    assert!(
+        prev.full_prompt
+            .expect("full")
+            .contains("Implement module A")
+    );
+
+    let empty_list: DispatchList = coord_client
+        .orchestration_dispatch_list(&DispatchListParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("empty dispatch list");
+    assert!(empty_list.dispatches.is_empty());
+
+    // 2. Dispatch two parallel disjoint writing workers in isolated Git worktrees (`kind = auto`).
+    let d1 = coord_client
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t1.id.clone(),
+            request_id: Some("req-disp-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("d1")
+        .dispatch
+        .expect("d1 row");
+    let d2 = coord_client
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t2.id.clone(),
+            request_id: Some("req-disp-2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("d2")
+        .dispatch
+        .expect("d2 row");
+    assert_ne!(d1.workspace_id, d2.workspace_id);
+    assert_ne!(d1.branch, d2.branch);
+    assert!(d1.branch.as_deref().unwrap_or("").starts_with("teamwork/"));
+    assert!(std::path::Path::new(&d1.prompt_path).exists());
+
+    let d1_sid = d1.session_id.clone().expect("d1 sid");
+    let d1_log = wait_for_session_log(&log_dir, &d1_sid).await;
+    let parts: Vec<&str> = d1_log.split('|').collect();
+    assert_eq!(parts[2], run.id);
+    assert_eq!(parts[3], t1.id);
+    assert_eq!(parts[4], d1.id);
+    assert_eq!(parts[5], "worker");
+    assert!(parts[6].len() < MAX_POINTER_PROMPT_BYTES);
+
+    let d1_session: Value = owner
+        .call("agent.show", &json!({ "session": d1_sid }))
+        .await
+        .expect("show d1");
+    assert!(
+        d1_session.get("parent_id").is_none() || d1_session["parent_id"].is_null(),
+        "teamwork worker must be flat: {d1_session}"
+    );
+    assert!(
+        !d1_session["holds_secrets"].as_bool().unwrap_or(false),
+        "Principal::Run teamwork worker must not hold vault secrets: {d1_session}"
+    );
+
+    // 3. Path overlap against live writer refuses with ORCHESTRATION_PATH_OVERLAP.
+    let overlap_err = coord_client
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_overlap.id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("overlap refused");
+    assert_eq!(remote_code(&overlap_err), codes::ORCHESTRATION_PATH_OVERLAP);
+
+    // 4. Read-only explorer runs in integration workspace with read_only lock (G-RO).
+    let d_ro = coord_client
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_ro.id.clone(),
+            role: Some(OrchestrationRole::Explorer),
+            ..Default::default()
+        })
+        .await
+        .expect("d_ro")
+        .dispatch
+        .expect("d_ro row");
+    let ro_sid = d_ro.session_id.clone().expect("ro sid");
+    let ro_session: Value = owner
+        .call("agent.show", &json!({ "session": ro_sid }))
+        .await
+        .expect("show ro");
+    assert_eq!(ro_session["read_only"], true);
+    assert_eq!(ro_session["permission_mode"], "plan");
+
+    let mode_err = owner
+        .call::<_, Value>(
+            "agent.set_mode",
+            &json!({ "session": ro_sid, "permission_mode": "auto" }),
+        )
+        .await
+        .expect_err("G-RO refuses mode escalation");
+    assert_eq!(remote_code(&mode_err), codes::AGENT_MODE_UNAVAILABLE);
+
+    // 5. Orchestrator rotation writes handoff artifact, starts new Orchestrator, stops ONLY old Orchestrator,
+    //    leaving active workers d1, d2, d_ro untouched!
+    let rotated: RotateResult = owner
+        .orchestration_rotate(&RotateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            summary: Some("M2 workers active".to_owned()),
+            next_steps: Some("Wait for workers".to_owned()),
+            kind: Some("orch-m2-kind".to_owned()),
+            request_id: Some("req-rotate-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("rotate");
+    assert_eq!(rotated.new_dispatch.role, OrchestrationRole::Orchestrator);
+    let handoff = rotated.handoff_artifact.expect("handoff artifact");
+    assert_eq!(handoff.kind, ArtifactKind::Handoff);
+    assert_eq!(handoff.name, "rotation-1");
+    assert!(handoff.content.contains("M2 workers active"));
+
+    let old_orch_after: Value = owner
+        .call("agent.show", &json!({ "session": orch_sid }))
+        .await
+        .expect("old orch show");
+    assert_eq!(old_orch_after["execution"]["state"], "exited");
+
+    let d1_still_live: Value = owner
+        .call("agent.show", &json!({ "session": d1_sid }))
+        .await
+        .expect("d1 still live");
+    assert_ne!(
+        d1_still_live["execution"]["state"], "exited",
+        "rotation must NOT stop flat worker d1"
+    );
+
+    // 6. 3-strike circuit breaker + ORCHESTRATION_CIRCUIT_BROKEN refusal on dispatch.
+    let new_orch_sid = rotated.new_dispatch.session_id.expect("new orch sid");
+    for attempt in 1..=3 {
+        let disp = owner
+            .orchestration_dispatch(&DispatchParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                task: t_cb.id.clone(),
+                kind: Some("orch-m2-kind".to_owned()),
+                request_id: Some(format!("req-cb-disp-{attempt}")),
+                ..Default::default()
+            })
+            .await
+            .expect("cb dispatch")
+            .dispatch
+            .expect("cb disp row");
+        let wd = owner
+            .orchestration_worker_done(&WorkerDoneParams {
+                dispatch_id: Some(disp.id.clone()),
+                success: false,
+                error: Some(format!("boom {attempt}")),
+                request_id: Some(format!("req-cb-wd-{attempt}")),
+                ..Default::default()
+            })
+            .await
+            .expect("worker done fail");
+        if attempt == 3 {
+            assert_eq!(wd.task.as_ref().map(|t| t.circuit_broken), Some(true));
+            assert!(wd.gate.is_some());
+        }
+        if let Some(sid) = disp.session_id {
+            let _ = owner
+                .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+                .await;
+        }
+    }
+    let cb_err = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_cb.id.clone(),
+            kind: Some("orch-m2-kind".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("circuit-broken task must not dispatch");
+    assert_eq!(remote_code(&cb_err), codes::ORCHESTRATION_CIRCUIT_BROKEN);
+
+    // 7. G4 cross-project refusal on dispatch, dispatch_list, rotate.
+    assert_run_scope_refused(
+        other_client
+            .orchestration_dispatch(&DispatchParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                task: t_overlap.id.clone(),
+                ..Default::default()
+            })
+            .await,
+        "dispatch cross-project",
+    );
+    assert_run_scope_refused(
+        other_client
+            .orchestration_dispatch_list(&DispatchListParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await,
+        "dispatch_list cross-project",
+    );
+    assert_run_scope_refused(
+        other_client
+            .orchestration_rotate(&RotateParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await,
+        "rotate cross-project",
+    );
+
+    std::fs::write(&gate_file, "done").expect("gate file");
+    for sid in [
+        d1_sid,
+        d2.session_id.unwrap_or_default(),
+        ro_sid,
+        new_orch_sid,
+        other_sid,
+    ] {
+        if !sid.is_empty() {
+            let _ = owner
+                .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+                .await;
+        }
+    }
+    drop(coord_client);
+    drop(other_client);
+    drop(owner);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn m2_gate2_guards_retry_circuit_breaker_and_rotate_binding_replacement() {
+    let home = temp_home();
+    let prof = profile(home.path(), "default");
+    let log_dir = prof.dir().join("m2_gate2_logs");
+    let gate_file = prof.dir().join("m2_gate2_gate.txt");
+    write_m2_kind(&prof, "orch-m2-g2", &log_dir, &gate_file);
+
+    let proj_dir = home.path().join("g2-folder");
+    std::fs::create_dir_all(&proj_dir).expect("proj dir");
+
+    let running = start(home.path(), "default").await;
+    let owner = connect(home.path(), "default").await;
+
+    let proj = owner
+        .project_add(&ProjectAddParams {
+            path: proj_dir.to_string_lossy().into_owned(),
+            name: Some("g2-folder".to_owned()),
+            kind: Some(ProjectKind::Folder),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("proj");
+    let ws = owner
+        .workspace_create(&create_params(&proj.id, "main-ws"))
+        .await
+        .expect("ws");
+
+    let orch_started: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-m2-g2", "workspace": ws.id }),
+        )
+        .await
+        .expect("start orch");
+    let orch_sid = orch_started["id"].as_str().expect("orch sid").to_owned();
+    let _ = wait_for_session_log(&log_dir, &orch_sid).await;
+
+    // 1. task_create rejects invalid owned_paths early and normalizes `./.` -> `*`.
+    for bad in ["../escape.rs", "", "/abs/path.rs"] {
+        let err = owner
+            .orchestration_task_create(&RunTaskCreateParams {
+                selector: RunSelector {
+                    session_id: Some(orch_sid.clone()),
+                    ..Default::default()
+                },
+                title: "bad path".to_owned(),
+                owned_paths: vec![bad.to_owned()],
+                ..Default::default()
+            })
+            .await
+            .expect_err("task_create must reject invalid owned_paths");
+        assert_eq!(remote_code(&err), codes::REQUEST_INVALID_PARAMS, "{bad}");
+    }
+
+    // Create a strict Teamwork run (starts in `planning` phase).
+    let run = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("g2-strict".to_owned()),
+            session_id: Some(orch_sid.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Strict),
+            ..Default::default()
+        })
+        .await
+        .expect("run create")
+        .run
+        .expect("run row");
+
+    let t_dep = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Task A".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["./.".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("t_dep")
+        .task
+        .expect("t_dep row");
+    assert_eq!(t_dep.owned_paths, vec!["*".to_owned()]);
+
+    let t_child = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Task B".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            depends_on: vec![t_dep.id.clone()],
+            owned_paths: vec!["src/b.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("t_child")
+        .task
+        .expect("t_child row");
+
+    // 2. Dispatch refused while run is in `planning` (and later `paused`).
+    let planning_err = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_dep.id.clone(),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("dispatch refused in planning");
+    assert_eq!(
+        remote_code(&planning_err),
+        codes::ORCHESTRATION_INVALID_TRANSITION
+    );
+
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("run running");
+
+    // Dispatch refused on `pending` task with unsatisfied dependency.
+    let dep_err = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_child.id.clone(),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("dispatch refused on unsatisfied dep");
+    assert_eq!(
+        remote_code(&dep_err),
+        codes::ORCHESTRATION_INVALID_TRANSITION
+    );
+
+    // 3. Strict 3-strike circuit breaker pauses run immediately + escalation `"retry"` clears circuit breaker.
+    let mut active_sids = Vec::new();
+    for attempt in 1..=3 {
+        let disp = owner
+            .orchestration_dispatch(&DispatchParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                task: t_dep.id.clone(),
+                kind: Some("orch-m2-g2".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("dispatch attempt")
+            .dispatch
+            .expect("disp row");
+        if attempt == 1 {
+            // Dispatch refused while task is already `dispatched`.
+            let dup_err = owner
+                .orchestration_dispatch(&DispatchParams {
+                    selector: RunSelector {
+                        run: Some(run.id.clone()),
+                        ..Default::default()
+                    },
+                    task: t_dep.id.clone(),
+                    kind: Some("orch-m2-g2".to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("dispatch refused while dispatched");
+            assert_eq!(
+                remote_code(&dup_err),
+                codes::ORCHESTRATION_INVALID_TRANSITION
+            );
+        }
+        let wd = owner
+            .orchestration_worker_done(&WorkerDoneParams {
+                dispatch_id: Some(disp.id.clone()),
+                success: false,
+                error: Some(format!("fail {attempt}")),
+                ..Default::default()
+            })
+            .await
+            .expect("worker_done fail");
+        if let Some(sid) = disp.session_id {
+            let _ = owner
+                .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+                .await;
+        }
+        if attempt == 3 {
+            let gate = wd.gate.expect("escalation gate");
+            assert_eq!(gate.title, "Task failed 3 consecutive attempts");
+        }
+    }
+
+    // Strict run is now `paused` (circuit_breaker).
+    let paused_details = owner
+        .orchestration_run_show(&RunRef {
+            run: run.id.clone(),
+        })
+        .await
+        .expect("paused show");
+    assert_eq!(paused_details.run.phase, Some(RunPhase::Paused));
+
+    // Dispatch on paused run is refused with ORCHESTRATION_INVALID_TRANSITION.
+    let paused_disp_err = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_dep.id.clone(),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("dispatch refused on paused run");
+    assert_eq!(
+        remote_code(&paused_disp_err),
+        codes::ORCHESTRATION_INVALID_TRANSITION
+    );
+
+    // Resolve escalation gate with `"retry"` -> clears circuit_broken and unpauses run.
+    let esc_gate_id = paused_details
+        .gates
+        .iter()
+        .find(|g| g.gate_type == GateType::Escalation && g.status == GateStatus::Pending)
+        .expect("pending escalation gate")
+        .id
+        .clone();
+    owner
+        .orchestration_gate_resolve(&GateResolveParams {
+            gate: esc_gate_id,
+            status: GateStatus::Resolved,
+            decision: Some("retry".to_owned()),
+            resolved_by: Some("owner".to_owned()),
+            request_id: None,
+        })
+        .await
+        .expect("resolve retry");
+
+    // Task can now re-dispatch and succeed.
+    let retry_disp = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_dep.id.clone(),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("retry dispatch succeeds")
+        .dispatch
+        .expect("retry disp row");
+    if let Some(ref sid) = retry_disp.session_id {
+        active_sids.push(sid.clone());
+    }
+    owner
+        .orchestration_worker_done(&WorkerDoneParams {
+            dispatch_id: Some(retry_disp.id.clone()),
+            success: true,
+            summary: Some("fixed".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("retry worker_done succeeds");
+
+    // Dispatch refused on `completed` task.
+    let completed_err = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: t_dep.id.clone(),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("dispatch refused on completed task");
+    assert_eq!(
+        remote_code(&completed_err),
+        codes::ORCHESTRATION_INVALID_TRANSITION
+    );
+
+    // 4. Rotate replaces old orchestrator binding and refuses terminal runs.
+    let rotated = owner
+        .orchestration_rotate(&RotateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            summary: Some("rotating".to_owned()),
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("rotate succeeds");
+    let new_orch_sid = rotated
+        .new_dispatch
+        .session_id
+        .clone()
+        .expect("new orch sid");
+    active_sids.push(new_orch_sid.clone());
+
+    let old_bound_err = owner
+        .orchestration_run_current(&RunCurrentParams {
+            terminal: None,
+            session_id: Some(orch_sid.clone()),
+        })
+        .await
+        .expect_err("old orchestrator session binding must be removed");
+    assert_eq!(remote_code(&old_bound_err), codes::ORCHESTRATION_NOT_BOUND);
+
+    let new_bound = owner
+        .orchestration_run_current(&RunCurrentParams {
+            terminal: None,
+            session_id: Some(new_orch_sid.clone()),
+        })
+        .await
+        .expect("new orchestrator session must be bound");
+    assert_eq!(new_bound.id, run.id);
+
+    // Terminal run refuses rotate.
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Completed,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("complete run");
+    let terminal_rot_err = owner
+        .orchestration_rotate(&RotateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            kind: Some("orch-m2-g2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("rotate refused on completed run");
+    assert_eq!(
+        remote_code(&terminal_rot_err),
+        codes::ORCHESTRATION_INVALID_TRANSITION
+    );
+
+    // Also verify balanced mode stays `running` when another ready task remains after 3 failures.
+    let bal_run = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("g2-balanced".to_owned()),
+            workspace: Some(ws.id.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Balanced),
+            ..Default::default()
+        })
+        .await
+        .expect("bal run")
+        .run
+        .expect("bal run row");
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(bal_run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("bal running");
+    let bal_flaky = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(bal_run.id.clone()),
+                ..Default::default()
+            },
+            title: "Bal flaky".to_owned(),
+            owned_paths: vec!["a.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("bal flaky")
+        .task
+        .expect("bal flaky row");
+    let _bal_other = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(bal_run.id.clone()),
+                ..Default::default()
+            },
+            title: "Bal ready".to_owned(),
+            owned_paths: vec!["b.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("bal ready");
+    for _ in 1..=3 {
+        let disp = owner
+            .orchestration_dispatch(&DispatchParams {
+                selector: RunSelector {
+                    run: Some(bal_run.id.clone()),
+                    ..Default::default()
+                },
+                task: bal_flaky.id.clone(),
+                kind: Some("orch-m2-g2".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("bal disp")
+            .dispatch
+            .expect("bal disp row");
+        owner
+            .orchestration_worker_done(&WorkerDoneParams {
+                dispatch_id: Some(disp.id.clone()),
+                success: false,
+                error: Some("bal fail".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("bal wd");
+        if let Some(sid) = disp.session_id {
+            let _ = owner
+                .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+                .await;
+        }
+    }
+    let bal_after = owner
+        .orchestration_run_show(&RunRef { run: bal_run.id })
+        .await
+        .expect("bal show");
+    assert_eq!(bal_after.run.phase, Some(RunPhase::Running));
+
+    std::fs::write(&gate_file, "done").expect("gate file");
+    for sid in active_sids {
+        let _ = owner
+            .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+            .await;
+    }
     drop(owner);
     stop(running).await;
 }
