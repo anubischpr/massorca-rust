@@ -134,6 +134,7 @@ impl TextArea {
                     pill_selector: Some(format!("composer-inline-mention-{id}").into()),
                     icon_selector,
                     kind_selector: Some(format!("composer-inline-mention-kind-{id}").into()),
+                    click_target: None,
                 }
             })
             .collect()

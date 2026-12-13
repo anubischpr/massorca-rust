@@ -117,6 +117,7 @@ fn text_rows_draw_in_timeline_order(cx: &mut TestAppContext) {
             id: "ask".into(),
             text: "Fix the parser.".into(),
             reply_to: None,
+            annotations: Vec::new(),
         },
         prose("answer", "Reading the parser now."),
         TranscriptRow::Thinking {
@@ -593,6 +594,7 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
         id: "ask".into(),
         text: sample.into(),
         reply_to: None,
+        annotations: Vec::new(),
     }];
     let (_view, _asked, cx) = open(cx, rows, None);
 
@@ -666,6 +668,7 @@ fn user_and_assistant_messages_support_copy_reply_and_floating_selection_pill_ac
             id: "u1".into(),
             text: "First line of user ask\nSecond line of user ask".into(),
             reply_to: None,
+            annotations: Vec::new(),
         },
         prose("a1", "Alpha paragraph line one\nBeta paragraph line two"),
     ];
@@ -807,6 +810,7 @@ fn referential_quote_card_clicks_and_external_jump_highlight_target_row(cx: &mut
                 preview: "Original assistant explanation".into(),
                 is_excerpt: false,
             }),
+            annotations: Vec::new(),
         },
     ];
     let (view, _asked, cx) = open(cx, rows, None);
@@ -1343,4 +1347,217 @@ fn question_card_wraps_long_prompt_and_option_labels_inside_bounds(cx: &mut Test
         option_label_bounds.right() <= card_bounds.right(),
         "option label {option_label_bounds:?} overflows card {card_bounds:?}"
     );
+}
+
+#[test]
+fn prose_mention_parser_detects_backticked_links_and_safe_relative_file_paths() {
+    use crate::components::text_editing::layout::InlinePillTarget;
+
+    let sample = concat!(
+        "Check `src/foo.rs` and `foo.rs:42` and [`handler`](crates/ui/src/cards.rs#L88) ",
+        "and docs/guide.md:10.\n",
+        "Skip `/usr/bin/bash`, `cx.notify`, `v1.2.3`, https://example.com/src/main.rs, ",
+        "[web](https://example.com/a.rs), and ![img](assets/logo.png).\n",
+        "```\nsrc/inside_fence.rs\n```"
+    );
+    let parser = cards::ProseMentionParser {
+        msg_id: "f1",
+        descriptions: None,
+    };
+    let parsed = parse_markdown(sample, &parser);
+    let file_pills: Vec<(&str, &str, Option<InlinePillTarget>)> = parsed
+        .pills
+        .iter()
+        .map(|p| (p.name.as_ref(), p.kind.as_ref(), p.click_target.clone()))
+        .collect();
+    assert_eq!(
+        file_pills,
+        vec![
+            (
+                "src/foo.rs",
+                "",
+                Some(InlinePillTarget::File {
+                    path: "src/foo.rs".to_owned(),
+                    line: None,
+                }),
+            ),
+            (
+                "foo.rs:42",
+                "",
+                Some(InlinePillTarget::File {
+                    path: "foo.rs".to_owned(),
+                    line: Some(42),
+                }),
+            ),
+            (
+                "handler",
+                "",
+                Some(InlinePillTarget::File {
+                    path: "crates/ui/src/cards.rs".to_owned(),
+                    line: Some(88),
+                }),
+            ),
+            (
+                "docs/guide.md:10",
+                "",
+                Some(InlinePillTarget::File {
+                    path: "docs/guide.md".to_owned(),
+                    line: Some(10),
+                }),
+            ),
+        ]
+    );
+}
+
+#[gpui::test]
+fn clicking_file_pills_in_prose_and_user_messages_emits_open_file_without_kind_badge(
+    cx: &mut TestAppContext,
+) {
+    let rows = vec![
+        TranscriptRow::UserMessage {
+            id: "u-file".into(),
+            text: "Inspect @file:src/lib.rs:15".into(),
+            reply_to: None,
+            annotations: Vec::new(),
+        },
+        prose(
+            "p-file",
+            "See `src/main.rs:42` and [the router](crates/app/router.rs#L108) and docs/readme.md.",
+        ),
+    ];
+    let (_view, asked, cx) = open(cx, rows, None);
+
+    // Compact file pills omit the trailing kind badge.
+    assert!(cx.debug_bounds("transcript-inline-pill-p-file-0").is_some());
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-kind-p-file-0")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("transcript-inline-pill-p-file-1").is_some());
+    assert!(cx.debug_bounds("transcript-inline-pill-p-file-2").is_some());
+
+    // Hovering a clickable file pill updates SelectableMessage hover target (PointingHand cursor).
+    let pill0 = cx
+        .debug_bounds("transcript-inline-pill-p-file-0")
+        .expect("backticked file pill bounds");
+    cx.simulate_mouse_move(pill0.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "transcript-inline-pill-p-file-0");
+    click(cx, "transcript-inline-pill-p-file-1");
+    click(cx, "transcript-inline-pill-p-file-2");
+    click(cx, "transcript-inline-pill-u-file-0");
+
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[
+            TranscriptAction::OpenFile {
+                path: "src/main.rs".into(),
+                line: Some(42),
+            },
+            TranscriptAction::OpenFile {
+                path: "crates/app/router.rs".into(),
+                line: Some(108),
+            },
+            TranscriptAction::OpenFile {
+                path: "docs/readme.md".into(),
+                line: None,
+            },
+            TranscriptAction::OpenFile {
+                path: "src/lib.rs".into(),
+                line: Some(15),
+            },
+        ]
+    );
+}
+
+#[gpui::test]
+fn annotated_user_message_renders_comments_pill_and_floating_popover_with_dismiss(
+    cx: &mut TestAppContext,
+) {
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x50, 0x0F, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xA9, 0x8C, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let preview = ElementPreview::from_png(TINY_PNG.to_vec(), 120, 40).expect("valid png");
+    let rows = vec![
+        prose("a0", "Make any visual comments you want."),
+        TranscriptRow::UserMessage {
+            id: "u-ann".into(),
+            text: "".into(),
+            reply_to: None,
+            annotations: vec![
+                TranscriptAnnotationComment {
+                    label: "Buscar".into(),
+                    page_url: "http://localhost:3000/search".into(),
+                    page_title: Some("Search".into()),
+                    comment: "Remove the search button".into(),
+                    preview: Some(preview),
+                },
+                TranscriptAnnotationComment {
+                    label: "Input".into(),
+                    page_url: "http://localhost:3000/search".into(),
+                    page_title: Some("Search".into()),
+                    comment: "Add search icon inside input".into(),
+                    preview: None,
+                },
+            ],
+        },
+    ];
+    let (_view, _asked, cx) = open(cx, rows, None);
+
+    assert!(
+        cx.debug_bounds("transcript-annotations-pill-u-ann")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transcript-annotations-trigger-u-ann")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("transcript-comments-popover").is_none());
+
+    // Clicking the trigger opens the floating Comments window with host, accordion, cards, and preview.
+    click(cx, "transcript-annotations-trigger-u-ann");
+    assert!(cx.debug_bounds("transcript-comments-popover").is_some());
+    assert!(cx.debug_bounds("transcript-comments-host-0").is_some());
+    assert!(cx.debug_bounds("transcript-comments-accordion-0").is_some());
+    assert!(cx.debug_bounds("transcript-comments-card-0").is_some());
+    assert!(cx.debug_bounds("transcript-comments-preview-0").is_some());
+    assert!(cx.debug_bounds("transcript-comments-card-1").is_some());
+
+    // Accordion collapses and re-expands cards.
+    click(cx, "transcript-comments-accordion-0");
+    assert!(cx.debug_bounds("transcript-comments-card-0").is_none());
+    click(cx, "transcript-comments-accordion-0");
+    assert!(cx.debug_bounds("transcript-comments-card-0").is_some());
+
+    // Close button dismisses.
+    click(cx, "transcript-comments-close");
+    assert!(cx.debug_bounds("transcript-comments-popover").is_none());
+
+    // Re-open and dismiss with Escape.
+    click(cx, "transcript-annotations-trigger-u-ann");
+    assert!(cx.debug_bounds("transcript-comments-popover").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-comments-popover").is_none());
+
+    // Re-open and dismiss by clicking outside.
+    click(cx, "transcript-annotations-trigger-u-ann");
+    assert!(cx.debug_bounds("transcript-comments-popover").is_some());
+    let list_bounds = cx
+        .debug_bounds("transcript-list")
+        .expect("transcript-list bounds");
+    cx.simulate_click(
+        point(list_bounds.left() + px(8.0), list_bounds.top() + px(8.0)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-comments-popover").is_none());
 }

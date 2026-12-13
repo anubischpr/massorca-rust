@@ -1,27 +1,34 @@
 //! The transcript rows other than the approval card: messages, reasoning, tool and subagent steps, plan, diff, notices and
 //! turn footers. Each draws in the tokens of ConversationMessageList.md, AgentStatus.md and DiffView.md.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Entity, MouseButton, Pixels, SharedString, WeakEntity, Window, div, px,
+    Anchor, AnyElement, App, Bounds, Entity, FocusHandle, KeyDownEvent, MouseButton, ObjectFit,
+    Pixels, SharedString, WeakEntity, Window, anchored, canvas, deferred, div, img, px,
 };
 
 use crate::components::agent_icon::AgentKind;
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
+use crate::components::button::ButtonSize;
 use crate::components::diff_view::{DiffModel, DiffView};
+use crate::components::icon_button::IconButton;
 use crate::components::plan_view::{Plan, PlanStatus, PlanView};
-use crate::components::text_editing::layout::{InlinePillIcon, InlinePillSpec, InlinePillTone};
+use crate::components::popover::OverlayLayer;
+use crate::components::text_editing::layout::{
+    InlinePillIcon, InlinePillSpec, InlinePillTarget, InlinePillTone,
+};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
-use crate::theme::TextStyled;
+use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::{
     LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1,
     SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
+    TYPE_TITLE_SM,
 };
 
 use super::fold::Fold;
@@ -29,7 +36,9 @@ use super::selectable::{
     PillParser, SelectableMessage, SelectionExcerpt, attach_actions_bounds_probe, clamp_preview,
     message_copy_reply_actions,
 };
-use super::{NoticeLevel, StepRow, StepState, TranscriptReplyRef, TurnState};
+use super::{
+    NoticeLevel, StepRow, StepState, TranscriptAnnotationComment, TranscriptReplyRef, TurnState,
+};
 
 /// A diff in a transcript is a snippet; the Work panel opens the whole file.
 const SNIPPET_HEIGHT: f32 = 240.0;
@@ -72,7 +81,7 @@ pub fn parse_user_inline_tokens(text: &str) -> Vec<ParsedUserToken> {
             let after = &text[pos + 1..];
             let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
             let trimmed = strip_trailing_token_punct(&after[..raw_len]);
-            if let Some((display, kind, _)) = classify_at_token(trimmed) {
+            if let Some((display, kind, _raw_id, _target)) = classify_at_token(trimmed) {
                 let end = pos + 1 + trimmed.len();
                 out.push(ParsedUserToken {
                     range: pos..end,
@@ -204,7 +213,14 @@ fn resolve_agent_description(
     fallback_agent_description(kind).map(SharedString::from)
 }
 
-fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind, Option<String>)> {
+fn classify_at_token(
+    body: &str,
+) -> Option<(
+    String,
+    UserInlineTokenKind,
+    Option<String>,
+    Option<InlinePillTarget>,
+)> {
     if let Some(id) = strip_prefix_ascii_ci(body, "agent:").filter(|v| !v.is_empty()) {
         let kind = agent_kind_from_id(id);
         let display = if kind == AgentKind::Unknown {
@@ -216,22 +232,29 @@ fn classify_at_token(body: &str) -> Option<(String, UserInlineTokenKind, Option<
             display,
             UserInlineTokenKind::Agent(kind),
             Some(id.to_owned()),
+            None,
         ));
     }
-    if let Some(path) = strip_prefix_ascii_ci(body, "file:").filter(|v| !v.is_empty()) {
-        return Some((path.to_owned(), UserInlineTokenKind::File, None));
+    if let Some(raw_path) = strip_prefix_ascii_ci(body, "file:").filter(|v| !v.is_empty()) {
+        let (path, line) = split_file_ref_line(raw_path);
+        return Some((
+            raw_path.to_owned(),
+            UserInlineTokenKind::File,
+            None,
+            Some(InlinePillTarget::File { path, line }),
+        ));
     }
     if let Some(path) = strip_prefix_ascii_ci(body, "folder:").filter(|v| !v.is_empty()) {
-        return Some((path.to_owned(), UserInlineTokenKind::Folder, None));
+        return Some((path.to_owned(), UserInlineTokenKind::Folder, None, None));
     }
     if let Some(id) = strip_prefix_ascii_ci(body, "session:").filter(|v| !v.is_empty()) {
-        return Some((id.to_owned(), UserInlineTokenKind::Session, None));
+        return Some((id.to_owned(), UserInlineTokenKind::Session, None, None));
     }
     if let Some(name) = strip_prefix_ascii_ci(body, "bot:").filter(|v| !v.is_empty()) {
-        return Some((name.to_owned(), UserInlineTokenKind::Bot, None));
+        return Some((name.to_owned(), UserInlineTokenKind::Bot, None, None));
     }
     if let Some(name) = strip_prefix_ascii_ci(body, "project:").filter(|v| !v.is_empty()) {
-        return Some((name.to_owned(), UserInlineTokenKind::Project, None));
+        return Some((name.to_owned(), UserInlineTokenKind::Project, None, None));
     }
     None
 }
@@ -243,6 +266,7 @@ pub struct ParsedProseMention {
     pub display: String,
     pub kind: UserInlineTokenKind,
     pub raw_id: Option<String>,
+    pub click_target: Option<InlinePillTarget>,
 }
 
 fn bare_agent_kind(id: &str) -> Option<AgentKind> {
@@ -299,9 +323,331 @@ fn prose_closing_ticks(body: &str, ticks: usize) -> Option<usize> {
     None
 }
 
-/// Parses `@agent:`, `@file:`, `@session:`, `@bot:`, `@project:` and bare known `@<agent>`
-/// handles from Markdown prose while skipping fenced code blocks and inline backticks, and never
-/// turning `/path` tokens into command pills.
+fn has_known_file_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "mdx"
+            | "txt"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "py"
+            | "pyi"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "lock"
+            | "xml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "csv"
+            | "tsv"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "lua"
+            | "zig"
+            | "nim"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "hs"
+            | "ml"
+            | "mli"
+            | "clj"
+            | "cljs"
+            | "scala"
+            | "r"
+            | "jl"
+            | "dart"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "cmake"
+            | "mk"
+            | "diff"
+            | "patch"
+            | "log"
+            | "wasm"
+            | "wat"
+            | "wit"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
+            | "pdf"
+            | "prisma"
+            | "sol"
+    )
+}
+
+fn is_plausible_path_extension(ext_lower: &str) -> bool {
+    if has_known_file_extension(ext_lower) {
+        return true;
+    }
+    if ext_lower.len() < 2 || ext_lower.len() > 10 {
+        return false;
+    }
+    let mut chars = ext_lower.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn split_hash_line_fragment(raw: &str) -> (&str, Option<u32>) {
+    let Some((prefix, frag)) = raw.rsplit_once('#') else {
+        return (raw, None);
+    };
+    let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'));
+    if let Some(after_l) = rest {
+        let digits: String = after_l
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if !digits.is_empty()
+            && let Ok(line) = digits.parse::<u32>()
+            && line > 0
+        {
+            let tail = &after_l[digits.len()..];
+            let valid_tail = tail.is_empty()
+                || tail
+                    .strip_prefix("-L")
+                    .or_else(|| tail.strip_prefix("-l"))
+                    .or_else(|| tail.strip_prefix('-'))
+                    .is_some_and(|end| !end.is_empty() && end.chars().all(|c| c.is_ascii_digit()));
+            if valid_tail {
+                return (prefix, Some(line));
+            }
+        }
+    }
+    (raw, None)
+}
+
+fn has_file_extension(path: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && is_plausible_path_extension(&ext.to_ascii_lowercase())
+}
+
+fn split_file_ref_line(raw: &str) -> (String, Option<u32>) {
+    let (without_frag, frag_line) = split_hash_line_fragment(raw);
+    if frag_line.is_some() {
+        return (without_frag.to_owned(), frag_line);
+    }
+    if let Some((prefix, last)) = without_frag.rsplit_once(':')
+        && !last.is_empty()
+        && last.chars().all(|ch| ch.is_ascii_digit())
+    {
+        if let Some((inner_prefix, line_part)) = prefix.rsplit_once(':')
+            && !line_part.is_empty()
+            && line_part.chars().all(|ch| ch.is_ascii_digit())
+            && has_file_extension(inner_prefix)
+            && let Ok(line) = line_part.parse::<u32>()
+            && line > 0
+        {
+            return (inner_prefix.to_owned(), Some(line));
+        }
+        if has_file_extension(prefix)
+            && let Ok(line) = last.parse::<u32>()
+            && line > 0
+        {
+            return (prefix.to_owned(), Some(line));
+        }
+    }
+    (without_frag.to_owned(), None)
+}
+
+fn parse_file_token(raw: &str, require_slash: bool) -> Option<(String, Option<u32>)> {
+    if raw.is_empty()
+        || raw.starts_with(['#', '@'])
+        || raw.contains("://")
+        || strip_prefix_ascii_ci(raw, "mailto:").is_some()
+        || strip_prefix_ascii_ci(raw, "tel:").is_some()
+        || strip_prefix_ascii_ci(raw, "javascript:").is_some()
+        || strip_prefix_ascii_ci(raw, "data:").is_some()
+    {
+        return None;
+    }
+    if raw.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '?'
+                    | '|'
+                    | '"'
+                    | '\''
+                    | '='
+                    | ','
+                    | ';'
+                    | '!'
+                    | '&'
+                    | '$'
+                    | '`'
+            )
+    }) {
+        return None;
+    }
+    let (path, line) = split_file_ref_line(raw);
+    if path.is_empty()
+        || path.ends_with(['/', '\\', '.'])
+        || path
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "..")
+    {
+        // Allow leading `/` for absolute POSIX paths when `require_slash` is false, or `./` prefix.
+        let allowed_abs = !require_slash
+            && path.starts_with('/')
+            && !path.starts_with("//")
+            && !path[1..]
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "..");
+        let allowed_dot_rel = path.starts_with("./")
+            && !path[2..]
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "..");
+        if !allowed_abs && !allowed_dot_rel {
+            return None;
+        }
+    }
+    let has_slash = path.contains('/') || path.contains('\\');
+    if require_slash && !has_slash {
+        return None;
+    }
+    let file_name = path.rsplit(['/', '\\']).next()?;
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    if has_slash {
+        if !is_plausible_path_extension(&ext_lower) {
+            return None;
+        }
+    } else if !has_known_file_extension(&ext_lower) {
+        return None;
+    }
+    Some((path, line))
+}
+
+fn valid_relative_path_lead(text: &str, pos: usize) -> bool {
+    pos == 0
+        || text[..pos].chars().next_back().is_some_and(|ch| {
+            ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '_')
+        })
+}
+
+fn prose_md_link_at(text: &str, pos: usize) -> Option<(String, String, Option<u32>, usize)> {
+    if pos > 0 && text.as_bytes().get(pos - 1) == Some(&b'!') {
+        return None;
+    }
+    let rest = &text[pos..];
+    let after_open = rest.strip_prefix('[')?;
+    let close_label = after_open.find(']')?;
+    let raw_label = &after_open[..close_label];
+    if raw_label.contains('[') || raw_label.contains('\n') {
+        return None;
+    }
+    let after_label = &after_open[close_label + 1..];
+    let after_paren = after_label.strip_prefix('(')?;
+    let close_url = after_paren.find(')')?;
+    let raw_url = after_paren[..close_url].trim();
+    if raw_url.contains('\n') || raw_url.is_empty() {
+        return None;
+    }
+    let (path, line) = parse_file_token(raw_url, false)?;
+    let trimmed_label = raw_label.trim();
+    let clean_label = trimmed_label
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(trimmed_label)
+        .trim();
+    if clean_label.is_empty() {
+        return None;
+    }
+    let consumed = 1 + close_label + 1 + 1 + close_url + 1;
+    Some((clean_label.to_owned(), path, line, consumed))
+}
+
+fn bare_url_span_len(rest: &str) -> usize {
+    let raw_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let mut candidate = &rest[..raw_end];
+    while let Some(last) = candidate.chars().next_back() {
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"')
+            || (last == ')' && !candidate.contains('('))
+            || (last == ']' && !candidate.contains('['))
+        {
+            candidate = &candidate[..candidate.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    candidate.len()
+}
+
+/// Parses `@agent:`, `@file:`, `@session:`, `@bot:`, `@project:`, bare known `@<agent>` handles,
+/// backticked file/path tokens (`src/foo.rs`, `foo.rs:42`), local Markdown file links
+/// (`[label](relative/path.rs#L42)`), and safe relative paths containing `/` + file extension
+/// from Markdown prose while skipping fenced code blocks and non-file inline code.
 pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -339,6 +685,21 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
         if ch == '`' {
             let ticks = rest.chars().take_while(|c| *c == '`').count();
             if let Some(close_rel) = prose_closing_ticks(&rest[ticks..], ticks) {
+                if ticks == 1 {
+                    let inner = rest[1..1 + close_rel].trim();
+                    if let Some((path, line)) = parse_file_token(inner, false) {
+                        let end = pos + 1 + close_rel + 1;
+                        out.push(ParsedProseMention {
+                            range: pos..end,
+                            display: inner.to_owned(),
+                            kind: UserInlineTokenKind::File,
+                            raw_id: None,
+                            click_target: Some(InlinePillTarget::File { path, line }),
+                        });
+                        pos = end;
+                        continue;
+                    }
+                }
                 pos += ticks + close_rel + ticks;
                 continue;
             }
@@ -346,17 +707,50 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
             continue;
         }
 
+        if ch == '['
+            && let Some((label, path, line, consumed)) = prose_md_link_at(text, pos)
+        {
+            let end = pos + consumed;
+            out.push(ParsedProseMention {
+                range: pos..end,
+                display: label,
+                kind: UserInlineTokenKind::File,
+                raw_id: None,
+                click_target: Some(InlinePillTarget::File { path, line }),
+            });
+            pos = end;
+            continue;
+        }
+
+        if (rest.starts_with("https://")
+            || rest.starts_with("http://")
+            || rest.starts_with("file:///"))
+            && valid_relative_path_lead(text, pos)
+        {
+            let url_len = bare_url_span_len(rest);
+            let min_len = if rest.starts_with("file:///") {
+                "file:///".len()
+            } else {
+                "https://".len()
+            };
+            if url_len > min_len {
+                pos += url_len;
+                continue;
+            }
+        }
+
         if ch == '@' && valid_mention_lead(text, pos) {
             let after = &text[pos + 1..];
             let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
             let trimmed = strip_trailing_token_punct(&after[..raw_len]);
-            if let Some((display, kind, raw_id)) = classify_at_token(trimmed) {
+            if let Some((display, kind, raw_id, click_target)) = classify_at_token(trimmed) {
                 let end = pos + 1 + trimmed.len();
                 out.push(ParsedProseMention {
                     range: pos..end,
                     display,
                     kind,
                     raw_id,
+                    click_target,
                 });
                 pos = end;
                 continue;
@@ -378,10 +772,38 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
                         display: agent_kind.label().to_owned(),
                         kind: UserInlineTokenKind::Agent(agent_kind),
                         raw_id: Some(handle.to_owned()),
+                        click_target: None,
                     });
                     pos = end;
                     continue;
                 }
+            }
+        }
+
+        if !matches!(ch, '/' | '\\' | '@') && valid_relative_path_lead(text, pos) {
+            let raw_len = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
+                        )
+                })
+                .unwrap_or(rest.len());
+            let trimmed = strip_trailing_token_punct(&rest[..raw_len]).trim_end_matches('_');
+            if !trimmed.starts_with(['/', '\\'])
+                && let Some((path, line)) = parse_file_token(trimmed, true)
+            {
+                let end = pos + trimmed.len();
+                out.push(ParsedProseMention {
+                    range: pos..end,
+                    display: trimmed.to_owned(),
+                    kind: UserInlineTokenKind::File,
+                    raw_id: None,
+                    click_target: Some(InlinePillTarget::File { path, line }),
+                });
+                pos = end;
+                continue;
             }
         }
 
@@ -391,20 +813,22 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds an InlinePillSpec with optional click target, selectors, and agent description"
+)]
 fn build_inline_token_pill(
     msg_id: &str,
     display: String,
     kind: UserInlineTokenKind,
     raw_id: Option<&str>,
+    click_target: Option<InlinePillTarget>,
     range: Range<usize>,
     pill_index: usize,
     descriptions: Option<&BTreeMap<String, SharedString>>,
 ) -> InlinePillSpec {
     let pill_selector = Some(SharedString::from(format!(
         "transcript-inline-pill-{msg_id}-{pill_index}"
-    )));
-    let kind_selector = Some(SharedString::from(format!(
-        "transcript-inline-pill-kind-{msg_id}-{pill_index}"
     )));
     let icon_selector = || {
         Some(SharedString::from(format!(
@@ -421,15 +845,21 @@ fn build_inline_token_pill(
             InlinePillTone::Accent,
             resolve_agent_description(raw_id, agent, descriptions),
         ),
-        UserInlineTokenKind::File => (
-            InlinePillIcon::File(display.clone().into()),
-            Some(SharedString::from(format!(
-                "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
-            ))),
-            "File",
-            InlinePillTone::Neutral,
-            None,
-        ),
+        UserInlineTokenKind::File => {
+            let icon_path = match &click_target {
+                Some(InlinePillTarget::File { path, .. }) => path.clone(),
+                None => display.clone(),
+            };
+            (
+                InlinePillIcon::File(icon_path.into()),
+                Some(SharedString::from(format!(
+                    "transcript-inline-pill-file-icon-{msg_id}-{pill_index}"
+                ))),
+                "",
+                InlinePillTone::Neutral,
+                None,
+            )
+        }
         UserInlineTokenKind::Folder => (
             InlinePillIcon::Icon(IconName::Folder),
             Some(SharedString::from(format!(
@@ -468,6 +898,8 @@ fn build_inline_token_pill(
             None,
         ),
     };
+    let kind_selector = (!kind_label.is_empty())
+        .then(|| SharedString::from(format!("transcript-inline-pill-kind-{msg_id}-{pill_index}")));
     InlinePillSpec {
         range,
         id: SharedString::from(format!("transcript-{msg_id}-{pill_index}")),
@@ -479,6 +911,7 @@ fn build_inline_token_pill(
         pill_selector,
         icon_selector: icon_sel,
         kind_selector,
+        click_target,
     }
 }
 
@@ -504,11 +937,16 @@ impl PillParser for UserTokenParser<'_> {
         range: Range<usize>,
         pill_index: usize,
     ) -> InlinePillSpec {
+        let click_target = (item.kind == UserInlineTokenKind::File).then(|| {
+            let (path, line) = split_file_ref_line(&item.display);
+            InlinePillTarget::File { path, line }
+        });
         build_inline_token_pill(
             self.msg_id,
             item.display,
             item.kind,
             None,
+            click_target,
             range,
             pill_index,
             self.descriptions,
@@ -517,7 +955,8 @@ impl PillParser for UserTokenParser<'_> {
 }
 
 /// Markdown-safe [`PillParser`] for assistant prose (`@agent:`, `@file:`, `@session:`, `@bot:`,
-/// `@project:`, and bare known agent handles such as `@claude`, `@codex`, `@gentle-shell`).
+/// `@project:`, bare known agent handles, backticked file paths, local file links, and safe
+/// relative paths with `/` + file extension).
 pub(super) struct ProseMentionParser<'a> {
     pub(super) msg_id: &'a str,
     pub(super) descriptions: Option<&'a BTreeMap<String, SharedString>>,
@@ -544,6 +983,7 @@ impl PillParser for ProseMentionParser<'_> {
             item.display,
             item.kind,
             item.raw_id.as_deref(),
+            item.click_target,
             range,
             pill_index,
             self.descriptions,
@@ -633,16 +1073,415 @@ fn reply_quote_card(
         .into_any_element()
 }
 
-/// The person's selectable message with optional referential quote card, inline `@` / `/` pills,
-/// and always-visible Copy & Reply icon buttons.
+/// Antigravity-style header pill rendered at the top of an annotated user message bubble:
+/// `Commented on:` + `IconName::MessageSquare` + clickable `1 Comment` / `N Comments` trigger.
+fn annotations_pill(
+    msg_id: &SharedString,
+    annotations: &[TranscriptAnnotationComment],
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    on_open_comments: impl Fn(Rc<Cell<Option<Bounds<Pixels>>>>, &mut Window, &mut App) + 'static,
+    p: Palette,
+) -> AnyElement {
+    let count = annotations.len();
+    let count_label = if count == 1 {
+        "1 Comment".to_owned()
+    } else {
+        format!("{count} Comments")
+    };
+    let pill_selector = format!("transcript-annotations-pill-{msg_id}");
+    let trigger_selector = format!("transcript-annotations-trigger-{msg_id}");
+    let trigger_id = SharedString::from(format!("transcript-annotations-trigger-{msg_id}"));
+    let hover_color = p.accent.default;
+    let probe_bounds = trigger_bounds.clone();
+
+    let trigger = div()
+        .id(trigger_id)
+        .debug_selector(move || trigger_selector.clone())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .rounded(px(RADIUS_SM))
+        .px(px(SPACE_1))
+        .py(px(1.0))
+        .text_style(TYPE_BODY_SM)
+        .text_color(p.accent.fg)
+        .hover(move |style| style.text_color(hover_color).bg(p.surface.sunken))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            on_open_comments(trigger_bounds.clone(), window, cx);
+        })
+        .child(
+            Icon::new(IconName::MessageSquare)
+                .size(IconSize::XSmall)
+                .color(p.accent.fg),
+        )
+        .child(count_label);
+
+    div()
+        .relative()
+        .self_start()
+        .debug_selector(move || pill_selector.clone())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_FULL))
+        .bg(p.surface.sunken)
+        .border_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary)
+                .child("Commented on:"),
+        )
+        .child(trigger)
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    probe_bounds.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+fn annotation_display_host(url: &str, page_title: Option<&str>) -> String {
+    let trimmed = url.trim();
+    if !trimmed.is_empty() {
+        let rest = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if !authority.is_empty() {
+            return authority.to_owned();
+        }
+    }
+    if let Some(title) = page_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return title.to_owned();
+    }
+    "Browser".to_owned()
+}
+
+fn fit_comment_preview_size(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).max(24.0), (h * scale).max(20.0))
+}
+
+/// Floating `Comments` popover showing grouped host pills, collapsible comment counts,
+/// element labels, `ElementPreview` thumbnails, and comment bodies.
 #[expect(
     clippy::too_many_arguments,
-    reason = "renders user message bubble with optional quote card, highlight, selectable body, and shared actions"
+    reason = "renders the floating Comments popover overlay anchored to its user-bubble pill"
+)]
+pub(super) fn comments_popover(
+    annotations: &[TranscriptAnnotationComment],
+    trigger_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
+    collapsed_groups: &HashSet<String>,
+    focus_handle: &FocusHandle,
+    on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    on_toggle_group: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let p = theme.palette;
+
+    let mut groups: Vec<(String, Vec<(usize, &TranscriptAnnotationComment)>)> = Vec::new();
+    for (idx, ann) in annotations.iter().enumerate() {
+        let host = annotation_display_host(ann.page_url.as_ref(), ann.page_title.as_deref());
+        if let Some((_, items)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(&host))
+        {
+            items.push((idx, ann));
+        } else {
+            groups.push((host, vec![(idx, ann)]));
+        }
+    }
+
+    let mut body = div()
+        .id("transcript-comments-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(SPACE_3))
+        .pb(px(SPACE_3))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3));
+
+    for (group_idx, (host, items)) in groups.into_iter().enumerate() {
+        let collapsed = collapsed_groups.contains(&host);
+        let count = items.len();
+        let count_label = if count == 1 {
+            "1 comment".to_owned()
+        } else {
+            format!("{count} comments")
+        };
+        let host_for_toggle = host.clone();
+        let toggle_group = on_toggle_group.clone();
+        let host_pill = div()
+            .debug_selector(move || format!("transcript-comments-host-{group_idx}"))
+            .self_start()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .px(px(SPACE_2))
+            .py(px(2.0))
+            .rounded(px(RADIUS_SM))
+            .bg(p.surface.sunken)
+            .border_1()
+            .border_color(p.border.subtle)
+            .child(
+                Icon::new(IconName::Globe)
+                    .size(IconSize::XSmall)
+                    .color(p.text.tertiary),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.primary)
+                    .child(host),
+            );
+
+        let accordion = div()
+            .id(SharedString::from(format!(
+                "transcript-comments-accordion-{group_idx}"
+            )))
+            .debug_selector(move || format!("transcript-comments-accordion-{group_idx}"))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .py(px(SPACE_1))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                toggle_group(host_for_toggle.clone(), window, cx);
+            })
+            .child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(count_label),
+            )
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+                .size(IconSize::XSmall)
+                .color(p.text.tertiary),
+            );
+
+        let mut group_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(host_pill)
+            .child(accordion);
+
+        if !collapsed {
+            let mut cards_col = div().flex().flex_col().gap(px(SPACE_2));
+            for (card_idx, ann) in items {
+                let mut header_body = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.secondary)
+                            .child(ann.label.clone()),
+                    );
+                if let Some(preview) = &ann.preview {
+                    let (draw_w, draw_h) =
+                        fit_comment_preview_size(preview.width, preview.height, 292.0, 96.0);
+                    header_body = header_body.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("transcript-comments-preview-{card_idx}")
+                            })
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p(px(SPACE_1))
+                            .rounded(px(RADIUS_SM))
+                            .bg(p.surface.canvas)
+                            .border_1()
+                            .border_color(p.border.subtle)
+                            .child(
+                                img(preview.image_source())
+                                    .w(px(draw_w))
+                                    .h(px(draw_h))
+                                    .max_w(px(292.0))
+                                    .max_h(px(96.0))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
+                }
+
+                let top_row = div()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(SPACE_2))
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .flex_none()
+                            .rounded(px(RADIUS_FULL))
+                            .bg(p.border.strong),
+                    )
+                    .child(header_body);
+
+                let comment_text = ann.comment.trim();
+                let card = div()
+                    .debug_selector(move || format!("transcript-comments-card-{card_idx}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_2))
+                    .p(px(SPACE_2))
+                    .rounded(px(RADIUS_MD))
+                    .bg(p.surface.sunken)
+                    .border_1()
+                    .border_color(p.border.subtle)
+                    .child(top_row)
+                    .when(!comment_text.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.primary)
+                                .child(ann.comment.clone()),
+                        )
+                    });
+                cards_col = cards_col.child(card);
+            }
+            group_col = group_col.child(cards_col);
+        }
+
+        body = body.child(group_col);
+    }
+
+    let close_btn_cb = on_close.clone();
+    let close_key_cb = on_close.clone();
+    let close_out_cb = on_close;
+    let outside_trigger_bounds = trigger_bounds.clone();
+
+    let panel = div()
+        .id("transcript-comments-popover")
+        .debug_selector(|| "transcript-comments-popover".to_owned())
+        .occlude()
+        .track_focus(focus_handle)
+        .w(px(360.0))
+        .max_h(px(460.0))
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS_LG))
+        .bg(p.surface.overlay)
+        .border_1()
+        .border_color(p.border.default)
+        .shadow(box_shadows(theme.shadows.e2))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(move |event, window, cx| {
+            let inside_trigger = outside_trigger_bounds
+                .get()
+                .is_some_and(|b| b.contains(&event.position));
+            if !inside_trigger {
+                close_out_cb(window, cx);
+            }
+        })
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let mods = event.keystroke.modifiers;
+            if event.keystroke.key == "escape" && !mods.control && !mods.alt && !mods.platform {
+                cx.stop_propagation();
+                close_key_cb(window, cx);
+            }
+        })
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(SPACE_3))
+                .pt(px(SPACE_3))
+                .pb(px(SPACE_1))
+                .child(
+                    div()
+                        .text_style(TYPE_TITLE_SM)
+                        .text_color(p.text.primary)
+                        .child("Comments"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "transcript-comments-close".to_owned())
+                        .child(
+                            IconButton::new("transcript-comments-close-btn", IconName::X, "Close")
+                                .size(ButtonSize::Compact)
+                                .surface(Surface::Overlay)
+                                .on_click(move |window, cx| close_btn_cb(window, cx)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(SPACE_3))
+                .pb(px(SPACE_2))
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary)
+                .child("Artifact Comments"),
+        )
+        .child(body);
+
+    let layer = match trigger_bounds.get() {
+        Some(target) => anchored()
+            .attach(target, Anchor::BottomRight)
+            .anchor(Anchor::TopRight)
+            .offset(gpui::point(px(0.0), px(SPACE_2)))
+            .snap_to_window_with_margin(px(SPACE_2)),
+        None => {
+            let viewport = window.viewport_size();
+            anchored()
+                .position(gpui::point(
+                    px((f32::from(viewport.width) - 376.0).max(16.0)),
+                    px(64.0),
+                ))
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(SPACE_2))
+        }
+    };
+
+    deferred(layer.child(panel))
+        .priority(OverlayLayer::Page.priority() + 1)
+        .into_any_element()
+}
+
+/// The person's selectable message with optional referential quote card, Antigravity-style
+/// annotation pill, inline `@` / `/` pills, and always-visible Copy & Reply icon buttons.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders user message bubble with optional quote card, annotations pill, highlight, selectable body, and shared actions"
 )]
 pub(super) fn user_message_bubble(
     id: &SharedString,
     text: &SharedString,
     reply_to: Option<&TranscriptReplyRef>,
+    annotations: &[TranscriptAnnotationComment],
+    comment_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    on_open_comments: impl Fn(Rc<Cell<Option<Bounds<Pixels>>>>, &mut Window, &mut App) + 'static,
     highlight: Option<AnyElement>,
     selectable: Option<Entity<SelectableMessage>>,
     active_selection: &Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
@@ -683,6 +1522,8 @@ pub(super) fn user_message_bubble(
         actions_bounds.clone(),
     );
     let quote = reply_to.map(|reply| reply_quote_card(id, reply, on_jump, p));
+    let comments_pill = (!annotations.is_empty())
+        .then(|| annotations_pill(id, annotations, comment_trigger_bounds, on_open_comments, p));
     let bubble = div()
         .relative()
         .max_w(px(LAYOUT_CONVERSATION_READING))
@@ -696,6 +1537,7 @@ pub(super) fn user_message_bubble(
         .text_style(TYPE_CHAT)
         .text_color(p.text.primary)
         .when_some(quote, |bubble, card| bubble.child(card))
+        .when_some(comments_pill, |bubble, pill| bubble.child(pill))
         .when_some(selectable, |bubble, msg| bubble.child(msg))
         .when_some(highlight, |bubble, overlay| bubble.child(overlay));
 

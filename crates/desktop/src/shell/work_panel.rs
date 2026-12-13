@@ -3919,7 +3919,8 @@ fn side_question_body(
                 .on_action(move |action, window, cx| match action {
                     TranscriptAction::Answer { .. }
                     | TranscriptAction::Secret { .. }
-                    | TranscriptAction::AnswerQuestion { .. } => {
+                    | TranscriptAction::AnswerQuestion { .. }
+                    | TranscriptAction::OpenFile { .. } => {
                         let _ = answers.update(cx, |shell, cx| {
                             shell.answer_transcript(&for_answers, action, window, cx)
                         });

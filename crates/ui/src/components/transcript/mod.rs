@@ -1,7 +1,7 @@
 //! A chat session's transcript: the rows of its items drawn in timeline order, with the cards of X-CH-02 (approval),
 //! X-CH-05 (plan) and D-AG-03 (conversation). The owner maps the session's items to [`TranscriptRow`]s.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, Context, ElementId, Entity, FollowMode, Hsla,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, Render, SharedString,
-    Task, WeakEntity, Window, canvas, div, list, px, quad,
+    AnyElement, App, BorderStyle, Bounds, Context, ElementId, Entity, FocusHandle, FollowMode,
+    Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, Pixels, Render,
+    SharedString, Task, WeakEntity, Window, canvas, div, list, px, quad,
 };
 
+use crate::components::composer::ElementPreview;
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
@@ -41,9 +42,9 @@ mod tests;
 pub use question::{QuestionOption, QuestionRow, QuestionState, format_question_answer};
 
 pub use selectable::{
-    BubbleColors, DocShaped, MdBlock, MdInline, MdListItem, MdStyle, MdTable, MessageBubbleTone,
-    NoPills, ParseMode, ParseMode as DocParseMode, ParsedMarkdown, PillParser, QuoteBannerProps,
-    SelectableMessage, SelectableMessageConfig, SelectionExcerpt, TableAlign,
+    BubbleColors, DocShaped, FileClickHandler, MdBlock, MdInline, MdListItem, MdStyle, MdTable,
+    MessageBubbleTone, NoPills, ParseMode, ParseMode as DocParseMode, ParsedMarkdown, PillParser,
+    QuoteBannerProps, SelectableMessage, SelectableMessageConfig, SelectionExcerpt, TableAlign,
     attach_actions_bounds_probe, bubble_colors, clamp_preview, decode_file_url,
     message_copy_reply_actions, parse_markdown, parse_plain_with_pills, quote_banner_view,
     quoted_markdown_block, selection_pill_overlay,
@@ -58,6 +59,16 @@ pub struct TranscriptReplyRef {
     pub is_excerpt: bool,
 }
 
+/// Structured browser element annotation attached to a sent user message for the `Comments` popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptAnnotationComment {
+    pub label: SharedString,
+    pub page_url: SharedString,
+    pub page_title: Option<SharedString>,
+    pub comment: SharedString,
+    pub preview: Option<ElementPreview>,
+}
+
 /// One row of a transcript, as the view draws it.
 #[derive(Clone, Debug)]
 pub enum TranscriptRow {
@@ -65,6 +76,7 @@ pub enum TranscriptRow {
         id: SharedString,
         text: SharedString,
         reply_to: Option<TranscriptReplyRef>,
+        annotations: Vec<TranscriptAnnotationComment>,
     },
     Prose {
         id: SharedString,
@@ -255,6 +267,11 @@ pub enum TranscriptAction {
         question_id: SharedString,
         answer: SharedString,
     },
+    /// Open a workspace-relative or absolute file path (optionally at a 1-based line number).
+    OpenFile {
+        path: SharedString,
+        line: Option<u32>,
+    },
 }
 
 pub type TranscriptActionHandler = Rc<dyn Fn(TranscriptAction, &mut Window, &mut App)>;
@@ -406,6 +423,14 @@ fn jump_highlight_overlay(
     entity
 }
 
+struct OpenCommentsState {
+    message_id: SharedString,
+    annotations: Rc<Vec<TranscriptAnnotationComment>>,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    collapsed_groups: HashSet<String>,
+    focus_handle: FocusHandle,
+}
+
 /// The view's own state, kept by its element id: the list that places the rows, the thinking rows
 /// opened so far, and the active message selection state.
 struct TranscriptUi {
@@ -422,6 +447,7 @@ struct TranscriptUi {
     on_reach_top: Option<ReachTopHandler>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     active_selection_actions_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    open_comments: Option<OpenCommentsState>,
     highlighted: Option<HighlightedRow>,
     highlight_gen: u64,
     highlight_clear_task: Option<Task<()>>,
@@ -549,6 +575,35 @@ impl Render for TranscriptUi {
         );
         let active_for_outside = self.active_selection.clone();
         let active_for_escape = self.active_selection.clone();
+        let comments_ui_escape = ui.downgrade();
+        let comments_overlay = self.open_comments.as_ref().map(|open| {
+            let close_ui = ui.downgrade();
+            let toggle_ui = ui.downgrade();
+            cards::comments_popover(
+                &open.annotations,
+                &open.trigger_bounds,
+                &open.collapsed_groups,
+                &open.focus_handle,
+                move |_, cx| {
+                    let _ = close_ui.update(cx, |ui, cx| {
+                        ui.open_comments = None;
+                        cx.notify();
+                    });
+                },
+                move |host, _, cx| {
+                    let _ = toggle_ui.update(cx, |ui, cx| {
+                        if let Some(open) = ui.open_comments.as_mut() {
+                            if !open.collapsed_groups.remove(&host) {
+                                open.collapsed_groups.insert(host);
+                            }
+                            cx.notify();
+                        }
+                    });
+                },
+                window,
+                cx,
+            )
+        });
 
         let scroll_pill_view_key = view_key.clone();
         div()
@@ -565,18 +620,30 @@ impl Render for TranscriptUi {
             })
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let mods = event.keystroke.modifiers;
-                if event.keystroke.key == "escape"
-                    && !mods.control
-                    && !mods.alt
-                    && !mods.platform
-                    && let Some(msg) = active_for_escape
+                if event.keystroke.key == "escape" && !mods.control && !mods.alt && !mods.platform {
+                    let closed_comments = comments_ui_escape
+                        .update(cx, |ui, cx| {
+                            if ui.open_comments.take().is_some() {
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if closed_comments {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some(msg) = active_for_escape
                         .borrow()
                         .as_ref()
                         .and_then(|weak| weak.upgrade())
-                    && msg.read(cx).selected_text().is_some()
-                {
-                    msg.update(cx, |msg, cx| msg.clear_selection(cx));
-                    cx.stop_propagation();
+                        && msg.read(cx).selected_text().is_some()
+                    {
+                        msg.update(cx, |msg, cx| msg.clear_selection(cx));
+                        cx.stop_propagation();
+                    }
                 }
             })
             .child(
@@ -656,6 +723,7 @@ impl Render for TranscriptUi {
                 ))
             })
             .when_some(pill, |root, pill| root.child(pill))
+            .when_some(comments_overlay, |root, overlay| root.child(overlay))
     }
 }
 
@@ -831,6 +899,7 @@ impl RenderOnce for TranscriptView {
                 on_reach_top: None,
                 active_selection: Rc::new(RefCell::new(None)),
                 active_selection_actions_bounds: Rc::new(RefCell::new(None)),
+                open_comments: None,
                 highlighted: None,
                 highlight_gen: 0,
                 highlight_clear_task: None,
@@ -1030,15 +1099,41 @@ fn render_row(
 ) -> AnyElement {
     let expanded = ui.read(cx).expanded.contains(row.id());
     match row {
-        TranscriptRow::UserMessage { id, text, reply_to } => {
-            let (view_key, active_selection, actions_bounds) = {
+        TranscriptRow::UserMessage {
+            id,
+            text,
+            reply_to,
+            annotations,
+        } => {
+            let (view_key, active_selection, actions_bounds, active_comment_bounds) = {
                 let ui_ref = ui.read(cx);
+                let bounds = ui_ref
+                    .open_comments
+                    .as_ref()
+                    .filter(|open| open.message_id == *id)
+                    .map(|open| open.trigger_bounds.clone())
+                    .unwrap_or_else(|| Rc::new(Cell::new(None)));
                 (
                     ui_ref.view_key.clone(),
                     ui_ref.active_selection.clone(),
                     ui_ref.active_selection_actions_bounds.clone(),
+                    bounds,
                 )
             };
+            let file_click: Option<FileClickHandler> = on_action.clone().map(|handler| {
+                Rc::new(
+                    move |path: String, line: Option<u32>, window: &mut Window, cx: &mut App| {
+                        handler(
+                            TranscriptAction::OpenFile {
+                                path: path.into(),
+                                line,
+                            },
+                            window,
+                            cx,
+                        );
+                    },
+                ) as FileClickHandler
+            });
             let selectable = (!text.is_empty()).then(|| {
                 let desc_fp = descriptions_fingerprint(agent_descriptions);
                 let parser = UserTokenParser {
@@ -1087,15 +1182,43 @@ fn render_row(
                         None,
                         cx,
                     );
+                    msg.set_on_file_click(file_click);
                 });
                 entity
             });
             let reply_handler = on_action.clone();
             let jump_ui = ui.downgrade();
+            let comments_ui = ui.downgrade();
+            let comments_msg_id = id.clone();
+            let comments_data = Rc::new(annotations.clone());
             cards::user_message_bubble(
                 id,
                 text,
                 reply_to.as_ref(),
+                annotations,
+                active_comment_bounds,
+                move |trigger_bounds, window, cx| {
+                    let _ = comments_ui.update(cx, |ui, cx| {
+                        let same_open = ui
+                            .open_comments
+                            .as_ref()
+                            .is_some_and(|open| open.message_id == comments_msg_id);
+                        if same_open {
+                            ui.open_comments = None;
+                        } else {
+                            let focus_handle = cx.focus_handle();
+                            window.focus(&focus_handle, cx);
+                            ui.open_comments = Some(OpenCommentsState {
+                                message_id: comments_msg_id.clone(),
+                                annotations: comments_data.clone(),
+                                trigger_bounds,
+                                collapsed_groups: HashSet::new(),
+                                focus_handle,
+                            });
+                        }
+                        cx.notify();
+                    });
+                },
                 highlight,
                 selectable,
                 &active_selection,
@@ -1130,6 +1253,20 @@ fn render_row(
                     ui_ref.active_selection_actions_bounds.clone(),
                 )
             };
+            let file_click: Option<FileClickHandler> = on_action.clone().map(|handler| {
+                Rc::new(
+                    move |path: String, line: Option<u32>, window: &mut Window, cx: &mut App| {
+                        handler(
+                            TranscriptAction::OpenFile {
+                                path: path.into(),
+                                line,
+                            },
+                            window,
+                            cx,
+                        );
+                    },
+                ) as FileClickHandler
+            });
             let selectable = (!text.is_empty()).then(|| {
                 let desc_fp = descriptions_fingerprint(agent_descriptions);
                 let parser = ProseMentionParser {
@@ -1183,6 +1320,7 @@ fn render_row(
                         on_parse,
                         cx,
                     );
+                    msg.set_on_file_click(file_click);
                 });
                 entity
             });

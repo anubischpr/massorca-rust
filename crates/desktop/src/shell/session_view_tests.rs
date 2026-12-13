@@ -2167,14 +2167,20 @@ fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_c
         assert_eq!(c.element_annotations()[0].comment, "Open docs in a new tab");
     });
 
-    // Clicking Send keeps the user-facing message clean (no raw CSS selectors) while sending
-    // full technical annotation metadata + live browser control guidance over `wire_prompt`.
+    // Clicking Send keeps the user-facing message clean (no raw CSS selectors or comment dump)
+    // while sending full technical metadata in `wire_prompt` and structured `annotations`.
     click(cx, "composer-primary");
     let (params, reply) = prompt_call(&mut rig.script).expect("prompt sent with annotations");
     assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "Please update this nav link.");
     assert!(!params.text.contains("header > a.nav-docs"));
-    assert!(params.text.contains("[Docs] Open docs in a new tab"));
-    assert!(params.text.ends_with("Please update this nav link."));
+    assert!(!params.text.contains("[Docs]"));
+    assert_eq!(params.annotations.len(), 1);
+    assert_eq!(params.annotations[0].label, "Docs");
+    assert_eq!(params.annotations[0].selector, "header > a.nav-docs");
+    assert_eq!(params.annotations[0].page_url, "http://localhost:3000/");
+    assert_eq!(params.annotations[0].page_title.as_deref(), Some("Landing"));
+    assert_eq!(params.annotations[0].comment, "Open docs in a new tab");
 
     let wire = params
         .wire_prompt
@@ -2203,4 +2209,344 @@ fn sending_chat_prompt_with_browser_element_annotations_serializes_context_and_c
         assert!(c.element_annotations().is_empty());
     });
     assert!(cx.debug_bounds("composer-annotation-chip-1").is_none());
+}
+
+#[gpui::test]
+fn queueing_chat_prompt_with_annotations_keeps_text_clean_and_passes_structured_preview(
+    cx: &mut TestAppContext,
+) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::{ElementAnnotation, ElementBounds, ElementPreview};
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x50, 0x0F, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xA9, 0x8C, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let mut chat = s1(false, Some(ActivityState::Working));
+    chat.run = RunType::Chat;
+    chat.terminal_id = None;
+    let (mut rig, cx) = queue_rig(cx, vec![kind(true)], vec![chat], s1_queue(Vec::new()));
+    let composer = composer_of(&rig, cx);
+    let preview = ElementPreview::from_png(TINY_PNG.to_vec(), 96, 32).expect("valid png");
+
+    composer.update(cx, |c, cx| {
+        c.add_element_annotation(
+            ElementAnnotation {
+                id: 0,
+                tab_id: Some("browser-1".into()),
+                tag: "button".into(),
+                selector: "button.modo-ia".into(),
+                element_id: None,
+                classes: vec!["modo-ia".into()],
+                display_name: "Modo IA".into(),
+                text_snippet: "Modo IA".into(),
+                bounds: ElementBounds {
+                    x: 10,
+                    y: 20,
+                    width: 96,
+                    height: 32,
+                },
+                page_url: "http://localhost:3000/".into(),
+                page_title: "App".into(),
+                comment: "cambiar texto a \"Modo AI\"".into(),
+                preview: Some(preview),
+            },
+            cx,
+        );
+    });
+    draw(cx);
+    while rig.script.next().is_some() {}
+    click(cx, "composer-primary");
+
+    let Some(Command::AgentQueue(QueueCommand::Add { params, reply })) = rig.script.next() else {
+        panic!("expected AgentQueue::Add command");
+    };
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "");
+    assert_eq!(params.annotations.len(), 1);
+    assert_eq!(params.annotations[0].label, "Modo IA");
+    assert_eq!(params.annotations[0].comment, "cambiar texto a \"Modo AI\"");
+    assert_eq!(
+        params.annotations[0].preview_png_base64.as_deref(),
+        Some(STANDARD.encode(TINY_PNG).as_str())
+    );
+    assert_eq!(params.annotations[0].preview_width, Some(96));
+    assert_eq!(params.annotations[0].preview_height, Some(32));
+    let wire = params
+        .wire_prompt
+        .as_deref()
+        .expect("wire_prompt carries annotation details");
+    assert!(wire.contains("button.modo-ia"));
+    assert!(wire.contains("cambiar texto a \"Modo AI\""));
+
+    let _ = reply.send(Ok(queued("q1", "s1", 1)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn open_file_transcript_action_normalizes_workspace_paths_and_scrolls_to_line(
+    cx: &mut TestAppContext,
+) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_protocol::methods::files::FileRead;
+    use massorca_ui::components::transcript::TranscriptAction;
+
+    let mut chat = s1(false, None);
+    chat.run = RunType::Chat;
+    chat.terminal_id = None;
+    let (mut rig, cx) = session_rig(cx, vec![kind(true)], vec![chat]);
+    let ws_path = rig.shell.read_with(cx, |shell, cx| {
+        shell
+            .store
+            .read(cx)
+            .state()
+            .workspace("w1")
+            .expect("w1 exists")
+            .path
+            .clone()
+    });
+
+    // 1. Workspace-relative path with 1-based line opens editor tab and scrolls after load.
+    while rig.script.next().is_some() {}
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.answer_transcript(
+                "s1",
+                TranscriptAction::OpenFile {
+                    path: "./src/main.rs".into(),
+                    line: Some(4),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let Some(Command::Files(crate::service::FileCommand::Read { params, reply })) =
+        rig.script.next()
+    else {
+        panic!("expected file.read for relative path");
+    };
+    assert_eq!(params.workspace, "w1");
+    assert_eq!(params.path, "src/main.rs");
+    let _ = reply.send(Ok(FileRead {
+        path: "src/main.rs".into(),
+        size: 30,
+        offset: 0,
+        content_base64: Some(STANDARD.encode("l1\nl2\nl3\nl4\nl5\n")),
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "src/main.rs");
+        assert!(!tabs[0].loading);
+    });
+
+    // 2. Absolute path inside workspace root normalizes to relative Work Panel tab.
+    let abs_inside = std::path::Path::new(&ws_path)
+        .join("src")
+        .join("lib.rs")
+        .to_string_lossy()
+        .into_owned();
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.answer_transcript(
+                "s1",
+                TranscriptAction::OpenFile {
+                    path: abs_inside.into(),
+                    line: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let Some(Command::Files(crate::service::FileCommand::Read { params, reply })) =
+        rig.script.next()
+    else {
+        panic!("expected file.read for absolute path inside workspace");
+    };
+    assert_eq!(params.path, "src/lib.rs");
+    let _ = reply.send(Ok(FileRead {
+        path: "src/lib.rs".into(),
+        size: 8,
+        offset: 0,
+        content_base64: Some(STANDARD.encode("pub fn x() {}\n")),
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.editor_tabs_for_workspace("w1").len(), 2);
+    });
+
+    // 3. Re-opening an already-loaded file at a line focuses/scrolls without issuing another file.read.
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.answer_transcript(
+                "s1",
+                TranscriptAction::OpenFile {
+                    path: "src/main.rs".into(),
+                    line: Some(2),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(rig.script.next().is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.editor_tabs_for_workspace("w1").len(), 2);
+    });
+
+    // 4. Verify true absolute workspace root normalization and outside-workspace fallback routing.
+    let outside = if cfg!(windows) {
+        "Z:/outside-other-repo/notes.rs"
+    } else {
+        "/tmp/outside-other-repo/notes.rs"
+    };
+    let abs_root = if cfg!(windows) {
+        std::path::Path::new("C:\\work\\alpha")
+    } else {
+        std::path::Path::new("/work/alpha")
+    };
+    let abs_inside_file = if cfg!(windows) {
+        "C:/work/alpha/crates/ui/src/lib.rs"
+    } else {
+        "/work/alpha/crates/ui/src/lib.rs"
+    };
+    assert_eq!(
+        super::session_view::resolve_workspace_file(abs_inside_file, Some(abs_root)),
+        Ok("crates/ui/src/lib.rs".to_owned())
+    );
+    assert!(super::session_view::resolve_workspace_file(outside, Some(abs_root)).is_err());
+    assert!(super::session_view::resolve_workspace_file("../escape.rs", Some(abs_root)).is_err());
+}
+
+#[gpui::test]
+fn side_question_file_pill_click_opens_work_panel_editor_at_line(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState, RunType,
+    };
+    use massorca_protocol::methods::files::FileRead;
+
+    let mut chat = s1(false, None);
+    chat.run = RunType::Chat;
+    chat.terminal_id = None;
+    let (mut rig, cx) = session_rig(cx, vec![kind(true)], vec![chat]);
+
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_side_question("s1", "Claude Code".into(), "Why failed?".into(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 opened")
+            .composer
+            .clone()
+    });
+    sq_composer.update(cx, |c, cx| {
+        c.set_draft("Where is it?", cx);
+        cx.emit(ComposerEvent::Send("Where is it?".to_owned()));
+    });
+    cx.run_until_parked();
+
+    let mut start_reply = None;
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Chat(crate::service::ChatCommand::Start { reply, .. }) = cmd {
+            start_reply = Some(reply);
+            break;
+        }
+    }
+    let start_reply = start_reply.expect("side question agent.chat.start");
+    let mut sq_session = agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    let _ = start_reply.send(Ok(sq_session));
+    cx.run_until_parked();
+
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "sq-sess-1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    seq: 1,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![ChatItem {
+                    id: "sq-a1".to_owned(),
+                    position: 1,
+                    seq: 1,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "Look at `src/side.rs:3`.".to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    // Drain any Watch call before clicking the inline file pill inside the SideQuestion transcript.
+    while rig.script.next().is_some() {}
+    click(cx, "transcript-inline-pill-sq-a1-0");
+    draw(cx);
+
+    let mut read_call = None;
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Files(crate::service::FileCommand::Read { params, reply }) = cmd {
+            read_call = Some((params, reply));
+            break;
+        }
+    }
+    let (params, reply) = read_call.expect("clicking SideQuestion file pill calls file.read");
+    assert_eq!(params.workspace, "w1");
+    assert_eq!(params.path, "src/side.rs");
+    let _ = reply.send(Ok(FileRead {
+        path: "src/side.rs".into(),
+        size: 16,
+        offset: 0,
+        content_base64: Some(STANDARD.encode("a\nb\nc\nd\n")),
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "src/side.rs");
+        assert!(!tabs[0].loading);
+    });
 }

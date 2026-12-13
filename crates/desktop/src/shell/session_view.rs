@@ -5,6 +5,7 @@
 //! composer draws the session's queue from the store.
 
 use std::cell::RefCell;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -17,8 +18,8 @@ use massorca_protocol::methods::agents::{
     AgentSession, AgentSetModeParams, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{
-    self, ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams,
-    ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
+    self, ApprovalDecision, ApprovalScope, ApprovalState, ChatAnnotationComment,
+    ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
@@ -30,7 +31,7 @@ use massorca_ui::components::agent_status::{
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{
-    Composer, ComposerEvent, compose_user_display_with_annotations,
+    Composer, ComposerEvent, ElementAnnotation, policy::compose_prompt_with_annotations,
 };
 use massorca_ui::components::model_picker::frame_interval::{
     FrameIntervalSink, FrameIntervalSummary,
@@ -1242,6 +1243,29 @@ impl Shell {
         }
     }
 
+    /// Prepares clean visible user text, full `wire_prompt` metadata, and structured protocol
+    /// annotations when browser element annotations are attached.
+    fn prepare_prompt_payload(
+        &self,
+        text: String,
+        composer: &Entity<Composer>,
+        cx: &App,
+    ) -> (String, Option<String>, Vec<ChatAnnotationComment>) {
+        let view = composer.read(cx);
+        let annotations = view.element_annotations();
+        if annotations.is_empty() {
+            return (text, None, Vec::new());
+        }
+        let display_text = view.draft(cx).trim().to_owned();
+        let wire_prompt = if text.starts_with("[Browser Element Annotations]") {
+            text
+        } else {
+            compose_prompt_with_annotations(&text, annotations)
+        };
+        let structured = annotations.iter().map(element_annotation_to_wire).collect();
+        (display_text, Some(wire_prompt), structured)
+    }
+
     /// Types the draft into the session. The draft stays, read-only, until the service accepts the prompt.
     pub(super) fn send_prompt(
         &mut self,
@@ -1251,17 +1275,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let reply_to = self.pending_reply_ref(session, cx);
-        let (display_text, wire_prompt) = {
-            let view = composer.read(cx);
-            let annotations = view.element_annotations();
-            if annotations.is_empty() {
-                (text, None)
-            } else {
-                let raw_draft = view.draft(cx);
-                let clean = compose_user_display_with_annotations(&raw_draft, annotations);
-                (clean, Some(text))
-            }
-        };
+        let (display_text, wire_prompt, annotations) =
+            self.prepare_prompt_payload(text, &composer, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
@@ -1272,7 +1287,7 @@ impl Shell {
             attachments: Vec::new(),
             reply_to,
             wire_prompt,
-            annotations: Vec::new(),
+            annotations,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1318,17 +1333,19 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let reply_to = self.pending_reply_ref(session, cx);
+        let (display_text, wire_prompt, annotations) =
+            self.prepare_prompt_payload(text, &composer, cx);
         let Some(service) = self.begin_session_call(session, SessionCall::Queueing, cx) else {
             return;
         };
         let params = AgentQueueParams {
             session: session.to_owned(),
-            text,
+            text: display_text,
             request_id: None,
             attachments: Vec::new(),
             reply_to,
-            wire_prompt: None,
-            annotations: Vec::new(),
+            wire_prompt,
+            annotations,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1459,6 +1476,9 @@ impl Shell {
             } => {
                 return self.answer_question(session, &question_id, answer.to_string(), cx);
             }
+            TranscriptAction::OpenFile { path, line } => {
+                return self.open_transcript_file(session, &path, line, cx);
+            }
         };
         let request_id = request_id.to_string();
         let Some(service) = self.service.clone() else {
@@ -1518,6 +1538,76 @@ impl Shell {
             self.session_notices.insert(session.to_owned(), note);
         }
         cx.notify();
+    }
+
+    /// Resolves a clicked transcript file reference inside the session's workspace (opening it in the
+    /// Work Panel editor and scrolling to `line` when present) or falls back to the OS opener outside it.
+    fn open_transcript_file(
+        &mut self,
+        session: &str,
+        raw_path: &str,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace_id, workspace_root) = {
+            let state = self.store.read(cx).state();
+            let Some(agent) = state.agents.iter().find(|record| record.id == session) else {
+                return;
+            };
+            let root = state
+                .workspace(&agent.workspace_id)
+                .map(|ws| PathBuf::from(&ws.path));
+            (agent.workspace_id.clone(), root)
+        };
+        match resolve_workspace_file(raw_path, workspace_root.as_deref()) {
+            Ok(rel_path) => {
+                let tab_id = self.open_file_in_work_panel(&workspace_id, &rel_path, cx);
+                if let Some(line_1_based) = line {
+                    let target_line = line_1_based.saturating_sub(1) as usize;
+                    let already_loaded = self.editors.model.find(&tab_id).is_some_and(|tab| {
+                        !tab.loading && tab.error.is_none() && !tab.binary && !tab.too_large
+                    });
+                    let editor = self
+                        .editors
+                        .views
+                        .get(&tab_id)
+                        .map(|view| view.editor.clone());
+                    if let Some(editor) = editor {
+                        if already_loaded {
+                            editor.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                        } else if self
+                            .editors
+                            .model
+                            .find(&tab_id)
+                            .is_some_and(|tab| tab.loading)
+                        {
+                            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                            let tab_id_owned = tab_id;
+                            cx.observe(&editor, move |shell, ed, cx| {
+                                if done.get() {
+                                    return;
+                                }
+                                let Some(tab) = shell.editors.model.find(&tab_id_owned) else {
+                                    done.set(true);
+                                    return;
+                                };
+                                if tab.loading {
+                                    return;
+                                }
+                                done.set(true);
+                                if tab.error.is_none() && !tab.binary && !tab.too_large {
+                                    ed.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                }
+            }
+            Err(outside_path) => {
+                cx.open_with_system(&outside_path);
+            }
+        }
     }
 
     /// Sends the user's selected answer from an interactive `massorca-question` card back to the
@@ -1918,6 +2008,154 @@ fn session_title(session: &AgentSession, kinds: &[AgentKind]) -> String {
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map_or_else(|| kind_name(&session.kind, kinds), str::to_owned)
+}
+
+fn element_annotation_to_wire(ann: &ElementAnnotation) -> ChatAnnotationComment {
+    let page_title = {
+        let trimmed = ann.page_title.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let (preview_png_base64, preview_width, preview_height) = match &ann.preview {
+        Some(preview) => match ChatAnnotationComment::encode_preview_png(preview.bytes()) {
+            Ok(encoded) => (Some(encoded), Some(preview.width), Some(preview.height)),
+            Err(_) => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+    ChatAnnotationComment {
+        label: ann.friendly_label(),
+        selector: ann.selector.to_string(),
+        page_url: ann.page_url.to_string(),
+        page_title,
+        comment: ann.comment.trim().to_owned(),
+        preview_png_base64,
+        preview_width,
+        preview_height,
+    }
+}
+
+fn normalize_lexical_components(path: &Path) -> Vec<Component<'_>> {
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(out.last(), Some(Component::RootDir | Component::Prefix(_))) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    if cfg!(windows) {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn join_forward_slashes<'a>(
+    components: impl IntoIterator<Item = &'a Component<'a>>,
+) -> Option<String> {
+    let parts: Vec<String> = components
+        .into_iter()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn strip_lexical_prefix<'a>(
+    file: &'a [Component<'a>],
+    root: &[Component<'a>],
+) -> Option<&'a [Component<'a>]> {
+    if root.is_empty() || file.len() <= root.len() {
+        return None;
+    }
+    if file
+        .iter()
+        .zip(root.iter())
+        .all(|(a, b)| component_eq(a, b))
+    {
+        Some(&file[root.len()..])
+    } else {
+        None
+    }
+}
+
+pub(super) fn resolve_workspace_file(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+) -> Result<String, PathBuf> {
+    let trimmed = raw_path.trim();
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        if let Some(root) = workspace_root {
+            if let (Ok(canon_file), Ok(canon_root)) = (
+                std::fs::canonicalize(candidate),
+                std::fs::canonicalize(root),
+            ) && let Ok(rel) = canon_file.strip_prefix(&canon_root)
+            {
+                let norm = normalize_lexical_components(rel);
+                if let Some(joined) = join_forward_slashes(&norm) {
+                    return Ok(joined);
+                }
+            }
+            let file_comps = normalize_lexical_components(candidate);
+            let root_comps = normalize_lexical_components(root);
+            if let Some(rest) = strip_lexical_prefix(&file_comps, &root_comps)
+                && let Some(joined) = join_forward_slashes(rest)
+            {
+                return Ok(joined);
+            }
+        }
+        return Err(candidate.to_path_buf());
+    }
+
+    let normalized_slashes = trimmed.replace('\\', "/");
+    let stripped = normalized_slashes
+        .strip_prefix("./")
+        .unwrap_or(&normalized_slashes);
+    let comps = normalize_lexical_components(Path::new(stripped));
+    if let Some(root) = workspace_root
+        && !root.is_absolute()
+    {
+        let root_comps = normalize_lexical_components(root);
+        if let Some(rest) = strip_lexical_prefix(&comps, &root_comps)
+            && let Some(joined) = join_forward_slashes(rest)
+        {
+            return Ok(joined);
+        }
+    }
+    let escapes_root = comps
+        .iter()
+        .any(|comp| matches!(comp, Component::ParentDir));
+    if escapes_root {
+        if let Some(root) = workspace_root {
+            let joined = root.join(stripped);
+            let file_comps = normalize_lexical_components(&joined);
+            let root_comps = normalize_lexical_components(root);
+            if let Some(rest) = strip_lexical_prefix(&file_comps, &root_comps)
+                && let Some(rel) = join_forward_slashes(rest)
+            {
+                return Ok(rel);
+            }
+        }
+        return Err(
+            workspace_root.map_or_else(|| PathBuf::from(trimmed), |root| root.join(trimmed))
+        );
+    }
+    Ok(join_forward_slashes(&comps).unwrap_or_else(|| stripped.to_owned()))
 }
 
 /// An agent kind's name: the service's name for it, or the desktop's own when the service does not declare it.

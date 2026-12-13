@@ -55,6 +55,12 @@ pub enum InlinePillTone {
     Neutral,
 }
 
+/// Optional click target metadata carried by an interactive inline pill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlinePillTarget {
+    File { path: String, line: Option<u32> },
+}
+
 /// Specification for one inline mention pill rendered inside flowing text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlinePillSpec {
@@ -68,6 +74,7 @@ pub struct InlinePillSpec {
     pub pill_selector: Option<SharedString>,
     pub icon_selector: Option<SharedString>,
     pub kind_selector: Option<SharedString>,
+    pub click_target: Option<InlinePillTarget>,
 }
 
 /// Builds the visual element for an inline mention pill (icon + name + kind + soft background).
@@ -125,6 +132,7 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
         .filter(|text| !text.is_empty());
     let accessible_label: SharedString = match description {
         Some(desc) => format!("{} — {desc}", spec.name).into(),
+        None if spec.kind.is_empty() => spec.name.clone(),
         None => format!("{} ({})", spec.name, spec.kind).into(),
     };
     let tooltip_text: Option<SharedString> = description.map(|_| accessible_label.clone());
@@ -141,6 +149,7 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
         .border_1()
         .border_color(border)
         .aria_label(accessible_label)
+        .when(spec.click_target.is_some(), |el| el.cursor_pointer())
         .when_some(tooltip_text, |el, tip| {
             el.tooltip_show_delay(DURATION_TOOLTIP_DELAY)
                 .tooltip(tooltip_view(Tooltip::new(tip)))
@@ -156,16 +165,18 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
                 .text_color(p.text.primary)
                 .child(name),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_style(TYPE_CAPTION)
-                .text_color(kind_color)
-                .when_some(spec.kind_selector.clone(), |el, selector| {
-                    el.debug_selector(move || selector.to_string())
-                })
-                .child(spec.kind.clone()),
-        );
+        .when(!spec.kind.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(kind_color)
+                    .when_some(spec.kind_selector.clone(), |el, selector| {
+                        el.debug_selector(move || selector.to_string())
+                    })
+                    .child(spec.kind.clone()),
+            )
+        });
 
     // Reserve 1px horizontal breathing room around each inline pill inside text flow.
     div()

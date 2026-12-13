@@ -670,6 +670,7 @@ pub(in crate::shell) fn room_inline_pill_specs_from(
                 pill_selector,
                 icon_selector: icon_sel,
                 kind_selector,
+                click_target: None,
             }
         })
         .collect()

@@ -21,7 +21,9 @@ use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::IconButton;
 use crate::components::popover::OverlayLayer;
-use crate::components::text_editing::layout::{InlinePillSpec, inline_mention_pill};
+use crate::components::text_editing::layout::{
+    InlinePillSpec, InlinePillTarget, inline_mention_pill,
+};
 use crate::components::text_editing::{TextBuffer, normalize_line_breaks};
 use crate::components::tooltip::TooltipTrigger;
 use crate::icon::IconName;
@@ -1193,6 +1195,57 @@ impl DocShaped {
                 && at.x <= *x + *width
             {
                 return Some(range.clone());
+            }
+        }
+        None
+    }
+
+    fn pill_index_for_point(&self, at: Point<Pixels>) -> Option<usize> {
+        if at.y < px(0.) || at.y >= self.content_height {
+            return None;
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|row| at.y >= row.y && at.y < row.y + row.height)?;
+        for seg in &row.segments {
+            if let DocSegment::Pill {
+                pill_index,
+                x,
+                width,
+                ..
+            } = seg
+                && at.x >= *x
+                && at.x <= *x + *width
+            {
+                return Some(*pill_index);
+            }
+        }
+        None
+    }
+
+    /// Returns the window-space midpoint and target of the first clickable inline pill, for tests.
+    pub fn first_clickable_pill_point(
+        &self,
+        pills: &[InlinePillSpec],
+        origin: Point<Pixels>,
+    ) -> Option<(Point<Pixels>, InlinePillTarget)> {
+        for row in &self.rows {
+            for seg in &row.segments {
+                if let DocSegment::Pill {
+                    pill_index,
+                    x,
+                    width,
+                    ..
+                } = seg
+                    && let Some(target) = pills
+                        .get(*pill_index)
+                        .and_then(|spec| spec.click_target.clone())
+                {
+                    let mid_x = origin.x + *x + px(f32::from(*width) * 0.5);
+                    let mid_y = origin.y + row.y + px(f32::from(row.height) * 0.5);
+                    return Some((point(mid_x, mid_y), target));
+                }
             }
         }
         None
@@ -2418,6 +2471,9 @@ struct CachedDocShaped {
     shaped: Rc<DocShaped>,
 }
 
+/// Callback invoked when a clickable file inline pill is clicked inside a [`SelectableMessage`].
+pub type FileClickHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
+
 /// Configuration for creating a [`SelectableMessage`] entity.
 pub struct SelectableMessageConfig {
     pub id: ElementId,
@@ -2468,9 +2524,11 @@ pub struct SelectableMessage {
     selecting: bool,
     mouse_down_pos: Option<Point<Pixels>>,
     hovered_link: Option<String>,
+    hovered_pill: Option<InlinePillTarget>,
     link_feedback: Option<(String, bool)>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     on_selection_change: Rc<dyn Fn(&mut App)>,
+    on_file_click: Option<FileClickHandler>,
     on_shape: Option<fn()>,
 }
 
@@ -2525,9 +2583,11 @@ impl SelectableMessage {
             selecting: false,
             mouse_down_pos: None,
             hovered_link: None,
+            hovered_pill: None,
             link_feedback: None,
             active_selection: config.active_selection,
             on_selection_change: config.on_selection_change,
+            on_file_click: None,
             on_shape: config.on_shape,
         }
     }
@@ -2576,6 +2636,7 @@ impl SelectableMessage {
             self.shaped_cache.borrow_mut().clear();
             self.selection_bounds = None;
             self.hovered_link = None;
+            self.hovered_pill = None;
             self.link_feedback = None;
             cx.notify();
         }
@@ -2605,6 +2666,14 @@ impl SelectableMessage {
         self.hovered_link.as_deref()
     }
 
+    pub fn hovered_pill(&self) -> Option<&InlinePillTarget> {
+        self.hovered_pill.as_ref()
+    }
+
+    pub fn set_on_file_click(&mut self, handler: Option<FileClickHandler>) {
+        self.on_file_click = handler;
+    }
+
     pub fn link_feedback(&self) -> Option<(&str, bool)> {
         self.link_feedback
             .as_ref()
@@ -2615,6 +2684,12 @@ impl SelectableMessage {
         let bounds = self.bounds?;
         let shaped = self.shaped.as_ref()?;
         shaped.first_link_point(bounds.origin)
+    }
+
+    pub fn first_clickable_pill_point(&self) -> Option<(Point<Pixels>, InlinePillTarget)> {
+        let bounds = self.bounds?;
+        let shaped = self.shaped.as_ref()?;
+        shaped.first_clickable_pill_point(&self.doc.pills, bounds.origin)
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -2738,6 +2813,18 @@ impl SelectableMessage {
         shaped.link_at_point(at)
     }
 
+    fn clickable_pill_at(&self, position: Point<Pixels>) -> Option<InlinePillTarget> {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return None;
+        };
+        let at = point(position.x - bounds.left(), position.y - bounds.top());
+        let pill_index = shaped.pill_index_for_point(at)?;
+        self.doc
+            .pills
+            .get(pill_index)
+            .and_then(|spec| spec.click_target.clone())
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.claim_active_selection(cx);
@@ -2767,14 +2854,21 @@ impl SelectableMessage {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let next_hover = if self.selecting {
-            None
+        let (next_hover, next_pill) = if self.selecting {
+            (None, None)
         } else {
-            self.link_at(event.position).map(str::to_owned)
+            (
+                self.link_at(event.position).map(str::to_owned),
+                self.clickable_pill_at(event.position),
+            )
         };
         let mut changed = false;
         if self.hovered_link != next_hover {
             self.hovered_link = next_hover;
+            changed = true;
+        }
+        if self.hovered_pill != next_pill {
+            self.hovered_pill = next_pill;
             changed = true;
         }
         if self.selecting {
@@ -2792,8 +2886,23 @@ impl SelectableMessage {
     }
 
     fn hover_changed(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
-        if !*hovered && self.hovered_link.take().is_some() {
+        if !*hovered && (self.hovered_link.take().is_some() || self.hovered_pill.take().is_some()) {
             cx.notify();
+        }
+    }
+
+    fn open_clicked_pill(
+        &mut self,
+        target: InlinePillTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            InlinePillTarget::File { path, line } => {
+                if let Some(handler) = self.on_file_click.clone() {
+                    handler(path, line, window, cx);
+                }
+            }
         }
     }
 
@@ -2825,16 +2934,19 @@ impl SelectableMessage {
         }
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
             self.selecting = false;
             if let Some(down_pos) = self.mouse_down_pos.take()
                 && self.buffer.selected().is_empty()
                 && (event.position.x - down_pos.x).abs() <= px(4.0)
                 && (event.position.y - down_pos.y).abs() <= px(4.0)
-                && let Some(url) = self.link_at(event.position).map(str::to_owned)
             {
-                self.open_clicked_link(&url, cx);
+                if let Some(url) = self.link_at(event.position).map(str::to_owned) {
+                    self.open_clicked_link(&url, cx);
+                } else if let Some(target) = self.clickable_pill_at(event.position) {
+                    self.open_clicked_pill(target, window, cx);
+                }
             }
             if !self.buffer.selected().is_empty() {
                 self.notify_owner(cx);
@@ -2885,7 +2997,7 @@ impl Render for SelectableMessage {
         let selector = self.selector.clone();
         let theme = *cx.theme();
         let colors = bubble_colors(self.tone, &theme.palette);
-        let cursor = if self.hovered_link.is_some() {
+        let cursor = if self.hovered_link.is_some() || self.hovered_pill.is_some() {
             CursorStyle::PointingHand
         } else {
             CursorStyle::IBeam

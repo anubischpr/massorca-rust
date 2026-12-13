@@ -3,13 +3,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use gpui::SharedString;
 use massorca_protocol::methods::chat as wire;
+use massorca_ui::components::composer::ElementPreview;
 use massorca_ui::components::diff_view::{DiffModel, FileStatus};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::transcript::{
     ApprovalRow, ApprovalState, NoticeLevel, QuestionOption, QuestionRow, QuestionState, StepRow,
-    StepState, TranscriptReplyRef, TranscriptRow, TurnState,
+    StepState, TranscriptAnnotationComment, TranscriptReplyRef, TranscriptRow, TurnState,
 };
 
 use crate::model::chat_transcript::ChatTranscript;
@@ -76,13 +79,14 @@ fn transcript_rows_inner(
         user_index: usize,
         summary: String,
         has_reply_to: bool,
+        has_annotations: bool,
     }
 
     let mut historical = vec![false; items.len()];
     let mut next_user_answer: Vec<Option<NextUserAnswer>> = vec![None; items.len()];
     let mut later_prose_or_turn = false;
     let mut later_turn = false;
-    let mut latest_user: Option<(usize, &str, bool)> = None;
+    let mut latest_user: Option<(usize, &str, bool, bool)> = None;
     for (index, item) in items.iter().enumerate().rev() {
         let turn_ended = item
             .turn
@@ -93,20 +97,30 @@ fn transcript_rows_inner(
             wire::ChatItemBody::Turn(_) => later_turn,
             _ => later_prose_or_turn || turn_ended || latest_turn_ended,
         };
-        if let Some((user_index, answer, has_reply_to)) = latest_user {
+        if let Some((user_index, answer, has_reply_to, has_annotations)) = latest_user {
             next_user_answer[index] = Some(NextUserAnswer {
                 user_index,
                 summary: summarize_answer(answer),
                 has_reply_to,
+                has_annotations,
             });
         }
         match &item.body {
             wire::ChatItemBody::AssistantMessage { .. } => {
                 later_prose_or_turn = true;
             }
-            wire::ChatItemBody::UserMessage { text, reply_to, .. } => {
+            wire::ChatItemBody::UserMessage {
+                text,
+                reply_to,
+                annotations,
+            } => {
                 later_prose_or_turn = true;
-                latest_user = Some((index, text.as_str(), reply_to.is_some()));
+                latest_user = Some((
+                    index,
+                    text.as_str(),
+                    reply_to.is_some(),
+                    !annotations.is_empty(),
+                ));
             }
             wire::ChatItemBody::Turn(_) => {
                 later_prose_or_turn = true;
@@ -136,12 +150,15 @@ fn transcript_rows_inner(
             if has_question
                 && let Some(answer) = answer
                 && !answer.has_reply_to
+                && !answer.has_annotations
             {
                 consumed_user_answers[answer.user_index] = true;
             }
             rows.extend(assistant_rows);
-        } else if matches!(&item.body, wire::ChatItemBody::UserMessage { .. })
-            && consumed_user_answers[index]
+        } else if matches!(
+            &item.body,
+            wire::ChatItemBody::UserMessage { annotations, .. } if annotations.is_empty()
+        ) && consumed_user_answers[index]
         {
             // Already surfaced inside the preceding settled `massorca-question` card.
         } else {
@@ -787,10 +804,50 @@ fn apply_recommended_hint(options: &mut [QuestionOption], hint: Option<&str>) {
     }
 }
 
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn decode_annotation_preview(ann: &wire::ChatAnnotationComment) -> Option<ElementPreview> {
+    let encoded = ann.preview_png_base64.as_deref()?.trim();
+    if encoded.is_empty() {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(encoded).ok()?;
+    if bytes.len() > wire::MAX_ANNOTATION_PREVIEW_BYTES {
+        return None;
+    }
+    let (width, height) = ann
+        .preview_width
+        .zip(ann.preview_height)
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .or_else(|| png_ihdr_dimensions(&bytes))?;
+    ElementPreview::from_png(bytes, width, height)
+}
+
+fn annotation_comment_to_row(ann: &wire::ChatAnnotationComment) -> TranscriptAnnotationComment {
+    TranscriptAnnotationComment {
+        label: ann.label.clone().into(),
+        page_url: ann.page_url.clone().into(),
+        page_title: ann.page_title.clone().map(Into::into),
+        comment: ann.comment.clone().into(),
+        preview: decode_annotation_preview(ann),
+    }
+}
+
 fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
-        wire::ChatItemBody::UserMessage { text, reply_to, .. } => TranscriptRow::UserMessage {
+        wire::ChatItemBody::UserMessage {
+            text,
+            reply_to,
+            annotations,
+        } => TranscriptRow::UserMessage {
             id,
             text: text.clone().into(),
             reply_to: reply_to.as_ref().map(|reply| TranscriptReplyRef {
@@ -799,6 +856,7 @@ fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
                 preview: reply.preview.clone().into(),
                 is_excerpt: reply.is_excerpt,
             }),
+            annotations: annotations.iter().map(annotation_comment_to_row).collect(),
         },
         wire::ChatItemBody::AssistantMessage { text, .. } => TranscriptRow::Prose {
             id,
@@ -1618,6 +1676,7 @@ mod tests {
                 id,
                 text,
                 reply_to: Some(reply),
+                ..
             } if id == "u1"
                 && text == "Check that detail"
                 && reply.item_id == "a0"
@@ -1631,6 +1690,7 @@ mod tests {
                 id,
                 text,
                 reply_to: Some(reply),
+                ..
             } if id == "u2"
                 && text == "Why this specific line?"
                 && reply.item_id == "a1"
@@ -2250,5 +2310,71 @@ mod tests {
         );
         assert_eq!(example_rows.len(), 1);
         assert!(matches!(&example_rows[0], TranscriptRow::Prose { .. }));
+    }
+
+    #[test]
+    fn user_message_annotations_map_into_row_with_preview_and_bypass_question_suppression() {
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x50, 0x0F, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xA9,
+            0x8C, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let encoded = wire::ChatAnnotationComment::encode_preview_png(TINY_PNG).expect("valid png");
+        let q_md = "```massorca-question\nquestion: Which theme?\n- Dark\n- Light\n```";
+        let t = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: q_md.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "u1",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "".to_owned(),
+                        reply_to: None,
+                        annotations: vec![wire::ChatAnnotationComment {
+                            label: "Buscar".to_owned(),
+                            selector: "button.search".to_owned(),
+                            page_url: "http://localhost:3000/home".to_owned(),
+                            page_title: Some("Home".to_owned()),
+                            comment: "Remove button".to_owned(),
+                            preview_png_base64: Some(encoded),
+                            preview_width: Some(120),
+                            preview_height: Some(36),
+                        }],
+                    },
+                ),
+            ],
+            None,
+        );
+        let rows = transcript_rows_for_activity(&t, &[], false);
+        assert_eq!(ids(&rows), ["a1-q-0", "u1"]);
+        let TranscriptRow::UserMessage {
+            text, annotations, ..
+        } = &rows[1]
+        else {
+            panic!("expected UserMessage row");
+        };
+        assert_eq!(text.as_ref(), "");
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].label.as_ref(), "Buscar");
+        assert_eq!(
+            annotations[0].page_url.as_ref(),
+            "http://localhost:3000/home"
+        );
+        assert_eq!(annotations[0].comment.as_ref(), "Remove button");
+        let preview = annotations[0]
+            .preview
+            .as_ref()
+            .expect("decoded PNG preview");
+        assert_eq!((preview.width, preview.height), (120, 36));
+        assert_eq!(preview.bytes(), TINY_PNG);
     }
 }

@@ -40,6 +40,7 @@ fn transcript(_: &mut Window, _: &mut App) -> AnyElement {
             id: "ask".into(),
             text: "Fix the cursor in the parser.".into(),
             reply_to: None,
+            annotations: Vec::new(),
         },
         TranscriptRow::Thinking {
             id: "think".into(),
