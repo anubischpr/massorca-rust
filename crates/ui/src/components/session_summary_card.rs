@@ -9,19 +9,20 @@ use crate::components::delegation_tree::{DelegationNode, DelegationTree, TreeAct
 use crate::components::diff_view::file_icon;
 use crate::components::plan_view::{Plan, PlanAction, PlanVariant, PlanView, StepStatus};
 use crate::components::switch::ease;
+use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, StateFill, Surface};
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::{
-    Color, DURATION_CARD_INSERT, EASE_ENTER, Palette, RADIUS_LG, RADIUS_MD, SIZE_CONTROL_DEFAULT,
-    SIZE_PROGRESS_HEIGHT, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
-    TYPE_MONO_SM,
+    Color, DURATION_CARD_INSERT, DURATION_TOOLTIP_DELAY, EASE_ENTER, Palette, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, SIZE_CONTROL_DEFAULT, SIZE_PROGRESS_HEIGHT, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_MONO_SM,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Div, ElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, relative,
+    Animation, AnimationExt, AnyElement, App, Div, ElementId, Entity, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -328,6 +329,8 @@ pub enum SummaryAction {
     CopyUrl(SharedString),
     /// An action from the child sessions tree.
     Tree(TreeAction),
+    /// Stop a running background task at the given index in `SessionSummary.background`.
+    StopBackgroundTask(usize),
 }
 
 /// Receives the actions of the Session summary cards.
@@ -353,45 +356,76 @@ fn on(
     move |window, cx| emit(&handler, action.clone(), window, cx)
 }
 
-/// One data row: an icon in the field's place and the text, truncated to one line.
+/// One data row: an icon in the field's place and the text, truncated to one line, with a hover
+/// tooltip revealing the full text.
 fn data_row(
+    id: impl Into<ElementId>,
     icon: Option<IconName>,
     text: impl Into<SharedString>,
     color: Color,
     p: &Palette,
-) -> Div {
+) -> Stateful<Div> {
+    let text = text.into();
+    let tip = text.clone();
     div()
+        .id(id)
         .flex()
         .items_center()
         .gap(px(SPACE_2))
         .min_w_0()
         .text_style(TYPE_BODY_SM)
         .text_color(color)
+        .when(!tip.is_empty(), |el| {
+            el.tooltip(tooltip_view(Tooltip::new(tip)))
+                .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+        })
         .children(icon.map(|icon| {
             Icon::new(icon)
                 .size(IconSize::XSmall)
                 .color(p.text.tertiary)
         }))
-        .child(div().min_w_0().truncate().child(text.into()))
+        .child(div().min_w_0().truncate().child(text))
 }
 
-/// A plan step as a line: its state glyph and text.
-fn step_line(text: SharedString, status: StepStatus, color: Color) -> Div {
+/// A plan step as a line: its state glyph and text, with a hover tooltip for full step text.
+fn step_line(
+    id: impl Into<ElementId>,
+    text: SharedString,
+    status: StepStatus,
+    color: Color,
+) -> Stateful<Div> {
     let state = match status {
         StepStatus::Pending | StepStatus::Skipped => AgentState::Idle,
         StepStatus::InProgress => AgentState::Running,
         StepStatus::Done => AgentState::Done,
         StepStatus::Blocked => AgentState::Error,
     };
+    let tip = text.clone();
     div()
+        .id(id)
         .flex()
         .items_center()
         .gap(px(SPACE_2))
         .min_w_0()
         .text_style(TYPE_BODY_SM)
         .text_color(color)
+        .when(!tip.is_empty(), |el| {
+            el.tooltip(tooltip_view(Tooltip::new(tip)))
+                .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+        })
         .child(AgentStatus::new(state).size(AgentStatusSize::XSmall))
         .child(div().min_w_0().truncate().child(text))
+}
+
+/// Single-line preview extracted from a possibly multi-line background task command.
+fn background_task_preview(command: &str) -> SharedString {
+    command
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(command.trim())
+        .to_owned()
+        .into()
 }
 
 /// Selects the items to preview when the Results card is collapsed: active deployed URLs when any
@@ -421,6 +455,8 @@ fn card_rows(
     kind: CardKind,
     summary: &SessionSummary,
     expanded: bool,
+    expanded_bg: &Entity<HashSet<usize>>,
+    expanded_bg_set: &HashSet<usize>,
     p: &Palette,
     handler: &Option<SummaryHandler>,
 ) -> Vec<AnyElement> {
@@ -434,15 +470,15 @@ fn card_rows(
         CardKind::Environment => {
             if let Some(env) = &summary.environment {
                 let fields = [
-                    (IconName::User, &env.account),
-                    (IconName::Book, &env.repository),
-                    (IconName::GitBranch, &env.branch),
-                    (IconName::Workflow, &env.pipeline),
+                    ("env-account", IconName::User, &env.account),
+                    ("env-repo", IconName::Book, &env.repository),
+                    ("env-branch", IconName::GitBranch, &env.branch),
+                    ("env-pipeline", IconName::Workflow, &env.pipeline),
                 ];
-                rows.extend(fields.into_iter().filter_map(|(icon, value)| {
+                rows.extend(fields.into_iter().filter_map(|(key, icon, value)| {
                     value
                         .clone()
-                        .map(|value| data_row(Some(icon), value, text, p).into_any_element())
+                        .map(|value| data_row(key, Some(icon), value, text, p).into_any_element())
                 }));
                 if expanded {
                     rows.push(
@@ -450,14 +486,27 @@ fn card_rows(
                             .flex()
                             .items_center()
                             .gap(px(SPACE_2))
+                            .min_w_0()
                             .child(AgentStatus::new(env.host_state).size(AgentStatusSize::XSmall))
-                            .child(data_row(Some(IconName::Server), env.host.clone(), text, p))
+                            .child(data_row(
+                                "env-host",
+                                Some(IconName::Server),
+                                env.host.clone(),
+                                text,
+                                p,
+                            ))
                             .into_any_element(),
                     );
                     if let (true, Some(age)) = (summary.stale, &env.last_known) {
                         rows.push(
-                            data_row(None, format!("Last known state, {age}"), p.text.tertiary, p)
-                                .into_any_element(),
+                            data_row(
+                                "env-last-known",
+                                None,
+                                format!("Last known state, {age}"),
+                                p.text.tertiary,
+                                p,
+                            )
+                            .into_any_element(),
                         );
                     }
                 }
@@ -481,25 +530,36 @@ fn card_rows(
                             .into_iter()
                             .flatten()
                             .filter_map(|path| plan.row_at(&path))
-                            .map(|row| step_line(row.text, row.status, text).into_any_element()),
+                            .enumerate()
+                            .map(|(index, row)| {
+                                step_line(("summary-plan-step", index), row.text, row.status, text)
+                                    .into_any_element()
+                            }),
                     );
                 }
             }
         }
         CardKind::Checklist => {
-            rows.extend(summary.checklist.iter().map(|item| {
+            rows.extend(summary.checklist.iter().enumerate().map(|(index, item)| {
                 let (icon, color) = if item.done {
                     (IconName::CircleCheck, p.status.success_fg)
                 } else {
                     (IconName::Circle, p.text.tertiary)
                 };
+                let tip = item.text.clone();
                 div()
+                    .id(("summary-checklist", index))
+                    .debug_selector(move || format!("summary-checklist-{index}"))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
                     .min_w_0()
                     .text_style(TYPE_BODY_SM)
                     .text_color(text)
+                    .when(!tip.is_empty(), |el| {
+                        el.tooltip(tooltip_view(Tooltip::new(tip)))
+                            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                    })
                     .child(Icon::new(icon).size(IconSize::XSmall).color(color))
                     .child(div().min_w_0().truncate().child(item.text.clone()))
                     .into_any_element()
@@ -529,6 +589,7 @@ fn card_rows(
                 if expanded {
                     rows.push(
                         data_row(
+                            "summary-context-tokens",
                             None,
                             format!("{} of {} tokens used", context.used, context.total),
                             text,
@@ -573,7 +634,13 @@ fn card_rows(
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_1))
-                            .child(data_row(Some(IconName::Globe), url.clone(), text, p))
+                            .child(data_row(
+                                ("summary-url", index),
+                                Some(IconName::Globe),
+                                url.clone(),
+                                text,
+                                p,
+                            ))
                             .child(div().flex().gap(px(SPACE_2)).child(open).child(copy));
                         if expanded && *remote {
                             column = column.child(
@@ -589,6 +656,7 @@ fn card_rows(
                     ResultItem::File { path } => {
                         let file = handler.clone();
                         let path = path.clone();
+                        let tip = path.clone();
                         div()
                             .id(("summary-file", index))
                             .debug_selector(move || format!("summary-result-{index}"))
@@ -597,6 +665,10 @@ fn card_rows(
                             .gap(px(SPACE_2))
                             .min_w_0()
                             .cursor_pointer()
+                            .when(!tip.is_empty(), |el| {
+                                el.tooltip(tooltip_view(Tooltip::new(tip)))
+                                    .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                            })
                             .child(file_icon(&path, p))
                             .child(
                                 div()
@@ -615,11 +687,22 @@ fn card_rows(
                     ResultItem::Artifact { name, kind } => {
                         let artifact = handler.clone();
                         let name = name.clone();
+                        let tip = name.clone();
                         div()
                             .id(("summary-artifact", index))
                             .debug_selector(move || format!("summary-result-{index}"))
                             .cursor_pointer()
-                            .child(data_row(Some(IconName::File), name.clone(), text, p))
+                            .when(!tip.is_empty(), |el| {
+                                el.tooltip(tooltip_view(Tooltip::new(tip)))
+                                    .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                            })
+                            .child(data_row(
+                                ("summary-artifact-name", index),
+                                Some(IconName::File),
+                                name.clone(),
+                                text,
+                                p,
+                            ))
                             .child(
                                 div()
                                     .text_style(TYPE_CAPTION)
@@ -667,20 +750,42 @@ fn card_rows(
             );
         }
         CardKind::Subagents => {
-            rows.extend(summary.subagents.iter().map(|agent| {
+            rows.extend(summary.subagents.iter().enumerate().map(|(index, agent)| {
+                let tip: SharedString = if agent.task.is_empty() {
+                    agent.name.clone()
+                } else {
+                    format!("{}: {}", agent.name, agent.task).into()
+                };
                 div()
+                    .id(("summary-subagent", index))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
                     .min_w_0()
+                    .when(!tip.is_empty(), |el| {
+                        el.tooltip(tooltip_view(Tooltip::new(tip)))
+                            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                    })
                     .child(AgentStatus::new(agent.state).size(AgentStatusSize::XSmall))
-                    .child(data_row(None, agent.name.clone(), text, p))
-                    .child(data_row(None, agent.task.clone(), p.text.tertiary, p))
+                    .child(data_row(
+                        ("summary-subagent-name", index),
+                        None,
+                        agent.name.clone(),
+                        text,
+                        p,
+                    ))
+                    .child(data_row(
+                        ("summary-subagent-task", index),
+                        None,
+                        agent.task.clone(),
+                        p.text.tertiary,
+                        p,
+                    ))
                     .into_any_element()
             }));
         }
         CardKind::Connectors => {
-            rows.extend(summary.connectors.iter().map(|link| {
+            rows.extend(summary.connectors.iter().enumerate().map(|(index, link)| {
                 let state = if link.connected {
                     AgentState::Done
                 } else {
@@ -691,66 +796,226 @@ fn card_rows(
                 } else {
                     "Not connected"
                 };
+                let tip: SharedString = match &link.reason {
+                    Some(reason) if !reason.is_empty() => {
+                        format!("{} — {} ({})", link.name, word, reason).into()
+                    }
+                    _ => format!("{} — {}", link.name, word).into(),
+                };
                 let mut line = div()
+                    .id(("summary-connector", index))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_2))
                     .min_w_0()
+                    .tooltip(tooltip_view(Tooltip::new(tip)))
+                    .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
                     .child(AgentStatus::new(state).size(AgentStatusSize::XSmall))
-                    .child(data_row(None, link.name.clone(), text, p))
-                    .child(data_row(None, word, p.text.tertiary, p));
+                    .child(data_row(
+                        ("summary-connector-name", index),
+                        None,
+                        link.name.clone(),
+                        text,
+                        p,
+                    ))
+                    .child(data_row(
+                        ("summary-connector-word", index),
+                        None,
+                        word,
+                        p.text.tertiary,
+                        p,
+                    ));
                 if let (true, Some(reason)) = (expanded, &link.reason) {
-                    line = line.child(data_row(None, reason.clone(), p.status.danger_fg, p));
+                    line = line.child(data_row(
+                        ("summary-connector-reason", index),
+                        None,
+                        reason.clone(),
+                        p.status.danger_fg,
+                        p,
+                    ));
                 }
                 line.into_any_element()
             }));
         }
         CardKind::BackgroundTasks => {
-            rows.extend(summary.background.iter().map(|task| {
-                let mut line = div()
+            rows.extend(summary.background.iter().enumerate().map(|(index, task)| {
+                let row_expanded = expanded || expanded_bg_set.contains(&index);
+                let full_command = task.name.clone();
+                let preview = background_task_preview(&full_command);
+                let stop_button = (task.state == AgentState::Running).then(|| {
+                    let stop_handler = handler.clone();
+                    let danger_bg = p.status.danger_bg;
+                    let danger_border = p.status.danger_border;
+                    div()
+                        .id(("summary-bg-stop", index))
+                        .debug_selector(move || format!("summary-bg-stop-{index}"))
+                        .role(Role::Button)
+                        .aria_label("Stop background task")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .rounded(px(RADIUS_SM))
+                        .border_1()
+                        .border_color(p.border.default)
+                        .bg(p.surface.sunken)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(danger_bg).border_color(danger_border))
+                        .tooltip(tooltip_view(Tooltip::new("Stop background task")))
+                        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            emit(
+                                &stop_handler,
+                                SummaryAction::StopBackgroundTask(index),
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(
+                            Icon::new(IconName::Square)
+                                .size(IconSize::XSmall)
+                                .color(p.status.danger_fg),
+                        )
+                });
+                let duration_el = task.duration.clone().map(|duration| {
+                    div()
+                        .flex_none()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(duration)
+                });
+                let hover_fill = p.fill.hover_raised;
+                let toggle_state = expanded_bg.clone();
+                let mut row = div()
+                    .id(("summary-bg-row", index))
+                    .debug_selector(move || format!("summary-bg-row-{index}"))
                     .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
+                    .flex_col()
+                    .gap(px(SPACE_1))
                     .min_w_0()
-                    .child(AgentStatus::new(task.state).size(AgentStatusSize::XSmall))
-                    .child(data_row(None, task.name.clone(), text, p).flex_1());
-                if let Some(duration) = &task.duration {
-                    line = line.child(
-                        div()
-                            .flex_none()
-                            .text_style(TYPE_CAPTION)
-                            .text_color(p.text.tertiary)
-                            .child(duration.clone()),
-                    );
+                    .rounded(px(RADIUS_SM))
+                    .when(!full_command.is_empty(), |el| {
+                        el.tooltip(tooltip_view(Tooltip::new(full_command.clone())))
+                            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                    });
+                if !expanded {
+                    row = row
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_fill))
+                        .on_click(move |_, _, cx| {
+                            toggle_state.update(cx, |set, cx| {
+                                if !set.remove(&index) {
+                                    set.insert(index);
+                                }
+                                cx.notify();
+                            });
+                        });
                 }
-                line.into_any_element()
+                if row_expanded {
+                    let mut top = div()
+                        .flex()
+                        .items_start()
+                        .gap(px(SPACE_2))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(3.0))
+                                .child(AgentStatus::new(task.state).size(AgentStatusSize::XSmall)),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("summary-bg-full-{index}"))
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_1))
+                                .rounded(px(RADIUS_MD))
+                                .border_1()
+                                .border_color(p.border.subtle)
+                                .bg(p.surface.sunken)
+                                .text_style(TYPE_MONO_SM)
+                                .text_color(text)
+                                .child(full_command),
+                        );
+                    if let Some(duration) = duration_el {
+                        top = top.child(div().flex_none().pt(px(2.0)).child(duration));
+                    }
+                    if let Some(stop) = stop_button {
+                        top = top.child(stop);
+                    }
+                    row = row.child(top);
+                } else {
+                    let mut line = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .min_w_0()
+                        .child(AgentStatus::new(task.state).size(AgentStatusSize::XSmall))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(text)
+                                .child(preview),
+                        );
+                    if let Some(duration) = duration_el {
+                        line = line.child(duration);
+                    }
+                    if let Some(stop) = stop_button {
+                        line = line.child(stop);
+                    }
+                    row = row.child(line);
+                }
+                row.into_any_element()
             }));
         }
         CardKind::QaServers => {
-            rows.extend(summary.qa_servers.iter().map(|server| {
-                let mut line = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
-                    .min_w_0()
-                    .child(AgentStatus::new(server.state).size(AgentStatusSize::XSmall))
-                    .child(data_row(None, server.name.clone(), text, p))
-                    .child(
-                        div()
-                            .text_style(TYPE_MONO_SM)
-                            .text_color(p.text.tertiary)
-                            .child(format!(":{}", server.port)),
-                    );
-                if expanded {
-                    line = line.child(
-                        div()
-                            .text_style(TYPE_MONO_SM)
-                            .text_color(text)
-                            .child(server.url.clone()),
-                    );
-                }
-                line.into_any_element()
-            }));
+            rows.extend(
+                summary
+                    .qa_servers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, server)| {
+                        let tip: SharedString = format!("{} ({})", server.name, server.url).into();
+                        let mut line = div()
+                            .id(("summary-qa-server", index))
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .min_w_0()
+                            .tooltip(tooltip_view(Tooltip::new(tip)))
+                            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                            .child(AgentStatus::new(server.state).size(AgentStatusSize::XSmall))
+                            .child(data_row(
+                                ("summary-qa-name", index),
+                                None,
+                                server.name.clone(),
+                                text,
+                                p,
+                            ))
+                            .child(
+                                div()
+                                    .text_style(TYPE_MONO_SM)
+                                    .text_color(p.text.tertiary)
+                                    .child(format!(":{}", server.port)),
+                            );
+                        if expanded {
+                            line = line.child(
+                                div()
+                                    .text_style(TYPE_MONO_SM)
+                                    .text_color(text)
+                                    .child(server.url.clone()),
+                            );
+                        }
+                        line.into_any_element()
+                    }),
+            );
         }
     }
     if !expanded {
@@ -904,7 +1169,19 @@ impl RenderOnce for SessionSummaryCard {
                 .color(p.text.secondary),
             );
 
-        let rows = card_rows(kind, &self.summary, expanded, &p, &self.on_action);
+        let expanded_bg = window.use_keyed_state((id.clone(), "expanded-bg"), cx, |_, _| {
+            HashSet::<usize>::new()
+        });
+        let expanded_bg_set = expanded_bg.read(cx).clone();
+        let rows = card_rows(
+            kind,
+            &self.summary,
+            expanded,
+            &expanded_bg,
+            &expanded_bg_set,
+            &p,
+            &self.on_action,
+        );
         let card = div()
             .id(id.clone())
             .relative()
@@ -1367,5 +1644,150 @@ mod tests {
             cx.debug_bounds("summary-remote-hint-1").is_none(),
             "local URL must not render remote host hint even when expanded"
         );
+    }
+
+    #[gpui::test]
+    fn background_task_rows_expand_on_click_and_stop_button_only_shows_when_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        let actions: Rc<RefCell<Vec<SummaryAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = actions.clone();
+
+        struct BgHarness {
+            summary: Rc<SessionSummary>,
+            expanded: bool,
+            actions: Rc<RefCell<Vec<SummaryAction>>>,
+        }
+
+        impl gpui::Render for BgHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div().w(px(288.)).child(
+                    SessionSummaryCard::new(CardKind::BackgroundTasks, self.summary.clone())
+                        .expanded(self.expanded)
+                        .on_action(move |action, _, _| {
+                            actions.borrow_mut().push(action);
+                        }),
+                )
+            }
+        }
+
+        let summary = Rc::new(SessionSummary {
+            background: vec![
+                BackgroundTask {
+                    name: "sleep 60 && echo \"background wait finished with full details\"".into(),
+                    state: AgentState::Running,
+                    duration: None,
+                },
+                BackgroundTask {
+                    name: "for i in 1 2 3 4 5 6; do massorca swarm read; done".into(),
+                    state: AgentState::Done,
+                    duration: Some("30s".into()),
+                },
+            ],
+            ..SessionSummary::default()
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| BgHarness {
+            summary,
+            expanded: false,
+            actions: recorded,
+        });
+        cx.run_until_parked();
+
+        // Collapsed preview: Stop button shows only on running row 0, not completed row 1.
+        assert!(cx.debug_bounds("summary-bg-row-0").is_some());
+        assert!(cx.debug_bounds("summary-bg-row-1").is_some());
+        assert!(cx.debug_bounds("summary-bg-stop-0").is_some());
+        assert!(cx.debug_bounds("summary-bg-stop-1").is_none());
+        assert!(cx.debug_bounds("summary-bg-full-0").is_none());
+        assert!(cx.debug_bounds("summary-bg-full-1").is_none());
+
+        // Clicking the Stop button emits StopBackgroundTask(0) without toggling full-command expansion.
+        let stop_center = cx
+            .debug_bounds("summary-bg-stop-0")
+            .expect("stop button bounds")
+            .center();
+        cx.simulate_click(stop_center, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[SummaryAction::StopBackgroundTask(0)]
+        );
+        assert!(
+            cx.debug_bounds("summary-bg-full-0").is_none(),
+            "clicking Stop must not toggle row expansion"
+        );
+
+        // Clicking the row toggles the full command inline.
+        let row_bounds = cx
+            .debug_bounds("summary-bg-row-0")
+            .expect("bg row 0 bounds");
+        let left_click = gpui::point(row_bounds.left() + px(24.0), row_bounds.center().y);
+        cx.simulate_click(left_click, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("summary-bg-full-0").is_some(),
+            "clicking a background task row must reveal the full command"
+        );
+        assert!(
+            cx.debug_bounds("summary-bg-stop-0").is_some(),
+            "Stop button must remain visible when row is expanded"
+        );
+
+        // Clicking again collapses the inline full command.
+        let row_bounds = cx
+            .debug_bounds("summary-bg-row-0")
+            .expect("bg row 0 bounds");
+        let left_click = gpui::point(row_bounds.left() + px(24.0), row_bounds.center().y);
+        cx.simulate_click(left_click, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("summary-bg-full-0").is_none());
+
+        // Expanding the whole Background tasks card displays full commands for all tasks.
+        view.update(cx, |harness, cx| {
+            harness.expanded = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("summary-bg-full-0").is_some());
+        assert!(cx.debug_bounds("summary-bg-full-1").is_some());
+        assert!(cx.debug_bounds("summary-bg-stop-0").is_some());
+        assert!(cx.debug_bounds("summary-bg-stop-1").is_none());
+    }
+
+    #[gpui::test]
+    fn checklist_rows_render_tooltipped_items(cx: &mut gpui::TestAppContext) {
+        struct ChecklistHarness {
+            summary: Rc<SessionSummary>,
+        }
+        impl gpui::Render for ChecklistHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().w(px(240.)).child(SessionSummaryCard::new(
+                    CardKind::Checklist,
+                    self.summary.clone(),
+                ))
+            }
+        }
+        let summary = Rc::new(SessionSummary {
+            checklist: vec![
+                ChecklistItem {
+                    text: "Inspect the workspace folder and summarize every PDF, HTML, and config file".into(),
+                    done: true,
+                },
+                ChecklistItem {
+                    text: "Run verifier check on all pages".into(),
+                    done: false,
+                },
+            ],
+            ..SessionSummary::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ChecklistHarness { summary });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("summary-checklist-0").is_some());
+        assert!(cx.debug_bounds("summary-checklist-1").is_some());
     }
 }

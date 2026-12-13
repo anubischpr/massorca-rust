@@ -348,8 +348,6 @@ fn subagent_agent_state(status: wire::SubagentStatus) -> UiAgentState {
     }
 }
 
-const MAX_BACKGROUND_TASK_CHARS: usize = 72;
-
 fn collect_background_tasks(
     session: &AgentSession,
     items: &[wire::ChatItem],
@@ -432,42 +430,23 @@ fn has_legacy_background_flag(input_summary: &str) -> bool {
 fn background_task_label(tool: &wire::ToolUse) -> String {
     let trimmed_input = tool.input_summary.trim();
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed_input) {
-        for key in ["description", "command", "prompt"] {
+        for key in ["command", "description", "prompt"] {
             if let Some(val) = json.get(key).and_then(|v| v.as_str()) {
-                let candidate = first_non_empty_line(val);
+                let candidate = val.trim();
                 if !candidate.is_empty() {
-                    return truncate_single_line(&candidate, MAX_BACKGROUND_TASK_CHARS);
+                    return candidate.to_owned();
                 }
             }
         }
     }
-    let first_line = first_non_empty_line(trimmed_input);
-    if !first_line.is_empty() {
-        return truncate_single_line(&first_line, MAX_BACKGROUND_TASK_CHARS);
+    if !trimmed_input.is_empty() {
+        return trimmed_input.to_owned();
     }
     let name = tool.name.trim();
     if !name.is_empty() {
-        truncate_single_line(name, MAX_BACKGROUND_TASK_CHARS)
+        name.to_owned()
     } else {
         "Background task".to_owned()
-    }
-}
-
-fn first_non_empty_line(raw: &str) -> String {
-    raw.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .to_owned()
-}
-
-fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let mut chars = raw.chars();
-    let preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{preview}…")
-    } else {
-        preview
     }
 }
 
@@ -2079,8 +2058,36 @@ impl Shell {
                     cx.open_url(&url);
                 }
             }
+            SummaryAction::StopBackgroundTask(_index) => {
+                self.stop_active_session_background_task(cx);
+            }
             SummaryAction::OpenPlan | SummaryAction::Tree(_) => {}
         }
+    }
+
+    fn stop_active_session_background_task(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.model.snapshot().active_session.clone() else {
+            return;
+        };
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let is_chat = self
+            .store
+            .read(cx)
+            .state()
+            .agents
+            .iter()
+            .find(|record| record.id == session_id)
+            .is_some_and(|record| record.run == wire::RunType::Chat);
+        cx.spawn(async move |_, _| {
+            if is_chat {
+                let _ = service.agent_chat_interrupt(&session_id).await;
+            } else {
+                let _ = service.agent_stop(&session_id).await;
+            }
+        })
+        .detach();
     }
 }
 
@@ -3306,6 +3313,113 @@ mod tests {
         assert_eq!(
             ended_summary.value(CardKind::BackgroundTasks).as_deref(),
             Some("0 running")
+        );
+    }
+
+    #[test]
+    fn background_tasks_preserve_full_untruncated_and_multiline_commands() {
+        let mut state = connected_state();
+        let mut session = agent("s-long-bg", "w1", 10);
+        session.execution.state = TerminalState::Live;
+        state.agents.push(session);
+
+        let long_command = "sleep 60 && echo \"background wait finished after checking all PDF, HTML, and configuration files in the workspace\"";
+        let multiline_command = "for i in 1 2 3 4 5 6; do\n  massorca swarm read\ndone";
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e-long".into(),
+                seq: 2,
+            },
+            has_older: false,
+            latest_turn: None,
+            items: vec![
+                chat_item(
+                    "bg-long",
+                    1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "bg-long".into(),
+                        name: "Bash".into(),
+                        input_summary: long_command.into(),
+                        status: wire::ToolStatus::Updated,
+                        output_summary: Some("Running in background".into()),
+                        truncated: false,
+                        background: true,
+                    }),
+                ),
+                chat_item(
+                    "bg-multi",
+                    2,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "bg-multi".into(),
+                        name: "Bash".into(),
+                        input_summary: serde_json::json!({
+                            "description": "Poll swarm",
+                            "command": multiline_command,
+                            "run_in_background": true
+                        })
+                        .to_string(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: true,
+                    }),
+                ),
+            ],
+            activity: None,
+        })));
+
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s-long-bg"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        assert_eq!(summary.background.len(), 2);
+        assert_eq!(summary.background[0].name.as_ref(), long_command);
+        assert_eq!(summary.background[1].name.as_ref(), multiline_command);
+    }
+
+    #[gpui::test]
+    fn stop_background_task_action_interrupts_active_chat_session(cx: &mut TestAppContext) {
+        use crate::service::{ChatCommand, Command};
+
+        let (mut rig, cx) = super::super::service_tests::rig(cx, &[("p1", "alpha")]);
+        let mut session = agent("s-bg-chat", "w1", 10);
+        session.run = wire::RunType::Chat;
+        session.execution.state = TerminalState::Live;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![session]))
+            .expect("agents");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-bg-chat", cx);
+        });
+        cx.run_until_parked();
+
+        // Drain any Watch commands queued by open_session.
+        while rig.script.next().is_some() {}
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.handle_session_summary_action(SummaryAction::StopBackgroundTask(0), cx);
+        });
+        cx.run_until_parked();
+
+        let mut interrupted_session = None;
+        while let Some(command) = rig.script.next() {
+            if let Command::Chat(ChatCommand::Interrupt { session, reply }) = command {
+                interrupted_session = Some(session);
+                let _ = reply.send(Ok(crate::service::fixtures::base_chat_interrupted()));
+            }
+        }
+        assert_eq!(
+            interrupted_session.as_deref(),
+            Some("s-bg-chat"),
+            "StopBackgroundTask must dispatch agent.chat.interrupt for active chat session"
         );
     }
 }

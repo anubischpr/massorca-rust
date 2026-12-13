@@ -167,7 +167,7 @@ use massorca_core_store::{
     WorkspaceSwarmSnapshotRow, new_id, now_ms,
 };
 use massorca_protocol::methods::agents::{
-    ActivityState, AgentDelegateParams, AgentSession, AgentSetOptionsParams,
+    ActivityState, AgentDelegateParams, AgentSession, AgentSetOptionsParams, Outcome,
 };
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_SWARM_CHANGED};
 use massorca_protocol::methods::terminals::TerminalState;
@@ -320,6 +320,9 @@ pub(crate) fn sync_member_from_session(state: &AppState, session: &AgentSession)
         .get_workspace_swarm_mission(&member.mission_id)
         .ok()
         .flatten()?;
+    if mission.status != "active" {
+        return None;
+    }
     let next_state = session_member_state(session, &member.state);
     if next_state != member.state {
         let _ = state.store.update_workspace_swarm_member_state(
@@ -350,16 +353,152 @@ fn session_member_state(session: &AgentSession, current: &str) -> &'static str {
     if session.execution.state == TerminalState::Exited {
         return if current == "done" { "done" } else { "stopped" };
     }
-    match session.activity.as_ref().map(|a| a.state) {
-        Some(ActivityState::Working) => "working",
-        Some(ActivityState::Done) => "done",
-        Some(ActivityState::Waiting | ActivityState::Idle) => "waiting",
-        None | Some(ActivityState::Unknown) => match current {
+    match session.activity.as_ref().map(|a| (a.state, a.outcome)) {
+        Some((ActivityState::Working, _)) => "working",
+        Some((
+            ActivityState::Done,
+            Some(Outcome::Failure | Outcome::Cancelled | Outcome::Interrupted),
+        )) => {
+            if current == "done" {
+                "done"
+            } else {
+                "stopped"
+            }
+        }
+        Some((ActivityState::Done, _)) => "done",
+        Some((ActivityState::Waiting | ActivityState::Idle, _)) => {
+            if current == "done" {
+                "done"
+            } else {
+                "waiting"
+            }
+        }
+        None | Some((ActivityState::Unknown, _)) => match current {
             "working" => "working",
             "done" => "done",
             "stopped" => "stopped",
             _ => "waiting",
         },
+    }
+}
+
+fn session_has_failure(session: &AgentSession) -> bool {
+    matches!(
+        session.activity.as_ref().and_then(|a| a.outcome),
+        Some(Outcome::Failure)
+    ) || session
+        .execution
+        .exit
+        .as_ref()
+        .and_then(|exit| exit.code)
+        .is_some_and(|code| code != 0)
+}
+
+fn session_activity_done_ok(session: &AgentSession) -> bool {
+    matches!(
+        session.activity.as_ref(),
+        Some(activity)
+            if activity.state == ActivityState::Done
+                && !matches!(
+                    activity.outcome,
+                    Some(Outcome::Failure | Outcome::Cancelled | Outcome::Interrupted)
+                )
+    ) && !session_has_failure(session)
+}
+
+fn board_shows_member_done(
+    member_name: &str,
+    messages: &[WorkspaceSwarmMessageRow],
+    allow_plain_report: bool,
+) -> bool {
+    let mut explicitly_done = false;
+    let mut posted_report = false;
+    for msg in messages {
+        if msg.sender.eq_ignore_ascii_case(member_name) {
+            match msg.signal.as_deref() {
+                Some("done") | Some("ready-for-review") => {
+                    explicitly_done = true;
+                    posted_report = true;
+                }
+                Some("blocked") => {
+                    explicitly_done = false;
+                    posted_report = false;
+                }
+                _ if !msg.text.trim().is_empty() => {
+                    posted_report = true;
+                }
+                _ => {}
+            }
+        } else if msg.signal.as_deref() == Some("changes-requested") {
+            let mentions =
+                serde_json::from_str::<Vec<String>>(&msg.mentions_json).unwrap_or_default();
+            if mentions
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(member_name) || m.eq_ignore_ascii_case("all"))
+            {
+                explicitly_done = false;
+                posted_report = false;
+            }
+        }
+    }
+    explicitly_done || (allow_plain_report && posted_report)
+}
+
+fn board_shows_member_blocked(member_name: &str, messages: &[WorkspaceSwarmMessageRow]) -> bool {
+    let mut blocked = false;
+    for msg in messages {
+        if msg.sender.eq_ignore_ascii_case(member_name) {
+            match msg.signal.as_deref() {
+                Some("blocked") => blocked = true,
+                Some("done") | Some("ready-for-review") => blocked = false,
+                _ => {}
+            }
+        }
+    }
+    blocked
+}
+
+fn member_completed_before_kill(
+    member: &WorkspaceSwarmMemberRow,
+    messages: &[WorkspaceSwarmMessageRow],
+    session: Option<&AgentSession>,
+) -> bool {
+    member.state == "done"
+        || (board_shows_member_done(&member.name, messages, false)
+            && !session.is_some_and(session_has_failure))
+        || session.is_some_and(session_activity_done_ok)
+}
+
+fn finalize_member_state_on_close(
+    member: &WorkspaceSwarmMemberRow,
+    messages: &[WorkspaceSwarmMessageRow],
+    session: Option<&AgentSession>,
+) -> &'static str {
+    if member.role == "monitor" {
+        return "sleeping";
+    }
+    if member.role == "coordinator" {
+        return "done";
+    }
+    if member.state == "done" {
+        return "done";
+    }
+    if member.state == "killed" {
+        return "killed";
+    }
+    let failed = session.is_some_and(session_has_failure);
+    let blocked = board_shows_member_blocked(&member.name, messages);
+    if !failed
+        && !blocked
+        && (board_shows_member_done(&member.name, messages, true)
+            || session.is_some_and(session_activity_done_ok))
+    {
+        return "done";
+    }
+    if failed || blocked {
+        "killed"
+    } else {
+        "stopped"
     }
 }
 
@@ -718,17 +857,24 @@ async fn post_handler(
             let _ = store.update_workspace_swarm_member_state(&mission.id, &sender, "done", now);
         }
 
-        let targets = collect_wake_targets(&members, &sender, &mentions);
-        for target in &targets {
-            if matches!(target.state.as_str(), "waiting" | "done") {
-                let _ = store.update_workspace_swarm_member_state(
-                    &mission.id,
-                    &target.name,
-                    "working",
-                    now,
-                );
+        let is_done_broadcast =
+            signal.as_deref() == Some("done") && mentions.iter().any(|m| m == "all");
+        let targets = if mission.status == "active" && !is_done_broadcast {
+            let targets = collect_wake_targets(&members, &sender, &mentions);
+            for target in &targets {
+                if matches!(target.state.as_str(), "waiting" | "done") {
+                    let _ = store.update_workspace_swarm_member_state(
+                        &mission.id,
+                        &target.name,
+                        "working",
+                        now,
+                    );
+                }
             }
-        }
+            targets
+        } else {
+            Vec::new()
+        };
         Ok((mission, posted, targets))
     })
     .await?;
@@ -926,7 +1072,7 @@ async fn kill_handler(
     }
     let agents = agents_for(&ctx);
     let run_session = ctx.principal.run().map(|run| run.session.clone());
-    let (mission, target) = run_store(&ctx.state, {
+    let (mission, target, board_messages) = run_store(&ctx.state, {
         let agents = agents.clone();
         let mission_id = params.mission_id.clone();
         let coord = params.coordinator_session_id.clone();
@@ -954,12 +1100,26 @@ async fn kill_handler(
                     format!("system role `{}` cannot be killed", member.name),
                 ));
             }
-            Ok((mission, member))
+            let messages = store
+                .list_workspace_swarm_messages(&mission.id, None, None)
+                .map_err(store_error)?;
+            Ok((mission, member, messages))
         }
     })
     .await?;
 
     require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
+    let target_session = if let Some(session_id) = target.session_id.clone() {
+        on_agents(&ctx, move |agents| Ok(agents.show(&session_id).ok()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let already_done =
+        member_completed_before_kill(&target, &board_messages, target_session.as_ref());
+
     if let Some(session_id) = target.session_id.clone() {
         let _ = on_agents(&ctx, move |agents| match agents.stop(&session_id, true) {
             Ok(_) => Ok(()),
@@ -974,14 +1134,23 @@ async fn kill_handler(
         let mission_id = mission.id.clone();
         let name = target.name.clone();
         move |store| {
+            let next_state = if already_done { "done" } else { "killed" };
             store
-                .update_workspace_swarm_member_state(&mission_id, &name, "killed", now)
+                .update_workspace_swarm_member_state(&mission_id, &name, next_state, now)
                 .map_err(store_error)?;
+            let (notice, signal) = if already_done {
+                (format!("@{name} finished and session stopped."), None)
+            } else {
+                (
+                    format!("@{name} stopped and removed from active swarm."),
+                    Some("blocked"),
+                )
+            };
             let _ = store.insert_workspace_swarm_message(
                 &mission_id,
                 "coordinator",
-                &format!("@{name} stopped and removed from active swarm."),
-                Some("blocked"),
+                &notice,
+                signal,
                 &serde_json::to_string(&vec![name.clone()]).unwrap_or_else(|_| "[]".to_owned()),
                 now,
             );
@@ -1028,9 +1197,41 @@ async fn close_handler(
 
     require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
     let now = now_ms();
-    let closed = run_store(&ctx.state, {
+    let (closed, worker_sessions_to_stop) = run_store(&ctx.state, {
         let mission_id = mission.id.clone();
+        let agents = agents.clone();
         move |store| {
+            let members = store
+                .list_workspace_swarm_members(&mission_id)
+                .map_err(store_error)?;
+            let messages = store
+                .list_workspace_swarm_messages(&mission_id, None, None)
+                .map_err(store_error)?;
+            let mut live_worker_sessions = Vec::new();
+            for member in &members {
+                if matches!(member.role.as_str(), "coordinator" | "monitor") {
+                    continue;
+                }
+                let session = member
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| agents.show(sid).ok());
+                if let Some(ref sess) = session
+                    && sess.execution.state != TerminalState::Exited
+                {
+                    live_worker_sessions.push(sess.id.clone());
+                }
+                let final_state =
+                    finalize_member_state_on_close(member, &messages, session.as_ref());
+                if final_state != member.state {
+                    let _ = store.update_workspace_swarm_member_state(
+                        &mission_id,
+                        &member.name,
+                        final_state,
+                        now,
+                    );
+                }
+            }
             store
                 .update_workspace_swarm_mission_status(&mission_id, "closed", None, now, Some(now))
                 .map_err(store_error)?;
@@ -1048,16 +1249,20 @@ async fn close_handler(
                     now,
                 );
             }
-            store
+            let closed = store
                 .get_workspace_swarm_mission(&mission_id)
                 .map_err(store_error)?
-                .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "closed mission missing"))
+                .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "closed mission missing"))?;
+            Ok((closed, live_worker_sessions))
         }
     })
     .await?;
 
     let coord_id = mission.coordinator_session_id.clone();
     let _ = on_agents(&ctx, move |agents| {
+        for sid in worker_sessions_to_stop {
+            let _ = agents.stop(&sid, true);
+        }
         let _ = agents.purge_swarm_wakeups(&coord_id);
         Ok(())
     })
@@ -1232,22 +1437,24 @@ fn load_snapshot_for_mission(
         .load_workspace_swarm_snapshot(&mission.id)
         .map_err(store_error)?
         .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "swarm mission vanished during read"))?;
-    for member in &mut snapshot.members {
-        if member.role == "monitor" || member.state == "killed" {
-            continue;
-        }
-        if let Some(session_id) = member.session_id.as_deref()
-            && let Ok(session) = agents.show(session_id)
-        {
-            let live_state = session_member_state(&session, &member.state);
-            if live_state != member.state {
-                member.state = live_state.to_owned();
-                let _ = store.update_workspace_swarm_member_state(
-                    &mission.id,
-                    &member.name,
-                    live_state,
-                    now_ms(),
-                );
+    if snapshot.mission.status == "active" {
+        for member in &mut snapshot.members {
+            if member.role == "monitor" || member.state == "killed" {
+                continue;
+            }
+            if let Some(session_id) = member.session_id.as_deref()
+                && let Ok(session) = agents.show(session_id)
+            {
+                let live_state = session_member_state(&session, &member.state);
+                if live_state != member.state {
+                    member.state = live_state.to_owned();
+                    let _ = store.update_workspace_swarm_member_state(
+                        &mission.id,
+                        &member.name,
+                        live_state,
+                        now_ms(),
+                    );
+                }
             }
         }
     }
@@ -1860,5 +2067,359 @@ mod tests {
             super::agent_routing::TaskProfile::assess(&wrapped, Some("worker"), true).tier(),
             super::agent_routing::TaskTier::Heavy
         );
+    }
+
+    #[test]
+    fn done_worker_status_is_preserved_across_idle_kill_and_close() {
+        use massorca_protocol::methods::agents::{
+            Activity, ActivitySource, Execution, SessionMeta,
+        };
+        use massorca_protocol::methods::chat::RunType;
+        use massorca_protocol::methods::terminals::{ExitReason, TerminalExit};
+
+        let make_session = |id: &str,
+                            exec_state: TerminalState,
+                            exit_code: Option<i64>,
+                            act_state: ActivityState,
+                            outcome: Option<Outcome>| {
+            AgentSession {
+                id: id.to_owned(),
+                kind: "codex".to_owned(),
+                workspace_id: "ws-1".to_owned(),
+                title: None,
+                read_only: true,
+                parent_id: Some("coord-1".to_owned()),
+                brought_back_at_ms: None,
+                agent_ref: None,
+                terminal_id: None,
+                run: RunType::Chat,
+                created_at_ms: 1_000,
+                execution: Execution {
+                    state: exec_state,
+                    exit: exit_code.map(|code| TerminalExit {
+                        code: Some(code),
+                        signal: None,
+                        reason: ExitReason::Exited,
+                        at_ms: 2_000,
+                    }),
+                },
+                activity: Some(Activity {
+                    state: act_state,
+                    at_ms: 1_500,
+                    source: ActivitySource::Hook,
+                    outcome,
+                    seen_at_ms: None,
+                }),
+                result: None,
+                holds_secrets: false,
+                secrets_withheld: None,
+                permission_mode: None,
+                mode_confirmed: false,
+                mode_source: None,
+                pending_permission_mode: None,
+                retained: false,
+                released: false,
+                archived: false,
+                unlisted: true,
+                side_question_of: None,
+                resume: None,
+                delegation: None,
+                notes: Vec::new(),
+                fast: None,
+                shared_folder_with: Vec::new(),
+                meta: SessionMeta::default(),
+            }
+        };
+
+        // Live session going Idle or Waiting must NOT downgrade an already-done worker.
+        let idle_session = make_session("s1", TerminalState::Live, None, ActivityState::Idle, None);
+        let waiting_session = make_session(
+            "s2",
+            TerminalState::Live,
+            None,
+            ActivityState::Waiting,
+            None,
+        );
+        assert_eq!(session_member_state(&idle_session, "done"), "done");
+        assert_eq!(session_member_state(&waiting_session, "done"), "done");
+
+        // A failed turn outcome must not be promoted to `done`.
+        let failed_session = make_session(
+            "s-fail",
+            TerminalState::Live,
+            None,
+            ActivityState::Done,
+            Some(Outcome::Failure),
+        );
+        assert_eq!(session_member_state(&failed_session, "working"), "stopped");
+
+        let done_session = make_session(
+            "s-ok",
+            TerminalState::Live,
+            None,
+            ActivityState::Done,
+            Some(Outcome::Success),
+        );
+        let crashed_session = make_session(
+            "s-crash",
+            TerminalState::Exited,
+            Some(1),
+            ActivityState::Done,
+            Some(Outcome::Failure),
+        );
+
+        let messages = vec![
+            WorkspaceSwarmMessageRow {
+                seq: 1,
+                mission_id: "m1".to_owned(),
+                sender: "pdf-reader".to_owned(),
+                text: "@coordinator [done] summarized 3 PDFs".to_owned(),
+                signal: Some("done".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_100,
+            },
+            WorkspaceSwarmMessageRow {
+                seq: 2,
+                mission_id: "m1".to_owned(),
+                sender: "html-reader".to_owned(),
+                text: "@coordinator summarized 2 HTML files".to_owned(),
+                signal: None,
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_200,
+            },
+            WorkspaceSwarmMessageRow {
+                seq: 3,
+                mission_id: "m1".to_owned(),
+                sender: "verifier".to_owned(),
+                text: "@coordinator [ready-for-review] verified all outputs".to_owned(),
+                signal: Some("ready-for-review".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_300,
+            },
+            WorkspaceSwarmMessageRow {
+                seq: 4,
+                mission_id: "m1".to_owned(),
+                sender: "broken-worker".to_owned(),
+                text: "@coordinator [blocked] parser crashed".to_owned(),
+                signal: Some("blocked".to_owned()),
+                mentions_json: r#"["coordinator"]"#.to_owned(),
+                created_at_ms: 1_400,
+            },
+        ];
+
+        let pdf = member("pdf-reader", "worker", Some("s-pdf"), "waiting");
+        let html = member("html-reader", "worker", Some("s-html"), "waiting");
+        let config = member("config-reader", "worker", Some("s-cfg"), "working");
+        let verifier = member("verifier", "verifier", Some("s-ver"), "waiting");
+        let broken = member("broken-worker", "worker", Some("s-crash"), "working");
+        let idle_unstarted = member("unused", "worker", Some("s-idle"), "waiting");
+
+        // Cleanup kill on already-completed workers preserves done.
+        assert!(member_completed_before_kill(
+            &pdf,
+            &messages,
+            Some(&idle_session)
+        ));
+        assert!(member_completed_before_kill(
+            &config,
+            &messages,
+            Some(&done_session)
+        ));
+        assert!(member_completed_before_kill(
+            &verifier,
+            &messages,
+            Some(&idle_session)
+        ));
+        assert!(!member_completed_before_kill(
+            &broken,
+            &messages,
+            Some(&crashed_session)
+        ));
+
+        // Mission close preserves all 4 completed workers as `done`, flags only failed/blocked as `killed`,
+        // and leaves untouched non-failing workers `stopped`.
+        assert_eq!(
+            finalize_member_state_on_close(&pdf, &messages, Some(&idle_session)),
+            "done"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&html, &messages, Some(&idle_session)),
+            "done"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&config, &messages, Some(&done_session)),
+            "done"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&verifier, &messages, Some(&idle_session)),
+            "done"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&broken, &messages, Some(&crashed_session)),
+            "killed"
+        );
+        assert_eq!(
+            finalize_member_state_on_close(&idle_unstarted, &messages, Some(&idle_session)),
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn closed_mission_snapshot_preserves_done_worker_states_when_sessions_exit() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::{
+            AgentSessionRow, ProjectKind, ProjectRow, RunMode, WorkspaceKind, WorkspaceRow,
+            WorkspaceState,
+        };
+        use massorca_core_terminal::{
+            ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+        };
+        use massorca_core_workspace::Workspaces;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces: Arc::new(Workspaces::new(
+                store.clone(),
+                Git::with_binary("git"),
+                dir.path().join("workspaces"),
+            )),
+            profile_dir: dir.path().join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: dir.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(KindSettingsStore::in_memory()),
+        });
+
+        let now = 2_000_000;
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-c".to_owned(),
+                kind: ProjectKind::Folder,
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                name: "Proj".to_owned(),
+                workspaces_root: dir.path().display().to_string(),
+                added_at: now,
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "ws-c".to_owned(),
+                project_id: "proj-c".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                branch: Some("main".to_owned()),
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now,
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        for (sid, parent) in [
+            ("coord-c", None),
+            ("w-pdf", Some("coord-c")),
+            ("w-html", Some("coord-c")),
+        ] {
+            store
+                .insert_agent_session(&AgentSessionRow {
+                    id: sid.to_owned(),
+                    kind: "claude".to_owned(),
+                    workspace_id: "ws-c".to_owned(),
+                    parent_id: parent.map(str::to_owned),
+                    title: Some(sid.to_owned()),
+                    read_only: parent.is_some(),
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now,
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: parent.is_some(),
+                    side_question_of: None,
+                })
+                .unwrap();
+        }
+
+        let coord = agents.show("coord-c").unwrap();
+        let (mission, _) =
+            init_mission_rows(&store, &coord, "Close test", "Inspect files").unwrap();
+        for (id, name, sid) in [
+            ("m-pdf", "pdf-reader", "w-pdf"),
+            ("m-html", "html-reader", "w-html"),
+        ] {
+            store
+                .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                    id: id.to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: name.to_owned(),
+                    role: "worker".to_owned(),
+                    session_id: Some(sid.to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: Some(format!("Read {name}")),
+                    state: "done".to_owned(),
+                    created_at_ms: now + 10,
+                    updated_at_ms: now + 10,
+                })
+                .unwrap();
+        }
+
+        store
+            .update_workspace_swarm_mission_status(
+                &mission.id,
+                "closed",
+                None,
+                now + 20,
+                Some(now + 20),
+            )
+            .unwrap();
+        let mission_row = store
+            .get_workspace_swarm_mission(&mission.id)
+            .unwrap()
+            .unwrap();
+        let snapshot = load_snapshot_for_mission(&store, &agents, &mission_row).unwrap();
+        assert_eq!(snapshot.mission.status, WorkspaceSwarmMissionStatus::Closed);
+        for name in ["pdf-reader", "html-reader"] {
+            let m = snapshot
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .expect("worker present");
+            assert_eq!(
+                m.state,
+                WorkspaceSwarmMemberState::Done,
+                "closed mission snapshot must keep {name} done"
+            );
+        }
     }
 }

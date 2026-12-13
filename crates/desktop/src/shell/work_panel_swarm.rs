@@ -154,19 +154,23 @@ impl Shell {
             .workspace_swarms
             .values()
             .find(|snap| snap.mission.id == mission_id)?;
-        let active_workers = snapshot
-            .members
-            .iter()
-            .filter(|member| {
-                !matches!(
-                    member.role,
-                    WorkspaceSwarmMemberRole::Monitor | WorkspaceSwarmMemberRole::Coordinator
-                ) && matches!(
-                    member.state,
-                    WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Waiting
-                )
-            })
-            .count();
+        let active_workers = if snapshot.mission.status == WorkspaceSwarmMissionStatus::Active {
+            snapshot
+                .members
+                .iter()
+                .filter(|member| {
+                    !matches!(
+                        member.role,
+                        WorkspaceSwarmMemberRole::Monitor | WorkspaceSwarmMemberRole::Coordinator
+                    ) && matches!(
+                        member.state,
+                        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Waiting
+                    )
+                })
+                .count()
+        } else {
+            0
+        };
         let seen_seq = self
             .work_panel_swarm
             .seen_board_seq
@@ -543,22 +547,8 @@ impl Shell {
             .summary_collapsed
             .contains(&mission.id);
         let show_all = self.work_panel_swarm.show_all_tasks.contains(&mission.id);
-        let has_killed = tasks
-            .iter()
-            .any(|m| m.state == WorkspaceSwarmMemberState::Killed);
-        let has_working = tasks
-            .iter()
-            .any(|m| m.state == WorkspaceSwarmMemberState::Working);
-
-        let (summary_icon, summary_icon_color) = if total > 0 && done == total {
-            (IconName::CircleCheck, p.status.success_fg)
-        } else if has_killed {
-            (IconName::CircleAlert, p.status.danger_fg)
-        } else if has_working {
-            (IconName::LoaderCircle, p.accent.fg)
-        } else {
-            (IconName::CircleDashed, p.text.tertiary)
-        };
+        let (summary_icon, summary_icon_color, summary_state_key) =
+            summary_header_visual(done, total, tasks, theme);
 
         let chevron = if collapsed {
             IconName::ChevronDown
@@ -594,12 +584,22 @@ impl Shell {
                 });
             })
             .child(
-                Icon::new(summary_icon)
-                    .size(IconSize::Small)
-                    .color(summary_icon_color),
+                div()
+                    .debug_selector(move || {
+                        format!("workspace-swarm-summary-icon-{summary_state_key}")
+                    })
+                    .flex_none()
+                    .child(
+                        Icon::new(summary_icon)
+                            .size(IconSize::Small)
+                            .color(summary_icon_color),
+                    ),
             )
             .child(
                 div()
+                    .debug_selector(move || {
+                        format!("workspace-swarm-summary-count-{done}-of-{total}")
+                    })
                     .flex()
                     .items_baseline()
                     .gap(px(4.0))
@@ -676,6 +676,8 @@ impl Shell {
                 theme,
             );
             let member_id = member.id.clone();
+            let icon_member_id = member.id.clone();
+            let state_key = member_state_icon_key(member.state);
             card = card.child(
                 div()
                     .debug_selector(move || format!("workspace-swarm-summary-row-{member_id}"))
@@ -686,7 +688,16 @@ impl Shell {
                     .py(px(8.0))
                     .border_t_1()
                     .border_color(p.border.subtle)
-                    .child(member_state_icon(member.state, theme))
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!(
+                                    "workspace-swarm-summary-row-icon-{icon_member_id}-{state_key}"
+                                )
+                            })
+                            .flex_none()
+                            .child(member_state_icon(member.state, theme)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -770,7 +781,14 @@ impl Shell {
         let (status_word, dot_color) = match mission.status {
             WorkspaceSwarmMissionStatus::Active => ("Active", p.accent.r#default),
             WorkspaceSwarmMissionStatus::Completed => ("Done", p.status.success_fg),
-            WorkspaceSwarmMissionStatus::Closed => ("Closed", p.text.tertiary),
+            WorkspaceSwarmMissionStatus::Closed => (
+                "Closed",
+                if total > 0 && done == total {
+                    p.status.success_fg
+                } else {
+                    p.text.tertiary
+                },
+            ),
             WorkspaceSwarmMissionStatus::Unknown => ("Pending", p.text.tertiary),
         };
         let ratio = if total == 0 {
@@ -909,6 +927,8 @@ impl Shell {
                 theme,
             );
             let row_id = member.id.clone();
+            let icon_row_id = member.id.clone();
+            let state_key = member_state_icon_key(member.state);
             let mut row = div()
                 .id(format!("workspace-swarm-group-task-{}", member.id))
                 .debug_selector(move || format!("workspace-swarm-group-task-{row_id}"))
@@ -919,7 +939,14 @@ impl Shell {
                 .py(px(7.0))
                 .border_t_1()
                 .border_color(p.border.subtle)
-                .child(member_state_icon(member.state, theme))
+                .child(
+                    div()
+                        .debug_selector(move || {
+                            format!("workspace-swarm-group-row-icon-{icon_row_id}-{state_key}")
+                        })
+                        .flex_none()
+                        .child(member_state_icon(member.state, theme)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1574,6 +1601,43 @@ fn member_task_label(member: &WorkspaceSwarmMember) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| member.name.clone())
+}
+
+fn summary_header_visual(
+    done: usize,
+    total: usize,
+    tasks: &[&WorkspaceSwarmMember],
+    theme: &Theme,
+) -> (IconName, massorca_ui::tokens::Color, &'static str) {
+    let p = theme.palette;
+    let has_failed = tasks
+        .iter()
+        .any(|m| m.state == WorkspaceSwarmMemberState::Killed);
+    let has_working = tasks
+        .iter()
+        .any(|m| m.state == WorkspaceSwarmMemberState::Working);
+
+    if total > 0 && done == total {
+        (IconName::CircleCheck, p.status.success_fg, "done")
+    } else if has_failed {
+        (IconName::CircleAlert, p.status.danger_fg, "error")
+    } else if has_working {
+        (IconName::LoaderCircle, p.accent.fg, "working")
+    } else {
+        (IconName::CircleDashed, p.text.tertiary, "idle")
+    }
+}
+
+fn member_state_icon_key(state: WorkspaceSwarmMemberState) -> &'static str {
+    match state {
+        WorkspaceSwarmMemberState::Done => "done",
+        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake => "working",
+        WorkspaceSwarmMemberState::Waiting => "waiting",
+        WorkspaceSwarmMemberState::Killed => "error",
+        WorkspaceSwarmMemberState::Stopped
+        | WorkspaceSwarmMemberState::Sleeping
+        | WorkspaceSwarmMemberState::Unknown => "stopped",
+    }
 }
 
 fn member_state_icon(state: WorkspaceSwarmMemberState, theme: &Theme) -> AnyElement {
@@ -2309,5 +2373,206 @@ mod tests {
                 Some("m1")
             );
         });
+    }
+
+    #[gpui::test]
+    fn closed_swarm_overview_shows_completed_counts_and_error_only_for_failed_workers(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord]))
+            .expect("agents");
+
+        let make_closed_snapshot = |states: [WorkspaceSwarmMemberState; 4]| {
+            let names = ["pdf-reader", "html-reader", "config-reader", "verifier"];
+            let mut members = vec![
+                WorkspaceSwarmMember {
+                    id: "mem-coord".to_owned(),
+                    mission_id: "m-closed".to_owned(),
+                    name: "coordinator".to_owned(),
+                    role: WorkspaceSwarmMemberRole::Coordinator,
+                    session_id: Some("s-coord".to_owned()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: WorkspaceSwarmMemberState::Done,
+                    created_at_ms: 1,
+                    updated_at_ms: 10,
+                },
+                WorkspaceSwarmMember {
+                    id: "mem-mon".to_owned(),
+                    mission_id: "m-closed".to_owned(),
+                    name: "monitor".to_owned(),
+                    role: WorkspaceSwarmMemberRole::Monitor,
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: WorkspaceSwarmMemberState::Sleeping,
+                    created_at_ms: 2,
+                    updated_at_ms: 10,
+                },
+            ];
+            for (idx, (name, state)) in names.into_iter().zip(states).enumerate() {
+                let role = if name == "verifier" {
+                    WorkspaceSwarmMemberRole::Verifier
+                } else {
+                    WorkspaceSwarmMemberRole::Worker
+                };
+                members.push(WorkspaceSwarmMember {
+                    id: format!("mem-{}", idx + 1),
+                    mission_id: "m-closed".to_owned(),
+                    name: name.to_owned(),
+                    role,
+                    session_id: Some(format!("s-w{}", idx + 1)),
+                    kind: Some("codex".to_owned()),
+                    model: Some("gpt-5".to_owned()),
+                    effort: Some("medium".to_owned()),
+                    task_title: Some(format!("Read {name}")),
+                    state,
+                    created_at_ms: 10 + idx as i64,
+                    updated_at_ms: 20,
+                });
+            }
+            WorkspaceSwarmSnapshot {
+                mission: WorkspaceSwarmMission {
+                    id: "m-closed".to_owned(),
+                    workspace_id: "w1".to_owned(),
+                    coordinator_session_id: "s-coord".to_owned(),
+                    title: "Inspect folder".to_owned(),
+                    goal: "Summarize PDFs, HTML, and config files".to_owned(),
+                    status: WorkspaceSwarmMissionStatus::Closed,
+                    created_at_ms: 1,
+                    updated_at_ms: 30,
+                    closed_at_ms: Some(30),
+                },
+                members,
+                messages: Vec::new(),
+                head_seq: 0,
+            }
+        };
+
+        // Case 1: All 4 workers finished -> "4 of 4 tasks done" with green check icons everywhere.
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(make_closed_snapshot([
+                    WorkspaceSwarmMemberState::Done,
+                    WorkspaceSwarmMemberState::Done,
+                    WorkspaceSwarmMemberState::Done,
+                    WorkspaceSwarmMemberState::Done,
+                ])),
+            })
+            .expect("closed all done");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+        });
+        cx.run_until_parked();
+
+        struct ClosedProbe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for ClosedProbe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
+                let panel = self
+                    .shell
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m-closed", "s-coord", shell_weak, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| ClosedProbe { shell: shell_weak });
+        draw(probe_cx);
+
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-count-4-of-4")
+                .is_some(),
+            "closed swarm with 4 done workers must show 4 of 4"
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-icon-done")
+                .is_some(),
+            "all-done summary must show green check icon"
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-icon-error")
+                .is_none()
+        );
+        for selector in [
+            "workspace-swarm-summary-row-icon-mem-1-done",
+            "workspace-swarm-summary-row-icon-mem-2-done",
+            "workspace-swarm-summary-row-icon-mem-3-done",
+            "workspace-swarm-summary-row-icon-mem-4-done",
+            "workspace-swarm-group-row-icon-mem-1-done",
+            "workspace-swarm-group-row-icon-mem-2-done",
+            "workspace-swarm-group-row-icon-mem-3-done",
+            "workspace-swarm-group-row-icon-mem-4-done",
+        ] {
+            assert!(
+                probe_cx.debug_bounds(selector).is_some(),
+                "missing {selector}"
+            );
+        }
+
+        // Case 2: 3 workers done + 1 genuinely failed -> "3 of 4 tasks done", green checks on 3, error only on failed.
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(make_closed_snapshot([
+                    WorkspaceSwarmMemberState::Done,
+                    WorkspaceSwarmMemberState::Done,
+                    WorkspaceSwarmMemberState::Killed,
+                    WorkspaceSwarmMemberState::Done,
+                ])),
+            })
+            .expect("closed with 1 failure");
+        probe_cx.run_until_parked();
+        draw(probe_cx);
+
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-count-3-of-4")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-icon-error")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-icon-mem-1-done")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-icon-mem-2-done")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-icon-mem-3-error")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-icon-mem-4-done")
+                .is_some()
+        );
     }
 }

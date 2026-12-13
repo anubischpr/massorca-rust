@@ -300,7 +300,25 @@ impl Store {
         updated_at_ms: i64,
     ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE workspace_swarm_members SET state = ?3, updated_at_ms = ?4 WHERE mission_id = ?1 AND LOWER(name) = LOWER(?2)",
+            "UPDATE workspace_swarm_members \
+             SET state = ?3, updated_at_ms = ?4 \
+             WHERE mission_id = ?1 \
+               AND LOWER(name) = LOWER(?2) \
+               AND NOT ( \
+                   role NOT IN ('coordinator', 'monitor') \
+                   AND state = 'done' \
+                   AND ( \
+                       ?3 IN ('stopped', 'waiting') \
+                       OR ( \
+                           ?3 IN ('working', 'killed') \
+                           AND EXISTS ( \
+                               SELECT 1 FROM workspace_swarm_missions m \
+                               WHERE m.id = workspace_swarm_members.mission_id \
+                                 AND m.status != 'active' \
+                           ) \
+                       ) \
+                   ) \
+               )",
             params![mission_id, name, state, updated_at_ms],
         )?;
         Ok(changed > 0)
@@ -582,5 +600,114 @@ mod tests {
         assert_eq!(snapshot.members[2].state, "done");
         assert_eq!(snapshot.messages.len(), 2);
         assert_eq!(snapshot.head_seq, m2.seq);
+    }
+
+    #[test]
+    fn done_worker_state_is_preserved_across_stop_wait_and_close() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let mission = WorkspaceSwarmMissionRow {
+            id: "mission-done".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            coordinator_session_id: "coord-1".to_owned(),
+            title: "Preserve done".to_owned(),
+            goal: "Keep completed worker status".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        let coord = WorkspaceSwarmMemberRow {
+            id: "mem-c".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "coordinator".to_owned(),
+            role: "coordinator".to_owned(),
+            session_id: Some("coord-1".to_owned()),
+            kind: Some("claude".to_owned()),
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "working".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let monitor = WorkspaceSwarmMemberRow {
+            id: "mem-m".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "monitor".to_owned(),
+            role: "monitor".to_owned(),
+            session_id: None,
+            kind: None,
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "awake".to_owned(),
+            created_at_ms: 1_001,
+            updated_at_ms: 1_001,
+        };
+        store
+            .init_workspace_swarm_mission(&mission, &coord, &monitor)
+            .unwrap();
+        store
+            .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                id: "mem-w".to_owned(),
+                mission_id: mission.id.clone(),
+                name: "pdf-reader".to_owned(),
+                role: "worker".to_owned(),
+                session_id: Some("s-pdf".to_owned()),
+                kind: Some("codex".to_owned()),
+                model: None,
+                effort: None,
+                task_title: Some("Read PDFs".to_owned()),
+                state: "done".to_owned(),
+                created_at_ms: 1_002,
+                updated_at_ms: 1_002,
+            })
+            .unwrap();
+
+        // While active, an idle/exited session must not downgrade `done` to `waiting` or `stopped`.
+        assert!(
+            !store
+                .update_workspace_swarm_member_state(&mission.id, "pdf-reader", "waiting", 1_100)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_workspace_swarm_member_state(&mission.id, "pdf-reader", "stopped", 1_200)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_workspace_swarm_member(&mission.id, "pdf-reader")
+                .unwrap()
+                .unwrap()
+                .state,
+            "done"
+        );
+
+        // Once the mission closes, `done` cannot be overwritten with `killed`, `stopped`, or `working`.
+        store
+            .update_workspace_swarm_mission_status(&mission.id, "closed", None, 1_300, Some(1_300))
+            .unwrap();
+        for forbidden in ["stopped", "waiting", "working", "killed"] {
+            assert!(
+                !store
+                    .update_workspace_swarm_member_state(
+                        &mission.id,
+                        "pdf-reader",
+                        forbidden,
+                        1_400
+                    )
+                    .unwrap(),
+                "closed mission must preserve done against {forbidden}"
+            );
+        }
+        assert_eq!(
+            store
+                .get_workspace_swarm_member(&mission.id, "pdf-reader")
+                .unwrap()
+                .unwrap()
+                .state,
+            "done"
+        );
     }
 }

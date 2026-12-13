@@ -831,41 +831,82 @@ impl Agents {
     }
 
     /// `agent.chat.interrupt` (decision 0101, D8): the dialect's interrupt is written to the run, and the running turn
-    /// ends `interrupted` (its open calls `interrupted`, its pending requests `cancelled`). The run and the session stay.
-    /// With no running turn nothing happens and the result says so.
+    /// ends `interrupted` (its open calls `interrupted`, its pending requests `cancelled`). Any lingering running
+    /// background tool calls from earlier turns are also marked `interrupted` so they stop spinning in the UI.
+    /// The run and the session stay. With no running turn or background calls, nothing happens and the result says so.
     pub fn chat_interrupt(&self, selector: &str) -> Result<ChatInterrupted, AgentError> {
         let session = self.chat_session(selector)?;
         let not_interrupted = ChatInterrupted {
             interrupted: false,
             turn: None,
         };
-        let Some(run) = self.chat_run(&session).filter(|run| !run.pipe.has_exited()) else {
-            return Ok(not_interrupted);
-        };
-        if self.caller_is_parent_of(&session) {
+        let live_run = self.chat_run(&session).filter(|run| !run.pipe.has_exited());
+        if let Some(run) = &live_run
+            && self.caller_is_parent_of(&session)
+        {
             run.stopped_by_parent.store(true, Ordering::SeqCst);
         }
-        let mut sent = None;
-        self.change_journal(&session, |writer| {
-            let Some(turn) = writer.open_turn() else {
+        let has_running_calls = self
+            .collect_orphaned_running_calls(&session)
+            .map(|calls| !calls.is_empty())
+            .unwrap_or(false);
+        if live_run.is_none() && !has_running_calls {
+            return Ok(not_interrupted);
+        }
+
+        let mut sent_turn: Option<(String, Vec<u8>)> = None;
+        let mut sent_background: Option<Vec<u8>> = None;
+        let mut interrupted_background = false;
+        let mut open_turn_without_interrupt = false;
+
+        self.change_journal_inner(&session, false, |writer| {
+            if let Some(turn) = writer.open_turn() {
+                if let Some(run) = &live_run
+                    && let Some(bytes) = lock(&run.adapter).encode_interrupt()
+                {
+                    // The interrupt cancels the messages the CLI holds too, so their turns end with it.
+                    writer.end_turn(TurnState::Interrupted, None)?;
+                    sent_turn = Some((turn, bytes));
+                } else {
+                    open_turn_without_interrupt = true;
+                }
                 return Ok(());
-            };
-            let Some(bytes) = lock(&run.adapter).encode_interrupt() else {
-                return Ok(());
-            };
-            // The interrupt cancels the messages the CLI holds too, so their turns end with it.
-            writer.end_turn(TurnState::Interrupted, None)?;
-            sent = Some((turn, bytes));
+            }
+            if has_running_calls {
+                interrupted_background = true;
+                if let Some(run) = &live_run
+                    && let Some(bytes) = lock(&run.adapter).encode_interrupt()
+                {
+                    sent_background = Some(bytes);
+                }
+            }
             Ok(())
         })?;
-        let Some((turn, bytes)) = sent else {
-            return Ok(not_interrupted);
-        };
-        run.pipe.write(&bytes).map_err(|_| not_live(&session))?;
-        Ok(ChatInterrupted {
-            interrupted: true,
-            turn: Some(turn),
-        })
+
+        if (sent_turn.is_some() || interrupted_background) && !open_turn_without_interrupt {
+            self.change_journal_inner(&session, true, |_| Ok(()))?;
+        }
+
+        if let Some((turn, bytes)) = sent_turn {
+            let Some(run) = live_run else {
+                return Err(not_live(&session));
+            };
+            run.pipe.write(&bytes).map_err(|_| not_live(&session))?;
+            return Ok(ChatInterrupted {
+                interrupted: true,
+                turn: Some(turn),
+            });
+        }
+        if interrupted_background {
+            if let (Some(run), Some(bytes)) = (live_run, sent_background) {
+                let _ = run.pipe.write(&bytes);
+            }
+            return Ok(ChatInterrupted {
+                interrupted: true,
+                turn: None,
+            });
+        }
+        Ok(not_interrupted)
     }
 
     /// Switches a live chat session's permission mode via its adapter when the run is still alive
@@ -2359,5 +2400,93 @@ mod tests {
                 ..
             } if tool_use_id == "sub-orphan"
         )));
+    }
+
+    #[test]
+    fn chat_interrupt_stops_running_background_tool_when_no_turn_is_open() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ToolStatus, ToolUse};
+
+        let (agents, ws_id, _profile) = service();
+        let session_id = "s-bg-stop".to_owned();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session_id.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id: ws_id,
+                    parent_id: None,
+                    title: Some("BG stop".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-bg"),
+                false,
+            )
+            .unwrap();
+        agents
+            .store()
+            .open_chat_journal(&session_id, "e-bg")
+            .unwrap();
+
+        // Launch a background tool inside Turn 1, then complete Turn 1 so the background tool keeps running.
+        agents
+            .change_journal(&session_id, |writer| {
+                writer.start_turn("run sleep in background")?;
+                writer.apply(crate::chat::JournalOp::Add {
+                    key: Some("tool:bg-sleep".to_owned()),
+                    parent: None,
+                    body: ChatItemBody::ToolUse(ToolUse {
+                        tool_use_id: "bg-sleep".to_owned(),
+                        name: "Bash".to_owned(),
+                        input_summary: "sleep 60 && echo done".to_owned(),
+                        status: ToolStatus::Updated,
+                        output_summary: Some("Running in background".to_owned()),
+                        truncated: false,
+                        background: true,
+                    }),
+                })?;
+                writer.end_turn(massorca_protocol::methods::chat::TurnState::Completed, None)
+            })
+            .unwrap();
+
+        let interrupted = agents.chat_interrupt(&session_id).unwrap();
+        assert!(
+            interrupted.interrupted,
+            "interrupt must stop lingering running background tool calls"
+        );
+        assert_eq!(interrupted.turn, None);
+
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(history.items.iter().any(|item| matches!(
+            &item.body,
+            ChatItemBody::ToolUse(tool)
+                if tool.tool_use_id == "bg-sleep" && tool.status == ToolStatus::Interrupted
+        )));
+
+        // Calling interrupt again once no turn or background task is running is a no-op.
+        let again = agents.chat_interrupt(&session_id).unwrap();
+        assert!(!again.interrupted);
     }
 }
