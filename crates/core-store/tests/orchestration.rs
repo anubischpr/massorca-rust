@@ -822,3 +822,626 @@ fn cross_run_and_missing_foreign_keys_return_typed_not_found_outcomes() {
         OrchestrationOutcome::MessageNotFound("msg-fk-a".to_owned())
     );
 }
+
+fn fail_task_to_trip_circuit_breaker(
+    store: &Store,
+    prefix: &str,
+    run_id: &str,
+    task_id: &str,
+    attempts: i64,
+) {
+    for attempt in 1..=attempts {
+        let did = format!("{prefix}-d-{attempt}");
+        let dispatch = OrchestrationDispatchRow {
+            id: did.clone(),
+            run_id: run_id.to_owned(),
+            task_id: Some(task_id.to_owned()),
+            role: "worker".to_owned(),
+            session_id: None,
+            workspace_id: None,
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: "running".to_owned(),
+            attempt,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(AT),
+            started_at: AT,
+            finished_at: None,
+        };
+        apply(
+            store,
+            &format!("{prefix}-create-{attempt}"),
+            "orchestration.dispatch",
+            OrchestrationChange::CreateDispatch(dispatch),
+        );
+        let escalation_gate = (attempt == attempts).then(|| OrchestrationGateRow {
+            id: format!("{prefix}-esc"),
+            run_id: run_id.to_owned(),
+            milestone_id: None,
+            task_id: Some(task_id.to_owned()),
+            gate_type: "escalation".to_owned(),
+            title: "Task failed 3 consecutive attempts".to_owned(),
+            body: "boom".to_owned(),
+            options_json: r#"["retry","skip","abort"]"#.to_owned(),
+            status: "pending".to_owned(),
+            decision: None,
+            resolved_by: None,
+            created_at: AT,
+            resolved_at: None,
+        });
+        let outcome = apply(
+            store,
+            &format!("{prefix}-wd-{attempt}"),
+            "orchestration.worker_done",
+            OrchestrationChange::WorkerDone {
+                dispatch_id: did,
+                expected_session_id: None,
+                success: false,
+                summary: None,
+                error: Some("boom".to_owned()),
+                escalation_gate,
+                message: None,
+            },
+        );
+        assert!(matches!(outcome, OrchestrationOutcome::Applied(_)));
+    }
+}
+
+#[test]
+fn circuit_breaker_auto_pauses_run_on_strict_or_when_no_ready_tasks_remain() {
+    let store = Store::open_in_memory().expect("store");
+
+    // 1. Balanced run with another ready task stays running when one task trips.
+    let mut run_bal = OrchestrationRunRow::manual("run-bal", "balanced", None, None, AT);
+    run_bal.mode = "teamwork".to_owned();
+    run_bal.phase = "running".to_owned();
+    run_bal.integrity_mode = "balanced".to_owned();
+    apply(
+        &store,
+        "cb-bal-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run: run_bal,
+            terminal: None,
+            session_id: None,
+        },
+    );
+    apply(
+        &store,
+        "cb-bal-t1",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-bal-1", "run-bal", "Flaky", "", "ready", AT, AT,
+        )),
+    );
+    apply(
+        &store,
+        "cb-bal-t2",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-bal-2", "run-bal", "Healthy", "", "ready", AT, AT,
+        )),
+    );
+    fail_task_to_trip_circuit_breaker(&store, "bal-1", "run-bal", "t-bal-1", 3);
+    let bal_after_first = store.orchestration_run("run-bal").unwrap().unwrap();
+    assert_eq!(bal_after_first.phase, "running");
+    assert_eq!(bal_after_first.pause_reason, None);
+    assert!(
+        store
+            .orchestration_task("t-bal-1")
+            .unwrap()
+            .unwrap()
+            .circuit_broken
+    );
+    assert!(store.orchestration_gate("bal-1-esc").unwrap().is_some());
+
+    // 2. When the last ready task also trips in balanced mode, run pauses with pause_reason='circuit_breaker'.
+    fail_task_to_trip_circuit_breaker(&store, "bal-2", "run-bal", "t-bal-2", 3);
+    let bal_after_last = store.orchestration_run("run-bal").unwrap().unwrap();
+    assert_eq!(bal_after_last.phase, "paused");
+    assert_eq!(
+        bal_after_last.pause_reason.as_deref(),
+        Some("circuit_breaker")
+    );
+
+    // Resolving the escalation gate resumes the paused run.
+    apply(
+        &store,
+        "cb-bal-res",
+        "orchestration.gate_resolve",
+        OrchestrationChange::ResolveGate {
+            gate_id: "bal-2-esc".to_owned(),
+            status: "resolved".to_owned(),
+            decision: Some("skip".to_owned()),
+            resolved_by: Some("owner".to_owned()),
+        },
+    );
+    let bal_resumed = store.orchestration_run("run-bal").unwrap().unwrap();
+    assert_eq!(bal_resumed.phase, "running");
+    assert_eq!(bal_resumed.pause_reason, None);
+
+    // 3. Strict run pauses immediately on circuit breaker even when another ready task remains.
+    let mut run_strict = OrchestrationRunRow::manual("run-strict", "strict", None, None, AT);
+    run_strict.mode = "teamwork".to_owned();
+    run_strict.phase = "running".to_owned();
+    run_strict.integrity_mode = "strict".to_owned();
+    apply(
+        &store,
+        "cb-str-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run: run_strict,
+            terminal: None,
+            session_id: None,
+        },
+    );
+    apply(
+        &store,
+        "cb-str-t1",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-str-1",
+            "run-strict",
+            "Flaky",
+            "",
+            "ready",
+            AT,
+            AT,
+        )),
+    );
+    apply(
+        &store,
+        "cb-str-t2",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-str-2",
+            "run-strict",
+            "Still ready",
+            "",
+            "ready",
+            AT,
+            AT,
+        )),
+    );
+    fail_task_to_trip_circuit_breaker(&store, "str-1", "run-strict", "t-str-1", 3);
+    let strict_after = store.orchestration_run("run-strict").unwrap().unwrap();
+    assert_eq!(strict_after.phase, "paused");
+    assert_eq!(
+        strict_after.pause_reason.as_deref(),
+        Some("circuit_breaker")
+    );
+    assert_eq!(
+        store.orchestration_task("t-str-2").unwrap().unwrap().status,
+        "ready"
+    );
+}
+
+#[test]
+fn escalation_retry_clears_circuit_breaker_and_create_dispatch_enforces_state_guards() {
+    let store = Store::open_in_memory().expect("store");
+    let mut run = OrchestrationRunRow::manual("run-retry", "retry", None, None, AT);
+    run.mode = "teamwork".to_owned();
+    run.phase = "running".to_owned();
+    run.integrity_mode = "strict".to_owned();
+    apply(
+        &store,
+        "ret-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run,
+            terminal: None,
+            session_id: None,
+        },
+    );
+    apply(
+        &store,
+        "ret-t1",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-ret-1",
+            "run-retry",
+            "Retryable",
+            "",
+            "ready",
+            AT,
+            AT,
+        )),
+    );
+
+    // 3 failures with empty escalation_gate.title -> store fills `"Task failed 3 consecutive attempts"`.
+    for attempt in 1..=3_i64 {
+        let did = format!("ret-d-{attempt}");
+        let dispatch = OrchestrationDispatchRow {
+            id: did.clone(),
+            run_id: "run-retry".to_owned(),
+            task_id: Some("t-ret-1".to_owned()),
+            role: "worker".to_owned(),
+            session_id: None,
+            workspace_id: None,
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: "running".to_owned(),
+            attempt: 1, // deliberately stale vs task attempt_count
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(AT),
+            started_at: AT,
+            finished_at: None,
+        };
+        apply(
+            &store,
+            &format!("ret-disp-{attempt}"),
+            "orchestration.dispatch",
+            OrchestrationChange::CreateDispatch(dispatch),
+        );
+
+        // Racing a second dispatch while task is already `dispatched` is refused inside transaction.
+        let raced = apply(
+            &store,
+            &format!("ret-disp-race-{attempt}"),
+            "orchestration.dispatch",
+            OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+                id: format!("ret-d-race-{attempt}"),
+                run_id: "run-retry".to_owned(),
+                task_id: Some("t-ret-1".to_owned()),
+                role: "worker".to_owned(),
+                session_id: None,
+                workspace_id: None,
+                kind: "fake".to_owned(),
+                model: None,
+                effort: None,
+                branch: None,
+                status: "starting".to_owned(),
+                attempt: 1,
+                prompt_path: "/tmp/PROMPT.md".to_owned(),
+                summary: None,
+                error: None,
+                last_activity_at: Some(AT),
+                started_at: AT,
+                finished_at: None,
+            }),
+        );
+        assert!(matches!(raced, OrchestrationOutcome::InvalidTransition(_)));
+
+        let gate = (attempt == 3).then(|| OrchestrationGateRow {
+            id: "g-ret-esc".to_owned(),
+            run_id: "run-retry".to_owned(),
+            milestone_id: None,
+            task_id: Some("t-ret-1".to_owned()),
+            gate_type: "escalation".to_owned(),
+            title: String::new(),
+            body: "boom".to_owned(),
+            options_json: r#"["retry","skip","abort"]"#.to_owned(),
+            status: "pending".to_owned(),
+            decision: None,
+            resolved_by: None,
+            created_at: AT,
+            resolved_at: None,
+        });
+        let wd = apply(
+            &store,
+            &format!("ret-wd-{attempt}"),
+            "orchestration.worker_done",
+            OrchestrationChange::WorkerDone {
+                dispatch_id: did,
+                expected_session_id: None,
+                success: false,
+                summary: None,
+                error: Some("boom".to_owned()),
+                escalation_gate: gate,
+                message: None,
+            },
+        );
+        let OrchestrationOutcome::Applied(receipt) = wd else {
+            panic!("expected applied worker_done: {wd:?}");
+        };
+        assert!(
+            receipt
+                .detail
+                .contains(&format!(r#""attempt_count":{attempt}"#)),
+            "{}",
+            receipt.detail
+        );
+    }
+
+    let esc_gate = store.orchestration_gate("g-ret-esc").unwrap().unwrap();
+    assert_eq!(esc_gate.title, "Task failed 3 consecutive attempts");
+
+    // CreateDispatch on circuit-broken task returns CircuitBroken.
+    let cb_outcome = apply(
+        &store,
+        "ret-disp-cb",
+        "orchestration.dispatch",
+        OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+            id: "ret-d-cb".to_owned(),
+            run_id: "run-retry".to_owned(),
+            task_id: Some("t-ret-1".to_owned()),
+            role: "worker".to_owned(),
+            session_id: None,
+            workspace_id: None,
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: "starting".to_owned(),
+            attempt: 4,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(AT),
+            started_at: AT,
+            finished_at: None,
+        }),
+    );
+    assert_eq!(
+        cb_outcome,
+        OrchestrationOutcome::CircuitBroken("t-ret-1".to_owned())
+    );
+
+    // Resolving escalation gate with `"retry"` resets circuit_broken, attempt_count, and status='ready' + unpauses run.
+    apply(
+        &store,
+        "ret-gate-resolve",
+        "orchestration.gate_resolve",
+        OrchestrationChange::ResolveGate {
+            gate_id: "g-ret-esc".to_owned(),
+            status: "resolved".to_owned(),
+            decision: Some("retry".to_owned()),
+            resolved_by: Some("owner".to_owned()),
+        },
+    );
+    let task_reset = store.orchestration_task("t-ret-1").unwrap().unwrap();
+    assert!(!task_reset.circuit_broken);
+    assert_eq!(task_reset.attempt_count, 0);
+    assert_eq!(task_reset.status, "ready");
+    let run_resumed = store.orchestration_run("run-retry").unwrap().unwrap();
+    assert_eq!(run_resumed.phase, "running");
+    assert_eq!(run_resumed.pause_reason, None);
+
+    // Task can now be re-dispatched cleanly.
+    let redisp = apply(
+        &store,
+        "ret-disp-after",
+        "orchestration.dispatch",
+        OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+            id: "ret-d-after".to_owned(),
+            run_id: "run-retry".to_owned(),
+            task_id: Some("t-ret-1".to_owned()),
+            role: "worker".to_owned(),
+            session_id: None,
+            workspace_id: None,
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: "running".to_owned(),
+            attempt: 1,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(AT),
+            started_at: AT,
+            finished_at: None,
+        }),
+    );
+    assert!(matches!(redisp, OrchestrationOutcome::Applied(_)));
+}
+
+#[test]
+fn escalation_abort_leaves_run_paused_and_task_blocked() {
+    let store = Store::open_in_memory().expect("store");
+    let mut run = OrchestrationRunRow::manual("run-abort", "abort", None, None, AT);
+    run.mode = "teamwork".to_owned();
+    run.phase = "running".to_owned();
+    run.integrity_mode = "strict".to_owned();
+    apply(
+        &store,
+        "ab-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run,
+            terminal: None,
+            session_id: None,
+        },
+    );
+    apply(
+        &store,
+        "ab-t1",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(OrchestrationTaskRow::simple(
+            "t-ab-1",
+            "run-abort",
+            "Abortable",
+            "",
+            "ready",
+            AT,
+            AT,
+        )),
+    );
+    fail_task_to_trip_circuit_breaker(&store, "ab", "run-abort", "t-ab-1", 3);
+
+    let paused_run = store.orchestration_run("run-abort").unwrap().unwrap();
+    assert_eq!(paused_run.phase, "paused");
+    assert_eq!(paused_run.pause_reason.as_deref(), Some("circuit_breaker"));
+
+    apply(
+        &store,
+        "ab-gate-res",
+        "orchestration.gate_resolve",
+        OrchestrationChange::ResolveGate {
+            gate_id: "ab-esc".to_owned(),
+            status: "resolved".to_owned(),
+            decision: Some("abort".to_owned()),
+            resolved_by: Some("owner".to_owned()),
+        },
+    );
+
+    let after_run = store.orchestration_run("run-abort").unwrap().unwrap();
+    assert_eq!(after_run.phase, "paused");
+    assert_eq!(after_run.pause_reason.as_deref(), Some("circuit_breaker"));
+    let after_task = store.orchestration_task("t-ab-1").unwrap().unwrap();
+    assert!(after_task.circuit_broken);
+    assert_eq!(after_task.status, "blocked");
+}
+
+#[test]
+fn rotate_orchestrator_replaces_old_bindings_without_accumulation() {
+    let store = Store::open_in_memory().expect("store");
+    let mut run = OrchestrationRunRow::manual("run-rot", "rotate", None, None, AT);
+    run.mode = "teamwork".to_owned();
+    run.phase = "running".to_owned();
+    apply(
+        &store,
+        "rot-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run,
+            terminal: Some("term-human".to_owned()),
+            session_id: Some("orch-sess-1".to_owned()),
+        },
+    );
+
+    let handoff_1 = OrchestrationArtifactRow {
+        id: "art-rot-1".to_owned(),
+        run_id: "run-rot".to_owned(),
+        milestone_id: None,
+        task_id: None,
+        dispatch_id: None,
+        kind: "handoff".to_owned(),
+        name: "rotation-1".to_owned(),
+        content: "handoff 1".to_owned(),
+        created_at: AT,
+        updated_at: AT,
+    };
+    let disp_1 = OrchestrationDispatchRow {
+        id: "disp-orch-1".to_owned(),
+        run_id: "run-rot".to_owned(),
+        task_id: None,
+        role: "orchestrator".to_owned(),
+        session_id: None,
+        workspace_id: None,
+        kind: "fake".to_owned(),
+        model: None,
+        effort: None,
+        branch: None,
+        status: "running".to_owned(),
+        attempt: 1,
+        prompt_path: "/tmp/PROMPT.md".to_owned(),
+        summary: None,
+        error: None,
+        last_activity_at: Some(AT),
+        started_at: AT,
+        finished_at: None,
+    };
+    apply(
+        &store,
+        "rot-1",
+        "orchestration.rotate",
+        OrchestrationChange::RotateOrchestrator {
+            run_id: "run-rot".to_owned(),
+            handoff: handoff_1,
+            old_dispatch_id: None,
+            old_session_id: Some("orch-sess-1".to_owned()),
+            old_terminal_id: None,
+            new_dispatch: disp_1,
+            new_session_id: "orch-sess-2".to_owned(),
+            new_terminal_id: Some("orch-term-2".to_owned()),
+        },
+    );
+
+    assert_eq!(
+        store
+            .orchestration_bound_run_by_session("orch-sess-1")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .orchestration_bound_run_by_session("orch-sess-2")
+            .unwrap()
+            .map(|r| r.id),
+        Some("run-rot".to_owned())
+    );
+    assert_eq!(
+        store
+            .orchestration_bound_run("term-human")
+            .unwrap()
+            .map(|r| r.id),
+        Some("run-rot".to_owned())
+    );
+
+    // Second rotation retires orch-sess-2 & orch-term-2 and replaces with orch-sess-3 & orch-term-3.
+    let handoff_2 = OrchestrationArtifactRow {
+        id: "art-rot-2".to_owned(),
+        run_id: "run-rot".to_owned(),
+        milestone_id: None,
+        task_id: None,
+        dispatch_id: Some("disp-orch-1".to_owned()),
+        kind: "handoff".to_owned(),
+        name: "rotation-2".to_owned(),
+        content: "handoff 2".to_owned(),
+        created_at: AT + 1,
+        updated_at: AT + 1,
+    };
+    let disp_2 = OrchestrationDispatchRow {
+        id: "disp-orch-2".to_owned(),
+        run_id: "run-rot".to_owned(),
+        task_id: None,
+        role: "orchestrator".to_owned(),
+        session_id: None,
+        workspace_id: None,
+        kind: "fake".to_owned(),
+        model: None,
+        effort: None,
+        branch: None,
+        status: "running".to_owned(),
+        attempt: 1,
+        prompt_path: "/tmp/PROMPT.md".to_owned(),
+        summary: None,
+        error: None,
+        last_activity_at: Some(AT + 1),
+        started_at: AT + 1,
+        finished_at: None,
+    };
+    apply(
+        &store,
+        "rot-2",
+        "orchestration.rotate",
+        OrchestrationChange::RotateOrchestrator {
+            run_id: "run-rot".to_owned(),
+            handoff: handoff_2,
+            old_dispatch_id: Some("disp-orch-1".to_owned()),
+            old_session_id: Some("orch-sess-2".to_owned()),
+            old_terminal_id: Some("orch-term-2".to_owned()),
+            new_dispatch: disp_2,
+            new_session_id: "orch-sess-3".to_owned(),
+            new_terminal_id: Some("orch-term-3".to_owned()),
+        },
+    );
+
+    assert_eq!(
+        store
+            .orchestration_bound_run_by_session("orch-sess-2")
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.orchestration_bound_run("orch-term-2").unwrap(), None);
+    let bindings = store.orchestration_run_bindings("run-rot").unwrap();
+    // Only term-human + orch-sess-3 + orch-term-3 remain (no stale orch-1 or orch-2 bindings).
+    assert_eq!(bindings.len(), 3, "{bindings:?}");
+    assert_eq!(
+        store
+            .orchestration_dispatch("disp-orch-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+}

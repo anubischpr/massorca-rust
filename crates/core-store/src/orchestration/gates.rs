@@ -140,18 +140,19 @@ pub(super) fn resolve_gate(
 ) -> Result<Result<Applied, OrchestrationOutcome>, StoreError> {
     let row = transaction
         .query_row(
-            "SELECT run_id, gate_type, status FROM orchestration_gates WHERE id = ?1",
+            "SELECT run_id, task_id, gate_type, status FROM orchestration_gates WHERE id = ?1",
             [&gate_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((run_id, gate_type, current_status)) = row else {
+    let Some((run_id, task_id, gate_type, current_status)) = row else {
         return Ok(Err(OrchestrationOutcome::GateNotFound(gate_id)));
     };
     if current_status != "pending" {
@@ -174,12 +175,29 @@ pub(super) fn resolve_gate(
     } else if matches!(gate_type.as_str(), "escalation" | "merge_conflict")
         && matches!(status.as_str(), "resolved" | "approved")
     {
-        transaction.execute(
-            "UPDATE orchestration_runs \
-             SET phase = 'running', pause_reason = NULL \
-             WHERE id = ?1 AND phase = 'paused' AND pause_reason IN ('gate','circuit_breaker')",
-            [&run_id],
-        )?;
+        let decision_norm = decision.as_deref().map(|d| d.trim().to_ascii_lowercase());
+        let is_skip = decision_norm.as_deref() == Some("skip");
+        let is_abort = decision_norm.as_deref() == Some("abort");
+        if gate_type == "escalation"
+            && !is_skip
+            && !is_abort
+            && let Some(ref tid) = task_id
+        {
+            transaction.execute(
+                "UPDATE orchestration_tasks \
+                 SET circuit_broken = 0, attempt_count = 0, status = 'ready', updated_at = ?2 \
+                 WHERE id = ?1",
+                params![tid, now],
+            )?;
+        }
+        if !(gate_type == "escalation" && is_abort) {
+            transaction.execute(
+                "UPDATE orchestration_runs \
+                 SET phase = 'running', pause_reason = NULL \
+                 WHERE id = ?1 AND phase = 'paused' AND pause_reason IN ('gate','circuit_breaker')",
+                [&run_id],
+            )?;
+        }
     }
 
     Ok(Ok((Some(run_id), Some(gate_id), status)))

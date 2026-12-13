@@ -156,18 +156,25 @@ pub(super) fn create_dispatch(
         return Ok(Err(OrchestrationOutcome::RunNotFound(dispatch.run_id)));
     }
     if let Some(task_id) = &dispatch.task_id {
-        let belongs = transaction
+        let task_state = transaction
             .query_row(
-                "SELECT 1 FROM orchestration_tasks WHERE id = ?1 AND run_id = ?2",
+                "SELECT status, circuit_broken FROM orchestration_tasks WHERE id = ?1 AND run_id = ?2",
                 params![task_id, dispatch.run_id],
-                |_| Ok(()),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
             )
-            .optional()?
-            .is_some();
-        if !belongs {
+            .optional()?;
+        let Some((task_status, circuit_broken)) = task_state else {
             return Ok(Err(OrchestrationOutcome::TaskNotFound(task_id.clone())));
-        }
+        };
         if dispatch.role != "orchestrator" {
+            if circuit_broken {
+                return Ok(Err(OrchestrationOutcome::CircuitBroken(task_id.clone())));
+            }
+            if task_status != "ready" && task_status != "pending" {
+                return Ok(Err(OrchestrationOutcome::InvalidTransition(format!(
+                    "cannot dispatch task `{task_id}` in status `{task_status}`"
+                ))));
+            }
             transaction.execute(
                 "UPDATE orchestration_tasks SET status = 'dispatched', updated_at = ?2 WHERE id = ?1",
                 params![task_id, now],
@@ -301,6 +308,7 @@ pub(super) fn worker_done(
     )?;
 
     let mut escalation_gate_id: Option<String> = None;
+    let mut final_attempt_count: Option<i64> = None;
     if let Some(ref tid) = task_id {
         let task_counts = transaction
             .query_row(
@@ -311,12 +319,14 @@ pub(super) fn worker_done(
             .optional()?;
         if let Some((attempt_count, max_attempts)) = task_counts {
             if input.success {
+                final_attempt_count = Some(attempt_count);
                 transaction.execute(
                     "UPDATE orchestration_tasks SET status = 'completed', updated_at = ?2 WHERE id = ?1",
                     params![tid, now],
                 )?;
             } else {
                 let next_attempt = attempt_count + 1;
+                final_attempt_count = Some(next_attempt);
                 let tripped = next_attempt >= max_attempts.max(1);
                 let next_status = if tripped { "blocked" } else { "ready" };
                 transaction.execute(
@@ -325,11 +335,55 @@ pub(super) fn worker_done(
                      WHERE id = ?1",
                     params![tid, next_attempt, i64::from(tripped), next_status, now],
                 )?;
-                if tripped && let Some(mut gate) = input.escalation_gate {
-                    gate.run_id = run_id.clone();
-                    gate.task_id = Some(tid.clone());
-                    escalation_gate_id = Some(gate.id.clone());
-                    insert_gate_row(transaction, &gate)?;
+                if tripped {
+                    if let Some(mut gate) = input.escalation_gate {
+                        gate.run_id = run_id.clone();
+                        gate.task_id = Some(tid.clone());
+                        if gate.title.is_empty() {
+                            gate.title = format!("Task failed {next_attempt} consecutive attempts");
+                        }
+                        escalation_gate_id = Some(gate.id.clone());
+                        insert_gate_row(transaction, &gate)?;
+                    }
+                    let (integrity_mode, run_phase) = transaction.query_row(
+                        "SELECT integrity_mode, phase FROM orchestration_runs WHERE id = ?1",
+                        [&run_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )?;
+                    if run_phase == "running" {
+                        let has_other_ready_task = transaction
+                            .query_row(
+                                "SELECT 1 FROM orchestration_tasks \
+                                 WHERE run_id = ?1 AND id != ?2 AND circuit_broken = 0 \
+                                   AND status IN ('ready','dispatched') \
+                                 LIMIT 1",
+                                params![run_id, tid],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some();
+                        let has_other_live_worker = transaction
+                            .query_row(
+                                "SELECT 1 FROM orchestration_dispatches \
+                                 WHERE run_id = ?1 AND id != ?2 AND role != 'orchestrator' \
+                                   AND status IN ('starting','running') \
+                                 LIMIT 1",
+                                params![run_id, input.dispatch_id],
+                                |_| Ok(()),
+                            )
+                            .optional()?
+                            .is_some();
+                        if integrity_mode == "strict"
+                            || (!has_other_ready_task && !has_other_live_worker)
+                        {
+                            transaction.execute(
+                                "UPDATE orchestration_runs \
+                                 SET phase = 'paused', pause_reason = 'circuit_breaker' \
+                                 WHERE id = ?1",
+                                [&run_id],
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -351,8 +405,12 @@ pub(super) fn worker_done(
         message_id = Some(id);
     }
 
+    let attempt_json = match final_attempt_count {
+        Some(count) => count.to_string(),
+        None => "null".to_owned(),
+    };
     let detail = format!(
-        r#"{{"dispatch_id":{},"task_id":{},"gate_id":{},"message_id":{}}}"#,
+        r#"{{"dispatch_id":{},"task_id":{},"gate_id":{},"message_id":{},"attempt_count":{attempt_json}}}"#,
         json_str(&input.dispatch_id),
         json_opt_str(task_id.as_deref()),
         json_opt_str(escalation_gate_id.as_deref()),
