@@ -57,7 +57,7 @@ use super::transcript_rows::{
 };
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
-use crate::model::agent_sessions::{agent_of_kind, session_state};
+use crate::model::agent_sessions::{agent_of_kind, session_state, session_turn_busy};
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::pairing::now_ms;
@@ -161,10 +161,7 @@ pub(super) fn composer_terms(
     resumable: bool,
     call: Option<SessionCall>,
 ) -> ComposerTerms {
-    let busy = matches!(
-        session_state(session),
-        AgentState::Running | AgentState::Waiting
-    );
+    let busy = session_turn_busy(session);
     let ended = session.execution.state == TerminalState::Exited;
     let (reason, resume) = match call {
         Some(SessionCall::Sending) => (Some(SENDING), false),
@@ -1580,13 +1577,7 @@ impl Shell {
             .agents
             .iter()
             .find(|record| record.id == session)
-            .is_some_and(|record| {
-                !is_terminal_arm(record)
-                    && matches!(
-                        session_state(record),
-                        AgentState::Running | AgentState::Waiting
-                    )
-            })
+            .is_some_and(|record| !is_terminal_arm(record) && session_turn_busy(record))
     }
 
     /// Stops what the session is doing. A chat that works gets its turn interrupted and keeps its run (decision 0101,
@@ -1966,6 +1957,13 @@ mod tests {
             "a question to the person still holds the run"
         );
         session.activity = Some(activity(ActivityState::Done));
+        assert!(!composer_terms(&session, false, None).busy);
+
+        // Done turn carrying a massorca-question displays Waiting in the status indicator,
+        // while keeping composer Send active (not busy).
+        session.result =
+            Some("```massorca-question\nquestion: Which option?\n- A\n- B\n```".to_owned());
+        assert_eq!(session_state(&session), AgentState::Waiting);
         assert!(!composer_terms(&session, false, None).busy);
     }
 

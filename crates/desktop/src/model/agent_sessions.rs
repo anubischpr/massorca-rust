@@ -231,23 +231,130 @@ fn place_of(child: &AgentSession, parent: &AgentSession, listed: Listed<'_>) -> 
 
 /// The status a session shows: how its run stands, and what its agent reported last (DelegationTree).
 pub fn session_state(session: &AgentSession) -> AgentState {
-    let activity = session.activity.as_ref();
     match session.execution.state {
-        TerminalState::Live => live_state(activity),
-        TerminalState::Exited => ended_state(activity),
+        TerminalState::Live => live_state(session),
+        TerminalState::Exited => ended_state(session.activity.as_ref()),
         // The host cannot prove the run is alive or gone, and a lost link is never read as done.
         TerminalState::Unverifiable | TerminalState::Unknown => AgentState::Unreachable,
     }
 }
 
-/// A live run shows what its agent reports now. Without a report it has not started yet.
-fn live_state(activity: Option<&Activity>) -> AgentState {
+/// Whether a live session is actively executing a turn or blocked on a mid-turn backend approval,
+/// as opposed to resting after a completed turn (even when that turn asked a `massorca-question`).
+pub fn session_turn_busy(session: &AgentSession) -> bool {
+    session.execution.state == TerminalState::Live
+        && session.activity.as_ref().is_some_and(|activity| {
+            matches!(
+                activity.state,
+                ActivityState::Working | ActivityState::Waiting
+            )
+        })
+}
+
+/// A live run shows what its agent reports now. When its latest completed turn includes a pending
+/// `massorca-question` block, it awaits the person's response just as a backend approval wait does.
+fn live_state(session: &AgentSession) -> AgentState {
+    let activity = session.activity.as_ref();
     match activity.map(|activity| (activity.state, activity.outcome)) {
         Some((ActivityState::Working, _)) => AgentState::Running,
         Some((ActivityState::Waiting, _)) => AgentState::Waiting,
-        Some((ActivityState::Done, outcome)) => done_state(outcome),
+        Some((ActivityState::Done, outcome)) => {
+            if outcome != Some(Outcome::Failure) && has_pending_question(session.result.as_deref())
+            {
+                AgentState::Waiting
+            } else {
+                done_state(outcome)
+            }
+        }
         Some((ActivityState::Idle | ActivityState::Unknown, _)) | None => AgentState::Idle,
     }
+}
+
+/// Detects an interactive `massorca-question` fenced block in the latest turn result while ignoring
+/// examples nested inside outer markdown/code fences.
+fn has_pending_question(result: Option<&str>) -> bool {
+    let Some(text) = result else {
+        return false;
+    };
+    let mut open_fence_len: Option<usize> = None;
+    let mut has_question_content = false;
+    let mut outer_fence: Option<(u8, usize)> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(fence_len) = open_fence_len {
+            let closing_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if closing_ticks >= fence_len && trimmed[closing_ticks..].trim().is_empty() {
+                if has_question_content {
+                    return true;
+                }
+                open_fence_len = None;
+                has_question_content = false;
+                continue;
+            }
+            if is_question_content_line(trimmed) {
+                has_question_content = true;
+            }
+            continue;
+        }
+
+        if let Some((fence_char, fence_len)) = outer_fence {
+            let closing = trimmed.bytes().take_while(|&b| b == fence_char).count();
+            if closing >= fence_len && trimmed[closing..].trim().is_empty() {
+                outer_fence = None;
+            }
+            continue;
+        }
+
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let info = trimmed[ticks..].trim();
+            let first_token = info.split_whitespace().next().unwrap_or_default();
+            if first_token.eq_ignore_ascii_case("massorca-question") {
+                open_fence_len = Some(ticks);
+                has_question_content = false;
+                continue;
+            }
+            if !info.contains('`') {
+                outer_fence = Some((b'`', ticks));
+            }
+            continue;
+        }
+
+        let tildes = trimmed.bytes().take_while(|&b| b == b'~').count();
+        if tildes >= 3 {
+            outer_fence = Some((b'~', tildes));
+        }
+    }
+
+    open_fence_len.is_some() && has_question_content
+}
+
+fn is_question_content_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("question:")
+        || lower.starts_with("pregunta:")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+    {
+        return true;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(". ")
+        && !prefix.is_empty()
+        && !rest.trim().is_empty()
+        && prefix.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    !lower.starts_with("context:")
+        && !lower.starts_with("contexto:")
+        && !lower.starts_with("multi:")
+        && !lower.starts_with("multiple:")
+        && !lower.starts_with("options:")
+        && !lower.starts_with("opciones:")
 }
 
 /// An ended run keeps how its last turn ended. A turn the end of the run cut short is done, not running.
@@ -816,5 +923,51 @@ mod tests {
         assert_eq!(remote_rows[0].id, "p1");
         assert_eq!(remote_rows[0].children.len(), 1);
         assert_eq!(remote_rows[0].children[0].id, "c1");
+    }
+
+    #[test]
+    fn live_done_session_with_pending_massorca_question_shows_waiting_and_is_not_turn_busy() {
+        let mut asking = session_with(reporting(ActivityState::Done, Some(Outcome::Success)));
+        asking.result = Some(
+            "```massorca-question\n\
+             question: ¿Qué nivel de integración queremos?\n\
+             multi: false\n\
+             - (Recommended) Opción A — Más directa\n\
+             - Opción B — Intermediada\n\
+             ```"
+            .to_owned(),
+        );
+        assert_eq!(session_state(&asking), AgentState::Waiting);
+        assert!(!session_turn_busy(&asking));
+
+        // Nested example inside a markdown documentation fence does not mark Waiting.
+        let mut doc_example = session_with(reporting(ActivityState::Done, Some(Outcome::Success)));
+        doc_example.result = Some(
+            "````markdown\n\
+             ```massorca-question\n\
+             question: Example only\n\
+             - One\n\
+             ```\n\
+             ````"
+                .to_owned(),
+        );
+        assert_eq!(session_state(&doc_example), AgentState::Done);
+
+        // Failure outcome keeps Error even if text had a question block.
+        let mut failed = asking.clone();
+        failed.activity = Some(reporting(ActivityState::Done, Some(Outcome::Failure)));
+        assert_eq!(session_state(&failed), AgentState::Error);
+
+        // Exited run stays Done.
+        let mut exited_q = asking;
+        exited_q.execution.state = TerminalState::Exited;
+        assert_eq!(session_state(&exited_q), AgentState::Done);
+        assert!(!session_turn_busy(&exited_q));
+
+        // Mid-turn Working and backend Waiting still report session_turn_busy.
+        let working = session_with(reporting(ActivityState::Working, None));
+        assert!(session_turn_busy(&working));
+        let backend_waiting = session_with(reporting(ActivityState::Waiting, None));
+        assert!(session_turn_busy(&backend_waiting));
     }
 }
