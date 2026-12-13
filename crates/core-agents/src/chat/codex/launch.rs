@@ -157,6 +157,7 @@ pub(super) fn open_thread(plan: &ThreadPlan) -> (&'static str, Value) {
     match &plan.resume {
         Some(thread) => {
             params.insert("threadId".to_owned(), json!(thread));
+            params.insert("excludeTurns".to_owned(), json!(true));
             ("thread/resume", Value::Object(params))
         }
         None => ("thread/start", Value::Object(params)),

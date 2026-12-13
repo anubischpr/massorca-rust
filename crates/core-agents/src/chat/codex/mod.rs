@@ -373,22 +373,7 @@ impl CodexAdapter {
             "turn/plan/updated" => self.plan_updated(params),
             "thread/tokenUsage/updated" => self.usage(params),
             "error" => self.error(params),
-            "configWarning" | "deprecationNotice" => self.warning(params),
-            "warning" => {
-                let ops = self.warning(params);
-                if !ops.is_empty() {
-                    ops
-                } else if let Some(text) =
-                    text_of(&params["text"]).or_else(|| text_of(&params["reason"]))
-                {
-                    vec![notice(
-                        NoticeLevel::Warning,
-                        crate::chat::claude::bounded(text).0,
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
+            "configWarning" | "deprecationNotice" | "warning" => self.warning(params),
             other => self.unknown("message", other),
         }
     }
@@ -445,5 +430,19 @@ mod v0172_notification_tests {
 
         let empty_warning = json!({ "method": "warning", "params": {} }).to_string();
         assert!(adapter.translate(&empty_warning).is_empty());
+
+        for method in ["warning", "configWarning"] {
+            let marketplace_timeout = json!({
+                "method": method,
+                "params": {
+                    "message": "Codex could not update marketplace `engram`: git clone marketplace source timed out after 30s"
+                }
+            })
+            .to_string();
+            assert!(
+                adapter.translate(&marketplace_timeout).is_empty(),
+                "background marketplace refresh warning on {method} should be suppressed"
+            );
+        }
     }
 }

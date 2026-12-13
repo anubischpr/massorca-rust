@@ -189,12 +189,20 @@ impl CodexAdapter {
         vec![notice(NoticeLevel::Error, text)]
     }
 
-    /// `configWarning` or `deprecationNotice`: a warning notice with its summary.
+    /// `configWarning`, `deprecationNotice`, or `warning`: a warning notice with its summary,
+    /// suppressing non-actionable background marketplace auto-refresh timeouts.
     pub(super) fn warning(&mut self, params: &Value) -> Vec<JournalOp> {
-        match text_of(&params["summary"]).or_else(|| text_of(&params["message"])) {
-            Some(text) => vec![notice(NoticeLevel::Warning, bounded(text).0)],
-            None => Vec::new(),
+        let Some(text) = text_of(&params["summary"])
+            .or_else(|| text_of(&params["message"]))
+            .or_else(|| text_of(&params["text"]))
+            .or_else(|| text_of(&params["reason"]))
+        else {
+            return Vec::new();
+        };
+        if is_background_marketplace_warning(text) {
+            return Vec::new();
         }
+        vec![notice(NoticeLevel::Warning, bounded(text).0)]
     }
 
     /// `thread/tokenUsage/updated`: the thread's running totals, on the open turn.
@@ -247,4 +255,9 @@ impl CodexAdapter {
         }
         bytes
     }
+}
+
+fn is_background_marketplace_warning(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("could not update marketplace") || lower.contains("failed to update marketplace")
 }

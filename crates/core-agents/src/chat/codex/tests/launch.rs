@@ -66,8 +66,8 @@ fn the_launch_plan_becomes_app_server_with_its_overrides_and_the_threads_setting
     assert_eq!(out[1]["method"], "thread/resume");
     assert_eq!(
         out[1]["params"],
-        json!({ "threadId": "thr-9", "model": "gpt-5.5", "sandbox": "workspace-write",
-                "approvalPolicy": "on-request" })
+        json!({ "threadId": "thr-9", "excludeTurns": true, "model": "gpt-5.5",
+                "sandbox": "workspace-write", "approvalPolicy": "on-request" })
     );
     assert!(out.iter().all(|line| line.get("jsonrpc").is_none()));
 }
