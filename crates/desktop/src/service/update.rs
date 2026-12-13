@@ -17,7 +17,7 @@ use massorca_protocol::methods::extensions::{
 };
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
-use massorca_protocol::methods::projects::Project;
+use massorca_protocol::methods::projects::{Project, ProjectComponentOverride};
 use massorca_protocol::methods::secrets::{SecretEntry, SecretRequest, SecretStatus};
 use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
 use massorca_protocol::methods::terminals::Terminal;
@@ -49,6 +49,13 @@ pub enum StoreUpdate {
     },
     ProjectChanged(Project),
     ProjectGone(String),
+    /// Per-project Marketplace component overrides listed for one project.
+    ProjectComponentOverrides {
+        project_id: String,
+        overrides: Vec<ProjectComponentOverride>,
+    },
+    /// One per-project Marketplace component override set or updated.
+    ProjectComponentOverrideUpdated(ProjectComponentOverride),
     WorkspaceChanged(Workspace),
     WorkspaceGone(String),
     /// Every terminal the service lists, after a connect. Replaces what was held.
@@ -398,6 +405,8 @@ pub struct StoreState {
     pub extensions: Option<ExtensionsRead>,
     /// Per-package settings last read or updated for installed packages, by package id.
     pub package_settings: BTreeMap<String, ExtensionSettings>,
+    /// Per-project Marketplace component overrides, keyed by project id.
+    pub project_component_overrides: BTreeMap<String, Vec<ProjectComponentOverride>>,
     /// The newest Marketplace answer of each paired host, by host name.
     pub host_listings: BTreeMap<String, HostMarketplaceRead>,
     /// The agent sessions each paired host last reported, by host name (STAT-16).
@@ -529,6 +538,7 @@ impl Default for StoreState {
             extension_read: 0,
             extensions: None,
             package_settings: BTreeMap::new(),
+            project_component_overrides: BTreeMap::new(),
             host_listings: BTreeMap::new(),
             host_sessions: BTreeMap::new(),
             forgotten_hosts: BTreeSet::new(),
@@ -606,6 +616,7 @@ impl StoreState {
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
+                    self.project_component_overrides.clear();
                 }
                 self.connection = state;
             }
@@ -621,13 +632,40 @@ impl StoreState {
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
                 self.awaiting_session
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
+                self.project_component_overrides
+                    .retain(|id, _| self.projects.iter().any(|p| &p.id == id));
                 self.loaded = true;
             }
             StoreUpdate::ProjectChanged(project) => {
                 replace_by(&mut self.projects, project, |p| p.id.clone());
                 self.projects.sort_by(project_order);
             }
-            StoreUpdate::ProjectGone(id) => self.projects.retain(|p| p.id != id),
+            StoreUpdate::ProjectGone(id) => {
+                self.projects.retain(|p| p.id != id);
+                self.project_component_overrides.remove(&id);
+            }
+            StoreUpdate::ProjectComponentOverrides {
+                project_id,
+                overrides,
+            } => {
+                if overrides.is_empty() {
+                    self.project_component_overrides.remove(&project_id);
+                } else {
+                    self.project_component_overrides
+                        .insert(project_id, overrides);
+                }
+            }
+            StoreUpdate::ProjectComponentOverrideUpdated(override_entry) => {
+                let entries = self
+                    .project_component_overrides
+                    .entry(override_entry.project_id.clone())
+                    .or_default();
+                entries.retain(|existing| {
+                    !(existing.kind == override_entry.kind
+                        && existing.component_id == override_entry.component_id)
+                });
+                entries.push(override_entry);
+            }
             StoreUpdate::WorkspaceChanged(workspace) => {
                 // Only a workspace that appears after the first list was created while this app runs (A97).
                 if self.loaded
@@ -3372,5 +3410,117 @@ mod tests {
         state.apply(StoreUpdate::Connection(ConnectionState::Connecting), now);
         assert!(!state.workspace_swarm_offered);
         assert!(state.workspace_swarms.is_empty());
+    }
+
+    #[test]
+    fn project_component_overrides_replace_update_and_prune_cleanly() {
+        use massorca_protocol::methods::projects::ProjectComponentKind;
+
+        let make_override =
+            |project_id: &str,
+             kind: ProjectComponentKind,
+             component_id: &str,
+             enabled: bool,
+             updated_at_ms: i64| ProjectComponentOverride {
+                project_id: project_id.to_owned(),
+                kind,
+                component_id: component_id.to_owned(),
+                enabled,
+                updated_at_ms,
+            };
+
+        let mut state = StoreState::default();
+        let now = Instant::now();
+        state.apply(
+            StoreUpdate::Connection(ConnectionState::Connected {
+                server: "massorca".into(),
+                version: "0.1.0".into(),
+            }),
+            now,
+        );
+        state.apply(
+            StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha"), project("p2", "beta")],
+                workspaces: Vec::new(),
+            },
+            now,
+        );
+
+        state.apply(
+            StoreUpdate::ProjectComponentOverrides {
+                project_id: "p1".to_owned(),
+                overrides: vec![make_override(
+                    "p1",
+                    ProjectComponentKind::Plugin,
+                    "acme.engram",
+                    true,
+                    1,
+                )],
+            },
+            now,
+        );
+        state.apply(
+            StoreUpdate::ProjectComponentOverrideUpdated(make_override(
+                "p1",
+                ProjectComponentKind::Plugin,
+                "acme.engram",
+                false,
+                2,
+            )),
+            now,
+        );
+        state.apply(
+            StoreUpdate::ProjectComponentOverrideUpdated(make_override(
+                "p1",
+                ProjectComponentKind::Mcp,
+                "acme.engram/engram",
+                true,
+                3,
+            )),
+            now,
+        );
+        state.apply(
+            StoreUpdate::ProjectComponentOverrides {
+                project_id: "p2".to_owned(),
+                overrides: vec![make_override(
+                    "p2",
+                    ProjectComponentKind::Mcp,
+                    "engram",
+                    false,
+                    4,
+                )],
+            },
+            now,
+        );
+
+        let p1 = state
+            .project_component_overrides
+            .get("p1")
+            .expect("p1 overrides present");
+        assert_eq!(p1.len(), 2);
+        assert!(p1.iter().any(|ov| {
+            ov.kind == ProjectComponentKind::Plugin
+                && ov.component_id == "acme.engram"
+                && !ov.enabled
+        }));
+        assert!(p1.iter().any(|ov| {
+            ov.kind == ProjectComponentKind::Mcp
+                && ov.component_id == "acme.engram/engram"
+                && ov.enabled
+        }));
+
+        // Empty list clears overrides for that project.
+        state.apply(
+            StoreUpdate::ProjectComponentOverrides {
+                project_id: "p2".to_owned(),
+                overrides: Vec::new(),
+            },
+            now,
+        );
+        assert!(!state.project_component_overrides.contains_key("p2"));
+
+        // ProjectGone clears that project's overrides.
+        state.apply(StoreUpdate::ProjectGone("p1".to_owned()), now);
+        assert!(!state.project_component_overrides.contains_key("p1"));
     }
 }

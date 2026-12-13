@@ -1309,6 +1309,7 @@ impl Link {
     async fn subscribe_and_list(&self, client: &Client) -> Result<Subscription, ClientError> {
         let events = client.subscribe_events().await?;
         let projects = client.project_list().await?.projects;
+        let project_ids: Vec<String> = projects.iter().map(|project| project.id.clone()).collect();
         let workspace_archive =
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_ARCHIVE);
         let workspace_pin = client.has_capability(massorca_protocol::capabilities::WORKSPACE_PIN);
@@ -1324,6 +1325,11 @@ impl Link {
             projects,
             workspaces,
         });
+        for project_id in &project_ids {
+            if let Some(update) = read_project_component_overrides(client, project_id).await? {
+                self.emit(update);
+            }
+        }
         let teams = teams::read(client, &self.team_reads).await?;
         let swarm_offered = client.has_capability(massorca_protocol::capabilities::TEAM_SWARM);
         self.emit(StoreUpdate::TeamSwarmOffered(swarm_offered));
@@ -1697,17 +1703,27 @@ impl Link {
                         StoreUpdate::WorkspaceGone(id.clone())
                     })
                 }),
-            TOPIC_PROJECT_ADDED | TOPIC_PROJECT_CHANGED => client
-                .project_show(&ProjectRef {
-                    project: id.clone(),
-                })
-                .await
-                .map(StoreUpdate::ProjectChanged)
-                .or_else(|error| {
-                    gone_if_missing(error, codes::PROJECT_NOT_FOUND, || {
-                        StoreUpdate::ProjectGone(id.clone())
+            TOPIC_PROJECT_ADDED | TOPIC_PROJECT_CHANGED => {
+                match client
+                    .project_show(&ProjectRef {
+                        project: id.clone(),
                     })
-                }),
+                    .await
+                {
+                    Ok(project) => {
+                        let project_id = project.id.clone();
+                        self.emit(StoreUpdate::ProjectChanged(project));
+                        match read_project_component_overrides(client, &project_id).await {
+                            Ok(Some(update)) => Ok(update),
+                            Ok(None) => return Outcome::Continue,
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => gone_if_missing(error, codes::PROJECT_NOT_FOUND, || {
+                        StoreUpdate::ProjectGone(id.clone())
+                    }),
+                }
+            }
             // A team or task change re-reads every team: the events carry only an id, and the read is cheap.
             TOPIC_TEAM_CHANGED | TOPIC_TASK_CHANGED => teams::read(client, &self.team_reads)
                 .await
@@ -1846,6 +1862,35 @@ fn gone_if_missing(
     match &error {
         ClientError::Remote(body) if body.code == missing_code => Ok(gone()),
         _ => Err(error),
+    }
+}
+
+/// Reads per-project Marketplace component overrides, tolerating older servers without `projects/1` or
+/// `project.components.list` (`METHOD_NOT_FOUND`).
+async fn read_project_component_overrides(
+    client: &Client,
+    project_id: &str,
+) -> Result<Option<StoreUpdate>, ClientError> {
+    if !client.has_capability(massorca_protocol::capabilities::PROJECTS) {
+        return Ok(None);
+    }
+    match client
+        .project_components_list(&ProjectRef {
+            project: project_id.to_owned(),
+        })
+        .await
+    {
+        Ok(list) => Ok(Some(StoreUpdate::ProjectComponentOverrides {
+            project_id: list.project,
+            overrides: list.overrides,
+        })),
+        Err(ClientError::CapabilityMissing { .. }) => Ok(None),
+        Err(ClientError::Remote(body))
+            if body.code == codes::METHOD_NOT_FOUND || body.code == codes::PROJECT_NOT_FOUND =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2074,20 +2119,33 @@ fn spawn_call(
             });
         }
         Command::ProjectComponentsList { project, reply } => {
+            let updates = updates.clone();
             tokio::spawn(async move {
                 let result = client
                     .project_components_list(&ProjectRef { project })
                     .await
                     .map_err(|error| Refusal::from(&error));
+                if let Ok(list) = &result {
+                    let _ = updates.send(StoreUpdate::ProjectComponentOverrides {
+                        project_id: list.project.clone(),
+                        overrides: list.overrides.clone(),
+                    });
+                }
                 let _ = reply.send(result);
             });
         }
         Command::ProjectComponentsSet { params, reply } => {
+            let updates = updates.clone();
             tokio::spawn(async move {
                 let result = client
                     .project_components_set(&params)
                     .await
                     .map_err(|error| Refusal::from(&error));
+                if let Ok(override_entry) = &result {
+                    let _ = updates.send(StoreUpdate::ProjectComponentOverrideUpdated(
+                        override_entry.clone(),
+                    ));
+                }
                 let _ = reply.send(result);
             });
         }

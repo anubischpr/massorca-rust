@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, UNIX_EPOCH};
@@ -13,6 +14,8 @@ use gpui::{
 };
 use massorca_protocol::methods::agents::{AgentKind as ProtocolAgentKind, AgentSession};
 use massorca_protocol::methods::chat as wire;
+use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionSettings, ExtensionState};
+use massorca_protocol::methods::projects::{ProjectComponentKind, ProjectComponentOverride};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::components::agent_status::AgentState as UiAgentState;
@@ -20,7 +23,7 @@ use massorca_ui::components::delegation_tree::{DelegationNode, TreeAction};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::scroll_area::ScrollArea;
 use massorca_ui::components::session_summary_card::{
-    BackgroundTask, ChecklistItem, Environment, ResultItem, SessionSummary, Subagent,
+    BackgroundTask, ChecklistItem, Connector, Environment, ResultItem, SessionSummary, Subagent,
     SummaryAction, SummaryHandler, summary_column,
 };
 use massorca_ui::tokens::SPACE_3;
@@ -39,6 +42,7 @@ use crate::service::StoreState;
 const LOCAL_HOST_LABEL: &str = "This PC";
 const MAX_SCAN_SETS: usize = 128;
 const MAX_SCAN_JSON_BYTES: u64 = 1 << 20;
+const MAX_MCP_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_CACHED_SESSION_RESULTS: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -160,6 +164,7 @@ fn build_local_summary(
     let plan = latest_plan(items);
     let checklist = resolve_checklist(items);
     let subagents = collect_subagents(items);
+    let connectors = collect_local_connectors(state, ws, items);
     let background = collect_background_tasks(session, items);
     let workspace_root = ws.map(|workspace| Path::new(workspace.path.as_str()));
     let results = collect_results_for_session(
@@ -184,6 +189,7 @@ fn build_local_summary(
         results,
         child_sessions,
         subagents,
+        connectors,
         background,
         stale: !connected,
         ..SessionSummary::default()
@@ -515,6 +521,274 @@ fn background_task_duration(tool: &wire::ToolUse) -> Option<String> {
         }
     }
     None
+}
+
+/// Collects active MCP connectors for a local session by combining enabled extension MCP servers
+/// (respecting `Plugin` and `Mcp` per-project overrides), `<workspace_root>/.mcp.json` servers,
+/// and `mcp__<server>__<tool>` calls observed in the session transcript.
+pub(super) fn collect_local_connectors(
+    state: &StoreState,
+    workspace: Option<&Workspace>,
+    items: &[wire::ChatItem],
+) -> Vec<Connector> {
+    let overrides = workspace
+        .and_then(|ws| state.project_component_overrides.get(&ws.project_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut connectors = Vec::new();
+    let mut seen = HashSet::new();
+
+    collect_extension_connectors(state, overrides, &mut connectors, &mut seen);
+
+    if let Some(ws) = workspace {
+        for server in read_workspace_mcp_servers(Path::new(&ws.path)) {
+            push_connector(&mut connectors, &mut seen, &server, &server, true, None);
+        }
+    }
+
+    for item in items {
+        let wire::ChatItemBody::ToolUse(tool) = &item.body else {
+            continue;
+        };
+        if let Some(server) = parse_mcp_tool_server(&tool.name) {
+            push_connector(&mut connectors, &mut seen, server, server, true, None);
+        }
+    }
+
+    connectors
+}
+
+fn collect_extension_connectors(
+    state: &StoreState,
+    overrides: &[ProjectComponentOverride],
+    connectors: &mut Vec<Connector>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(ext_read) = &state.extensions else {
+        return;
+    };
+    let Ok(installed) = &ext_read.installed else {
+        return;
+    };
+    let installed_by_id: HashMap<&str, &ExtensionItem> = installed
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
+    for owner in &ext_read.history.points.owners {
+        if owner.mcp_servers.is_empty() {
+            continue;
+        }
+        if let Some(package_id) = owner.owner.strip_prefix("ext:") {
+            let Some(item) = installed_by_id.get(package_id).copied() else {
+                continue;
+            };
+            if item.state != ExtensionState::Enabled || plugin_disabled(overrides, package_id) {
+                continue;
+            }
+            let problem = item
+                .problem
+                .as_ref()
+                .map(|problem| problem.message.clone())
+                .or_else(|| {
+                    ext_read
+                        .history
+                        .points
+                        .problems
+                        .iter()
+                        .find(|problem| problem.id == package_id)
+                        .map(|problem| problem.message.clone())
+                });
+
+            for key in &owner.mcp_servers {
+                let short = short_component_id(key);
+                let override_enabled =
+                    find_project_override(overrides, ProjectComponentKind::Mcp, key).or_else(
+                        || find_project_override(overrides, ProjectComponentKind::Mcp, short),
+                    );
+                let enabled = match override_enabled {
+                    Some(flag) => flag,
+                    None => state
+                        .package_settings
+                        .get(package_id)
+                        .is_none_or(|settings| mcp_server_enabled_in_settings(key, settings)),
+                };
+                if !enabled {
+                    continue;
+                }
+                let display = connector_display_name(Some(item), key);
+                push_connector(
+                    connectors,
+                    seen,
+                    short,
+                    &display,
+                    problem.is_none(),
+                    problem.clone(),
+                );
+            }
+        } else {
+            for key in &owner.mcp_servers {
+                let short = short_component_id(key);
+                let override_enabled =
+                    find_project_override(overrides, ProjectComponentKind::Mcp, key).or_else(
+                        || find_project_override(overrides, ProjectComponentKind::Mcp, short),
+                    );
+                if override_enabled == Some(false) {
+                    continue;
+                }
+                let display = connector_display_name(None, key);
+                push_connector(connectors, seen, short, &display, true, None);
+            }
+        }
+    }
+}
+
+fn find_project_override(
+    overrides: &[ProjectComponentOverride],
+    kind: ProjectComponentKind,
+    id: &str,
+) -> Option<bool> {
+    overrides
+        .iter()
+        .find(|row| row.kind == kind && row.component_id == id)
+        .map(|row| row.enabled)
+}
+
+fn plugin_disabled(overrides: &[ProjectComponentOverride], package_id: &str) -> bool {
+    find_project_override(overrides, ProjectComponentKind::Plugin, package_id) == Some(false)
+}
+
+fn short_component_id(key: &str) -> &str {
+    key.split_once('/').map_or(key, |(_, short)| short)
+}
+
+fn connector_display_name(item: Option<&ExtensionItem>, key: &str) -> String {
+    let short = short_component_id(key).trim();
+    if let Some(pkg) = item {
+        let pkg_name = pkg.name.trim();
+        if !pkg_name.is_empty() && pkg_name.eq_ignore_ascii_case(short) {
+            return pkg_name.to_owned();
+        }
+    }
+    if !short.is_empty() {
+        short.to_owned()
+    } else {
+        key.to_owned()
+    }
+}
+
+fn mcp_server_enabled_in_settings(key: &str, settings: &ExtensionSettings) -> bool {
+    if bool_ext_setting(settings, "enabled") == Some(false) {
+        return false;
+    }
+    if ["mcp_enabled", "mcp_servers_enabled"]
+        .iter()
+        .any(|cat| bool_ext_setting(settings, cat) == Some(false))
+    {
+        return false;
+    }
+    let id = short_component_id(key);
+    let per_item_suffix = format!("{id}_enabled");
+    let per_item_prefix = format!("enable_{id}");
+    bool_ext_setting(settings, &per_item_suffix) != Some(false)
+        && bool_ext_setting(settings, &per_item_prefix) != Some(false)
+}
+
+fn bool_ext_setting(settings: &ExtensionSettings, key: &str) -> Option<bool> {
+    settings
+        .settings
+        .iter()
+        .find(|item| item.key == key && item.value_type == "boolean")
+        .and_then(|item| item.value.as_bool())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkspaceMcpConfig {
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, serde_json::Value>,
+}
+
+fn read_workspace_mcp_servers(workspace_root: &Path) -> Vec<String> {
+    if !workspace_root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = fs::canonicalize(workspace_root) else {
+        return Vec::new();
+    };
+    let mcp_path = canonical_root.join(".mcp.json");
+    if !is_safe_real_file(&canonical_root, &mcp_path) {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::metadata(&mcp_path) else {
+        return Vec::new();
+    };
+    if meta.len() >= MAX_MCP_CONFIG_BYTES {
+        return Vec::new();
+    }
+    let Ok(file) = fs::File::open(&mcp_path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file
+        .take(MAX_MCP_CONFIG_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if bytes.len() as u64 >= MAX_MCP_CONFIG_BYTES {
+        return Vec::new();
+    }
+    let Ok(config) = serde_json::from_slice::<WorkspaceMcpConfig>(&bytes) else {
+        return Vec::new();
+    };
+    config
+        .mcp_servers
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if value.get("disabled").and_then(serde_json::Value::as_bool) == Some(true) {
+                return None;
+            }
+            Some(trimmed.to_owned())
+        })
+        .collect()
+}
+
+fn parse_mcp_tool_server(tool_name: &str) -> Option<&str> {
+    let rest = tool_name.trim().strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    (!server.is_empty() && !tool.is_empty()).then_some(server)
+}
+
+fn push_connector(
+    connectors: &mut Vec<Connector>,
+    seen: &mut HashSet<String>,
+    dedup_key: &str,
+    display_name: &str,
+    connected: bool,
+    reason: Option<String>,
+) {
+    let normalized = dedup_key.trim().to_ascii_lowercase();
+    let display_trimmed = display_name.trim();
+    if normalized.is_empty() || display_trimmed.is_empty() {
+        return;
+    }
+    let display_normalized = display_trimmed.to_ascii_lowercase();
+    if seen.contains(&normalized) || seen.contains(&display_normalized) {
+        return;
+    }
+    seen.insert(normalized);
+    seen.insert(display_normalized);
+    connectors.push(Connector {
+        name: display_trimmed.to_owned().into(),
+        connected,
+        reason: reason.map(Into::into),
+    });
 }
 
 fn resolve_checklist(items: &[wire::ChatItem]) -> Vec<ChecklistItem> {
@@ -3583,5 +3857,433 @@ mod tests {
             Some("s-bg-chat"),
             "StopBackgroundTask must dispatch agent.chat.interrupt for active chat session"
         );
+    }
+
+    fn sample_extension(id: &str, name: &str, state: ExtensionState) -> ExtensionItem {
+        use massorca_protocol::methods::extensions::{Listing, Risk, RiskLevel, UninstallEffects};
+
+        ExtensionItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: "desc".to_owned(),
+            version: "1.0.0".to_owned(),
+            publisher: "acme".to_owned(),
+            state,
+            installed: None,
+            listing: Listing {
+                logo: None,
+                category: "extensions".to_owned(),
+                developer: None,
+                mention: None,
+                banner: None,
+                connections: Vec::new(),
+                website: None,
+                privacy: None,
+                terms: None,
+            },
+            permissions: Vec::new(),
+            risk: Risk {
+                level: RiskLevel::Low,
+                reasons: Vec::new(),
+            },
+            readme: None,
+            agents: Vec::new(),
+            programs: Vec::new(),
+            detected: None,
+            settings: Vec::new(),
+            uninstall: UninstallEffects {
+                package_files: true,
+                storage: false,
+                settings: Vec::new(),
+                secret_names: Vec::new(),
+                secrets_unscoped: false,
+                connections: Vec::new(),
+                cli_binaries: Vec::new(),
+                offered_agent_homes: Vec::new(),
+            },
+            problem: None,
+        }
+    }
+
+    fn sample_extensions_read(
+        installed: Vec<ExtensionItem>,
+        owners: Vec<massorca_protocol::methods::extension_points::ExtensionPointOwner>,
+    ) -> crate::service::ExtensionsRead {
+        use crate::service::{ExtensionHistory, ExtensionsRead};
+        use massorca_protocol::methods::extension_points::ExtensionPointsList;
+
+        ExtensionsRead {
+            number: 1,
+            installed: Ok(installed),
+            catalogue: Ok(Vec::new()),
+            history: ExtensionHistory {
+                points: ExtensionPointsList {
+                    owners,
+                    problems: Vec::new(),
+                },
+                ..ExtensionHistory::default()
+            },
+        }
+    }
+
+    fn component_override(
+        project_id: &str,
+        kind: ProjectComponentKind,
+        component_id: &str,
+        enabled: bool,
+    ) -> ProjectComponentOverride {
+        ProjectComponentOverride {
+            project_id: project_id.to_owned(),
+            kind,
+            component_id: component_id.to_owned(),
+            enabled,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn collect_local_connectors_respects_extension_state_plugin_and_mcp_overrides() {
+        use massorca_protocol::methods::extension_points::ExtensionPointOwner;
+        use massorca_protocol::methods::extensions::ExtensionSettingValue;
+
+        let mut state = connected_state();
+        state.extensions = Some(sample_extensions_read(
+            vec![
+                sample_extension("acme.engram", "Engram", ExtensionState::Enabled),
+                sample_extension("acme.disabled", "DisabledPkg", ExtensionState::Disabled),
+                sample_extension("acme.suite", "Suite", ExtensionState::Enabled),
+            ],
+            vec![
+                ExtensionPointOwner {
+                    owner: "ext:acme.engram".to_owned(),
+                    mcp_servers: vec!["acme.engram/engram".to_owned()],
+                    ..ExtensionPointOwner::default()
+                },
+                ExtensionPointOwner {
+                    owner: "ext:acme.disabled".to_owned(),
+                    mcp_servers: vec!["acme.disabled/notes".to_owned()],
+                    ..ExtensionPointOwner::default()
+                },
+                ExtensionPointOwner {
+                    owner: "ext:acme.suite".to_owned(),
+                    mcp_servers: vec![
+                        "acme.suite/github".to_owned(),
+                        "acme.suite/linear".to_owned(),
+                        "acme.suite/jira".to_owned(),
+                    ],
+                    ..ExtensionPointOwner::default()
+                },
+            ],
+        ));
+
+        // Baseline: Engram + Suite servers are enabled; DisabledPkg is excluded.
+        let ws = state.workspace("w1").cloned();
+        let baseline = collect_local_connectors(&state, ws.as_ref(), &[]);
+        let baseline_names: Vec<&str> = baseline.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(baseline_names, vec!["Engram", "github", "linear", "jira"]);
+
+        // Disable `linear` by full key, `jira` by short_id, and check full-key precedence over short_id for `github`.
+        state.project_component_overrides.insert(
+            "p1".to_owned(),
+            vec![
+                component_override("p1", ProjectComponentKind::Mcp, "acme.suite/linear", false),
+                component_override("p1", ProjectComponentKind::Mcp, "jira", false),
+                component_override("p1", ProjectComponentKind::Mcp, "acme.suite/github", true),
+                component_override("p1", ProjectComponentKind::Mcp, "github", false),
+            ],
+        );
+        let with_mcp_overrides = collect_local_connectors(&state, ws.as_ref(), &[]);
+        let mcp_names: Vec<&str> = with_mcp_overrides.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(mcp_names, vec!["Engram", "github"]);
+
+        // Parent Plugin override `false` overrides even an explicit `Mcp` `true` override.
+        state.project_component_overrides.insert(
+            "p1".to_owned(),
+            vec![
+                component_override("p1", ProjectComponentKind::Plugin, "acme.suite", false),
+                component_override("p1", ProjectComponentKind::Mcp, "acme.suite/github", true),
+            ],
+        );
+        let with_plugin_off = collect_local_connectors(&state, ws.as_ref(), &[]);
+        let plugin_off_names: Vec<&str> = with_plugin_off.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(plugin_off_names, vec!["Engram"]);
+
+        // Package setting `mcp_enabled = false` disables extension MCP when no project override is set.
+        state.project_component_overrides.clear();
+        state.package_settings.insert(
+            "acme.engram".to_owned(),
+            ExtensionSettings {
+                id: "acme.engram".to_owned(),
+                settings: vec![ExtensionSettingValue {
+                    key: "mcp_enabled".to_owned(),
+                    title: "MCP".to_owned(),
+                    value_type: "boolean".to_owned(),
+                    section: "basic".to_owned(),
+                    value: serde_json::Value::Bool(false),
+                    default: serde_json::Value::Bool(true),
+                    is_default: false,
+                    choices: None,
+                    help: None,
+                    placeholder: None,
+                }],
+            },
+        );
+        let with_pkg_setting_off = collect_local_connectors(&state, ws.as_ref(), &[]);
+        let pkg_off_names: Vec<&str> = with_pkg_setting_off
+            .iter()
+            .map(|c| c.name.as_ref())
+            .collect();
+        assert_eq!(pkg_off_names, vec!["github", "linear", "jira"]);
+    }
+
+    #[test]
+    fn collect_local_connectors_merges_bounded_mcp_json_and_observed_tool_calls() {
+        use massorca_protocol::methods::extension_points::ExtensionPointOwner;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::write(
+            root.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "engram": { "command": "engram", "args": ["mcp"] },
+                    "openmetadata": { "command": "npx", "args": ["-y", "openmetadata-mcp"] },
+                    "disabled-srv": { "command": "foo", "disabled": true }
+                }
+            }"#,
+        )
+        .expect("write .mcp.json");
+
+        let mut state = connected_state();
+        let mut ws = workspace("w1", "p1", "main-wt", 1);
+        ws.path = root.to_string_lossy().into_owned();
+        state.workspaces = vec![ws.clone()];
+        state.agents = vec![agent("s1", "w1", 10)];
+        state.extensions = Some(sample_extensions_read(
+            vec![sample_extension(
+                "acme.engram",
+                "Engram",
+                ExtensionState::Enabled,
+            )],
+            vec![ExtensionPointOwner {
+                owner: "ext:acme.engram".to_owned(),
+                mcp_servers: vec!["acme.engram/engram".to_owned()],
+                ..ExtensionPointOwner::default()
+            }],
+        ));
+
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e1".into(),
+                seq: 3,
+            },
+            items: vec![
+                chat_item(
+                    "mcp-1",
+                    1,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "m1".into(),
+                        name: "mcp__openmetadata__search_entities".into(),
+                        input_summary: "{}".into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                chat_item(
+                    "mcp-2",
+                    2,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "m2".into(),
+                        name: "mcp__linear__list_issues".into(),
+                        input_summary: "{}".into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                chat_item(
+                    "mcp-bad",
+                    3,
+                    ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "m3".into(),
+                        name: "mcp__malformed".into(),
+                        input_summary: "{}".into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+            ],
+            has_older: false,
+            latest_turn: None,
+            activity: None,
+        })));
+
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s1"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+
+        assert!(summary.has(CardKind::Connectors));
+        assert_eq!(
+            summary.value(CardKind::Connectors).as_deref(),
+            Some("3 connected")
+        );
+        assert_eq!(
+            summary.connectors,
+            vec![
+                Connector {
+                    name: "Engram".into(),
+                    connected: true,
+                    reason: None,
+                },
+                Connector {
+                    name: "openmetadata".into(),
+                    connected: true,
+                    reason: None,
+                },
+                Connector {
+                    name: "linear".into(),
+                    connected: true,
+                    reason: None,
+                },
+            ]
+        );
+
+        // An oversized (>= 64 KiB) .mcp.json must be ignored by the bounded read.
+        let big_pad = "a".repeat(64 * 1024);
+        fs::write(
+            root.join(".mcp.json"),
+            format!(r#"{{"mcpServers":{{"huge":{{"command":"{big_pad}"}}}}}}"#),
+        )
+        .expect("write oversized .mcp.json");
+        assert!(read_workspace_mcp_servers(root).is_empty());
+    }
+
+    #[gpui::test]
+    fn connectors_card_renders_and_toggles_in_session_summary_region(cx: &mut TestAppContext) {
+        use massorca_protocol::methods::extension_points::ExtensionPointOwner;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"openmetadata":{"command":"npx"}}}"#,
+        )
+        .expect("write .mcp.json");
+
+        let (rig, cx) = super::super::app_theme_tests::rig(cx);
+        rig.shell.update(cx, |shell, cx| {
+            shell
+                .model
+                .restore_open_regions(vec![Region::SessionSummary]);
+            cx.notify();
+        });
+
+        let mut ws = workspace("w1", "p1", "main", 1);
+        ws.path = dir.path().to_string_lossy().into_owned();
+        let session = agent("s1", "w1", 10);
+
+        rig.updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "massorca")],
+                workspaces: vec![ws],
+            })
+            .unwrap();
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![session]))
+            .unwrap();
+        rig.updates
+            .send(StoreUpdate::Extensions(sample_extensions_read(
+                vec![sample_extension(
+                    "acme.engram",
+                    "Engram",
+                    ExtensionState::Enabled,
+                )],
+                vec![ExtensionPointOwner {
+                    owner: "ext:acme.engram".to_owned(),
+                    mcp_servers: vec!["acme.engram/engram".to_owned()],
+                    ..ExtensionPointOwner::default()
+                }],
+            )))
+            .unwrap();
+        rig.updates
+            .send(StoreUpdate::Chat {
+                session: "s1".to_owned(),
+                event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                    cursor: ChatCursor {
+                        epoch: "e1".into(),
+                        seq: 1,
+                    },
+                    items: vec![chat_item(
+                        "mcp-1",
+                        1,
+                        ChatItemBody::ToolUse(wire::ToolUse {
+                            tool_use_id: "m1".into(),
+                            name: "mcp__github__list_prs".into(),
+                            input_summary: "{}".into(),
+                            status: wire::ToolStatus::Completed,
+                            output_summary: None,
+                            truncated: false,
+                            background: false,
+                        }),
+                    )],
+                    has_older: false,
+                    latest_turn: None,
+                    activity: None,
+                })),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s1", cx);
+            cx.notify();
+        });
+        super::super::app_theme_tests::draw(cx);
+
+        rig.shell.read_with(cx, |shell, cx| {
+            let state = shell.store.read(cx).state();
+            let transcript = shell
+                .chat_transcripts
+                .get("s1")
+                .or_else(|| state.chat.get("s1"));
+            let summary = build_session_summary(SummarySource {
+                state,
+                local_session_id: Some("s1"),
+                remote_session: None,
+                transcript,
+                captured_prototypes: &[],
+                now: Instant::now(),
+            });
+            assert!(summary.visible().contains(&CardKind::Connectors));
+            assert_eq!(
+                summary.value(CardKind::Connectors).as_deref(),
+                Some("3 connected")
+            );
+            let names: Vec<&str> = summary.connectors.iter().map(|c| c.name.as_ref()).collect();
+            assert_eq!(names, vec!["Engram", "openmetadata", "github"]);
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.handle_session_summary_action(SummaryAction::Toggle(CardKind::Connectors), cx);
+        });
+        super::super::app_theme_tests::draw(cx);
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(
+                shell
+                    .session_summary_expanded
+                    .contains(&CardKind::Connectors)
+            );
+        });
+        assert!(cx.debug_bounds("session-summary-body").is_some());
     }
 }
