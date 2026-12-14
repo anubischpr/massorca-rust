@@ -6,13 +6,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::{
-    Activity, ActivityState, AgentKind, AgentSession, Outcome,
-};
+use massorca_protocol::methods::agents::{ActivityState, AgentKind, AgentSession, Outcome};
+use massorca_protocol::methods::chat as wire;
 use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::workspace_swarm::{
+    WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot, WorkspaceSwarmTask,
+    WorkspaceSwarmTaskStatus,
+};
 use massorca_protocol::methods::workspaces::Workspace;
+use massorca_ui::components::task_list::{TaskItem, TaskListData, TaskStatus};
 
 use super::agent_models::declared_models;
+use super::chat_transcript::ChatTranscript;
 use super::shell::{Agent, AgentState, SessionRow};
 use crate::service::{Refusal, StoreState};
 
@@ -47,6 +52,8 @@ pub fn top_session_rows(state: &StoreState, keep: impl Fn(&str) -> bool) -> Vec<
             workspaces: &state.workspaces,
             seen_offered: state.agent_seen,
             kinds: &kinds,
+            workspace_swarms: Some(&state.workspace_swarms),
+            chat: Some(&state.chat),
         },
         keep,
     )
@@ -61,6 +68,8 @@ pub fn host_session_rows(sessions: &[AgentSession], workspaces: &[Workspace]) ->
             workspaces,
             seen_offered: false,
             kinds: &[],
+            workspace_swarms: None,
+            chat: None,
         },
         |_| true,
     )
@@ -73,6 +82,8 @@ struct Listed<'a> {
     seen_offered: bool,
     /// The agent kinds the store lists, with their models, for the names and model labels a row shows.
     kinds: &'a [AgentKind],
+    workspace_swarms: Option<&'a BTreeMap<String, WorkspaceSwarmSnapshot>>,
+    chat: Option<&'a BTreeMap<String, ChatTranscript>>,
 }
 
 impl Listed<'_> {
@@ -116,7 +127,22 @@ fn session_row(
     children: &HashMap<&str, Vec<&AgentSession>>,
     listed: Listed<'_>,
 ) -> SessionRow {
-    let status = session_state(session);
+    let mut status = session_state(session);
+    if status == AgentState::Done && (listed.workspace_swarms.is_some() || listed.chat.is_some()) {
+        let swarm = listed
+            .workspace_swarms
+            .and_then(|swarms| swarms.get(&session.id));
+        let items = listed
+            .chat
+            .and_then(|chats| chats.get(&session.id))
+            .map(ChatTranscript::items)
+            .unwrap_or(&[]);
+        if resolve_session_checklist(swarm, items)
+            .is_some_and(|list| checklist_has_incomplete(&list))
+        {
+            status = AgentState::Waiting;
+        }
+    }
     let workspace = listed.workspace(&session.workspace_id);
     SessionRow {
         id: session.id.clone(),
@@ -233,7 +259,7 @@ fn place_of(child: &AgentSession, parent: &AgentSession, listed: Listed<'_>) -> 
 pub fn session_state(session: &AgentSession) -> AgentState {
     match session.execution.state {
         TerminalState::Live => live_state(session),
-        TerminalState::Exited => ended_state(session.activity.as_ref()),
+        TerminalState::Exited => ended_state(session),
         // The host cannot prove the run is alive or gone, and a lost link is never read as done.
         TerminalState::Unverifiable | TerminalState::Unknown => AgentState::Unreachable,
     }
@@ -259,7 +285,9 @@ fn live_state(session: &AgentSession) -> AgentState {
         Some((ActivityState::Working, _)) => AgentState::Running,
         Some((ActivityState::Waiting, _)) => AgentState::Waiting,
         Some((ActivityState::Done, outcome)) => {
-            if outcome != Some(Outcome::Failure) && has_pending_question(session.result.as_deref())
+            if outcome != Some(Outcome::Failure)
+                && (has_pending_question(session.result.as_deref())
+                    || has_incomplete_checklist(session.result.as_deref()))
             {
                 AgentState::Waiting
             } else {
@@ -357,11 +385,308 @@ fn is_question_content_line(trimmed: &str) -> bool {
         && !lower.starts_with("opciones:")
 }
 
+/// Returns `true` when `list` contains at least one task that is not `Completed`.
+pub fn checklist_has_incomplete(list: &TaskListData) -> bool {
+    !list.tasks.is_empty()
+        && list
+            .tasks
+            .iter()
+            .any(|task| task.status != TaskStatus::Completed)
+}
+
+/// Returns `true` when the latest `massorca-checklist` fenced block in `result` contains unchecked items.
+pub fn has_incomplete_checklist(result: Option<&str>) -> bool {
+    result
+        .and_then(latest_massorca_checklist)
+        .is_some_and(|list| checklist_has_incomplete(&list))
+}
+
+/// Parses the body of a `massorca-checklist` fenced block into [`TaskListData`].
+pub fn parse_massorca_checklist_body(body: &str) -> Option<TaskListData> {
+    let mut tasks = Vec::new();
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((status, text)) = parse_checklist_checkbox_line(trimmed) {
+            let clean_text = strip_checklist_explicit_id(text);
+            tasks.push(TaskItem::new(clean_text, status));
+        }
+    }
+    (!tasks.is_empty()).then(|| TaskListData::new(tasks))
+}
+
+/// Extracts the latest valid `massorca-checklist` fenced block from `markdown`, ignoring nested examples.
+pub fn latest_massorca_checklist(markdown: &str) -> Option<TaskListData> {
+    let mut latest: Option<TaskListData> = None;
+    let mut open_fence_len: Option<usize> = None;
+    let mut outer_fence: Option<(u8, usize)> = None;
+    let mut body_lines: Vec<&str> = Vec::new();
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(fence_len) = open_fence_len {
+            let closing_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if closing_ticks >= fence_len && trimmed[closing_ticks..].trim().is_empty() {
+                if let Some(parsed) = parse_massorca_checklist_body(&body_lines.join("\n")) {
+                    latest = Some(parsed);
+                }
+                body_lines.clear();
+                open_fence_len = None;
+                continue;
+            }
+            body_lines.push(raw_line);
+            continue;
+        }
+
+        if let Some((fence_char, fence_len)) = outer_fence {
+            let closing = trimmed.bytes().take_while(|&b| b == fence_char).count();
+            if closing >= fence_len && trimmed[closing..].trim().is_empty() {
+                outer_fence = None;
+            }
+            continue;
+        }
+
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if ticks >= 3 {
+            let info = trimmed[ticks..].trim();
+            let first_token = info.split_whitespace().next().unwrap_or_default();
+            if first_token.eq_ignore_ascii_case("massorca-checklist") {
+                open_fence_len = Some(ticks);
+                body_lines.clear();
+                continue;
+            }
+            if !info.contains('`') {
+                outer_fence = Some((b'`', ticks));
+            }
+            continue;
+        }
+
+        let tildes = trimmed.bytes().take_while(|&b| b == b'~').count();
+        if tildes >= 3 {
+            outer_fence = Some((b'~', tildes));
+        }
+    }
+
+    if open_fence_len.is_some()
+        && let Some(parsed) = parse_massorca_checklist_body(&body_lines.join("\n"))
+    {
+        latest = Some(parsed);
+    }
+
+    latest
+}
+
+fn parse_checklist_checkbox_line(trimmed: &str) -> Option<(TaskStatus, &str)> {
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))?
+        .trim_start();
+    if let Some(rest) = after_bullet
+        .strip_prefix("[ ]")
+        .or_else(|| after_bullet.strip_prefix("[]"))
+    {
+        let text = rest.trim();
+        return (!text.is_empty()).then_some((TaskStatus::Pending, text));
+    }
+    if let Some(rest) = after_bullet
+        .strip_prefix("[~]")
+        .or_else(|| after_bullet.strip_prefix("[-]"))
+    {
+        let text = rest.trim();
+        return (!text.is_empty()).then_some((TaskStatus::InProgress, text));
+    }
+    if let Some(rest) = after_bullet
+        .strip_prefix("[x]")
+        .or_else(|| after_bullet.strip_prefix("[X]"))
+    {
+        let text = rest.trim();
+        return (!text.is_empty()).then_some((TaskStatus::Completed, text));
+    }
+    None
+}
+
+fn strip_checklist_explicit_id(text: &str) -> String {
+    if let Some(after_open) = text.strip_prefix('[')
+        && let Some((raw_id, rest)) = after_open.split_once(']')
+    {
+        let candidate = raw_id.trim();
+        let remainder = rest.trim();
+        if !candidate.is_empty() && !remainder.is_empty() && !candidate.contains(' ') {
+            return remainder.to_owned();
+        }
+    }
+    text.to_owned()
+}
+
+/// Native task-list tool kind recognized from `ToolUse` calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskListToolKind {
+    TodoWrite,
+    UpdatePlan,
+}
+
+/// Normalizes a `TodoWrite` or `update_plan` tool call input into [`TaskListData`], matching
+/// Electron's `normalizeNativeChatTaskList`.
+pub fn normalize_task_list_tool(
+    name: &str,
+    input: &str,
+) -> Option<(TaskListToolKind, TaskListData)> {
+    let tool = match name.trim().to_ascii_lowercase().as_str() {
+        "todowrite" => TaskListToolKind::TodoWrite,
+        "update_plan" => TaskListToolKind::UpdatePlan,
+        _ => return None,
+    };
+
+    let mut value = serde_json::from_str::<serde_json::Value>(input.trim()).ok()?;
+    if let Some(inner) = value.as_str() {
+        value = serde_json::from_str::<serde_json::Value>(inner.trim()).ok()?;
+    }
+    let obj = value.as_object()?;
+    let entries_key = match tool {
+        TaskListToolKind::TodoWrite => "todos",
+        TaskListToolKind::UpdatePlan => "plan",
+    };
+    let entries = obj.get(entries_key)?.as_array()?;
+
+    let mut tasks = Vec::new();
+    for entry in entries {
+        let Some(item) = entry.as_object() else {
+            continue;
+        };
+        let content_key = match tool {
+            TaskListToolKind::TodoWrite => "content",
+            TaskListToolKind::UpdatePlan => "step",
+        };
+        let Some(content) = item
+            .get(content_key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = match item.get("status").and_then(serde_json::Value::as_str) {
+            Some("in_progress") => TaskStatus::InProgress,
+            Some("inProgress") if tool == TaskListToolKind::UpdatePlan => TaskStatus::InProgress,
+            Some("completed") => TaskStatus::Completed,
+            _ => TaskStatus::Pending,
+        };
+        let mut task = TaskItem::new(content, status);
+        if tool == TaskListToolKind::TodoWrite
+            && let Some(active) = item
+                .get("activeForm")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            task = task.with_active_form(active);
+        }
+        tasks.push(task);
+    }
+
+    if !entries.is_empty() && tasks.is_empty() {
+        return None;
+    }
+
+    let explanation = (tool == TaskListToolKind::UpdatePlan)
+        .then(|| {
+            obj.get("explanation")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+
+    Some((tool, TaskListData { tasks, explanation }))
+}
+
+fn swarm_snapshot_task_list(snapshot: &WorkspaceSwarmSnapshot) -> Option<TaskListData> {
+    let mut ordered: Vec<&WorkspaceSwarmTask> = snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.status != WorkspaceSwarmTaskStatus::Cancelled)
+        .collect();
+    ordered.sort_by(|a, b| {
+        a.ordinal
+            .cmp(&b.ordinal)
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let tasks: Vec<TaskItem> = ordered
+        .into_iter()
+        .filter_map(|task| {
+            let title = task.title.trim();
+            if title.is_empty() {
+                return None;
+            }
+            let status = match task.status {
+                WorkspaceSwarmTaskStatus::Done => TaskStatus::Completed,
+                WorkspaceSwarmTaskStatus::Running => TaskStatus::InProgress,
+                WorkspaceSwarmTaskStatus::Pending
+                | WorkspaceSwarmTaskStatus::Failed
+                | WorkspaceSwarmTaskStatus::Cancelled
+                | WorkspaceSwarmTaskStatus::Unknown => TaskStatus::Pending,
+            };
+            Some(TaskItem::new(title, status))
+        })
+        .collect();
+    (!tasks.is_empty()).then(|| TaskListData::new(tasks))
+}
+
+fn latest_chat_checklist(items: &[wire::ChatItem]) -> Option<TaskListData> {
+    let mut latest: Option<TaskListData> = None;
+    for item in items {
+        match &item.body {
+            wire::ChatItemBody::AssistantMessage { text, .. } => {
+                if let Some(parsed) = latest_massorca_checklist(text) {
+                    latest = Some(parsed);
+                }
+            }
+            wire::ChatItemBody::ToolUse(tool) if tool.status != wire::ToolStatus::Failed => {
+                if let Some((_, parsed)) = normalize_task_list_tool(&tool.name, &tool.input_summary)
+                {
+                    latest = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+    latest.filter(|list| !list.tasks.is_empty())
+}
+
+/// Single source of truth resolving the active checklist for a session by combining structured
+/// Swarm tasks (`0251` snapshot), `massorca-checklist` fenced blocks, and native
+/// `TodoWrite`/`update_plan` tool updates.
+pub fn resolve_session_checklist(
+    swarm_snapshot: Option<&WorkspaceSwarmSnapshot>,
+    chat_items: &[wire::ChatItem],
+) -> Option<TaskListData> {
+    let swarm_checklist = swarm_snapshot.and_then(swarm_snapshot_task_list);
+    let chat_checklist = latest_chat_checklist(chat_items);
+    if swarm_snapshot.is_some_and(|snap| snap.mission.status == WorkspaceSwarmMissionStatus::Active)
+        && swarm_checklist.is_some()
+    {
+        swarm_checklist
+    } else {
+        chat_checklist.or(swarm_checklist)
+    }
+}
+
 /// An ended run keeps how its last turn ended. A turn the end of the run cut short is done, not running.
-fn ended_state(activity: Option<&Activity>) -> AgentState {
-    match activity.map(|activity| (activity.state, activity.outcome)) {
+/// When the session still has an incomplete checklist, keep it in `Waiting` instead of green `Done`.
+fn ended_state(session: &AgentSession) -> AgentState {
+    let base = match session
+        .activity
+        .as_ref()
+        .map(|activity| (activity.state, activity.outcome))
+    {
         Some((ActivityState::Done, outcome)) => done_state(outcome),
         _ => AgentState::Done,
+    };
+    if base == AgentState::Done && has_incomplete_checklist(session.result.as_deref()) {
+        AgentState::Waiting
+    } else {
+        base
     }
 }
 
@@ -460,7 +785,7 @@ pub fn agent_of_kind(kind: &str) -> Agent {
 mod tests {
     use std::time::Instant;
 
-    use massorca_protocol::methods::agents::{ActivityState, Outcome};
+    use massorca_protocol::methods::agents::{Activity, ActivityState, Outcome};
     use massorca_protocol::methods::terminals::TerminalState;
 
     use super::*;
@@ -969,5 +1294,138 @@ mod tests {
         assert!(session_turn_busy(&working));
         let backend_waiting = session_with(reporting(ActivityState::Waiting, None));
         assert!(session_turn_busy(&backend_waiting));
+    }
+
+    #[test]
+    fn incomplete_checklist_marks_live_and_ended_sessions_as_waiting_until_all_completed() {
+        let incomplete_md =
+            "```massorca-checklist\n- [x] Implement parser\n- [ ] Verify staging\n```";
+        let complete_md =
+            "```massorca-checklist\n- [x] Implement parser\n- [x] Verify staging\n```";
+
+        let mut live = session_with(reporting(ActivityState::Done, Some(Outcome::Success)));
+        live.result = Some(incomplete_md.to_owned());
+        assert_eq!(session_state(&live), AgentState::Waiting);
+
+        let mut ended = live.clone();
+        ended.execution.state = TerminalState::Exited;
+        assert_eq!(session_state(&ended), AgentState::Waiting);
+
+        let mut ended_no_activity = agent("s", "w1", 1);
+        ended_no_activity.execution.state = TerminalState::Exited;
+        ended_no_activity.result = Some(incomplete_md.to_owned());
+        assert_eq!(session_state(&ended_no_activity), AgentState::Waiting);
+
+        // Failure outcome keeps Error even when checklist is incomplete.
+        let mut failed = ended.clone();
+        failed.activity = Some(reporting(ActivityState::Done, Some(Outcome::Failure)));
+        assert_eq!(session_state(&failed), AgentState::Error);
+
+        // Once all items are checked, both live and ended sessions show Done.
+        live.result = Some(complete_md.to_owned());
+        assert_eq!(session_state(&live), AgentState::Done);
+        ended.result = Some(complete_md.to_owned());
+        assert_eq!(session_state(&ended), AgentState::Done);
+
+        // Nested markdown example must not mark session Waiting.
+        let mut doc_example = session_with(reporting(ActivityState::Done, Some(Outcome::Success)));
+        doc_example.result =
+            Some("````markdown\n```massorca-checklist\n- [ ] Example only\n```\n````".to_owned());
+        assert_eq!(session_state(&doc_example), AgentState::Done);
+    }
+
+    #[test]
+    fn top_session_rows_marks_done_session_with_incomplete_swarm_or_chat_checklist_as_waiting() {
+        use massorca_protocol::methods::chat::{
+            ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot,
+        };
+        use massorca_protocol::methods::workspace_swarm::{
+            WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+            WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
+        };
+
+        let mut s_swarm = agent("s-swarm", "w1", 10);
+        s_swarm.activity = Some(reporting(ActivityState::Done, Some(Outcome::Success)));
+
+        let mut s_todo = agent("s-todo", "w1", 20);
+        s_todo.execution.state = TerminalState::Exited;
+        s_todo.activity = Some(reporting(ActivityState::Done, Some(Outcome::Success)));
+
+        let mut state = store_with(vec![s_swarm, s_todo]);
+        state.workspace_swarms.insert(
+            "s-swarm".to_owned(),
+            WorkspaceSwarmSnapshot {
+                mission: WorkspaceSwarmMission {
+                    id: "m1".to_owned(),
+                    workspace_id: "w1".to_owned(),
+                    coordinator_session_id: "s-swarm".to_owned(),
+                    title: "Mission".to_owned(),
+                    goal: "Goal".to_owned(),
+                    status: WorkspaceSwarmMissionStatus::Active,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    closed_at_ms: None,
+                },
+                members: Vec::new(),
+                messages: Vec::new(),
+                head_seq: 0,
+                threads: Vec::new(),
+                tasks: vec![
+                    WorkspaceSwarmTask {
+                        id: "t1".to_owned(),
+                        mission_id: "m1".to_owned(),
+                        thread_id: None,
+                        member_name: None,
+                        title: "Done task".to_owned(),
+                        status: WorkspaceSwarmTaskStatus::Done,
+                        ordinal: 0,
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    },
+                    WorkspaceSwarmTask {
+                        id: "t2".to_owned(),
+                        mission_id: "m1".to_owned(),
+                        thread_id: None,
+                        member_name: None,
+                        title: "Open task".to_owned(),
+                        status: WorkspaceSwarmTaskStatus::Pending,
+                        ordinal: 1,
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    },
+                ],
+            },
+        );
+
+        let mut chat = ChatTranscript::default();
+        chat.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                ..crate::service::fixtures::base_chat_cursor()
+            },
+            items: vec![ChatItem {
+                id: "todo-1".to_owned(),
+                position: 1,
+                seq: 1,
+                body: ChatItemBody::ToolUse(massorca_protocol::methods::chat::ToolUse {
+                    tool_use_id: "tu-1".to_owned(),
+                    name: "TodoWrite".to_owned(),
+                    input_summary: r#"{"todos":[{"content":"Ship","status":"in_progress"}]}"#
+                        .to_owned(),
+                    status: massorca_protocol::methods::chat::ToolStatus::Completed,
+                    output_summary: None,
+                    truncated: false,
+                    background: false,
+                }),
+                ..crate::service::fixtures::base_chat_item()
+            }],
+            ..crate::service::fixtures::base_chat_snapshot()
+        })));
+        state.chat.insert("s-todo".to_owned(), chat);
+
+        let rows = &sessions_by_workspace(&state)["w1"];
+        assert_eq!(rows[0].id, "s-swarm");
+        assert_eq!(rows[0].state, AgentState::Waiting);
+        assert_eq!(rows[1].id, "s-todo");
+        assert_eq!(rows[1].state, AgentState::Waiting);
     }
 }

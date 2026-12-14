@@ -23,9 +23,7 @@ use massorca_protocol::methods::chat::{
     ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::terminals::TerminalState;
-use massorca_protocol::methods::workspace_swarm::{
-    WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState, WorkspaceSwarmMissionStatus,
-};
+use massorca_protocol::methods::workspace_swarm::WorkspaceSwarmMissionStatus;
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
@@ -40,6 +38,7 @@ use massorca_ui::components::model_picker::frame_interval::{
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
+use massorca_ui::components::task_list::{TaskList, TaskListData, TaskListPresentation};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::transcript::{
     ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
@@ -48,20 +47,21 @@ use massorca_ui::components::transcript::{
 use massorca_ui::components::work_panel_tabs::WorkTabKind;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, RADIUS_MD, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_CAPTION, TYPE_TITLE_SM,
+    TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled};
 
 use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
+use super::session_summary::resolve_session_checklist;
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::{
-    QuestionTracking, summarize_answer, transcript_rows_with_question_state,
-};
+use super::transcript_rows::{QuestionTracking, summarize_answer, transcript_rows_for_session};
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
-use crate::model::agent_sessions::{agent_of_kind, session_state, session_turn_busy};
+use crate::model::agent_sessions::{
+    agent_of_kind, checklist_has_incomplete, session_state, session_turn_busy,
+};
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::pairing::now_ms;
@@ -200,7 +200,6 @@ pub(super) struct SessionSwarmLink {
     pub title: String,
     pub status_label: &'static str,
     pub status_tone: BadgeTone,
-    pub progress: Option<String>,
 }
 
 /// What the session view draws: the header's facts, the terminal's pane or the refusal of its attach, the refusal of
@@ -243,6 +242,8 @@ pub(super) struct SessionFrame {
     pub transcript: Option<Vec<TranscriptRow>>,
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
+    /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
+    pub task_list: Option<TaskListData>,
     /// Agent descriptions `(kind_id, description)` passed through to inline mention pills.
     pub agent_descriptions: Vec<(String, String)>,
     /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
@@ -583,15 +584,6 @@ impl RenderOnce for SessionPageView {
                                             .text_color(p.text.primary)
                                             .child(title),
                                     )
-                                    .when_some(link.progress, |row, progress| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .text_style(TYPE_CAPTION)
-                                                .text_color(p.text.tertiary)
-                                                .child(progress),
-                                        )
-                                    })
                                     .child(Badge::tag(link.status_label).tone(link.status_tone))
                                     .child(
                                         Icon::new(IconName::ChevronRight)
@@ -603,6 +595,19 @@ impl RenderOnce for SessionPageView {
                 )
             })
             .when(!frame.terminal_arm, |page| {
+                let task_list_banner = frame.task_list.map(|list| {
+                    let task_list_id = format!("session-composer-task-list-{}", frame.session);
+                    div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
+                        div()
+                            .w_full()
+                            .max_w(px(LAYOUT_CONVERSATION_READING))
+                            .mx_auto()
+                            .child(
+                                TaskList::new(task_list_id, Rc::new(list))
+                                    .presentation(TaskListPresentation::Composer),
+                            ),
+                    )
+                });
                 let reply_banner = chat_context.reply.map(|reply| {
                     let entity = chat_context_entity.clone();
                     let cancel_shell = context_shell.clone();
@@ -644,18 +649,19 @@ impl RenderOnce for SessionPageView {
                         p,
                     )
                 });
-                page.when_some(reply_banner, |page, banner| {
-                    page.child(
-                        div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
-                            div()
-                                .w_full()
-                                .max_w(px(LAYOUT_CONVERSATION_READING))
-                                .mx_auto()
-                                .child(banner),
-                        ),
-                    )
-                })
-                .child(div().flex_none().pb(px(SPACE_3)).child(frame.composer))
+                page.when_some(task_list_banner, |page, banner| page.child(banner))
+                    .when_some(reply_banner, |page, banner| {
+                        page.child(
+                            div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(LAYOUT_CONVERSATION_READING))
+                                    .mx_auto()
+                                    .child(banner),
+                            ),
+                        )
+                    })
+                    .child(div().flex_none().pb(px(SPACE_3)).child(frame.composer))
             })
     }
 }
@@ -745,7 +751,7 @@ impl Shell {
             return None;
         }
         let id = self.model.snapshot().active_session.clone()?;
-        let (session, kinds, queue, waiting, swarm_link) = {
+        let (session, kinds, queue, waiting, swarm_snapshot, swarm_link, workspace_path) = {
             let state = self.store.read(cx).state();
             let session = state
                 .agents
@@ -757,25 +763,11 @@ impl Shell {
                 .as_ref()
                 .and_then(|queues| queues.get(&id).cloned());
             let waiting = child_wait(&state.agents, &session);
-            let swarm_link = state.workspace_swarms.get(&id).map(|snap| {
-                let workers: Vec<_> = snap
-                    .members
-                    .iter()
-                    .filter(|m| {
-                        !matches!(
-                            m.role,
-                            WorkspaceSwarmMemberRole::Coordinator
-                                | WorkspaceSwarmMemberRole::Monitor
-                        )
-                    })
-                    .collect();
-                let progress = (!workers.is_empty()).then(|| {
-                    let done = workers
-                        .iter()
-                        .filter(|m| m.state == WorkspaceSwarmMemberState::Done)
-                        .count();
-                    format!("{done}/{} done", workers.len())
-                });
+            let swarm_snapshot = state.workspace_swarms.get(&id).cloned();
+            let workspace_path = state
+                .workspace(&session.workspace_id)
+                .map(|ws| ws.path.clone());
+            let swarm_link = swarm_snapshot.as_ref().map(|snap| {
                 let (status_label, status_tone) = match snap.mission.status {
                     WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
                     WorkspaceSwarmMissionStatus::Completed => ("Completed", BadgeTone::Success),
@@ -789,7 +781,6 @@ impl Shell {
                     title: snap.mission.title.clone(),
                     status_label,
                     status_tone,
-                    progress,
                 }
             });
             (
@@ -797,7 +788,9 @@ impl Shell {
                 state.agent_kinds.clone(),
                 queue,
                 waiting,
+                swarm_snapshot,
                 swarm_link,
+                workspace_path,
             )
         };
         // A chat session draws its transcript from its first frame, empty until the stream's snapshot arrives; a
@@ -809,28 +802,34 @@ impl Shell {
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
         let session_working = session_state(&session) == AgentState::Running;
-        let held = {
+        let (held, task_list) = {
             let state = self.store.read(cx).state();
             let tracking = QuestionTracking {
                 session_id: &id,
                 sending: &self.question_sending,
                 answered: &self.question_answered,
             };
-            self.chat_transcripts
+            let source_transcript = self
+                .chat_transcripts
                 .get(&id)
-                .or_else(|| state.chat.get(&id))
-                .map(|transcript| {
-                    transcript_rows_with_question_state(
-                        transcript,
-                        &secrets,
-                        session_working,
-                        tracking,
-                    )
-                })
+                .or_else(|| state.chat.get(&id));
+            let chat_items = source_transcript.map(ChatTranscript::items).unwrap_or(&[]);
+            let task_list = resolve_session_checklist(swarm_snapshot.as_ref(), chat_items)
+                .filter(|list| !list.tasks.is_empty());
+            let held = source_transcript.map(|transcript| {
+                transcript_rows_for_session(
+                    transcript,
+                    &secrets,
+                    session_working,
+                    tracking,
+                    workspace_path.as_deref(),
+                )
+            });
+            (held, task_list)
         };
         let transcript = match held {
             Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => Some(transcript_rows_with_question_state(
+            None if !is_terminal_arm(&session) => Some(transcript_rows_for_session(
                 &ChatTranscript::default(),
                 &secrets,
                 session_working,
@@ -839,6 +838,7 @@ impl Shell {
                     sending: &self.question_sending,
                     answered: &self.question_answered,
                 },
+                workspace_path.as_deref(),
             )),
             None => None,
         };
@@ -948,10 +948,17 @@ impl Shell {
             mode_note,
             title: session_title(&session, &kinds),
             kind: kind_name(&session.kind, &kinds),
-            status: if call == Some(SessionCall::Sending) {
-                GlyphState::Running
-            } else {
-                glyph_state(session_state(&session))
+            status: {
+                let base_status = session_state(&session);
+                if call == Some(SessionCall::Sending) {
+                    GlyphState::Running
+                } else if base_status == AgentState::Done
+                    && task_list.as_ref().is_some_and(checklist_has_incomplete)
+                {
+                    GlyphState::Waiting
+                } else {
+                    glyph_state(base_status)
+                }
             },
             workspace: session.workspace_id.clone(),
             terminal: session.terminal_id.clone(),
@@ -969,6 +976,7 @@ impl Shell {
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
             swarm_link,
+            task_list,
             agent_descriptions: kinds
                 .iter()
                 .filter_map(|kind| {

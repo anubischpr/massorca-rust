@@ -17,6 +17,7 @@ use massorca_protocol::methods::chat as wire;
 use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionSettings, ExtensionState};
 use massorca_protocol::methods::projects::{ProjectComponentKind, ProjectComponentOverride};
 use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot;
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::components::agent_status::AgentState as UiAgentState;
 use massorca_ui::components::delegation_tree::{DelegationNode, TreeAction};
@@ -26,6 +27,7 @@ use massorca_ui::components::session_summary_card::{
     BackgroundTask, ChecklistItem, Connector, Environment, ResultItem, SessionSummary, Subagent,
     SummaryAction, SummaryHandler, summary_column,
 };
+use massorca_ui::components::task_list::TaskStatus;
 use massorca_ui::tokens::SPACE_3;
 use serde::Deserialize;
 
@@ -70,17 +72,6 @@ pub(super) struct CapturedPrototypeArtifact {
     pub name: Option<String>,
     pub tradeoff: Option<String>,
     pub workspace_path: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ParsedChecklist {
-    entries: Vec<ParsedChecklistEntry>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedChecklistEntry {
-    text: String,
-    done: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +153,8 @@ fn build_local_summary(
 
     let items = transcript.map(ChatTranscript::items).unwrap_or(&[]);
     let plan = latest_plan(items);
-    let checklist = resolve_checklist(items);
+    let swarm_snapshot = state.workspace_swarms.get(&session.id);
+    let checklist = resolve_checklist(swarm_snapshot, items);
     let subagents = collect_subagents(items);
     let connectors = collect_local_connectors(state, ws, items);
     let background = collect_background_tasks(session, items);
@@ -791,108 +783,25 @@ fn push_connector(
     });
 }
 
-fn resolve_checklist(items: &[wire::ChatItem]) -> Vec<ChecklistItem> {
-    latest_checklist_in_items(items)
-        .map(|parsed| {
-            parsed
-                .entries
+pub(crate) use crate::model::agent_sessions::{
+    TaskListToolKind, normalize_task_list_tool, resolve_session_checklist,
+};
+
+fn resolve_checklist(
+    swarm_snapshot: Option<&WorkspaceSwarmSnapshot>,
+    items: &[wire::ChatItem],
+) -> Vec<ChecklistItem> {
+    resolve_session_checklist(swarm_snapshot, items)
+        .map(|list| {
+            list.tasks
                 .into_iter()
-                .map(|entry| ChecklistItem {
-                    text: entry.text.into(),
-                    done: entry.done,
+                .map(|task| ChecklistItem {
+                    text: task.content.into(),
+                    done: task.status == TaskStatus::Completed,
                 })
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn latest_checklist_in_items(items: &[wire::ChatItem]) -> Option<ParsedChecklist> {
-    let mut latest = None;
-    for item in items {
-        if let wire::ChatItemBody::AssistantMessage { text, .. } = &item.body
-            && let Some(parsed) = parse_massorca_checklist(text)
-            && !parsed.entries.is_empty()
-        {
-            latest = Some(parsed);
-        }
-    }
-    latest
-}
-
-fn parse_massorca_checklist(markdown: &str) -> Option<ParsedChecklist> {
-    let mut latest: Option<ParsedChecklist> = None;
-    let mut in_block = false;
-    let mut current = ParsedChecklist::default();
-
-    for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim();
-        if !in_block {
-            if let Some(rest) = trimmed.strip_prefix("```")
-                && rest.trim().eq_ignore_ascii_case("massorca-checklist")
-            {
-                in_block = true;
-                current = ParsedChecklist::default();
-            }
-            continue;
-        }
-
-        if trimmed.starts_with("```") {
-            if !current.entries.is_empty() {
-                latest = Some(std::mem::take(&mut current));
-            }
-            in_block = false;
-            continue;
-        }
-
-        if let Some((done, text)) = parse_checkbox_line(trimmed) {
-            let clean_text = strip_explicit_id(text);
-            current.entries.push(ParsedChecklistEntry {
-                text: clean_text,
-                done,
-            });
-        }
-    }
-
-    if in_block && !current.entries.is_empty() {
-        latest = Some(current);
-    }
-
-    latest.filter(|parsed| !parsed.entries.is_empty())
-}
-
-fn parse_checkbox_line(trimmed: &str) -> Option<(bool, &str)> {
-    let after_bullet = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))?
-        .trim_start();
-    if let Some(rest) = after_bullet
-        .strip_prefix("[ ]")
-        .or_else(|| after_bullet.strip_prefix("[]"))
-    {
-        let text = rest.trim();
-        return (!text.is_empty()).then_some((false, text));
-    }
-    if let Some(rest) = after_bullet
-        .strip_prefix("[x]")
-        .or_else(|| after_bullet.strip_prefix("[X]"))
-    {
-        let text = rest.trim();
-        return (!text.is_empty()).then_some((true, text));
-    }
-    None
-}
-
-fn strip_explicit_id(text: &str) -> String {
-    if let Some(after_open) = text.strip_prefix('[')
-        && let Some((raw_id, rest)) = after_open.split_once(']')
-    {
-        let candidate = raw_id.trim();
-        let remainder = rest.trim();
-        if !candidate.is_empty() && !remainder.is_empty() && !candidate.contains(' ') {
-            return remainder.to_owned();
-        }
-    }
-    text.to_owned()
 }
 
 fn collect_results_for_session(
@@ -2782,9 +2691,15 @@ mod tests {
             cx.debug_bounds("region-header-Session summary").is_none(),
             "Session summary omits the region header row so only cards render"
         );
+        rig.shell.read_with(cx, |shell, _| {
+            assert!(
+                !shell.model().region_visible(Region::SessionSummary),
+                "Session summary stays hidden until a session is open (Wave 1 gating)"
+            );
+        });
         assert!(
-            cx.debug_bounds("summary-empty").is_some(),
-            "with no open session, the Session summary region renders the empty state text"
+            cx.debug_bounds("summary-empty").is_none(),
+            "with no open session, the Session summary region stays hidden"
         );
 
         let parent = agent("s1", "w1", 10);
@@ -4285,5 +4200,196 @@ mod tests {
             );
         });
         assert!(cx.debug_bounds("session-summary-body").is_some());
+    }
+
+    #[test]
+    fn resolve_session_checklist_unifies_swarm_tasks_fenced_blocks_and_tool_updates() {
+        use massorca_protocol::methods::workspace_swarm::{
+            WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+            WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
+        };
+
+        // 1. TodoWrite and update_plan normalization, ignoring failed calls and nested doc fences.
+        let items = vec![
+            chat_item(
+                "doc-only",
+                1,
+                ChatItemBody::AssistantMessage {
+                    text: "````markdown\n```massorca-checklist\n- [ ] Ignore doc example\n```\n````"
+                        .into(),
+                    state: wire::MessageState::Completed,
+                },
+            ),
+            chat_item(
+                "todo-1",
+                2,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "tu-1".into(),
+                    name: "TodoWrite".into(),
+                    input_summary: r#"{"todos":[{"content":"Audit","status":"completed"},{"content":"Patch","status":"in_progress","activeForm":"Patching"}]}"#.into(),
+                    status: wire::ToolStatus::Completed,
+                    output_summary: None,
+                    truncated: false,
+                    background: false,
+                }),
+            ),
+            chat_item(
+                "plan-failed",
+                3,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: "tu-2".into(),
+                    name: "update_plan".into(),
+                    input_summary: r#"{"plan":[{"step":"Bad","status":"pending"}]}"#.into(),
+                    status: wire::ToolStatus::Failed,
+                    output_summary: None,
+                    truncated: false,
+                    background: false,
+                }),
+            ),
+        ];
+        let resolved = resolve_session_checklist(None, &items).expect("todowrite checklist");
+        assert_eq!(resolved.tasks.len(), 2);
+        assert_eq!(resolved.tasks[0].status, TaskStatus::Completed);
+        assert_eq!(resolved.tasks[1].status, TaskStatus::InProgress);
+        assert_eq!(resolved.tasks[1].label(), "Patching");
+
+        // update_plan with explanation + inProgress camelCase overrides earlier TodoWrite.
+        let mut with_update_plan = items.clone();
+        with_update_plan.push(chat_item(
+            "up-1",
+            4,
+            ChatItemBody::ToolUse(wire::ToolUse {
+                tool_use_id: "tu-3".into(),
+                name: "update_plan".into(),
+                input_summary: r#"{"explanation":"Switched strategy","plan":[{"step":"Verify","status":"inProgress"}]}"#.into(),
+                status: wire::ToolStatus::Completed,
+                output_summary: None,
+                truncated: false,
+                background: false,
+            }),
+        ));
+        let updated = resolve_session_checklist(None, &with_update_plan).expect("update_plan");
+        assert_eq!(updated.explanation.as_deref(), Some("Switched strategy"));
+        assert_eq!(updated.tasks.len(), 1);
+        assert_eq!(updated.tasks[0].content, "Verify");
+        assert_eq!(updated.tasks[0].status, TaskStatus::InProgress);
+
+        // Explicit empty TodoWrite clears previous checklist instead of leaking stale items.
+        let mut cleared = with_update_plan;
+        cleared.push(chat_item(
+            "todo-clear",
+            5,
+            ChatItemBody::ToolUse(wire::ToolUse {
+                tool_use_id: "tu-4".into(),
+                name: "TodoWrite".into(),
+                input_summary: r#"{"todos":[]}"#.into(),
+                status: wire::ToolStatus::Completed,
+                output_summary: None,
+                truncated: false,
+                background: false,
+            }),
+        ));
+        assert!(resolve_session_checklist(None, &cleared).is_none());
+
+        // 2. Active Swarm snapshot structured tasks (0251) sort by ordinal and skip Cancelled,
+        // taking precedence over earlier chat checklists while active.
+        let mut active_swarm = WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: "m1".into(),
+                workspace_id: "w1".into(),
+                coordinator_session_id: "s1".into(),
+                title: "Wave 2".into(),
+                goal: "Ship".into(),
+                status: WorkspaceSwarmMissionStatus::Active,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                closed_at_ms: None,
+            },
+            members: Vec::new(),
+            messages: Vec::new(),
+            head_seq: 0,
+            threads: Vec::new(),
+            tasks: vec![
+                WorkspaceSwarmTask {
+                    id: "t2".into(),
+                    mission_id: "m1".into(),
+                    thread_id: None,
+                    member_name: None,
+                    title: "Second".into(),
+                    status: WorkspaceSwarmTaskStatus::Running,
+                    ordinal: 2,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                },
+                WorkspaceSwarmTask {
+                    id: "t1".into(),
+                    mission_id: "m1".into(),
+                    thread_id: None,
+                    member_name: None,
+                    title: "First".into(),
+                    status: WorkspaceSwarmTaskStatus::Done,
+                    ordinal: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                },
+                WorkspaceSwarmTask {
+                    id: "t3".into(),
+                    mission_id: "m1".into(),
+                    thread_id: None,
+                    member_name: None,
+                    title: "Cancelled".into(),
+                    status: WorkspaceSwarmTaskStatus::Cancelled,
+                    ordinal: 3,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                },
+            ],
+        };
+        let from_swarm =
+            resolve_session_checklist(Some(&active_swarm), &items).expect("active swarm tasks");
+        assert_eq!(from_swarm.tasks.len(), 2);
+        assert_eq!(from_swarm.tasks[0].content, "First");
+        assert_eq!(from_swarm.tasks[0].status, TaskStatus::Completed);
+        assert_eq!(from_swarm.tasks[1].content, "Second");
+        assert_eq!(from_swarm.tasks[1].status, TaskStatus::InProgress);
+
+        // 3. When swarm mission is completed and the coordinator emits a final massorca-checklist
+        // with unchecked external steps, Session Summary Checklist mirrors that final checklist.
+        active_swarm.mission.status = WorkspaceSwarmMissionStatus::Completed;
+        let mut state = connected_state();
+        state.agents = vec![agent("s1", "w1", 10)];
+        state.workspace_swarms.insert("s1".into(), active_swarm);
+        let mut transcript = ChatTranscript::default();
+        transcript.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                epoch: "e1".into(),
+                seq: 1,
+            },
+            items: vec![chat_item(
+                "final-chk",
+                1,
+                ChatItemBody::AssistantMessage {
+                    text: "Summary\n```massorca-checklist\n- [x] Close swarm\n- [ ] Staging approval\n```"
+                        .into(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            has_older: false,
+            latest_turn: None,
+            activity: None,
+        })));
+        let summary = build_session_summary(SummarySource {
+            state: &state,
+            local_session_id: Some("s1"),
+            remote_session: None,
+            transcript: Some(&transcript),
+            captured_prototypes: &[],
+            now: Instant::now(),
+        });
+        assert_eq!(summary.checklist.len(), 2);
+        assert_eq!(summary.checklist[0].text.as_ref(), "Close swarm");
+        assert!(summary.checklist[0].done);
+        assert_eq!(summary.checklist[1].text.as_ref(), "Staging approval");
+        assert!(!summary.checklist[1].done);
     }
 }

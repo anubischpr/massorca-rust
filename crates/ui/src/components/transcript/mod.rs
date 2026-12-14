@@ -18,6 +18,7 @@ use crate::components::composer::ElementPreview;
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
+use crate::components::task_list::{TaskList, TaskListData, TaskListPresentation};
 use crate::components::tooltip::TooltipTrigger;
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::ActiveTheme;
@@ -97,6 +98,11 @@ pub enum TranscriptRow {
         id: SharedString,
         plan: Rc<Plan>,
     },
+    TaskList {
+        id: SharedString,
+        list: Rc<TaskListData>,
+        previous: Option<Rc<TaskListData>>,
+    },
     /// A file change; `truncated` when the patch was cut before it reached the view.
     Diff {
         id: SharedString,
@@ -139,6 +145,7 @@ impl TranscriptRow {
             | Self::Thinking { id, .. }
             | Self::Step { id, .. }
             | Self::Plan { id, .. }
+            | Self::TaskList { id, .. }
             | Self::Diff { id, .. }
             | Self::Approval { id, .. }
             | Self::Secret { id, .. }
@@ -1455,6 +1462,12 @@ fn render_row(
                 }
                 TranscriptRow::Step { step, .. } => cards::step(step, p),
                 TranscriptRow::Plan { id, plan } => cards::plan(id, plan),
+                TranscriptRow::TaskList { id, list, previous } => {
+                    TaskList::new(format!("{id}-task-list"), list.clone())
+                        .with_previous(previous.clone())
+                        .presentation(TaskListPresentation::Inline)
+                        .into_any_element()
+                }
                 TranscriptRow::Diff {
                     id,
                     diff,

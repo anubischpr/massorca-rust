@@ -386,4 +386,26 @@ mod tests {
         };
         assert!(!fold.running());
     }
+
+    #[test]
+    fn task_list_rows_stay_unfolded_and_split_surrounding_folds() {
+        use std::rc::Rc;
+
+        use crate::components::task_list::{TaskItem, TaskListData, TaskStatus};
+
+        let list = Rc::new(TaskListData::new(vec![TaskItem::new(
+            "Verify",
+            TaskStatus::InProgress,
+        )]));
+        let rows = [
+            step("r1", "Read", StepState::Done),
+            TranscriptRow::TaskList {
+                id: "tl-1".into(),
+                list,
+                previous: None,
+            },
+            step("r2", "Bash", StepState::Done),
+        ];
+        assert_eq!(shape(&entries(&rows)), ["fold 1", "row tl-1", "fold 1"]);
+    }
 }

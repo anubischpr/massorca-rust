@@ -1843,6 +1843,13 @@ fn chat_swarm_link_keeps_work_panel_closed_until_clicked_then_opens_swarm_tab(
     };
 
     let (rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    // Opening a session auto-opens WorkPanel; collapse it first to verify Swarm start leaves it closed.
+    rig.shell.update(cx, |shell, cx| {
+        shell
+            .model
+            .close_region(crate::model::regions::Region::WorkPanel);
+        cx.notify();
+    });
     rig.updates
         .send(StoreUpdate::WorkspaceSwarmRead {
             coordinator_session_id: "s1".to_owned(),
@@ -2596,5 +2603,171 @@ fn side_question_file_pill_click_opens_work_panel_editor_at_line(cx: &mut TestAp
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].rel_path, "src/side.rs");
         assert!(!tabs[0].loading);
+    });
+}
+
+#[gpui::test]
+fn composer_task_list_syncs_with_swarm_tasks_and_checklist_and_drives_bug_f_status(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+    use massorca_protocol::methods::workspace_swarm::{
+        WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+        WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
+    };
+    use massorca_ui::components::agent_status::AgentState as GlyphState;
+
+    let mut chat = chat_s1(false);
+    chat.activity = Some(Activity {
+        state: ActivityState::Done,
+        outcome: Some(massorca_protocol::methods::agents::Outcome::Success),
+        ..crate::service::fixtures::base_activity()
+    });
+    let (rig, cx) = session_rig(cx, vec![kind(true)], vec![chat]);
+
+    // 1. Active Swarm snapshot with structured 0251 tasks renders the Wave 1 composer TaskList
+    // alongside the clickable Swarm link, and marks session status as Waiting (Bug F).
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s1".to_owned(),
+            swarm: Some(WorkspaceSwarmSnapshot {
+                mission: WorkspaceSwarmMission {
+                    id: "m-tasks".to_owned(),
+                    workspace_id: "w1".to_owned(),
+                    coordinator_session_id: "s1".to_owned(),
+                    title: "Wave 2".to_owned(),
+                    goal: "Ship TaskList".to_owned(),
+                    status: WorkspaceSwarmMissionStatus::Active,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    closed_at_ms: None,
+                },
+                members: Vec::new(),
+                messages: Vec::new(),
+                head_seq: 0,
+                threads: Vec::new(),
+                tasks: vec![
+                    WorkspaceSwarmTask {
+                        id: "tk-1".to_owned(),
+                        mission_id: "m-tasks".to_owned(),
+                        thread_id: None,
+                        member_name: None,
+                        title: "Add TranscriptRow::TaskList".to_owned(),
+                        status: WorkspaceSwarmTaskStatus::Done,
+                        ordinal: 0,
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    },
+                    WorkspaceSwarmTask {
+                        id: "tk-2".to_owned(),
+                        mission_id: "m-tasks".to_owned(),
+                        thread_id: None,
+                        member_name: None,
+                        title: "Verify session view".to_owned(),
+                        status: WorkspaceSwarmTaskStatus::Running,
+                        ordinal: 1,
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    },
+                ],
+            }),
+        })
+        .expect("send swarm snapshot");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("session-swarm-link").is_some());
+    assert!(cx.debug_bounds("session-composer-task-list-s1").is_some());
+    assert!(
+        cx.debug_bounds("session-composer-task-list-s1-toggle")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("session-composer-task-list-s1-scroll")
+            .is_none()
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        let frame = shell.session_frame(cx).expect("open session");
+        assert_eq!(frame.status, GlyphState::Waiting);
+        assert_eq!(
+            frame
+                .task_list
+                .as_ref()
+                .map(|l| (l.completed_count(), l.tasks.len())),
+            Some((1, 2))
+        );
+    });
+
+    // Clicking the composer TaskList toggle expands the scrollable task list.
+    click(cx, "session-composer-task-list-s1-toggle");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("session-composer-task-list-s1-scroll")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("session-composer-task-list-s1-row-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("session-composer-task-list-s1-row-1")
+            .is_some()
+    );
+
+    // Clicking Swarm link still opens the Swarm tab in WorkPanel.
+    click(cx, "session-swarm-link");
+    draw(cx);
+    assert!(cx.debug_bounds("workspace-swarm-panel").is_some());
+
+    // 2. Completing the swarm mission and emitting a completed massorca-checklist transitions
+    // the inline transcript TaskList, composer TaskList, and status back to Done.
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s1".to_owned(),
+            swarm: None,
+        })
+        .expect("clear swarm");
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![ChatItem {
+                    id: "chk-done".to_owned(),
+                    position: 1,
+                    seq: 1,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "All done.\n\n```massorca-checklist\n- [x] Add TranscriptRow::TaskList\n- [x] Verify session view\n```"
+                            .to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("send completed checklist");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("transcript-row-chk-done-tl-0").is_some(),
+        "inline TaskList row renders in transcript"
+    );
+    rig.shell.update(cx, |shell, cx| {
+        let frame = shell.session_frame(cx).expect("open session");
+        assert_eq!(frame.status, GlyphState::Done);
+        assert_eq!(
+            frame
+                .task_list
+                .as_ref()
+                .map(|l| (l.completed_count(), l.tasks.len())),
+            Some((2, 2))
+        );
     });
 }

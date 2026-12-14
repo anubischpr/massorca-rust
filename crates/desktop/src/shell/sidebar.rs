@@ -554,4 +554,88 @@ mod tests {
             "overlay sidebar must never render a splitter"
         );
     }
+
+    #[gpui::test]
+    fn sidebar_shows_waiting_status_for_incomplete_checklist_and_running_while_sending(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::session_view_tests::{chat_s1, draw, kind, session_rig};
+        use crate::service::StoreUpdate;
+        use massorca_protocol::methods::agents::{Activity, ActivityState, Outcome};
+        use massorca_protocol::methods::chat::{
+            ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+        };
+
+        let mut session = chat_s1(false);
+        session.activity = Some(Activity {
+            state: ActivityState::Done,
+            outcome: Some(Outcome::Success),
+            ..crate::service::fixtures::base_activity()
+        });
+        let (rig, cx) = session_rig(cx, vec![kind(true)], vec![session]);
+
+        rig.updates
+            .send(StoreUpdate::Chat {
+                session: "s1".to_owned(),
+                event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                    cursor: ChatCursor {
+                        ..crate::service::fixtures::base_chat_cursor()
+                    },
+                    items: vec![ChatItem {
+                        id: "a1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "```massorca-checklist\n- [x] Built\n- [ ] Staging sign-off\n```"
+                                .to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    }],
+                    ..crate::service::fixtures::base_chat_snapshot()
+                })),
+            })
+            .expect("send chat");
+        cx.run_until_parked();
+        draw(cx);
+
+        rig.shell.read_with(cx, |shell, _| {
+            let SidebarContent::Workspaces { tree, .. } = shell.model().sidebar() else {
+                panic!("expected workspaces sidebar");
+            };
+            let row = tree
+                .iter()
+                .find(|r| matches!(r, TreeRow::Session { id, .. } if id == "s1"))
+                .expect("s1 row present");
+            assert!(matches!(
+                row,
+                TreeRow::Session {
+                    state: AgentState::Waiting,
+                    ..
+                }
+            ));
+            assert_eq!(effective_session_state(row, &shell.session_calls), None);
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            shell
+                .session_calls
+                .insert("s1".to_owned(), SessionCall::Sending);
+            cx.notify();
+        });
+        draw(cx);
+        rig.shell.read_with(cx, |shell, _| {
+            let SidebarContent::Workspaces { tree, .. } = shell.model().sidebar() else {
+                panic!("expected workspaces sidebar");
+            };
+            let row = tree
+                .iter()
+                .find(|r| matches!(r, TreeRow::Session { id, .. } if id == "s1"))
+                .expect("s1 row present");
+            assert_eq!(
+                effective_session_state(row, &shell.session_calls),
+                Some(AgentState::Running)
+            );
+        });
+    }
 }

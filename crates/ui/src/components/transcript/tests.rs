@@ -14,6 +14,7 @@ use crate::components::agent_icon::AgentKind;
 use crate::components::diff_view::{DiffModel, FileDiff, FileStatus};
 use crate::components::plan_view::{Plan, PlanStep, StepStatus};
 use crate::components::secret_request_card::{SecretAction, SecretState};
+use crate::components::task_list::{TaskItem, TaskListData, TaskStatus};
 use crate::theme::Theme;
 use crate::tokens::Appearance;
 
@@ -1878,4 +1879,62 @@ fn tail_appends_while_scrolled_up_preserve_scroll_position(cx: &mut TestAppConte
         .debug_bounds(anchor_id.0)
         .expect("anchored row remains visible after tail append");
     assert_eq!(after_bounds.origin.y, anchor_id.1.origin.y);
+}
+
+#[gpui::test]
+fn task_list_rows_draw_unfolded_with_inline_first_occurrence_diff_and_unchanged_states(
+    cx: &mut TestAppContext,
+) {
+    let first = Rc::new(TaskListData::new(vec![
+        TaskItem::new("Read spec", TaskStatus::InProgress).with_active_form("Reading spec"),
+        TaskItem::new("Write tests", TaskStatus::Pending),
+    ]));
+    let second = Rc::new(TaskListData::new(vec![
+        TaskItem::new("Read spec", TaskStatus::Completed),
+        TaskItem::new("Write tests", TaskStatus::InProgress).with_active_form("Writing tests"),
+    ]));
+    let rows = vec![
+        step_row("s1", "Read", StepState::Done),
+        TranscriptRow::TaskList {
+            id: "tl-1".into(),
+            list: first.clone(),
+            previous: None,
+        },
+        TranscriptRow::TaskList {
+            id: "tl-2".into(),
+            list: second.clone(),
+            previous: Some(first),
+        },
+        TranscriptRow::TaskList {
+            id: "tl-3".into(),
+            list: second.clone(),
+            previous: Some(second),
+        },
+        step_row("s2", "Bash", StepState::Done),
+    ];
+    let (_view, _asked, cx) = open(cx, rows, None);
+
+    // Unfolded top-level rows sit between separate step folds.
+    assert!(cx.debug_bounds("transcript-row-s1-fold").is_some());
+    assert!(cx.debug_bounds("transcript-row-tl-1").is_some());
+    assert!(cx.debug_bounds("transcript-row-tl-2").is_some());
+    assert!(cx.debug_bounds("transcript-row-tl-3").is_some());
+    assert!(cx.debug_bounds("transcript-row-s2-fold").is_some());
+
+    // First occurrence renders full checklist without full-list toggle.
+    assert!(cx.debug_bounds("tl-1-task-list-row-0").is_some());
+    assert!(cx.debug_bounds("tl-1-task-list-row-1").is_some());
+    assert!(cx.debug_bounds("tl-1-task-list-full-toggle").is_none());
+
+    // Subsequent update renders diffs and collapsible "Full task list".
+    assert!(cx.debug_bounds("tl-2-task-list-change-0").is_some());
+    assert!(cx.debug_bounds("tl-2-task-list-change-1").is_some());
+    assert!(cx.debug_bounds("tl-2-task-list-full-toggle").is_some());
+    assert!(cx.debug_bounds("tl-2-task-list-full-list").is_none());
+
+    click(cx, "tl-2-task-list-full-toggle");
+    assert!(cx.debug_bounds("tl-2-task-list-full-list").is_some());
+
+    // Identical update renders "Tasks unchanged".
+    assert!(cx.debug_bounds("tl-3-task-list-unchanged").is_some());
 }

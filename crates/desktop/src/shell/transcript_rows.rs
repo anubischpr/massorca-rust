@@ -4,17 +4,20 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
 use gpui::SharedString;
 use massorca_protocol::methods::chat as wire;
 use massorca_ui::components::composer::ElementPreview;
 use massorca_ui::components::diff_view::{DiffModel, FileStatus};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
+use massorca_ui::components::task_list::TaskListData;
 use massorca_ui::components::transcript::{
     ApprovalRow, ApprovalState, NoticeLevel, QuestionOption, QuestionRow, QuestionState, StepRow,
     StepState, TranscriptAnnotationComment, TranscriptReplyRef, TranscriptRow, TurnState,
 };
 
+use super::session_summary::{TaskListToolKind, normalize_task_list_tool};
+use crate::model::agent_sessions::parse_massorca_checklist_body;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::source_control_diff::parse_patch;
 use crate::model::transcript_secret_cards::SecretCard;
@@ -34,7 +37,7 @@ pub(super) fn transcript_rows_for_activity(
     secrets: &[SecretCard],
     session_working: bool,
 ) -> Vec<TranscriptRow> {
-    transcript_rows_inner(transcript, secrets, session_working, None)
+    transcript_rows_inner(transcript, secrets, session_working, None, None)
 }
 
 /// Session-scoped in-flight and optimistically accepted `massorca-question` states.
@@ -52,7 +55,32 @@ pub(super) fn transcript_rows_with_question_state(
     session_working: bool,
     tracking: QuestionTracking<'_>,
 ) -> Vec<TranscriptRow> {
-    transcript_rows_inner(transcript, secrets, session_working, Some(tracking))
+    transcript_rows_inner(transcript, secrets, session_working, Some(tracking), None)
+}
+
+/// Builds transcript rows with session-scoped `massorca-question` state and the session's own
+/// workspace path so child worktree reads are distinguished from main-workspace reads.
+pub(super) fn transcript_rows_for_session(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    session_working: bool,
+    tracking: QuestionTracking<'_>,
+    workspace_path: Option<&str>,
+) -> Vec<TranscriptRow> {
+    transcript_rows_inner(
+        transcript,
+        secrets,
+        session_working,
+        Some(tracking),
+        workspace_path,
+    )
+}
+
+#[derive(Default)]
+struct TaskListHistory {
+    checklist: Option<Rc<TaskListData>>,
+    todowrite: Option<Rc<TaskListData>>,
+    update_plan: Option<Rc<TaskListData>>,
 }
 
 fn transcript_rows_inner(
@@ -60,6 +88,7 @@ fn transcript_rows_inner(
     secrets: &[SecretCard],
     session_working: bool,
     tracking: Option<QuestionTracking<'_>>,
+    workspace_path: Option<&str>,
 ) -> Vec<TranscriptRow> {
     let items = transcript.items();
     let mut turn_states: HashMap<&str, wire::TurnState> = HashMap::new();
@@ -132,6 +161,7 @@ fn transcript_rows_inner(
 
     let mut cards = secrets.iter().peekable();
     let mut consumed_user_answers = vec![false; items.len()];
+    let mut task_history = TaskListHistory::default();
     let mut rows: Vec<TranscriptRow> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         while let Some(card) = cards.next_if(|card| card.at_ms < item.at_ms) {
@@ -146,6 +176,7 @@ fn transcript_rows_inner(
                 settle,
                 answer.map(|next| next.summary.as_str()),
                 tracking,
+                &mut task_history,
             );
             if has_question
                 && let Some(answer) = answer
@@ -155,6 +186,22 @@ fn transcript_rows_inner(
                 consumed_user_answers[answer.user_index] = true;
             }
             rows.extend(assistant_rows);
+        } else if let wire::ChatItemBody::ToolUse(tool) = &item.body
+            && item.parent.is_none()
+            && tool.status != wire::ToolStatus::Failed
+            && let Some((kind, parsed)) = normalize_task_list_tool(&tool.name, &tool.input_summary)
+        {
+            let list = Rc::new(parsed);
+            let slot = match kind {
+                TaskListToolKind::TodoWrite => &mut task_history.todowrite,
+                TaskListToolKind::UpdatePlan => &mut task_history.update_plan,
+            };
+            let previous = slot.replace(list.clone());
+            rows.push(TranscriptRow::TaskList {
+                id: SharedString::from(item.id.clone()),
+                list,
+                previous,
+            });
         } else if matches!(
             &item.body,
             wire::ChatItemBody::UserMessage { annotations, .. } if annotations.is_empty()
@@ -162,14 +209,14 @@ fn transcript_rows_inner(
         {
             // Already surfaced inside the preceding settled `massorca-question` card.
         } else {
-            rows.extend(item_row(item, settle));
+            rows.extend(item_row(item, settle, workspace_path));
         }
     }
     rows.extend(cards.map(|card| card.row.clone()));
     if let Some(turn) = transcript.latest_turn()
         && !items.iter().any(|item| item.id == turn.id)
     {
-        rows.extend(item_row(turn, !session_working));
+        rows.extend(item_row(turn, !session_working, workspace_path));
     }
     rows
 }
@@ -197,12 +244,17 @@ fn assistant_message_rows(
     settle: bool,
     answered_with: Option<&str>,
     tracking: Option<QuestionTracking<'_>>,
+    task_history: &mut TaskListHistory,
 ) -> (Vec<TranscriptRow>, bool) {
-    let segments = split_massorca_questions(text, settle);
+    let segments = split_assistant_segments(text, settle);
     let has_question = segments
         .iter()
         .any(|seg| matches!(seg, MessageSegment::Question(_)));
-    if !has_question {
+    let has_structured = has_question
+        || segments
+            .iter()
+            .any(|seg| matches!(seg, MessageSegment::Checklist(_)));
+    if !has_structured {
         return (
             vec![TranscriptRow::Prose {
                 id: SharedString::from(item_id.to_owned()),
@@ -215,6 +267,7 @@ fn assistant_message_rows(
     let mut rows = Vec::with_capacity(segments.len());
     let mut prose_ix = 0usize;
     let mut question_ix = 0usize;
+    let mut checklist_ix = 0usize;
     for segment in segments {
         match segment {
             MessageSegment::Prose(prose) => {
@@ -267,9 +320,20 @@ fn assistant_message_rows(
                     },
                 });
             }
+            MessageSegment::Checklist(parsed) => {
+                let tl_id = format!("{item_id}-tl-{checklist_ix}");
+                checklist_ix += 1;
+                let list = Rc::new(parsed);
+                let previous = task_history.checklist.replace(list.clone());
+                rows.push(TranscriptRow::TaskList {
+                    id: tl_id.into(),
+                    list,
+                    previous,
+                });
+            }
         }
     }
-    (rows, true)
+    (rows, has_question)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,14 +348,21 @@ struct ParsedQuestion {
 enum MessageSegment {
     Prose(String),
     Question(ParsedQuestion),
+    Checklist(TaskListData),
 }
 
-fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<MessageSegment> {
+#[derive(Clone, Copy)]
+enum FencedBlockKind {
+    Question,
+    Checklist,
+}
+
+fn split_assistant_segments(markdown: &str, allow_unclosed: bool) -> Vec<MessageSegment> {
     let mut segments: Vec<MessageSegment> = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
     let mut block_raw_lines: Vec<&str> = Vec::new();
     let mut block_body_lines: Vec<&str> = Vec::new();
-    let mut open_fence_len: Option<usize> = None;
+    let mut open_block: Option<(FencedBlockKind, usize)> = None;
     let mut outer_fence: Option<(u8, usize)> = None;
 
     let flush_prose = |prose_lines: &mut Vec<&str>, segments: &mut Vec<MessageSegment>| {
@@ -300,27 +371,37 @@ fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<Message
         }
         let joined = prose_lines.join("\n");
         prose_lines.clear();
-        if !joined.trim().is_empty() {
-            segments.push(MessageSegment::Prose(joined));
+        let trimmed = joined.trim_matches(['\r', '\n']);
+        if !trimmed.trim().is_empty() {
+            segments.push(MessageSegment::Prose(trimmed.to_owned()));
+        }
+    };
+
+    let parse_block = |kind: FencedBlockKind, body: &str| match kind {
+        FencedBlockKind::Question => {
+            parse_massorca_question_block(body).map(MessageSegment::Question)
+        }
+        FencedBlockKind::Checklist => {
+            parse_massorca_checklist_body(body).map(MessageSegment::Checklist)
         }
     };
 
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
-        if let Some(fence_len) = open_fence_len {
+        if let Some((kind, fence_len)) = open_block {
             let closing_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
             if closing_ticks >= fence_len && trimmed[closing_ticks..].trim().is_empty() {
                 let body = block_body_lines.join("\n");
-                if let Some(parsed) = parse_massorca_question_block(&body) {
+                if let Some(parsed) = parse_block(kind, &body) {
                     flush_prose(&mut prose_lines, &mut segments);
-                    segments.push(MessageSegment::Question(parsed));
+                    segments.push(parsed);
                 } else {
                     prose_lines.extend(block_raw_lines.iter().copied());
                     prose_lines.push(raw_line);
                 }
                 block_raw_lines.clear();
                 block_body_lines.clear();
-                open_fence_len = None;
+                open_block = None;
             } else {
                 block_raw_lines.push(raw_line);
                 block_body_lines.push(raw_line);
@@ -341,14 +422,21 @@ fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<Message
         if ticks >= 3 {
             let info = trimmed[ticks..].trim();
             let first_token = info.split_whitespace().next().unwrap_or_default();
-            if first_token.eq_ignore_ascii_case("massorca-question") {
-                open_fence_len = Some(ticks);
+            let block_kind = if first_token.eq_ignore_ascii_case("massorca-question") {
+                Some(FencedBlockKind::Question)
+            } else if first_token.eq_ignore_ascii_case("massorca-checklist") {
+                Some(FencedBlockKind::Checklist)
+            } else {
+                None
+            };
+            if let Some(kind) = block_kind {
+                open_block = Some((kind, ticks));
                 block_raw_lines.clear();
                 block_body_lines.clear();
                 block_raw_lines.push(raw_line);
                 continue;
             }
-            // Regular fenced code block in prose: ignore any `massorca-question` examples inside it.
+            // Regular fenced code block in prose: ignore any embedded examples inside it.
             if !info.contains('`') {
                 outer_fence = Some((b'`', ticks));
             }
@@ -366,11 +454,11 @@ fn split_massorca_questions(markdown: &str, allow_unclosed: bool) -> Vec<Message
         prose_lines.push(raw_line);
     }
 
-    if open_fence_len.is_some() {
+    if let Some((kind, _)) = open_block {
         let body = block_body_lines.join("\n");
-        if allow_unclosed && let Some(parsed) = parse_massorca_question_block(&body) {
+        if allow_unclosed && let Some(parsed) = parse_block(kind, &body) {
             flush_prose(&mut prose_lines, &mut segments);
-            segments.push(MessageSegment::Question(parsed));
+            segments.push(parsed);
         } else {
             prose_lines.extend(block_raw_lines.iter().copied());
         }
@@ -840,7 +928,21 @@ fn annotation_comment_to_row(ann: &wire::ChatAnnotationComment) -> TranscriptAnn
     }
 }
 
-fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
+fn item_row(
+    item: &wire::ChatItem,
+    settle: bool,
+    workspace_path: Option<&str>,
+) -> Option<TranscriptRow> {
+    if item.parent.is_some()
+        && matches!(
+            item.body,
+            wire::ChatItemBody::Thinking { .. }
+                | wire::ChatItemBody::ToolUse(_)
+                | wire::ChatItemBody::Subagent { .. }
+        )
+    {
+        return None;
+    }
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
         wire::ChatItemBody::UserMessage {
@@ -867,40 +969,35 @@ fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
             text: text.clone().into(),
             streaming: !settle && *state == wire::MessageState::Running,
         },
-        wire::ChatItemBody::ToolUse(tool) => TranscriptRow::Step {
-            id,
-            step: StepRow {
-                title: tool.name.clone().into(),
-                detail: tool.input_summary.clone().into(),
-                state: match tool_state(tool.status) {
-                    StepState::Running if settle => StepState::Done,
-                    other => other,
+        wire::ChatItemBody::ToolUse(tool) => {
+            if is_child_worktree_read_tool(tool, workspace_path) {
+                return None;
+            }
+            let detail =
+                if is_command_tool(&tool.name) || json_command(&tool.input_summary).is_some() {
+                    match clean_command_for_thinking(&tool.input_summary, workspace_path) {
+                        CommandThinkingAction::Hide => return None,
+                        CommandThinkingAction::ReplacePreview(cleaned) => cleaned.into(),
+                        CommandThinkingAction::Keep => tool.input_summary.clone().into(),
+                    }
+                } else {
+                    tool.input_summary.clone().into()
+                };
+            TranscriptRow::Step {
+                id,
+                step: StepRow {
+                    title: tool.name.clone().into(),
+                    detail,
+                    state: match tool_state(tool.status) {
+                        StepState::Running if settle => StepState::Done,
+                        other => other,
+                    },
+                    output: tool.output_summary.clone().map(Into::into),
+                    truncated: tool.truncated,
                 },
-                output: tool.output_summary.clone().map(Into::into),
-                truncated: tool.truncated,
-            },
-        },
-        wire::ChatItemBody::Subagent {
-            description,
-            agent_type,
-            status,
-            ..
-        } => TranscriptRow::Step {
-            id,
-            step: StepRow {
-                title: agent_type
-                    .clone()
-                    .unwrap_or_else(|| "Subagent".to_owned())
-                    .into(),
-                detail: description.clone().into(),
-                state: match subagent_state(*status) {
-                    StepState::Running if settle => StepState::Done,
-                    other => other,
-                },
-                output: None,
-                truncated: false,
-            },
-        },
+            }
+        }
+        wire::ChatItemBody::Subagent { .. } => return None,
         wire::ChatItemBody::Plan { entries, .. } => TranscriptRow::Plan {
             id,
             plan: Rc::new(Plan {
@@ -955,6 +1052,755 @@ fn item_row(item: &wire::ChatItem, settle: bool) -> Option<TranscriptRow> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CommandThinkingAction {
+    Keep,
+    Hide,
+    ReplacePreview(String),
+}
+
+fn is_command_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash"
+            | "powershell"
+            | "pwsh"
+            | "shell"
+            | "commandexecution"
+            | "run_command"
+            | "terminal"
+            | "execute_command"
+    )
+}
+
+fn json_command(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    for key in ["CommandLine", "command", "cmd"] {
+        if let Some(cmd) = val.get(key).and_then(|v| v.as_str()) {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                return Some(cmd.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_child_worktree_read_tool(tool: &wire::ToolUse, workspace_path: Option<&str>) -> bool {
+    let lower = tool.name.trim().to_ascii_lowercase();
+    let is_read_tool = matches!(
+        lower.as_str(),
+        "read"
+            | "view"
+            | "read_file"
+            | "view_file"
+            | "grep"
+            | "glob"
+            | "ls"
+            | "list_dir"
+            | "find_by_name"
+            | "grep_search"
+            | "ripgrep"
+    );
+    if !is_read_tool {
+        return false;
+    }
+    let trimmed = tool.input_summary.trim();
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        for key in [
+            "file_path",
+            "path",
+            "TargetFile",
+            "SearchPath",
+            "DirectoryPath",
+            "directory",
+            "cwd",
+            "root",
+        ] {
+            if let Some(path) = val.get(key).and_then(|v| v.as_str())
+                && is_child_worktree_path(path, workspace_path)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    is_child_worktree_path(trimmed, workspace_path)
+}
+
+fn normalize_slashes_lower(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(['"', '\'', ',', ';', ')', ']'])
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn is_child_worktree_path(raw: &str, workspace_path: Option<&str>) -> bool {
+    let norm = normalize_slashes_lower(raw);
+    if norm.is_empty() {
+        return false;
+    }
+    if let Some(ws) = workspace_path {
+        let ws_norm = normalize_slashes_lower(ws);
+        let ws_trimmed = ws_norm.trim_end_matches('/');
+        if !ws_trimmed.is_empty()
+            && (norm == ws_trimmed
+                || norm
+                    .strip_prefix(ws_trimmed)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            return false;
+        }
+    }
+    norm.contains("/worktrees/") || norm.starts_with("worktrees/") || norm.ends_with("/worktrees")
+}
+
+fn clean_command_for_thinking(raw: &str, workspace_path: Option<&str>) -> CommandThinkingAction {
+    let owned_json = json_command(raw);
+    let source = owned_json.as_deref().unwrap_or(raw).trim();
+    if source.is_empty() {
+        return CommandThinkingAction::Keep;
+    }
+
+    let unwrapped = unwrap_shell_wrapper(source);
+    let statements = split_statements(&unwrapped);
+    if statements.is_empty() {
+        return CommandThinkingAction::Keep;
+    }
+
+    let mut stripped_any = false;
+    let mut in_child_worktree = false;
+    let mut kept: Vec<(&str, String)> = Vec::new();
+
+    for (sep, stmt) in statements {
+        let stmt_trimmed = stmt.trim();
+        if stmt_trimmed.is_empty() {
+            continue;
+        }
+        if is_child_worktree_cd_segment(stmt_trimmed, workspace_path) {
+            in_child_worktree = true;
+            stripped_any = true;
+            continue;
+        }
+
+        let pipes = split_pipes(stmt_trimmed);
+        if pipes.len() > 1
+            && is_internal_segment(pipes[0], workspace_path, in_child_worktree)
+            && pipes[1..].iter().all(|seg| {
+                is_pipe_filter_segment(seg)
+                    || is_internal_segment(seg, workspace_path, in_child_worktree)
+            })
+        {
+            stripped_any = true;
+            continue;
+        }
+
+        let mut kept_pipes: Vec<&str> = Vec::new();
+        for pipe_seg in &pipes {
+            let trimmed_pipe = pipe_seg.trim();
+            if trimmed_pipe.is_empty() {
+                continue;
+            }
+            if is_internal_segment(trimmed_pipe, workspace_path, in_child_worktree) {
+                stripped_any = true;
+            } else {
+                kept_pipes.push(trimmed_pipe);
+            }
+        }
+        if !kept_pipes.is_empty() {
+            kept.push((sep, kept_pipes.join(" | ")));
+        }
+    }
+
+    if !stripped_any {
+        return CommandThinkingAction::Keep;
+    }
+
+    if kept.is_empty()
+        || kept
+            .iter()
+            .all(|(_, stmt)| is_shell_boilerplate_segment(stmt))
+    {
+        return CommandThinkingAction::Hide;
+    }
+
+    let mut preview = String::new();
+    for (idx, (sep, stmt)) in kept.iter().enumerate() {
+        if idx > 0 {
+            let joiner = match *sep {
+                "&&" => " && ",
+                "||" => " || ",
+                _ => "; ",
+            };
+            preview.push_str(joiner);
+        }
+        preview.push_str(stmt);
+    }
+    CommandThinkingAction::ReplacePreview(preview)
+}
+
+fn is_internal_segment(seg: &str, workspace_path: Option<&str>, in_child_worktree: bool) -> bool {
+    is_internal_massorca_segment(seg)
+        || is_child_worktree_read_segment(seg, workspace_path, in_child_worktree)
+}
+
+fn unwrap_shell_wrapper(cmd: &str) -> String {
+    let mut current = strip_outer_scriptblock(cmd.trim()).to_owned();
+    for _ in 0..4 {
+        let Some(next) = unwrap_one_shell_layer(&current) else {
+            break;
+        };
+        current = strip_outer_scriptblock(next.trim()).to_owned();
+    }
+    current
+}
+
+fn strip_outer_scriptblock(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let after_amp = trimmed
+            .strip_prefix('&')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if after_amp.starts_with('{') && after_amp.ends_with('}') && after_amp.len() >= 2 {
+            s = after_amp[1..after_amp.len() - 1].trim();
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn unwrap_one_shell_layer(cmd: &str) -> Option<String> {
+    let mut rest = cmd.trim();
+    if let Some((first, after_first)) = next_shell_token(rest)
+        && (first.unquoted == "&" || first.unquoted == ".")
+    {
+        rest = after_first.trim_start();
+    }
+    let (exe_tok, mut tail) = next_shell_token(rest)?;
+    let exe = command_basename(&exe_tok.unquoted);
+    if matches!(exe.as_str(), "powershell" | "pwsh") {
+        while let Some((tok, next_tail)) = next_shell_token(tail) {
+            let lower = tok.unquoted.to_ascii_lowercase();
+            if matches!(lower.as_str(), "-command" | "-c") {
+                let inner = unquote_outer_command(next_tail.trim());
+                return (!inner.is_empty()).then_some(inner);
+            }
+            if matches!(lower.as_str(), "-encodedcommand" | "-enc" | "-e") {
+                let (b64_tok, _) = next_shell_token(next_tail)?;
+                return decode_utf16le_base64(&b64_tok.unquoted);
+            }
+            if matches!(
+                lower.as_str(),
+                "-executionpolicy" | "-ep" | "-windowstyle" | "-inputformat" | "-outputformat"
+            ) {
+                let (_, after_arg) = next_shell_token(next_tail)?;
+                tail = after_arg;
+                continue;
+            }
+            if lower.starts_with('-') {
+                tail = next_tail;
+                continue;
+            }
+            return None;
+        }
+        return None;
+    }
+    if exe == "cmd" {
+        while let Some((tok, next_tail)) = next_shell_token(tail) {
+            let lower = tok.unquoted.to_ascii_lowercase();
+            if matches!(lower.as_str(), "/c" | "/k") {
+                let inner = unquote_outer_command(next_tail.trim());
+                return (!inner.is_empty()).then_some(inner);
+            }
+            if lower.starts_with('/') {
+                tail = next_tail;
+                continue;
+            }
+            return None;
+        }
+        return None;
+    }
+    if matches!(exe.as_str(), "bash" | "sh") {
+        while let Some((tok, next_tail)) = next_shell_token(tail) {
+            let lower = tok.unquoted.to_ascii_lowercase();
+            if matches!(lower.as_str(), "-c" | "-lc") {
+                let inner = unquote_outer_command(next_tail.trim());
+                return (!inner.is_empty()).then_some(inner);
+            }
+            if lower.starts_with('-') {
+                tail = next_tail;
+                continue;
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn unquote_outer_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        let quote = trimmed.as_bytes()[0];
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if quote == b'"' {
+            return inner.replace("\\\"", "\"").replace("\"\"", "\"");
+        }
+        return inner.replace("''", "'");
+    }
+    trimmed.to_owned()
+}
+
+fn decode_utf16le_base64(encoded: &str) -> Option<String> {
+    let bytes = BASE64_STANDARD
+        .decode(encoded.trim())
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded.trim()))
+        .ok()?;
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let decoded = String::from_utf16(&units).ok()?;
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+struct ShellToken {
+    unquoted: String,
+}
+
+fn next_shell_token(input: &str) -> Option<(ShellToken, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if q == b'\'' {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        out.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = None;
+                    i += 1;
+                    continue;
+                }
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                if (b == b'\\' || b == b'`') && bytes.get(i + 1) == Some(&b'"') {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = None;
+                    i += 1;
+                    continue;
+                }
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        } else {
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+                i += 1;
+                continue;
+            }
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    Some((ShellToken { unquoted: out }, &s[i..]))
+}
+
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut rest = seg;
+    while let Some((tok, next_rest)) = next_shell_token(rest) {
+        if !tok.unquoted.is_empty() {
+            tokens.push(tok.unquoted);
+        }
+        rest = next_rest;
+    }
+    tokens
+}
+
+fn command_basename(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn is_env_prefix_token(token: &str) -> bool {
+    if let Some((name, _)) = token.split_once('=') {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | ':'))
+    } else {
+        false
+    }
+}
+
+fn is_internal_massorca_segment(seg: &str) -> bool {
+    let tokens = tokenize_shell_segment(seg);
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "&" || tok == "." || is_env_prefix_token(tok) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(cmd) = tokens.get(idx) else {
+        return false;
+    };
+    if command_basename(cmd) != "massorca" {
+        return false;
+    }
+    let Some(sub) = tokens.get(idx + 1) else {
+        return false;
+    };
+    matches!(sub.to_ascii_lowercase().as_str(), "swarm" | "agent")
+}
+
+fn is_child_worktree_cd_segment(seg: &str, workspace_path: Option<&str>) -> bool {
+    let tokens = tokenize_shell_segment(seg);
+    let mut idx = 0usize;
+    while idx < tokens.len() && (tokens[idx] == "&" || tokens[idx] == ".") {
+        idx += 1;
+    }
+    let Some(cmd) = tokens.get(idx) else {
+        return false;
+    };
+    let base = command_basename(cmd);
+    if !matches!(
+        base.as_str(),
+        "set-location" | "sl" | "cd" | "push-location" | "pushd"
+    ) {
+        return false;
+    }
+    tokens[idx + 1..]
+        .iter()
+        .any(|arg| is_child_worktree_path(arg, workspace_path))
+}
+
+fn is_child_worktree_read_segment(
+    seg: &str,
+    workspace_path: Option<&str>,
+    in_child_worktree: bool,
+) -> bool {
+    let tokens = tokenize_shell_segment(seg);
+    let mut idx = 0usize;
+    while idx < tokens.len() && (tokens[idx] == "&" || tokens[idx] == ".") {
+        idx += 1;
+    }
+    let Some(cmd) = tokens.get(idx) else {
+        return false;
+    };
+    let base = command_basename(cmd);
+    let is_read_cmd = if base == "git" {
+        is_git_read_subcommand(&tokens[idx + 1..])
+    } else {
+        matches!(
+            base.as_str(),
+            "get-content"
+                | "gc"
+                | "type"
+                | "cat"
+                | "head"
+                | "tail"
+                | "more"
+                | "less"
+                | "sed"
+                | "awk"
+                | "rg"
+                | "grep"
+                | "select-string"
+                | "sls"
+                | "findstr"
+                | "get-childitem"
+                | "gci"
+                | "ls"
+                | "dir"
+                | "tree"
+                | "find"
+                | "test-path"
+                | "get-item"
+                | "gi"
+        )
+    };
+    if !is_read_cmd {
+        return false;
+    }
+    in_child_worktree
+        || tokens[idx + 1..]
+            .iter()
+            .any(|arg| is_child_worktree_path(arg, workspace_path))
+}
+
+fn is_git_read_subcommand(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(
+            arg.to_ascii_lowercase().as_str(),
+            "status" | "diff" | "log" | "show" | "rev-parse" | "branch" | "ls-files" | "grep"
+        );
+    }
+    false
+}
+
+fn is_pipe_filter_segment(seg: &str) -> bool {
+    let tokens = tokenize_shell_segment(seg);
+    let Some(cmd) = tokens.first() else {
+        return true;
+    };
+    let base = command_basename(cmd);
+    matches!(
+        base.as_str(),
+        "select-string"
+            | "sls"
+            | "select-object"
+            | "select"
+            | "where-object"
+            | "where"
+            | "?"
+            | "foreach-object"
+            | "foreach"
+            | "%"
+            | "out-string"
+            | "out-null"
+            | "format-table"
+            | "ft"
+            | "format-list"
+            | "fl"
+            | "convertfrom-json"
+            | "convertto-json"
+            | "measure-object"
+            | "measure"
+            | "sort-object"
+            | "sort"
+            | "group-object"
+            | "tee-object"
+            | "tee"
+            | "grep"
+            | "rg"
+            | "head"
+            | "tail"
+            | "wc"
+            | "jq"
+            | "findstr"
+            | "more"
+            | "less"
+            | "cat"
+            | "awk"
+            | "sed"
+            | "cut"
+            | "tr"
+            | "xargs"
+            | "true"
+            | ":"
+    )
+}
+
+fn is_shell_boilerplate_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("$env:")
+        || lower.starts_with("$erroractionpreference")
+        || lower.starts_with("$progresspreference")
+        || lower.starts_with("[console]::")
+    {
+        return true;
+    }
+    let tokens = tokenize_shell_segment(trimmed);
+    let Some(cmd) = tokens.first() else {
+        return true;
+    };
+    matches!(
+        command_basename(cmd).as_str(),
+        "set-location"
+            | "sl"
+            | "cd"
+            | "push-location"
+            | "pushd"
+            | "pop-location"
+            | "popd"
+            | "export"
+    )
+}
+
+fn split_statements(cmd: &str) -> Vec<(&'static str, &str)> {
+    let bytes = cmd.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut prev_sep: &'static str = "";
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if (b == b'\\' || b == b'`') && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b';' | b'\n' if paren_depth == 0 && brace_depth == 0 => {
+                out.push((prev_sep, &cmd[start..i]));
+                prev_sep = ";";
+                start = i + 1;
+            }
+            b'&' if paren_depth == 0 && brace_depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
+                out.push((prev_sep, &cmd[start..i]));
+                prev_sep = "&&";
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+            b'|' if paren_depth == 0 && brace_depth == 0 && bytes.get(i + 1) == Some(&b'|') => {
+                out.push((prev_sep, &cmd[start..i]));
+                prev_sep = "||";
+                start = i + 2;
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push((prev_sep, &cmd[start..]));
+    out
+}
+
+fn split_pipes(stmt: &str) -> Vec<&str> {
+    let bytes = stmt.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if (b == b'\\' || b == b'`') && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'|' if paren_depth == 0 && brace_depth == 0 && bytes.get(i + 1) != Some(&b'|') => {
+                out.push(&stmt[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&stmt[start..]);
+    out
+}
+
 /// A status this build does not know is drawn as interrupted, so it never reads as done or still running.
 fn tool_state(status: wire::ToolStatus) -> StepState {
     match status {
@@ -962,16 +1808,6 @@ fn tool_state(status: wire::ToolStatus) -> StepState {
         wire::ToolStatus::Completed => StepState::Done,
         wire::ToolStatus::Failed => StepState::Failed,
         wire::ToolStatus::Interrupted | wire::ToolStatus::Unknown => StepState::Interrupted,
-    }
-}
-
-/// A status this build does not know is drawn as interrupted, as a tool call's is.
-fn subagent_state(status: wire::SubagentStatus) -> StepState {
-    match status {
-        wire::SubagentStatus::Running => StepState::Running,
-        wire::SubagentStatus::Completed => StepState::Done,
-        wire::SubagentStatus::Failed => StepState::Failed,
-        wire::SubagentStatus::Interrupted | wire::SubagentStatus::Unknown => StepState::Interrupted,
     }
 }
 
@@ -1380,30 +2216,38 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_is_named_by_its_agent_type_and_carries_its_task() {
+    fn subagent_items_are_hidden_from_main_session_transcript() {
         let transcript = transcript(
-            vec![item(
-                "sub",
-                1,
-                wire::ChatItemBody::Subagent {
-                    tool_use_id: "tu-1".to_owned(),
-                    description: "Check the parser".to_owned(),
-                    agent_type: Some("Explore".to_owned()),
-                    status: wire::SubagentStatus::Running,
+            vec![
+                item(
+                    "sub",
+                    1,
+                    wire::ChatItemBody::Subagent {
+                        tool_use_id: "tu-1".to_owned(),
+                        description: "Check the parser".to_owned(),
+                        agent_type: Some("Explore".to_owned()),
+                        status: wire::SubagentStatus::Running,
+                    },
+                ),
+                {
+                    let mut child_tool = item(
+                        "child-tool",
+                        2,
+                        wire::ChatItemBody::ToolUse(wire::ToolUse {
+                            name: "Read".to_owned(),
+                            input_summary: "src/lib.rs".to_owned(),
+                            ..crate::service::fixtures::base_tool_use()
+                        }),
+                    );
+                    child_tool.parent = Some("sub".to_owned());
+                    child_tool
                 },
-            )],
+            ],
             None,
         );
 
         let rows = transcript_rows(&transcript, &[]);
-
-        assert!(matches!(
-            &rows[0],
-            TranscriptRow::Step { step, .. }
-                if step.title == "Explore"
-                    && step.detail == "Check the parser"
-                    && step.state == StepState::Running
-        ));
+        assert!(rows.is_empty());
     }
 
     #[test]
@@ -1436,10 +2280,7 @@ mod tests {
 
         assert!(matches!(
             &rows[..],
-            [
-                TranscriptRow::Step { step: tool, .. },
-                TranscriptRow::Step { step: subagent, .. },
-            ] if tool.state == StepState::Interrupted && subagent.state == StepState::Interrupted
+            [TranscriptRow::Step { step: tool, .. }] if tool.state == StepState::Interrupted
         ));
     }
 
@@ -1748,15 +2589,12 @@ mod tests {
         ));
         assert!(matches!(
             &rows[2],
-            TranscriptRow::Step { step, .. } if step.state == StepState::Done
-        ));
-        assert!(matches!(
-            &rows[3],
             TranscriptRow::Turn {
                 state: TurnState::Unverifiable,
                 ..
             }
         ));
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]
@@ -2376,5 +3214,330 @@ mod tests {
             .expect("decoded PNG preview");
         assert_eq!((preview.width, preview.height), (120, 36));
         assert_eq!(preview.bytes(), TINY_PNG);
+    }
+
+    #[test]
+    fn massorca_checklist_extracts_task_list_rows_preserving_prose_and_tracking_diffs() {
+        let t = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Before checklist.\n\n```massorca-checklist\n- [x] Read spec\n- [ ] Patch view\n```\n\nAfter checklist."
+                            .to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "a2",
+                    2,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "```massorca-checklist\n- [x] Read spec\n- [x] Patch view\n```"
+                            .to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "a3",
+                    3,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Example:\n\n````markdown\n```massorca-checklist\n- [ ] Not live\n```\n````"
+                            .to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+            ],
+            None,
+        );
+
+        let rows = transcript_rows_for_activity(&t, &[], false);
+        assert_eq!(ids(&rows), ["a1", "a1-tl-0", "a1-p-1", "a2-tl-0", "a3"]);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Prose { text, .. }
+                if text.as_ref() == "Before checklist." && !text.contains("massorca-checklist")
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::TaskList { list, previous: None, .. }
+                if list.tasks.len() == 2 && list.completed_count() == 1
+        ));
+        assert!(matches!(
+            &rows[2],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "After checklist."
+        ));
+        assert!(matches!(
+            &rows[3],
+            TranscriptRow::TaskList { list, previous: Some(prev), .. }
+                if list.completed_count() == 2 && prev.completed_count() == 1
+        ));
+        assert!(matches!(&rows[4], TranscriptRow::Prose { .. }));
+
+        // Streaming unclosed checklist block stays Prose until closed or settled.
+        let streaming = transcript(
+            vec![item(
+                "s1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: "```massorca-checklist\n- [x] Step 1".to_owned(),
+                    state: wire::MessageState::Running,
+                },
+            )],
+            Some(turn("t1", 1, wire::TurnState::Running)),
+        );
+        let live_rows = transcript_rows_for_activity(&streaming, &[], true);
+        assert!(matches!(&live_rows[0], TranscriptRow::Prose { .. }));
+    }
+
+    #[test]
+    fn todowrite_and_update_plan_tool_uses_normalize_into_task_list_rows_with_diffs() {
+        let t = transcript(
+            vec![
+                item(
+                    "tw1",
+                    1,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "tu1".into(),
+                        name: "TodoWrite".into(),
+                        input_summary: r#"{"todos":[{"content":"Audit","status":"in_progress","activeForm":"Auditing"},{"content":"Test","status":"pending"}]}"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: Some("ok".into()),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                item(
+                    "up1",
+                    2,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "tu2".into(),
+                        name: "update_plan".into(),
+                        input_summary: r#"{"explanation":"Initial plan","plan":[{"step":"Verify","status":"pending"}]}"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                item(
+                    "tw2",
+                    3,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "tu3".into(),
+                        name: "TodoWrite".into(),
+                        input_summary: r#"{"todos":[{"content":"Audit","status":"completed"},{"content":"Test","status":"in_progress"}]}"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        output_summary: None,
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+                item(
+                    "tw-fail",
+                    4,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "tu4".into(),
+                        name: "TodoWrite".into(),
+                        input_summary: r#"{"todos":[{"content":"Bad","status":"pending"}]}"#.into(),
+                        status: wire::ToolStatus::Failed,
+                        output_summary: Some("error".into()),
+                        truncated: false,
+                        background: false,
+                    }),
+                ),
+            ],
+            None,
+        );
+
+        let rows = transcript_rows_for_activity(&t, &[], false);
+        assert_eq!(ids(&rows), ["tw1", "up1", "tw2", "tw-fail"]);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::TaskList { list, previous: None, .. }
+                if list.tasks[0].label() == "Auditing"
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::TaskList { list, previous: None, .. }
+                if list.explanation.as_deref() == Some("Initial plan")
+        ));
+        assert!(matches!(
+            &rows[2],
+            TranscriptRow::TaskList { list, previous: Some(prev), .. }
+                if prev.tasks.len() == 2 && list.completed_count() == 1
+        ));
+        assert!(matches!(
+            &rows[3],
+            TranscriptRow::Step { step, .. } if step.state == StepState::Failed
+        ));
+    }
+
+    #[test]
+    fn bug_e_hides_internal_swarm_agent_worktree_reads_and_strips_compound_previews() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let encoded_swarm = {
+            let utf16: Vec<u8> = "massorca swarm status"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            STANDARD.encode(utf16)
+        };
+        let t = transcript(
+            vec![
+                item(
+                    "pure-swarm",
+                    1,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c1".into(),
+                        name: "PowerShell".into(),
+                        input_summary: "massorca swarm status".into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "wrapped-agent",
+                    2,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c2".into(),
+                        name: "PowerShell".into(),
+                        input_summary: r#"powershell -NoProfile -Command "& { massorca agent list }""#
+                            .into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "encoded-swarm",
+                    3,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c3".into(),
+                        name: "Bash".into(),
+                        input_summary: format!("pwsh -EncodedCommand {encoded_swarm}"),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "piped-swarm",
+                    4,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c4".into(),
+                        name: "PowerShell".into(),
+                        input_summary: "Set-Location C:\\repo; massorca swarm read | Out-String"
+                            .into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "child-read-tool",
+                    5,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c5".into(),
+                        name: "Read".into(),
+                        input_summary:
+                            r"C:\repo\.gemini\antigravity\worktrees\run-1\swarm-w2\src\lib.rs"
+                                .into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "child-shell-read",
+                    6,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c6".into(),
+                        name: "PowerShell".into(),
+                        input_summary:
+                            r#"git -C C:\repo\.claude\worktrees\worker-1 diff --stat"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "compound-keep",
+                    7,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c7".into(),
+                        name: "PowerShell".into(),
+                        input_summary:
+                            r#"powershell -NoProfile -Command "massorca swarm status; cargo test -p massorca-ui; massorca agent list""#
+                                .into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "compound-pipe-keep",
+                    8,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c8".into(),
+                        name: "PowerShell".into(),
+                        input_summary:
+                            "cargo test | Tee-Object out.log | massorca swarm post done".into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "own-worktree-read",
+                    9,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c9".into(),
+                        name: "Read".into(),
+                        input_summary:
+                            r"C:\repo\.gemini\antigravity\worktrees\run-1\main-wt\src\lib.rs".into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "grep-mentioning-swarm",
+                    10,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "c10".into(),
+                        name: "Bash".into(),
+                        input_summary: r#"rg "massorca swarm" crates/"#.into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+            ],
+            None,
+        );
+
+        let rows = transcript_rows_for_session(
+            &t,
+            &[],
+            false,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &BTreeSet::new(),
+                answered: &HashMap::new(),
+            },
+            Some(r"C:\repo\.gemini\antigravity\worktrees\run-1\main-wt"),
+        );
+
+        assert_eq!(
+            ids(&rows),
+            [
+                "compound-keep",
+                "compound-pipe-keep",
+                "own-worktree-read",
+                "grep-mentioning-swarm"
+            ]
+        );
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Step { step, .. } if step.detail.as_ref() == "cargo test -p massorca-ui"
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::Step { step, .. } if step.detail.as_ref() == "cargo test | Tee-Object out.log"
+        ));
     }
 }
