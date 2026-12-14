@@ -29,6 +29,7 @@ pub mod icon_button;
 pub mod invocation_banner;
 pub mod kbd;
 pub mod list_row;
+pub mod markdown_live_editor;
 pub mod markdown_preview;
 pub mod marketplace_item_header;
 pub mod menu;

@@ -878,6 +878,21 @@ impl CodeEditorBuffer {
         self.saved_revision = self.revision;
     }
 
+    /// Replaces the buffer contents while preserving `saved_revision` so `is_dirty()` remains `true`.
+    pub fn replace_content_dirty(&mut self, content: &str) {
+        self.text = content.replace("\r\n", "\n").replace('\r', "\n");
+        self.line_starts = compute_line_starts(&self.text);
+        self.max_line_chars = compute_max_line_chars(&self.text);
+        self.cursor = self.cursor.min(self.text.len());
+        while self.cursor > 0 && !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        self.anchor = None;
+        self.preferred_col = None;
+        self.ghost_text = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Byte range of 0-based `line_index` excluding its trailing `\n`.
     pub fn line_range(&self, line_index: usize) -> Range<usize> {
         let start = *self.line_starts.get(line_index).unwrap_or(&self.text.len());
@@ -1398,6 +1413,14 @@ impl CodeEditor {
 
     pub fn set_content(&mut self, content: &str, cx: &mut Context<Self>) {
         self.buffer.reset_content(content);
+        self.markdown_fences_revision = u64::MAX;
+        self.clamp_scroll_x();
+        cx.notify();
+    }
+
+    /// Replaces editor contents while keeping dirty state (used when syncing from Live Edit).
+    pub fn replace_content_dirty(&mut self, content: &str, cx: &mut Context<Self>) {
+        self.buffer.replace_content_dirty(content);
         self.markdown_fences_revision = u64::MAX;
         self.clamp_scroll_x();
         cx.notify();

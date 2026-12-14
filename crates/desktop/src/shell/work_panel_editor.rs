@@ -19,6 +19,7 @@ use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::code_editor::{CodeEditor, CodeEditorEvent, CodeLanguage};
 use massorca_ui::components::empty_state::EmptyState;
 use massorca_ui::components::icon_button::IconButton;
+use massorca_ui::components::markdown_live_editor::{MarkdownLiveEditor, MarkdownLiveEditorEvent};
 use massorca_ui::components::markdown_preview::MarkdownPreview;
 use massorca_ui::icon::{Icon, IconSize};
 use massorca_ui::tokens::{
@@ -41,7 +42,9 @@ const AUTOCOMPLETE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub(super) struct EditorTabView {
     pub(super) editor: Entity<CodeEditor>,
     pub(super) preview: Option<Entity<MarkdownPreview>>,
+    pub(super) live_editor: Option<Entity<MarkdownLiveEditor>>,
     _events: Subscription,
+    _live_events: Option<Subscription>,
     _debounce: Option<Task<()>>,
 }
 
@@ -128,6 +131,8 @@ impl Shell {
                 if let Some(view) = self.editors.views.get_mut(&tab_id) {
                     view._debounce = None;
                     view.preview = None;
+                    view.live_editor = None;
+                    view._live_events = None;
                     view.editor.update(cx, |ed, cx| {
                         ed.set_language(language, cx);
                         ed.set_read_only(false, cx);
@@ -157,7 +162,9 @@ impl Shell {
                     EditorTabView {
                         editor,
                         preview: None,
+                        live_editor: None,
                         _events: sub,
+                        _live_events: None,
                         _debounce: None,
                     },
                 );
@@ -184,21 +191,100 @@ impl Shell {
             return;
         }
         let next_mode = tab.cycle_markdown_mode();
+        let text = self
+            .editors
+            .views
+            .get(tab_id)
+            .map(|view| view.editor.read(cx).text().to_owned());
         if let Some(view) = self.editors.views.get_mut(tab_id) {
-            let live_edit = next_mode == MarkdownMode::LiveEdit;
             view.editor.update(cx, |ed, cx| {
-                ed.set_markdown_live_preview(live_edit, cx);
+                ed.set_markdown_live_preview(false, cx);
             });
-            if next_mode == MarkdownMode::Preview {
-                let text = view.editor.read(cx).text().to_owned();
+            if next_mode != MarkdownMode::LiveEdit
+                && let Some(live) = view.live_editor.clone()
+            {
+                live.update(cx, |ed, cx| ed.commit_active_block(cx));
+            }
+            if next_mode == MarkdownMode::Preview
+                && let Some(text) = text.as_deref()
+            {
                 if let Some(preview) = view.preview.clone() {
-                    preview.update(cx, |p, cx| p.set_content(&text, cx));
+                    preview.update(cx, |p, cx| p.set_content(text, cx));
                 } else {
                     let preview_id = SharedString::from(format!("md-preview-{tab_id}"));
                     let preview =
-                        cx.new(|cx| MarkdownPreview::new(preview_id, cx).with_text(&text, cx));
+                        cx.new(|cx| MarkdownPreview::new(preview_id, cx).with_text(text, cx));
                     view.preview = Some(preview);
                 }
+            }
+        }
+        if next_mode == MarkdownMode::LiveEdit
+            && let Some(text) = text.as_deref()
+        {
+            self.ensure_live_editor(tab_id, text, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_live_editor(
+        &mut self,
+        tab_id: &str,
+        text: &str,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.editors.views.get(tab_id) else {
+            return;
+        };
+        if let Some(live) = view.live_editor.clone() {
+            live.update(cx, |ed, cx| {
+                ed.set_read_only(read_only, cx);
+                ed.set_content(text, cx);
+            });
+            return;
+        }
+        let live_id = SharedString::from(format!("md-live-{tab_id}"));
+        let live = cx.new(|cx| {
+            let mut ed = MarkdownLiveEditor::new(live_id, cx).with_text(text, cx);
+            ed.set_read_only(read_only, cx);
+            ed
+        });
+        let sub_tab_id = tab_id.to_owned();
+        let sub = cx.subscribe(
+            &live,
+            move |shell, _, event: &MarkdownLiveEditorEvent, cx| match event {
+                MarkdownLiveEditorEvent::Changed(next_text) => {
+                    shell.on_live_editor_changed(&sub_tab_id, next_text, cx);
+                }
+                MarkdownLiveEditorEvent::SaveRequested => {
+                    shell.save_editor_tab(&sub_tab_id, cx);
+                }
+                MarkdownLiveEditorEvent::Interacted => {
+                    shell.pin_editor_tab(&sub_tab_id, cx);
+                }
+            },
+        );
+        if let Some(view) = self.editors.views.get_mut(tab_id) {
+            view.live_editor = Some(live);
+            view._live_events = Some(sub);
+        }
+    }
+
+    fn on_live_editor_changed(&mut self, tab_id: &str, next_text: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.editors.model.find_mut(tab_id) {
+            tab.dirty = true;
+            tab.error = None;
+            tab.pin();
+            tab.bump_completion_gen();
+            tab.autocomplete_loading = false;
+        }
+        if let Some(view) = self.editors.views.get_mut(tab_id) {
+            view._debounce = None;
+            let editor = view.editor.clone();
+            let preview = view.preview.clone();
+            editor.update(cx, |ed, cx| ed.replace_content_dirty(next_text, cx));
+            if let Some(preview) = preview {
+                preview.update(cx, |p, cx| p.set_content(next_text, cx));
             }
         }
         cx.notify();
@@ -273,7 +359,11 @@ impl Shell {
                     tab.markdown_mode = MarkdownMode::Source;
                     tab.prev_markdown_mode = None;
                     if let Some(view) = self.editors.views.get(tab_id) {
+                        let live = view.live_editor.clone();
                         view.editor.update(cx, |ed, cx| ed.set_read_only(true, cx));
+                        if let Some(live) = live {
+                            live.update(cx, |ed, cx| ed.set_read_only(true, cx));
+                        }
                     }
                 } else if read.binary {
                     tab.binary = true;
@@ -282,7 +372,11 @@ impl Shell {
                     tab.markdown_mode = MarkdownMode::Source;
                     tab.prev_markdown_mode = None;
                     if let Some(view) = self.editors.views.get(tab_id) {
+                        let live = view.live_editor.clone();
                         view.editor.update(cx, |ed, cx| ed.set_read_only(true, cx));
+                        if let Some(live) = live {
+                            live.update(cx, |ed, cx| ed.set_read_only(true, cx));
+                        }
                     }
                 } else if let Some(text) = read.decoded_utf8() {
                     tab.binary = false;
@@ -290,18 +384,28 @@ impl Shell {
                     tab.error = None;
                     tab.dirty = false;
                     let lang = CodeLanguage::from_hint(&tab.language);
-                    let live_edit = tab.markdown_mode == MarkdownMode::LiveEdit;
+                    let is_live = tab.markdown_mode == MarkdownMode::LiveEdit;
                     if let Some(view) = self.editors.views.get(tab_id) {
                         let preview = view.preview.clone();
+                        let live = view.live_editor.clone();
                         view.editor.update(cx, |ed, cx| {
                             ed.set_language(lang, cx);
                             ed.set_read_only(false, cx);
-                            ed.set_markdown_live_preview(live_edit, cx);
+                            ed.set_markdown_live_preview(false, cx);
                             ed.set_content(&text, cx);
                         });
                         if let Some(preview) = preview {
                             preview.update(cx, |p, cx| p.set_content(&text, cx));
                         }
+                        if let Some(live) = live {
+                            live.update(cx, |ed, cx| {
+                                ed.set_read_only(false, cx);
+                                ed.set_content(&text, cx);
+                            });
+                        }
+                    }
+                    if is_live {
+                        self.ensure_live_editor(tab_id, &text, false, cx);
                     }
                 } else {
                     tab.binary = true;
@@ -330,9 +434,16 @@ impl Shell {
                 }
                 if let Some(view) = self.editors.views.get_mut(tab_id) {
                     view._debounce = None;
-                    if let Some(preview) = view.preview.clone() {
+                    let preview = view.preview.clone();
+                    let live = view.live_editor.clone();
+                    if preview.is_some() || live.is_some() {
                         let text = view.editor.read(cx).text().to_owned();
-                        preview.update(cx, |p, cx| p.set_content(&text, cx));
+                        if let Some(preview) = preview {
+                            preview.update(cx, |p, cx| p.set_content(&text, cx));
+                        }
+                        if let Some(live) = live {
+                            live.update(cx, |ed, cx| ed.set_content(&text, cx));
+                        }
                     }
                 }
                 cx.notify();
@@ -915,9 +1026,9 @@ fn render_markdown_mode_pill(
         .into_any_element()
 }
 
-fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) -> AnyElement {
-    let incoming_inner = if tab.markdown_mode == MarkdownMode::Preview {
-        if let Some(preview) = &view.preview {
+fn mode_viewport_element(mode: MarkdownMode, view: &EditorTabView) -> Option<AnyElement> {
+    match mode {
+        MarkdownMode::Preview => view.preview.clone().map(|preview| {
             div()
                 .debug_selector(|| "work-editor-markdown-preview".to_owned())
                 .flex()
@@ -926,8 +1037,22 @@ fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) 
                 .min_h_0()
                 .min_w_0()
                 .size_full()
-                .child(preview.clone())
-        } else {
+                .child(preview)
+                .into_any_element()
+        }),
+        MarkdownMode::LiveEdit => view.live_editor.clone().map(|live| {
+            div()
+                .debug_selector(|| "work-editor-markdown-live-edit".to_owned())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .size_full()
+                .child(live)
+                .into_any_element()
+        }),
+        MarkdownMode::Source => Some(
             div()
                 .flex()
                 .flex_col()
@@ -936,8 +1061,13 @@ fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) 
                 .min_w_0()
                 .size_full()
                 .child(view.editor.clone())
-        }
-    } else {
+                .into_any_element(),
+        ),
+    }
+}
+
+fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) -> AnyElement {
+    let incoming_inner = mode_viewport_element(tab.markdown_mode, view).unwrap_or_else(|| {
         div()
             .flex()
             .flex_col()
@@ -946,28 +1076,37 @@ fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) 
             .min_w_0()
             .size_full()
             .child(view.editor.clone())
-    };
+            .into_any_element()
+    });
 
     if tab.markdown_morph_gen == 0 || cx.reduce_motion() {
-        return incoming_inner.into_any_element();
+        return incoming_inner;
     }
 
     let morph_gen = tab.markdown_morph_gen;
     let in_id = SharedString::from(format!("editor-md-view-in-{}-{morph_gen}", tab.tab_id));
-    let incoming = incoming_inner.with_animation(
-        in_id,
-        Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
-        |el, delta| el.opacity(delta),
-    );
+    let incoming = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .size_full()
+        .child(incoming_inner)
+        .with_animation(
+            in_id,
+            Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
+            |el, delta| el.opacity(delta),
+        );
 
     let out_id = SharedString::from(format!("editor-md-view-out-{}-{morph_gen}", tab.tab_id));
-    let outgoing: Option<AnyElement> = if tab.markdown_mode == MarkdownMode::Preview
-        && matches!(
-            tab.prev_markdown_mode,
-            Some(MarkdownMode::Source | MarkdownMode::LiveEdit)
-        ) {
-        let outgoing_editor = view.editor.clone();
-        Some(
+    let outgoing: Option<AnyElement> = tab
+        .prev_markdown_mode
+        .filter(|prev| *prev != tab.markdown_mode)
+        .map(|outgoing_mode| {
+            let editor = view.editor.clone();
+            let preview = view.preview.clone();
+            let live_editor = view.live_editor.clone();
             div()
                 .absolute()
                 .inset_0()
@@ -976,37 +1115,25 @@ fn render_editor_viewport(tab: &EditorTabModel, view: &EditorTabView, cx: &App) 
                     Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
                     move |el, delta| {
                         if delta < 1.0 {
-                            el.opacity(1.0 - delta).child(outgoing_editor.clone())
-                        } else {
-                            el
-                        }
-                    },
-                )
-                .into_any_element(),
-        )
-    } else if tab.markdown_mode != MarkdownMode::Preview
-        && tab.prev_markdown_mode == Some(MarkdownMode::Preview)
-    {
-        view.preview.clone().map(|outgoing_preview| {
-            div()
-                .absolute()
-                .inset_0()
-                .with_animation(
-                    out_id,
-                    Animation::new(DURATION_MODERATE).with_easing(|t| ease(EASE_STANDARD, t)),
-                    move |el, delta| {
-                        if delta < 1.0 {
-                            el.opacity(1.0 - delta).child(outgoing_preview.clone())
+                            let child = match outgoing_mode {
+                                MarkdownMode::Preview => preview
+                                    .as_ref()
+                                    .map(|p| p.clone().into_any_element())
+                                    .unwrap_or_else(|| editor.clone().into_any_element()),
+                                MarkdownMode::LiveEdit => live_editor
+                                    .as_ref()
+                                    .map(|l| l.clone().into_any_element())
+                                    .unwrap_or_else(|| editor.clone().into_any_element()),
+                                MarkdownMode::Source => editor.clone().into_any_element(),
+                            };
+                            el.opacity(1.0 - delta).child(child)
                         } else {
                             el
                         }
                     },
                 )
                 .into_any_element()
-        })
-    } else {
-        None
-    };
+        });
 
     div()
         .relative()
@@ -1591,20 +1718,46 @@ mod tests {
         click(cx, "editor-markdown-mode-button");
         draw(cx);
         assert!(cx.debug_bounds("work-editor-markdown-preview").is_none());
+        assert!(cx.debug_bounds("work-editor-markdown-live-edit").is_some());
         rig.shell.read_with(cx, |shell, cx| {
             let tab = shell.editors.model.find(&md_id).unwrap();
             assert_eq!(tab.markdown_mode, super::MarkdownMode::LiveEdit);
-            assert!(
-                shell.editors.views[&md_id]
-                    .editor
-                    .read(cx)
-                    .markdown_live_preview()
+            let live = shell.editors.views[&md_id]
+                .live_editor
+                .as_ref()
+                .expect("live editor mounted");
+            assert_eq!(live.read(cx).content(), "# Updated\n");
+        });
+
+        // Clicking the rendered block in MarkdownLiveEditor opens it inline, marks tab dirty on edit, and updates CodeEditor buffer.
+        click(cx, "md-live-block-0");
+        assert!(cx.debug_bounds("md-live-active-0").is_some());
+        rig.shell.update(cx, |shell, cx| {
+            let live = shell.editors.views[&md_id]
+                .live_editor
+                .as_ref()
+                .expect("live editor mounted")
+                .clone();
+            live.update(cx, |ed, cx| {
+                ed.active_editor()
+                    .update(cx, |area, cx| area.set_text_in_place("# Live Edited", cx));
+                ed.commit_active_block(cx);
+            });
+        });
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, cx| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert!(tab.dirty);
+            assert_eq!(
+                shell.editors.views[&md_id].editor.read(cx).text(),
+                "# Live Edited\n"
             );
         });
 
         // 3rd click: Live Edit -> Source.
         click(cx, "editor-markdown-mode-button");
         draw(cx);
+        assert!(cx.debug_bounds("work-editor-markdown-live-edit").is_none());
         rig.shell.read_with(cx, |shell, cx| {
             let tab = shell.editors.model.find(&md_id).unwrap();
             assert_eq!(tab.markdown_mode, super::MarkdownMode::Source);

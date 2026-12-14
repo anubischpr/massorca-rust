@@ -44,10 +44,10 @@ pub use question::{QuestionOption, QuestionRow, QuestionState, format_question_a
 pub use selectable::{
     BubbleColors, DocShaped, FileClickHandler, MdBlock, MdInline, MdListItem, MdStyle, MdTable,
     MessageBubbleTone, NoPills, ParseMode, ParseMode as DocParseMode, ParsedMarkdown, PillParser,
-    QuoteBannerProps, SelectableMessage, SelectableMessageConfig, SelectionExcerpt, TableAlign,
-    attach_actions_bounds_probe, bubble_colors, clamp_preview, decode_file_url,
-    message_copy_reply_actions, parse_markdown, parse_plain_with_pills, quote_banner_view,
-    quoted_markdown_block, selection_pill_overlay,
+    PlainClickHandler, QuoteBannerProps, SelectableMessage, SelectableMessageConfig,
+    SelectionExcerpt, TableAlign, attach_actions_bounds_probe, bubble_colors, clamp_preview,
+    decode_file_url, message_copy_reply_actions, parse_markdown, parse_plain_with_pills,
+    quote_banner_view, quoted_markdown_block, selection_pill_overlay,
 };
 
 /// Compact reference to an earlier transcript row attached to a user message.

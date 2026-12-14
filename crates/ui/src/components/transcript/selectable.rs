@@ -2972,6 +2972,9 @@ struct CachedDocShaped {
 /// Callback invoked when a clickable file inline pill is clicked inside a [`SelectableMessage`].
 pub type FileClickHandler = Rc<dyn Fn(String, Option<u32>, &mut Window, &mut App)>;
 
+/// Callback invoked on a plain click (without drag selection, link, or pill target) inside a [`SelectableMessage`].
+pub type PlainClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Configuration for creating a [`SelectableMessage`] entity.
 pub struct SelectableMessageConfig {
     pub id: ElementId,
@@ -3035,6 +3038,7 @@ pub struct SelectableMessage {
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     on_selection_change: Rc<dyn Fn(&mut App)>,
     on_file_click: Option<FileClickHandler>,
+    on_plain_click: Option<PlainClickHandler>,
     on_shape: Option<fn()>,
 }
 
@@ -3103,6 +3107,7 @@ impl SelectableMessage {
             active_selection: config.active_selection,
             on_selection_change: config.on_selection_change,
             on_file_click: None,
+            on_plain_click: None,
             on_shape: config.on_shape,
         }
     }
@@ -3206,6 +3211,10 @@ impl SelectableMessage {
 
     pub fn set_on_file_click(&mut self, handler: Option<FileClickHandler>) {
         self.on_file_click = handler;
+    }
+
+    pub fn set_on_plain_click(&mut self, handler: Option<PlainClickHandler>) {
+        self.on_plain_click = handler;
     }
 
     pub fn code_block_count(&self) -> usize {
@@ -3579,6 +3588,8 @@ impl SelectableMessage {
                     self.open_clicked_link(&url, cx);
                 } else if let Some(target) = self.clickable_pill_at(event.position) {
                     self.open_clicked_pill(target, window, cx);
+                } else if let Some(handler) = self.on_plain_click.clone() {
+                    handler(window, cx);
                 }
             }
             if !self.buffer.selected().is_empty() {
