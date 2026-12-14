@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Styled, StyledText, WeakEntity, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, CursorStyle, DragMoveEvent, EmptyView, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Styled, StyledText, WeakEntity, div, prelude::*, px,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -40,6 +41,30 @@ use crate::service::StoreState;
 
 const OVERVIEW_COMPACT_LIMIT: usize = 6;
 const PROGRESS_TRACK_WIDTH: f32 = 36.0;
+const GOAL_BODY_DEFAULT_HEIGHT: f32 = 120.0;
+const GOAL_BODY_MIN_HEIGHT: f32 = 56.0;
+const GOAL_BODY_MAX_HEIGHT: f32 = 480.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GoalResizeDrag {
+    start_y: f32,
+    start_height: f32,
+}
+
+#[derive(Clone, Debug)]
+struct SwarmGoalResizeDrag(String);
+
+fn default_goal_body_height(goal: &str) -> f32 {
+    let wrapped_lines: usize = goal
+        .lines()
+        .map(|line| {
+            let chars = line.chars().count();
+            if chars == 0 { 1 } else { chars.div_ceil(44) }
+        })
+        .sum::<usize>()
+        .max(1);
+    ((wrapped_lines as f32) * 18.0 + 12.0).clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_DEFAULT_HEIGHT)
+}
 
 /// Active tab inside the Work panel's Workspace Swarm view (`Overview | Board | Members`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +114,8 @@ pub(super) struct WorkPanelSwarmState {
     watching_sessions: BTreeSet<String>,
     dismissed_missions: BTreeSet<String>,
     seen_board_seq: BTreeMap<String, i64>,
+    goal_heights: BTreeMap<String, f32>,
+    goal_resize_drag: Option<GoalResizeDrag>,
 }
 
 impl WorkPanelSwarmState {
@@ -113,6 +140,25 @@ impl WorkPanelSwarmState {
 
     pub(super) fn clear_inspecting(&mut self, mission_id: &str) {
         self.inspecting_member.remove(mission_id);
+    }
+
+    pub(super) fn goal_body_height(&self, mission_id: &str, goal: &str) -> f32 {
+        self.goal_heights
+            .get(mission_id)
+            .copied()
+            .unwrap_or_else(|| default_goal_body_height(goal))
+            .clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_MAX_HEIGHT)
+    }
+
+    pub(super) fn set_goal_body_height(&mut self, mission_id: &str, height: f32) {
+        self.goal_heights.insert(
+            mission_id.to_owned(),
+            height.clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_MAX_HEIGHT),
+        );
+    }
+
+    pub(super) fn reset_goal_body_height(&mut self, mission_id: &str) {
+        self.goal_heights.remove(mission_id);
     }
 }
 
@@ -257,6 +303,9 @@ impl Shell {
             .retain(|id| active_mission_ids.contains(id));
         self.work_panel_swarm
             .seen_board_seq
+            .retain(|id, _| active_mission_ids.contains(id));
+        self.work_panel_swarm
+            .goal_heights
             .retain(|id, _| active_mission_ids.contains(id));
         if let Some(workspace) = self.model.current_workspace().map(str::to_owned)
             && let Some(mission_id) = self
@@ -447,6 +496,7 @@ impl Shell {
                 .into_any_element()
         };
 
+        let shell_drag = shell.clone();
         div()
             .debug_selector(|| "workspace-swarm-panel".to_owned())
             .flex_1()
@@ -455,6 +505,22 @@ impl Shell {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drag_move::<SwarmGoalResizeDrag>(
+                move |event: &DragMoveEvent<SwarmGoalResizeDrag>, _, cx| {
+                    let mission_id = event.drag(cx).0.clone();
+                    let y = f32::from(event.event.position.y);
+                    let _ = shell_drag.update(cx, |shell, cx| {
+                        let Some(drag) = shell.work_panel_swarm.goal_resize_drag else {
+                            return;
+                        };
+                        let next = drag.start_height + (y - drag.start_y);
+                        shell
+                            .work_panel_swarm
+                            .set_goal_body_height(&mission_id, next);
+                        cx.notify();
+                    });
+                },
+            )
             .child(header)
             .child(body)
             .into_any_element()
@@ -487,29 +553,112 @@ impl Shell {
         } else {
             mission.title.clone()
         };
+        let has_goal = !mission.goal.trim().is_empty();
         let mut goal_card = div()
             .debug_selector(|| "workspace-swarm-goal-header".to_owned())
             .flex()
             .flex_col()
-            .gap(px(SPACE_1))
-            .p(px(SPACE_3))
             .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
+            .overflow_hidden()
             .child(
                 div()
+                    .px(px(SPACE_3))
+                    .pt(px(SPACE_3))
+                    .pb(px(if has_goal { SPACE_1 } else { SPACE_3 }))
                     .text_style(TYPE_BODY_STRONG)
                     .text_color(p.text.primary)
                     .child(title_text),
             );
-        if !mission.goal.trim().is_empty() {
-            goal_card = goal_card.child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.secondary)
-                    .child(mission.goal.clone()),
-            );
+        if has_goal {
+            let body_height = self
+                .work_panel_swarm
+                .goal_body_height(&mission.id, &mission.goal);
+            let resizing = self.work_panel_swarm.goal_resize_drag.is_some();
+            let shell_down = shell.clone();
+            let shell_up = shell.clone();
+            let shell_up_out = shell.clone();
+            let shell_dbl = shell.clone();
+            let dbl_mission = mission.id.clone();
+
+            let goal_body = div()
+                .debug_selector(|| "workspace-swarm-goal-body".to_owned())
+                .h(px(body_height))
+                .w_full()
+                .min_h_0()
+                .child(
+                    ScrollArea::new(format!("workspace-swarm-goal-scroll-{}", mission.id))
+                        .axis(ScrollAxis::Vertical)
+                        .child(
+                            div()
+                                .px(px(SPACE_3))
+                                .pb(px(SPACE_2))
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .child(mission.goal.clone()),
+                        ),
+                );
+
+            let resize_handle = div()
+                .id(format!("workspace-swarm-goal-resize-{}", mission.id))
+                .debug_selector(|| "workspace-swarm-goal-resize-handle".to_owned())
+                .h(px(12.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeUpDown)
+                .border_t_1()
+                .border_color(p.border.subtle)
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                    let y = f32::from(event.position.y);
+                    let _ = shell_down.update(cx, |shell, cx| {
+                        shell.work_panel_swarm.goal_resize_drag = Some(GoalResizeDrag {
+                            start_y: y,
+                            start_height: body_height,
+                        });
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let _ = shell_up.update(cx, |shell, cx| {
+                        shell.work_panel_swarm.goal_resize_drag = None;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let _ = shell_up_out.update(cx, |shell, cx| {
+                        shell.work_panel_swarm.goal_resize_drag = None;
+                        cx.notify();
+                    });
+                })
+                .on_drag(SwarmGoalResizeDrag(mission.id.clone()), |_, _, _, cx| {
+                    cx.new(|_| EmptyView)
+                })
+                .on_click(move |event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        let _ = shell_dbl.update(cx, |shell, cx| {
+                            shell.work_panel_swarm.reset_goal_body_height(&dbl_mission);
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(3.0))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(if resizing {
+                            p.accent.default
+                        } else {
+                            p.border.default
+                        }),
+                );
+
+            goal_card = goal_card.child(goal_body).child(resize_handle);
         }
         col = col.child(goal_card);
 
@@ -2573,6 +2722,147 @@ mod tests {
             probe_cx
                 .debug_bounds("workspace-swarm-summary-row-icon-mem-4-done")
                 .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn overview_goal_card_caps_long_instructions_and_resizes_via_drag_and_double_click(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord]))
+            .expect("agents");
+
+        let long_goal = (1..=30)
+            .map(|idx| format!("Line {idx}: Coordinate independent workers and run tests cleanly."))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let snap = WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: "m-goal".to_owned(),
+                workspace_id: "w1".to_owned(),
+                coordinator_session_id: "s-coord".to_owned(),
+                title: "Long instructions mission".to_owned(),
+                goal: long_goal,
+                status: WorkspaceSwarmMissionStatus::Active,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                closed_at_ms: None,
+            },
+            members: vec![WorkspaceSwarmMember {
+                id: "mem-coord".to_owned(),
+                mission_id: "m-goal".to_owned(),
+                name: "coordinator".to_owned(),
+                role: WorkspaceSwarmMemberRole::Coordinator,
+                session_id: Some("s-coord".to_owned()),
+                kind: Some("claude".to_owned()),
+                model: None,
+                effort: None,
+                task_title: None,
+                state: WorkspaceSwarmMemberState::Working,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            }],
+            messages: Vec::new(),
+            head_seq: 0,
+        };
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(snap),
+            })
+            .expect("swarm");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+        });
+        cx.run_until_parked();
+
+        struct GoalProbe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for GoalProbe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
+                let panel = self
+                    .shell
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m-goal", "s-coord", shell_weak, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| GoalProbe { shell: shell_weak });
+        draw(probe_cx);
+
+        let initial_bounds = probe_cx
+            .debug_bounds("workspace-swarm-goal-body")
+            .expect("goal body bounds");
+        assert_eq!(
+            f32::from(initial_bounds.size.height),
+            GOAL_BODY_DEFAULT_HEIGHT
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-overview-summary")
+                .is_some(),
+            "tasks summary card must remain immediately visible below compact goal box"
+        );
+
+        let handle = probe_cx
+            .debug_bounds("workspace-swarm-goal-resize-handle")
+            .expect("resize handle")
+            .center();
+        let target = gpui::point(handle.x, handle.y + px(80.0));
+        probe_cx.simulate_mouse_down(handle, MouseButton::Left, gpui::Modifiers::none());
+        probe_cx.simulate_mouse_move(
+            gpui::point(handle.x, handle.y + px(12.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        probe_cx.simulate_mouse_move(target, MouseButton::Left, gpui::Modifiers::none());
+        probe_cx.simulate_mouse_up(target, MouseButton::Left, gpui::Modifiers::none());
+        draw(probe_cx);
+
+        let grown_bounds = probe_cx
+            .debug_bounds("workspace-swarm-goal-body")
+            .expect("grown goal body");
+        assert_eq!(
+            f32::from(grown_bounds.size.height),
+            GOAL_BODY_DEFAULT_HEIGHT + 80.0
+        );
+
+        // Dragging past max and min bounds clamps properly.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell.work_panel_swarm.set_goal_body_height("m-goal", 900.0);
+            assert_eq!(
+                shell.work_panel_swarm.goal_body_height("m-goal", "x"),
+                GOAL_BODY_MAX_HEIGHT
+            );
+            shell.work_panel_swarm.set_goal_body_height("m-goal", 10.0);
+            assert_eq!(
+                shell.work_panel_swarm.goal_body_height("m-goal", "x"),
+                GOAL_BODY_MIN_HEIGHT
+            );
+            shell.work_panel_swarm.reset_goal_body_height("m-goal");
+            cx.notify();
+        });
+        draw(probe_cx);
+
+        let reset_bounds = probe_cx
+            .debug_bounds("workspace-swarm-goal-body")
+            .expect("reset goal body");
+        assert_eq!(
+            f32::from(reset_bounds.size.height),
+            GOAL_BODY_DEFAULT_HEIGHT
         );
     }
 }
