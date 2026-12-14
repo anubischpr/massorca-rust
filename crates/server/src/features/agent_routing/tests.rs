@@ -10,7 +10,7 @@ use massorca_protocol::methods::usage::{
 use super::{
     BotCandidate, KEPT_MS, KindCandidate, STALE_FALLBACK_UTILIZATION_PCT, TaskLevel, TaskProfile,
     TaskTier, decide_for_bots, decide_for_kinds, decide_for_kinds_with_loads,
-    select_model_and_effort,
+    decide_for_kinds_with_profile, select_model_and_effort,
 };
 
 const NOW: i64 = 1_000_000_000;
@@ -843,4 +843,154 @@ fn kind_offers_model_filters_declared_choices_and_authoritative_codex_listings()
         None,
         "gemini-4-neon"
     ));
+}
+
+#[test]
+fn rigorous_model_ranking_never_picks_gemma4_for_coding_and_respects_agent_tiers() {
+    use massorca_protocol::methods::agents::{AgentModel, ModelSource};
+
+    let model = |id: &str| AgentModel {
+        id: id.to_owned(),
+        label: id.strip_prefix("nan/").unwrap_or(id).to_owned(),
+        default: false,
+        efforts: None,
+        source: ModelSource::Discovered,
+        variants: Vec::new(),
+        default_effort: None,
+    };
+
+    // 1. Full live 11-model Gentle Shell catalog: alphabetical order puts nan/gemma4 third,
+    // yet Lightweight -> nan/deepseek-v4-flash, Balanced -> nan/glm5.3, Heavy -> nan/deepseek-v4-pro.
+    let gentle: KindDecl = KindDecl::from_json(include_str!(
+        "../../../../core-agents/kinds/gentle-shell.json"
+    ))
+    .expect("gentle-shell kind");
+    let full_pi = vec![
+        model("nan/deepseek-v4-flash"),
+        model("nan/deepseek-v4-pro"),
+        model("nan/gemma4"),
+        model("nan/glm5.3"),
+        model("nan/glm5.3-flash"),
+        model("nan/hy4"),
+        model("nan/kimi-k3.1-pro"),
+        model("nan/mimo-v2.6-flash"),
+        model("nan/qwen3.6"),
+        model("nan/qwen3.8-flash"),
+        model("nan/qwen3.8-max"),
+    ];
+    let light = TaskProfile::assess("summarize docs/README.md", Some("worker"), true);
+    let balanced = TaskProfile::assess(
+        "implement retry helper in src/retry.rs",
+        Some("worker"),
+        false,
+    );
+    let heavy = TaskProfile::assess(
+        "Implementa completamente SW-01 con código funcional y tests en tu worktree independiente.",
+        Some("worker"),
+        false,
+    );
+    assert_eq!(light.tier(), TaskTier::Lightweight);
+    assert_eq!(balanced.tier(), TaskTier::Balanced);
+    assert_eq!(heavy.tier(), TaskTier::Heavy);
+
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &full_pi, light, None, None),
+        (
+            Some("nan/deepseek-v4-flash".to_owned()),
+            Some("low".to_owned())
+        )
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &full_pi, balanced, None, None),
+        (Some("nan/glm5.3".to_owned()), Some("medium".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &full_pi, heavy, None, None),
+        (
+            Some("nan/deepseek-v4-pro".to_owned()),
+            Some("high".to_owned())
+        )
+    );
+
+    // 2. Full 4-model Codex declared catalog: Lightweight -> luna, Balanced -> terra, Heavy -> astra.
+    let codex: KindDecl =
+        KindDecl::from_json(include_str!("../../../../core-agents/kinds/codex.json"))
+            .expect("codex kind");
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&codex, &[], light, None, None),
+        (Some("gpt-6-luna".to_owned()), Some("low".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&codex, &[], balanced, None, None),
+        (Some("gpt-6.1-terra".to_owned()), Some("medium".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&codex, &[], heavy, None, None),
+        (Some("gpt-6.3-astra".to_owned()), Some("high".to_owned()))
+    );
+
+    // 3. Capability tier routing: absent gentle-shell (60%) must NOT beat Frontier agents (62-65%) on
+    // Heavy/Balanced writes, only winning Lightweight read-only exploration to save Frontier quota,
+    // and acting as failover when all Frontier agents hit >= 90% cutoff.
+    let snapshots = vec![
+        usage_ok("claude", "a1", vec![win(WindowKind::Session, 65.0)]),
+        usage_ok("codex", "a2", vec![win(WindowKind::Session, 62.0)]),
+    ];
+    let candidates = vec![
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+        kind_cand("gentle-shell", None),
+    ];
+
+    let (heavy_winner, _) = decide_for_kinds_with_profile(
+        &candidates,
+        "codex",
+        "claude",
+        &snapshots,
+        NOW,
+        &HashMap::new(),
+        Some((TaskTier::Heavy, false)),
+    )
+    .expect("heavy routed");
+    assert_eq!(heavy_winner.kind, "codex");
+
+    let (balanced_winner, _) = decide_for_kinds_with_profile(
+        &candidates,
+        "codex",
+        "claude",
+        &snapshots,
+        NOW,
+        &HashMap::new(),
+        Some((TaskTier::Balanced, false)),
+    )
+    .expect("balanced write routed");
+    assert_eq!(balanced_winner.kind, "codex");
+
+    let (light_winner, _) = decide_for_kinds_with_profile(
+        &candidates,
+        "codex",
+        "claude",
+        &snapshots,
+        NOW,
+        &HashMap::new(),
+        Some((TaskTier::Lightweight, true)),
+    )
+    .expect("lightweight read-only offloads to gentle-shell");
+    assert_eq!(light_winner.kind, "gentle-shell");
+
+    let exhausted = vec![
+        usage_ok("claude", "a1", vec![win(WindowKind::Session, 92.0)]),
+        usage_ok("codex", "a2", vec![win(WindowKind::Session, 95.0)]),
+    ];
+    let (failover_winner, _) = decide_for_kinds_with_profile(
+        &candidates,
+        "codex",
+        "claude",
+        &exhausted,
+        NOW,
+        &HashMap::new(),
+        Some((TaskTier::Heavy, false)),
+    )
+    .expect("gentle-shell still serves as failover when all Frontier agents exceed cutoff");
+    assert_eq!(failover_winner.kind, "gentle-shell");
 }

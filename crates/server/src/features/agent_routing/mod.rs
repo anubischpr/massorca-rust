@@ -33,8 +33,29 @@ pub(super) const CUTOFF_UTILIZATION_PCT: f64 = 90.0;
 pub(super) const STALE_FALLBACK_UTILIZATION_PCT: f64 = 60.0;
 /// Maximum pressure shift (percentage points) applied from window reset horizon (`-5.0..=+5.0`).
 const RESET_HORIZON_WEIGHT_PCT: f64 = 10.0;
-/// Per-task pressure penalty (percentage points) to spread concurrent Swarm workers across subscriptions.
+/// Per-task pressure penalty (percentage points) to spread concurrent Swarm workers across Frontier labs.
 const BATCH_LOAD_PENALTY_PCT: f64 = 8.0;
+/// Higher per-task penalty for Secondary/host agents whose rate-limit telemetry is absent and often uncached.
+const SECONDARY_BATCH_LOAD_PENALTY_PCT: f64 = 16.0;
+/// Capability penalty for Secondary agents on Heavy tasks so Frontier labs always take them unless >= 90% cutoff.
+const SECONDARY_HEAVY_PENALTY_PCT: f64 = 35.0;
+/// Capability penalty for Secondary agents on non-read-only Balanced write tasks.
+const SECONDARY_WRITE_BALANCED_PENALTY_PCT: f64 = 22.0;
+/// Modest capability penalty for Secondary agents on read-only Balanced tasks (e.g. verification/review).
+const SECONDARY_READONLY_BALANCED_PENALTY_PCT: f64 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentTier {
+    Frontier,
+    Secondary,
+}
+
+fn agent_tier(kind: &str) -> AgentTier {
+    match kind {
+        "claude" | "codex" | "antigravity" => AgentTier::Frontier,
+        _ => AgentTier::Secondary,
+    }
+}
 
 const MINUTE_MS: i64 = 60_000;
 const SESSION_WINDOW_MS: i64 = 300 * MINUTE_MS;
@@ -273,8 +294,21 @@ impl TaskProfile {
         } else {
             non_empty_lines >= 3 || prompt.len() >= 450
         };
+        let full_impl_phrases = [
+            "implementa completamente",
+            "implement completely",
+            "full implementation",
+            "implementación completa",
+            "implementacion completa",
+            "código funcional y tests",
+            "codigo funcional y tests",
+            "functional code and tests",
+            "worktree independiente",
+            "independent worktree",
+        ];
         let complexity = if has_any(&high_complexity_cues)
             || contains_any(&["root cause", "end-to-end", "state machine"])
+            || (!read_only && contains_any(&full_impl_phrases))
             || multi_clause
         {
             TaskLevel::High
@@ -570,6 +604,36 @@ pub(super) fn route_agent_delegate_smart_with_brief(
     role: Option<&str>,
     exclude_kinds: &[&str],
 ) -> Result<DelegatedSelection, ErrorBody> {
+    route_agent_delegate_smart_with_profile(
+        agents,
+        store,
+        params,
+        assessment_text,
+        snapshots,
+        now_ms,
+        role,
+        exclude_kinds,
+        None,
+    )
+}
+
+/// [`route_agent_delegate_smart_with_brief`] accepting an optional precomputed [`TaskProfile`] override (e.g. from
+/// Workspace Swarm's semantic brief classifier) so kind selection uses the exact same tier as model selection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares delegation routing entry point with explicit Swarm TaskProfile override"
+)]
+pub(super) fn route_agent_delegate_smart_with_profile(
+    agents: &Agents,
+    store: &Store,
+    params: &AgentDelegateParams,
+    assessment_text: &str,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    role: Option<&str>,
+    exclude_kinds: &[&str],
+    profile_override: Option<TaskProfile>,
+) -> Result<DelegatedSelection, ErrorBody> {
     let pool = agents.delegable_kinds(params).map_err(ErrorBody::from)?;
     let default = default_kind(store)?;
     let candidates: Vec<KindCandidate> = pool
@@ -601,21 +665,23 @@ pub(super) fn route_agent_delegate_smart_with_brief(
     } else {
         candidates
     };
+    let profile = profile_override
+        .unwrap_or_else(|| TaskProfile::assess(assessment_text, role, params.read_only));
     let loads = compute_active_loads(agents, store, &params.parent);
-    let (_, mut decision) = decide_for_kinds_with_loads(
+    let (_, mut decision) = decide_for_kinds_with_profile(
         &candidates,
         &pool.parent_kind,
         &default,
         snapshots,
         now_ms,
         &loads,
+        Some((profile.tier(), params.read_only)),
     )?;
     let reservation = KindReservation::acquire(&decision.chosen_kind);
     let winner_account = candidates
         .iter()
         .find(|c| c.kind == decision.chosen_kind)
         .and_then(|c| c.account.as_deref());
-    let profile = TaskProfile::assess(assessment_text, role, params.read_only);
     let (model, effort) = match agents.declared_kind(&decision.chosen_kind) {
         Ok(decl) => select_model_and_effort_for_agents(
             agents,
@@ -709,13 +775,14 @@ pub(super) fn route_swarm_worker(
         .collect();
     let default = default_kind(store)?;
     if !candidates.is_empty()
-        && let Ok((winner, _decision)) = decide_for_kinds_with_loads(
+        && let Ok((winner, _decision)) = decide_for_kinds_with_profile(
             &candidates,
             fallback_kind,
             &default,
             snapshots,
             now_ms,
             batch_loads,
+            Some((tier, read_only)),
         )
     {
         let winner_account = candidates
@@ -807,13 +874,14 @@ pub(super) fn route_swarm_worker_views(
         })
         .collect();
     if !candidates.is_empty()
-        && let Ok((winner, _)) = decide_for_kinds_with_loads(
+        && let Ok((winner, _)) = decide_for_kinds_with_profile(
             &candidates,
             fallback_kind,
             fallback_kind,
             snapshots,
             now_ms,
             batch_loads,
+            Some((tier, read_only)),
         )
         && let Some(kind_view) = pool.iter().find(|k| k.id == winner.kind)
     {
@@ -964,6 +1032,15 @@ fn has_model_token(id: &str, label: &str, keywords: &[&str]) -> bool {
         .any(|token| !token.is_empty() && keywords.contains(&token))
 }
 
+fn has_model_prefix(id: &str, label: &str, prefixes: &[&str]) -> bool {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_label = label.to_ascii_lowercase();
+    lower_id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .chain(lower_label.split(|c: char| !c.is_ascii_alphanumeric()))
+        .any(|token| !token.is_empty() && prefixes.iter().any(|prefix| token.starts_with(prefix)))
+}
+
 fn is_lightweight_model(id: &str, label: &str, efforts: Option<&[String]>) -> bool {
     if efforts.is_some_and(|list| list.is_empty()) {
         return true;
@@ -972,9 +1049,9 @@ fn is_lightweight_model(id: &str, label: &str, efforts: Option<&[String]>) -> bo
         id,
         label,
         &[
-            "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast",
+            "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast", "hy4",
         ],
-    )
+    ) || has_model_prefix(id, label, &["gemma", "mimo"])
 }
 
 fn is_heavy_model(id: &str, label: &str) -> bool {
@@ -987,6 +1064,84 @@ fn is_heavy_model(id: &str, label: &str) -> bool {
     )
 }
 
+fn model_rank(
+    id: &str,
+    label: &str,
+    is_default: bool,
+    efforts: Option<&[String]>,
+    tier: TaskTier,
+) -> u8 {
+    let has = |tokens: &[&str]| has_model_token(id, label, tokens);
+    let has_prefix = |prefixes: &[&str]| has_model_prefix(id, label, prefixes);
+    let lightweight = is_lightweight_model(id, label, efforts);
+    let heavy = is_heavy_model(id, label);
+    let fable = has(&["fable"]);
+    let gemini_flash = has_prefix(&["gemini"]) && has(&["flash"]);
+    let primary_flash = has(&["haiku", "luna"])
+        || (!has_prefix(&["mimo"])
+            && (gemini_flash || (has_prefix(&["deepseek", "qwen", "glm"]) && has(&["flash"]))));
+    let secondary_flash = has(&["sol", "mini", "nano", "lite", "fast"])
+        || efforts.is_some_and(|list| list.is_empty());
+    let strong_balanced =
+        !lightweight && (has(&["sonnet", "terra", "carbon"]) || (!heavy && has_prefix(&["glm"])));
+
+    match tier {
+        TaskTier::Heavy => {
+            if (!fable && has(&["opus"]))
+                || has(&["astra", "neon"])
+                || (has_prefix(&["deepseek"]) && has(&["pro"]))
+            {
+                0
+            } else if (has_prefix(&["kimi"]) && has(&["pro"]))
+                || has(&["hydrogen"])
+                || (has_prefix(&["qwen"]) && has(&["max"]))
+            {
+                1
+            } else if heavy && !fable {
+                2
+            } else if fable {
+                3
+            } else if strong_balanced || (!lightweight && !heavy && has_prefix(&["qwen"])) {
+                4
+            } else if !lightweight {
+                5
+            } else {
+                9
+            }
+        }
+        TaskTier::Balanced => {
+            if is_default && !lightweight && !fable {
+                0
+            } else if strong_balanced {
+                1
+            } else if !lightweight && !heavy && has_prefix(&["qwen"]) {
+                2
+            } else if !lightweight && !heavy {
+                3
+            } else if heavy && !fable {
+                4
+            } else if fable {
+                5
+            } else {
+                9
+            }
+        }
+        TaskTier::Lightweight => {
+            if primary_flash {
+                0
+            } else if secondary_flash && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+                1
+            } else if !heavy && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+                2
+            } else if has_prefix(&["gemma", "mimo"]) || has(&["hy4"]) {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+
 fn choose_model_from_choices<T>(
     choices: &[T],
     tier: TaskTier,
@@ -995,32 +1150,22 @@ fn choose_model_from_choices<T>(
     default: impl Fn(&T) -> bool,
     efforts: impl Fn(&T) -> Option<&[String]>,
 ) -> Option<&T> {
-    if choices.is_empty() {
-        return None;
-    }
-    let default_choice = choices.iter().find(|c| default(c));
-    match tier {
-        TaskTier::Lightweight => choices
-            .iter()
-            .find(|c| is_lightweight_model(id(c), label(c), efforts(c)))
-            .or_else(|| choices.iter().find(|c| !is_heavy_model(id(c), label(c))))
-            .or(default_choice)
-            .or_else(|| choices.last()),
-        TaskTier::Balanced => default_choice
-            .or_else(|| {
-                choices.iter().find(|c| {
-                    !is_lightweight_model(id(c), label(c), efforts(c))
-                        && !is_heavy_model(id(c), label(c))
-                })
-            })
-            .or_else(|| choices.first()),
-        TaskTier::Heavy => choices
-            .iter()
-            .find(|c| is_heavy_model(id(c), label(c)) && id(c) != "fable")
-            .or_else(|| choices.iter().find(|c| is_heavy_model(id(c), label(c))))
-            .or(default_choice)
-            .or_else(|| choices.first()),
-    }
+    choices
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, choice)| {
+            (
+                model_rank(
+                    id(choice),
+                    label(choice),
+                    default(choice),
+                    efforts(choice),
+                    tier,
+                ),
+                *idx,
+            )
+        })
+        .map(|(_, choice)| choice)
 }
 
 fn pick_effort_from_levels(
@@ -1215,6 +1360,7 @@ pub(super) fn decide_for_kinds(
     Ok(decision)
 }
 
+#[cfg(test)]
 fn decide_for_kinds_with_loads(
     candidates: &[KindCandidate],
     parent_kind: &str,
@@ -1223,6 +1369,27 @@ fn decide_for_kinds_with_loads(
     now_ms: i64,
     batch_loads: &HashMap<String, usize>,
 ) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
+    decide_for_kinds_with_profile(
+        candidates,
+        parent_kind,
+        default_kind,
+        snapshots,
+        now_ms,
+        batch_loads,
+        None,
+    )
+}
+
+fn decide_for_kinds_with_profile(
+    candidates: &[KindCandidate],
+    parent_kind: &str,
+    default_kind: &str,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    task_context: Option<(TaskTier, bool)>,
+) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
+    let prefer_frontier = matches!(task_context, Some((TaskTier::Heavy, _) | (_, false)));
     let scored: Vec<ScoredCandidate> = candidates
         .iter()
         .map(|candidate| {
@@ -1234,11 +1401,11 @@ fn decide_for_kinds_with_loads(
                 None,
                 None,
                 0,
-                score_usage(usage, now_ms, load),
+                score_usage(usage, now_ms, load, &candidate.kind, task_context),
             )
         })
         .collect();
-    select_winner(scored, parent_kind, default_kind, false)
+    select_winner(scored, parent_kind, default_kind, false, prefer_frontier)
 }
 
 /// Pure routing decision over candidate teammate bots.
@@ -1259,11 +1426,11 @@ pub(super) fn decide_for_bots(
                 Some(candidate.bot.name.clone()),
                 Some(candidate.bot.clone()),
                 candidate.competence_matches,
-                score_usage(usage, now_ms, 0),
+                score_usage(usage, now_ms, 0, &candidate.bot.kind, None),
             )
         })
         .collect();
-    let (winner, decision) = select_winner(scored, parent_kind, default_kind, true)?;
+    let (winner, decision) = select_winner(scored, parent_kind, default_kind, true, false)?;
     let bot = winner.bot_row.expect("bot candidate always carries BotRow");
     Ok((bot, decision))
 }
@@ -1304,6 +1471,7 @@ fn select_winner(
     parent_kind: &str,
     default_kind: &str,
     with_bots: bool,
+    prefer_frontier: bool,
 ) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
     let mut eligible: Vec<ScoredCandidate> = Vec::new();
     let mut ineligible: Vec<ScoredCandidate> = Vec::new();
@@ -1314,15 +1482,22 @@ fn select_winner(
             ineligible.push(item);
         }
     }
-    eligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind));
-    ineligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind));
+    eligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier));
+    ineligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier));
 
     if eligible.is_empty() {
         return Err(no_eligible_agent_error(ineligible));
     }
 
     let winner = eligible[0].clone();
-    let tie_break_used = detect_tie_break(&eligible, &winner, parent_kind, default_kind, with_bots);
+    let tie_break_used = detect_tie_break(
+        &eligible,
+        &winner,
+        parent_kind,
+        default_kind,
+        with_bots,
+        prefer_frontier,
+    );
     let reason = build_reason(&winner, tie_break_used.as_deref());
 
     let mut all_candidates = eligible;
@@ -1349,9 +1524,18 @@ fn cmp_candidates(
     b: &ScoredCandidate,
     parent_kind: &str,
     default_kind: &str,
+    prefer_frontier: bool,
 ) -> Ordering {
     a.effective_pressure
         .total_cmp(&b.effective_pressure)
+        .then_with(|| {
+            if prefer_frontier {
+                (agent_tier(&a.kind) != AgentTier::Frontier)
+                    .cmp(&(agent_tier(&b.kind) != AgentTier::Frontier))
+            } else {
+                Ordering::Equal
+            }
+        })
         .then_with(|| (a.kind != parent_kind).cmp(&(b.kind != parent_kind)))
         .then_with(|| (a.kind != default_kind).cmp(&(b.kind != default_kind)))
         .then_with(|| a.kind.cmp(&b.kind))
@@ -1365,6 +1549,7 @@ fn detect_tie_break(
     parent_kind: &str,
     default_kind: &str,
     with_bots: bool,
+    prefer_frontier: bool,
 ) -> Option<String> {
     let tied: Vec<&ScoredCandidate> = sorted_eligible
         .iter()
@@ -1387,6 +1572,14 @@ fn detect_tie_break(
             return Some("competence".to_owned());
         }
         return Some("bot_name".to_owned());
+    }
+    if prefer_frontier
+        && agent_tier(&winner.kind) == AgentTier::Frontier
+        && tied
+            .iter()
+            .any(|other| agent_tier(&other.kind) != AgentTier::Frontier)
+    {
+        return Some("frontier_tier".to_owned());
     }
     if winner.kind == parent_kind && tied.iter().any(|other| other.kind != parent_kind) {
         return Some("parent_kind".to_owned());
@@ -1442,9 +1635,35 @@ pub(super) fn lookup_account_usage<'a>(
         .find(|usage| usage.kind == kind && usage.account == target)
 }
 
-/// Scores a single cached `AccountUsage` using remaining quota, reset horizon, and active batch load.
-fn score_usage(usage: Option<&AccountUsage>, now_ms: i64, batch_load: usize) -> Score {
-    let load_penalty = (batch_load as f64) * BATCH_LOAD_PENALTY_PCT;
+fn capability_penalty(kind: &str, task_context: Option<(TaskTier, bool)>) -> f64 {
+    let Some((tier, read_only)) = task_context else {
+        return 0.0;
+    };
+    if agent_tier(kind) == AgentTier::Frontier {
+        return 0.0;
+    }
+    match tier {
+        TaskTier::Heavy => SECONDARY_HEAVY_PENALTY_PCT,
+        TaskTier::Balanced if !read_only => SECONDARY_WRITE_BALANCED_PENALTY_PCT,
+        TaskTier::Balanced => SECONDARY_READONLY_BALANCED_PENALTY_PCT,
+        TaskTier::Lightweight => 0.0,
+    }
+}
+
+/// Scores a single cached `AccountUsage` using remaining quota, reset horizon, active batch load, and capability tier.
+fn score_usage(
+    usage: Option<&AccountUsage>,
+    now_ms: i64,
+    batch_load: usize,
+    kind: &str,
+    task_context: Option<(TaskTier, bool)>,
+) -> Score {
+    let per_load = match agent_tier(kind) {
+        AgentTier::Frontier => BATCH_LOAD_PENALTY_PCT,
+        AgentTier::Secondary if task_context.is_some() => SECONDARY_BATCH_LOAD_PENALTY_PCT,
+        AgentTier::Secondary => BATCH_LOAD_PENALTY_PCT,
+    };
+    let load_penalty = (batch_load as f64) * per_load + capability_penalty(kind, task_context);
     let Some(usage) = usage else {
         return fallback_score(
             "no cached usage reading; using 60.0% absent fallback",

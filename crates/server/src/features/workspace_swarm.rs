@@ -585,6 +585,8 @@ pub(super) fn assess_swarm_task_profile(
     use agent_routing::{TaskLevel, TaskProfile};
 
     let cleaned = strip_swarm_brief_boilerplate(brief);
+    let cleaned_len = cleaned.len();
+    let cleaned_lines = cleaned.lines().filter(|l| !l.trim().is_empty()).count();
     let combined = match task_title.map(str::trim).filter(|t| !t.is_empty()) {
         Some(title) => format!("{title} {cleaned}"),
         None => cleaned,
@@ -640,18 +642,84 @@ pub(super) fn assess_swarm_task_profile(
         "deep architecture",
         "complex debugging",
     ];
-    let write_heavy_tokens = ["refactor", "refactorizar", "rewrite", "reescribir"];
+    let write_heavy_tokens = [
+        "refactor",
+        "refactorizar",
+        "rewrite",
+        "reescribir",
+        "integrar",
+        "integracion",
+        "integración",
+        "integration",
+        "backend",
+        "database",
+        "prisma",
+        "webhook",
+        "biometria",
+        "biometría",
+        "kyc",
+        "sdk",
+    ];
+    let write_heavy_phrases = [
+        "implementa completamente",
+        "implement completely",
+        "implementa todo",
+        "implement full",
+        "full implementation",
+        "implementación completa",
+        "implementacion completa",
+        "código funcional y tests",
+        "codigo funcional y tests",
+        "functional code and tests",
+        "worktree independiente",
+        "independent worktree",
+        "end-to-end",
+        "ficha de agente",
+    ];
+    let impl_action_tokens = [
+        "implement",
+        "implementa",
+        "implementar",
+        "build",
+        "construye",
+        "construir",
+        "desarrolla",
+        "desarrollar",
+    ];
+    let substantial_deliverable_tokens = [
+        "test",
+        "tests",
+        "pruebas",
+        "suite",
+        "worktree",
+        "endpoint",
+        "endpoints",
+        "service",
+        "servicio",
+        "servicios",
+        "module",
+        "modulo",
+        "módulo",
+        "api",
+        "ui",
+        "frontend",
+    ];
+    let is_substantial_write = !read_only
+        && !role.eq_ignore_ascii_case("verifier")
+        && has_any(&impl_action_tokens)
+        && (has_any(&substantial_deliverable_tokens) || cleaned_len >= 280 || cleaned_lines >= 4);
 
     let is_heavy = has_any(&heavy_tokens)
         || contains_any(&heavy_phrases)
-        || (!read_only && has_any(&write_heavy_tokens));
+        || (!read_only && (has_any(&write_heavy_tokens) || contains_any(&write_heavy_phrases)))
+        || is_substantial_write;
 
     if is_heavy {
         return TaskProfile {
             complexity: TaskLevel::High,
             error_impact: TaskLevel::Medium,
-            verifiability: TaskLevel::Medium,
-            ambiguity: TaskLevel::Medium,
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
         };
     }
 
@@ -989,7 +1057,7 @@ async fn add_handler(
             let mut last_error: Option<ErrorBody> = None;
             for _ in 0..4 {
                 let excluded_refs: Vec<&str> = excluded.iter().map(String::as_str).collect();
-                let selection = agent_routing::route_agent_delegate_smart_with_brief(
+                let selection = agent_routing::route_agent_delegate_smart_with_profile(
                     &agents,
                     &store,
                     &base_params,
@@ -998,6 +1066,7 @@ async fn add_handler(
                     now_ms(),
                     Some(role_str),
                     &excluded_refs,
+                    Some(swarm_profile),
                 )?;
                 let mut attempt = base_params.clone();
                 let picked_kind = selection.decision.chosen_kind.clone();
@@ -2859,6 +2928,17 @@ massorca swarm post $msg";
         );
         assert_eq!(arch_model.as_deref(), Some("opus"));
         assert_eq!(arch_effort.as_deref(), Some("high"));
+
+        // Full SW-xx implementation briefs in clean swarm format MUST escalate to Heavy + high effort
+        // (and choose codex/claude Frontier rather than gentle-shell + gemma4).
+        let sw01_profile = assess_swarm_task_profile(
+            "Implementa completamente SW-01 con código funcional y tests en tu worktree independiente. Lee docs/identia/PLAN-SWARM-IDENTIA.md, implementation/swarm/agents/SW-01*.md y file-ownership.md",
+            Some("Implement SW-01"),
+            "worker",
+            false,
+        );
+        assert_eq!(sw01_profile.tier(), agent_routing::TaskTier::Heavy);
+        assert_eq!(sw01_profile.desired_effort(), "high");
 
         // Explicit "auto" is normalized to omitted so smart selection runs.
         assert_eq!(normalize_optional_selector(Some("auto".to_owned())), None);
