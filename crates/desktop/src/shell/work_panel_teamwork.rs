@@ -3,11 +3,12 @@
 //! lifecycle controls (Pause, Resume, Rotate, Cancel), Decision Gate / blocking `ask` approval
 //! cards, live Board messaging, and Artifact inspection.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Styled, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, CursorStyle, DragMoveEvent, EmptyView, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use massorca_protocol::methods::orchestration::{
     ArtifactKind, DispatchStatus, GateResolveParams, GateStatus, GateType, IntegrityMode,
@@ -23,10 +24,10 @@ use massorca_ui::components::segmented_control::{
 };
 use massorca_ui::components::text_field::TextField;
 use massorca_ui::tokens::{
-    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
-    TYPE_MONO_SM,
+    RADIUS_FULL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
+    TYPE_CAPTION, TYPE_MONO_SM,
 };
-use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 use super::Shell;
 use crate::model::regions::Region;
@@ -34,6 +35,31 @@ use crate::model::work_panel::{TeamworkTab, workspace_teamwork_tabs};
 use crate::service::{StoreState, TeamworkSnapshot};
 
 const OVERVIEW_RECENT_MESSAGES: usize = 5;
+const GOAL_BODY_DEFAULT_HEIGHT: f32 = 96.0;
+const GOAL_BODY_MIN_HEIGHT: f32 = 56.0;
+const GOAL_BODY_MAX_HEIGHT: f32 = 480.0;
+const PROGRESS_TRACK_WIDTH: f32 = 56.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TeamworkGoalResizeDragState {
+    start_y: f32,
+    start_height: f32,
+}
+
+#[derive(Clone, Debug)]
+struct TeamworkGoalResizeDrag(String);
+
+fn default_goal_body_height(goal: &str) -> f32 {
+    let wrapped_lines: usize = goal
+        .lines()
+        .map(|line| {
+            let chars = line.chars().count();
+            if chars == 0 { 1 } else { chars.div_ceil(44) }
+        })
+        .sum::<usize>()
+        .max(1);
+    ((wrapped_lines as f32) * 18.0 + 12.0).clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_DEFAULT_HEIGHT)
+}
 
 /// Active sub-tab inside a Teamwork Run panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,10 +119,13 @@ pub(super) struct WorkPanelTeamworkState {
     dismissed_runs: BTreeSet<String>,
     pub(super) selected_run_on_page: Option<String>,
     selected_artifact: BTreeMap<String, String>,
-    gate_note_inputs: BTreeMap<String, Entity<TextField>>,
-    board_inputs: BTreeMap<String, Entity<TextField>>,
+    gate_note_inputs: BTreeMap<String, gpui::Entity<TextField>>,
+    board_inputs: BTreeMap<String, gpui::Entity<TextField>>,
     busy_runs: BTreeSet<String>,
     action_error: Option<String>,
+    goal_heights: BTreeMap<String, f32>,
+    goal_resize_drag: Option<TeamworkGoalResizeDragState>,
+    toggled_sections: BTreeSet<String>,
 }
 
 impl WorkPanelTeamworkState {
@@ -115,6 +144,35 @@ impl WorkPanelTeamworkState {
     pub(super) fn set_selected_artifact(&mut self, run_id: &str, artifact_id: String) {
         self.selected_artifact
             .insert(run_id.to_owned(), artifact_id);
+    }
+
+    pub(super) fn goal_body_height(&self, run_id: &str, goal: &str) -> f32 {
+        self.goal_heights
+            .get(run_id)
+            .copied()
+            .unwrap_or_else(|| default_goal_body_height(goal))
+            .clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_MAX_HEIGHT)
+    }
+
+    pub(super) fn set_goal_body_height(&mut self, run_id: &str, height: f32) {
+        self.goal_heights.insert(
+            run_id.to_owned(),
+            height.clamp(GOAL_BODY_MIN_HEIGHT, GOAL_BODY_MAX_HEIGHT),
+        );
+    }
+
+    pub(super) fn reset_goal_body_height(&mut self, run_id: &str) {
+        self.goal_heights.remove(run_id);
+    }
+
+    pub(super) fn is_section_collapsed(&self, key: &str, default_collapsed: bool) -> bool {
+        default_collapsed ^ self.toggled_sections.contains(key)
+    }
+
+    pub(super) fn toggle_section(&mut self, key: String) {
+        if !self.toggled_sections.remove(&key) {
+            self.toggled_sections.insert(key);
+        }
     }
 }
 
@@ -153,6 +211,9 @@ impl Shell {
         self.work_panel_teamwork
             .dismissed_runs
             .retain(|id| run_set.contains(id));
+        self.work_panel_teamwork
+            .goal_heights
+            .retain(|id, _| run_set.contains(id));
 
         for run_id in run_ids {
             self.work_panel_teamwork
@@ -482,6 +543,7 @@ impl Shell {
             TeamworkPanelTab::Artifacts => self.render_artifacts_tab(snapshot, &shell, &theme),
         });
 
+        let shell_drag = shell.clone();
         div()
             .debug_selector(move || format!("teamwork-run-view-{}", snapshot.run.id))
             .flex_1()
@@ -490,6 +552,22 @@ impl Shell {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drag_move::<TeamworkGoalResizeDrag>(
+                move |event: &DragMoveEvent<TeamworkGoalResizeDrag>, _, cx| {
+                    let run_id = event.drag(cx).0.clone();
+                    let y = f32::from(event.event.position.y);
+                    let _ = shell_drag.update(cx, |shell, cx| {
+                        let Some(drag) = shell.work_panel_teamwork.goal_resize_drag else {
+                            return;
+                        };
+                        let next = drag.start_height + (y - drag.start_y);
+                        shell
+                            .work_panel_teamwork
+                            .set_goal_body_height(&run_id, next);
+                        cx.notify();
+                    });
+                },
+            )
             .child(header)
             .child(subbar)
             .child(
@@ -640,76 +718,591 @@ impl Shell {
         shell: &WeakEntity<Shell>,
         theme: &Theme,
     ) -> AnyElement {
-        let p = theme.palette;
-        let completed_milestones = snapshot
-            .milestones
-            .iter()
-            .filter(|m| m.status == MilestoneStatus::Completed)
-            .count();
-        let completed_tasks = snapshot
-            .tasks
-            .iter()
-            .filter(|t| t.status == RunTaskStatus::Completed)
-            .count();
-        let active_dispatches = snapshot
-            .dispatches
-            .iter()
-            .filter(|d| matches!(d.status, DispatchStatus::Starting | DispatchStatus::Running))
-            .count();
+        let mut col = div().flex().flex_col().gap(px(SPACE_3));
 
-        let stats = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(SPACE_2))
-            .child(stat_card(
-                "Milestones",
-                format!("{completed_milestones}/{}", snapshot.milestones.len()),
-                theme,
-            ))
-            .child(stat_card(
-                "Tasks",
-                format!("{completed_tasks}/{}", snapshot.tasks.len()),
-                theme,
-            ))
-            .child(stat_card(
-                "Active Workers",
-                active_dispatches.to_string(),
-                theme,
-            ))
-            .child(stat_card(
-                "Pending Gates",
-                snapshot.pending_gates_count().to_string(),
-                theme,
-            ));
-
-        let mut col = div().flex().flex_col().gap(px(SPACE_3)).child(stats);
+        // 1. Pinned pending gates (Teamwork-native priority above Goal/Running)
         let pending = snapshot.pending_gates();
         if !pending.is_empty() {
-            col = col.child(section_heading("Action Required", theme));
+            let mut gates_section = div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(section_heading("Action Required", theme));
             for gate in pending {
-                col = col.child(self.render_gate_card(&snapshot.run.id, gate, busy, shell, theme));
+                gates_section = gates_section.child(self.render_gate_card(
+                    &snapshot.run.id,
+                    gate,
+                    busy,
+                    shell,
+                    theme,
+                ));
             }
+            col = col.child(gates_section);
         }
 
-        col = col.child(section_heading("Recent Board Activity", theme));
-        if snapshot.messages.is_empty() {
-            col = col.child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.tertiary)
-                    .child("No Teamwork messages posted yet."),
-            );
-        } else {
+        // 2. Scrollable + drag-resizable Goal card
+        col = col.child(self.render_teamwork_goal_card(snapshot, shell, theme));
+
+        // 3. Dedicated Running card (active dispatches only)
+        col = col.child(render_teamwork_running_card(snapshot, shell, theme));
+
+        // 4. Collapsible Tasks done card (Waiting/Running visual, excludes Running items)
+        col = col.child(self.render_teamwork_tasks_done_card(snapshot, shell, theme));
+
+        // 5. Milestones & Waves (Swarm Threads pattern adapted inside Teamwork Milestones)
+        col = col.child(self.render_teamwork_overview_milestones(snapshot, shell, theme));
+
+        // 6. Recent Board Activity (shown when board has traffic)
+        if !snapshot.messages.is_empty() {
             let start = snapshot
                 .messages
                 .len()
                 .saturating_sub(OVERVIEW_RECENT_MESSAGES);
+            let mut activity = div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(section_heading("Recent Board Activity", theme));
             for msg in &snapshot.messages[start..] {
-                col = col.child(message_row(msg, theme));
+                activity = activity.child(message_row(msg, theme));
             }
+            col = col.child(activity);
         }
 
         col.into_any_element()
+    }
+
+    fn render_teamwork_goal_card(
+        &self,
+        snapshot: &TeamworkSnapshot,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let run = &snapshot.run;
+        let integrity = run.integrity_mode.unwrap_or_default();
+
+        let mut header_meta = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(Badge::tag(integrity_label(integrity)).tone(BadgeTone::Neutral));
+        if let Some(branch) = &run.integration_branch {
+            header_meta = header_meta.child(
+                Badge::tag(branch.clone())
+                    .glyph(IconName::GitBranch)
+                    .tone(BadgeTone::Info),
+            );
+        }
+        if let Some(plan_id) = plan_artifact_id(snapshot) {
+            let sh = shell.clone();
+            let rid = run.id.clone();
+            let aid = plan_id.to_owned();
+            header_meta = header_meta.child(
+                Button::new(format!("tw-goal-plan-{}", run.id), "View plan")
+                    .size(ButtonSize::Compact)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(move |_, cx| {
+                        let _ = sh.update(cx, |s, cx| {
+                            s.work_panel_teamwork
+                                .set_selected_artifact(&rid, aid.clone());
+                            s.work_panel_teamwork
+                                .set_tab(&rid, TeamworkPanelTab::Artifacts);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
+        let mut card = div()
+            .debug_selector(|| "teamwork-goal-card".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .border_b_1()
+                    .border_color(p.border.subtle)
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child("Goal"),
+                    )
+                    .child(header_meta),
+            );
+
+        if let Some(goal_text) = overview_goal_text(snapshot) {
+            let body_height = self
+                .work_panel_teamwork
+                .goal_body_height(&run.id, &goal_text);
+            let resizing = self.work_panel_teamwork.goal_resize_drag.is_some();
+            let shell_down = shell.clone();
+            let shell_up = shell.clone();
+            let shell_up_out = shell.clone();
+            let shell_dbl = shell.clone();
+            let dbl_run = run.id.clone();
+
+            let goal_body = div()
+                .debug_selector(|| "teamwork-goal-body".to_owned())
+                .h(px(body_height))
+                .w_full()
+                .min_h_0()
+                .child(
+                    ScrollArea::new(format!("teamwork-goal-scroll-{}", run.id))
+                        .axis(ScrollAxis::Vertical)
+                        .child(
+                            div()
+                                .px(px(SPACE_3))
+                                .py(px(SPACE_2))
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .child(goal_text),
+                        ),
+                );
+
+            let resize_handle = div()
+                .id(format!("teamwork-goal-resize-{}", run.id))
+                .debug_selector(|| "teamwork-goal-resize-handle".to_owned())
+                .h(px(12.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeUpDown)
+                .border_t_1()
+                .border_color(p.border.subtle)
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                    let y = f32::from(event.position.y);
+                    let _ = shell_down.update(cx, |shell, cx| {
+                        shell.work_panel_teamwork.goal_resize_drag =
+                            Some(TeamworkGoalResizeDragState {
+                                start_y: y,
+                                start_height: body_height,
+                            });
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let _ = shell_up.update(cx, |shell, cx| {
+                        shell.work_panel_teamwork.goal_resize_drag = None;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let _ = shell_up_out.update(cx, |shell, cx| {
+                        shell.work_panel_teamwork.goal_resize_drag = None;
+                        cx.notify();
+                    });
+                })
+                .on_drag(TeamworkGoalResizeDrag(run.id.clone()), |_, _, _, cx| {
+                    cx.new(|_| EmptyView)
+                })
+                .on_click(move |event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        let _ = shell_dbl.update(cx, |shell, cx| {
+                            shell.work_panel_teamwork.reset_goal_body_height(&dbl_run);
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(3.0))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(if resizing {
+                            p.accent.default
+                        } else {
+                            p.border.default
+                        }),
+                );
+
+            card = card.child(goal_body).child(resize_handle);
+        } else {
+            card = card.child(
+                div()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child("No plan or milestone goal recorded yet."),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_teamwork_tasks_done_card(
+        &self,
+        snapshot: &TeamworkSnapshot,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let run_id = &snapshot.run.id;
+        let section_key = format!("tasks-done-{run_id}");
+        let collapsed = self
+            .work_panel_teamwork
+            .is_section_collapsed(&section_key, false);
+
+        let total = snapshot.tasks.len();
+        let completed_count = snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.status == RunTaskStatus::Completed)
+            .count();
+        let running_count = snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.status == RunTaskStatus::Dispatched)
+            .count();
+        let (queued_tasks, completed_tasks) = non_running_overview_tasks(&snapshot.tasks);
+        let (summary_icon, summary_icon_color, summary_key) =
+            overview_summary_visual(snapshot, theme);
+        let fill_width = progress_fill_width(completed_count, total);
+
+        let mut parts = Vec::new();
+        if snapshot.pending_gates_count() > 0
+            || matches!(
+                snapshot.run.phase.unwrap_or_default(),
+                RunPhase::AwaitingPlanApproval | RunPhase::Paused
+            )
+        {
+            parts.push("waiting".to_owned());
+        }
+        if running_count > 0 {
+            parts.push(format!("{running_count} running"));
+        }
+        if !queued_tasks.is_empty() {
+            parts.push(format!("{} queued", queued_tasks.len()));
+        }
+        let breakdown = parts.join(" · ");
+
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let shell_toggle = shell.clone();
+        let toggle_key = section_key.clone();
+
+        let header = div()
+            .id(format!("tw-summary-toggle-{run_id}"))
+            .debug_selector(|| "teamwork-overview-summary".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    shell.work_panel_teamwork.toggle_section(toggle_key.clone());
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .debug_selector(move || format!("teamwork-summary-icon-{summary_key}"))
+                    .flex_none()
+                    .child(
+                        Icon::new(summary_icon)
+                            .size(IconSize::Small)
+                            .color(summary_icon_color),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_STRONG)
+                            .text_color(p.text.primary)
+                            .child(format!("{completed_count} of {total}")),
+                    )
+                    .child(
+                        div()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child("tasks done"),
+                    ),
+            )
+            .child(div().flex_1())
+            .when(!breakdown.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(breakdown),
+                )
+            })
+            .child(progress_track(fill_width, summary_icon_color, theme))
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
+
+        let mut card = div()
+            .debug_selector(|| "teamwork-overview-tasks-done".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
+
+        if !collapsed {
+            if queued_tasks.is_empty() && completed_tasks.is_empty() {
+                card = card.child(
+                    div()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .border_t_1()
+                        .border_color(p.border.subtle)
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("No queued or completed tasks yet."),
+                );
+            } else {
+                if !queued_tasks.is_empty() {
+                    card = card.child(subgroup_header("Queued & Blocked", theme));
+                    for task in queued_tasks {
+                        card =
+                            card.child(compact_task_row(task, &snapshot.dispatches, shell, theme));
+                    }
+                }
+                if !completed_tasks.is_empty() {
+                    card = card.child(subgroup_header("Completed", theme));
+                    for task in completed_tasks {
+                        card =
+                            card.child(compact_task_row(task, &snapshot.dispatches, shell, theme));
+                    }
+                }
+            }
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_teamwork_overview_milestones(
+        &self,
+        snapshot: &TeamworkSnapshot,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let mut milestones = snapshot.milestones.clone();
+        milestones.sort_by_key(|m| m.seq);
+
+        let mut section = div()
+            .debug_selector(|| "teamwork-overview-milestones".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .child(section_heading("Milestones & Waves", theme));
+
+        if milestones.is_empty() && snapshot.tasks.is_empty() {
+            return section
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("No milestones or tasks yet."),
+                )
+                .into_any_element();
+        }
+
+        for milestone in &milestones {
+            let m_tasks: Vec<&RunTask> = snapshot
+                .tasks
+                .iter()
+                .filter(|t| t.milestone_id.as_deref() == Some(milestone.id.as_str()))
+                .collect();
+            let key = format!("ms-{}", milestone.id);
+            let default_collapsed = milestone.status == MilestoneStatus::Completed;
+            let collapsed = self
+                .work_panel_teamwork
+                .is_section_collapsed(&key, default_collapsed);
+            let done_count = m_tasks
+                .iter()
+                .filter(|t| t.status == RunTaskStatus::Completed)
+                .count();
+            let total_count = m_tasks.len();
+            let (status_label, status_tone) = milestone_status_badge(milestone.status);
+            let dot_color: Hsla = match milestone.status {
+                MilestoneStatus::Completed => p.status.success_fg.into(),
+                MilestoneStatus::Failed => p.status.danger_fg.into(),
+                MilestoneStatus::Blocked => p.status.warning_fg.into(),
+                MilestoneStatus::Active | MilestoneStatus::Verifying => p.accent.default.into(),
+                _ => p.text.tertiary.into(),
+            };
+            let chevron = if collapsed {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            };
+            let sh = shell.clone();
+            let toggle_key = key.clone();
+
+            let mut header_left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(dot_color)
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child(format!("M{} · {}", milestone.seq, milestone.title)),
+                )
+                .child(Badge::tag(status_label).tone(status_tone));
+            if let Some(checkpoint) = &milestone.checkpoint_ref {
+                header_left = header_left.child(
+                    Badge::tag(checkpoint.clone())
+                        .glyph(IconName::GitBranch)
+                        .tone(BadgeTone::Neutral),
+                );
+            }
+
+            let header = div()
+                .id(format!("tw-ms-toggle-{}", milestone.id))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(10.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, _, cx| {
+                    let _ = sh.update(cx, |shell, cx| {
+                        shell.work_panel_teamwork.toggle_section(toggle_key.clone());
+                        cx.notify();
+                    });
+                })
+                .child(header_left)
+                .child(progress_track(
+                    progress_fill_width(done_count, total_count),
+                    dot_color,
+                    theme,
+                ))
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(format!("{done_count}/{total_count}")),
+                )
+                .child(
+                    Icon::new(chevron)
+                        .size(IconSize::Small)
+                        .color(p.text.tertiary),
+                );
+
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .overflow_hidden()
+                .child(header);
+
+            if !collapsed {
+                if m_tasks.is_empty() {
+                    card = card.child(
+                        div()
+                            .px(px(SPACE_3))
+                            .py(px(SPACE_2))
+                            .border_t_1()
+                            .border_color(p.border.subtle)
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.tertiary)
+                            .child("No tasks assigned to this milestone yet."),
+                    );
+                } else {
+                    for (wave_label, wave_tasks) in group_tasks_into_waves(&m_tasks) {
+                        card = card.child(subgroup_header(&wave_label, theme));
+                        for task in wave_tasks {
+                            card = card.child(compact_task_row(
+                                task,
+                                &snapshot.dispatches,
+                                shell,
+                                theme,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            section = section.child(card);
+        }
+
+        let unassigned: Vec<&RunTask> = snapshot
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.milestone_id
+                    .as_deref()
+                    .is_none_or(|mid| !milestones.iter().any(|m| m.id == mid))
+            })
+            .collect();
+        if !unassigned.is_empty() {
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child("Unassigned Tasks"),
+                );
+            for (wave_label, wave_tasks) in group_tasks_into_waves(&unassigned) {
+                card = card.child(subgroup_header(&wave_label, theme));
+                for task in wave_tasks {
+                    card = card.child(compact_task_row(task, &snapshot.dispatches, shell, theme));
+                }
+            }
+            section = section.child(card);
+        }
+
+        section.into_any_element()
     }
 
     fn render_board_tab(
@@ -1342,33 +1935,6 @@ fn message_row(msg: &RunMessage, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn stat_card(label: &str, value: String, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_1))
-        .px(px(SPACE_3))
-        .py(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
-        .border_1()
-        .border_color(p.border.subtle)
-        .bg(p.surface.sunken)
-        .child(
-            div()
-                .text_style(TYPE_CAPTION)
-                .text_color(p.text.tertiary)
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_style(TYPE_BODY_STRONG)
-                .text_color(p.text.primary)
-                .child(value),
-        )
-        .into_any_element()
-}
-
 fn section_heading(title: &str, theme: &Theme) -> AnyElement {
     div()
         .text_style(TYPE_BODY_STRONG)
@@ -1467,9 +2033,642 @@ fn artifact_kind_label(kind: ArtifactKind) -> &'static str {
     }
 }
 
+fn overview_goal_text(snapshot: &TeamworkSnapshot) -> Option<String> {
+    if let Some(artifact) = snapshot
+        .artifacts
+        .iter()
+        .rev()
+        .find(|a| a.kind == ArtifactKind::Plan && !a.content.trim().is_empty())
+        .or_else(|| {
+            snapshot
+                .artifacts
+                .iter()
+                .rev()
+                .find(|a| a.kind == ArtifactKind::Spec && !a.content.trim().is_empty())
+        })
+    {
+        return Some(artifact.content.clone());
+    }
+
+    let active_goals: Vec<String> = snapshot
+        .milestones
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.status,
+                MilestoneStatus::Active | MilestoneStatus::Verifying
+            )
+        })
+        .filter(|m| !m.goal.trim().is_empty())
+        .map(|m| format!("M{}: {}", m.seq, m.goal.trim()))
+        .collect();
+    if !active_goals.is_empty() {
+        return Some(active_goals.join("\n\n"));
+    }
+
+    let mut milestones = snapshot.milestones.clone();
+    milestones.sort_by_key(|m| m.seq);
+    let all_goals: Vec<String> = milestones
+        .into_iter()
+        .filter(|m| !m.goal.trim().is_empty())
+        .map(|m| format!("M{}: {}", m.seq, m.goal.trim()))
+        .collect();
+    if all_goals.is_empty() {
+        None
+    } else {
+        Some(all_goals.join("\n\n"))
+    }
+}
+
+fn plan_artifact_id(snapshot: &TeamworkSnapshot) -> Option<&str> {
+    snapshot
+        .artifacts
+        .iter()
+        .rev()
+        .find(|a| a.kind == ArtifactKind::Plan)
+        .or_else(|| {
+            snapshot
+                .artifacts
+                .iter()
+                .rev()
+                .find(|a| a.kind == ArtifactKind::Spec)
+        })
+        .map(|a| a.id.as_str())
+}
+
+fn overview_summary_visual(
+    snapshot: &TeamworkSnapshot,
+    theme: &Theme,
+) -> (IconName, Hsla, &'static str) {
+    let p = theme.palette;
+    let phase = snapshot.run.phase.unwrap_or_default();
+    if matches!(phase, RunPhase::Cancelled | RunPhase::Failed) {
+        return (IconName::CircleAlert, p.status.danger_fg.into(), "stopped");
+    }
+    if snapshot.pending_gates_count() > 0
+        || matches!(phase, RunPhase::AwaitingPlanApproval | RunPhase::Paused)
+    {
+        return (IconName::Clock, p.status.warning_fg.into(), "waiting");
+    }
+    let total = snapshot.tasks.len();
+    let completed = snapshot
+        .tasks
+        .iter()
+        .filter(|t| t.status == RunTaskStatus::Completed)
+        .count();
+    if total > 0 && completed == total {
+        return (IconName::CircleCheck, p.status.success_fg.into(), "done");
+    }
+    (IconName::LoaderCircle, p.accent.fg.into(), "running")
+}
+
+fn non_running_overview_tasks(tasks: &[RunTask]) -> (Vec<&RunTask>, Vec<&RunTask>) {
+    let mut queued_or_blocked = Vec::new();
+    let mut completed = Vec::new();
+    for task in tasks {
+        match task.status {
+            RunTaskStatus::Dispatched => {}
+            RunTaskStatus::Completed => completed.push(task),
+            RunTaskStatus::Pending
+            | RunTaskStatus::Ready
+            | RunTaskStatus::Blocked
+            | RunTaskStatus::Failed
+            | RunTaskStatus::Unknown => queued_or_blocked.push(task),
+        }
+    }
+    (queued_or_blocked, completed)
+}
+
+fn group_tasks_into_waves<'a>(tasks: &[&'a RunTask]) -> Vec<(String, Vec<&'a RunTask>)> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &RunTask> = tasks.iter().map(|t| (t.id.as_str(), *t)).collect();
+    let mut depths: HashMap<&str, usize> = HashMap::new();
+
+    fn compute_depth<'a>(
+        id: &'a str,
+        by_id: &HashMap<&'a str, &'a RunTask>,
+        depths: &mut HashMap<&'a str, usize>,
+        visiting: &mut BTreeSet<&'a str>,
+    ) -> usize {
+        if let Some(&cached) = depths.get(id) {
+            return cached;
+        }
+        if !visiting.insert(id) {
+            return 0;
+        }
+        let depth = by_id
+            .get(id)
+            .map(|task| {
+                task.depends_on
+                    .iter()
+                    .filter_map(|dep| {
+                        let dep_id = dep.as_str();
+                        by_id
+                            .contains_key(dep_id)
+                            .then(|| compute_depth(dep_id, by_id, depths, visiting) + 1)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        visiting.remove(id);
+        depths.insert(id, depth);
+        depth
+    }
+
+    for task in tasks {
+        let mut visiting = BTreeSet::new();
+        compute_depth(task.id.as_str(), &by_id, &mut depths, &mut visiting);
+    }
+
+    let mut grouped: BTreeMap<usize, Vec<&'a RunTask>> = BTreeMap::new();
+    for task in tasks {
+        let depth = depths.get(task.id.as_str()).copied().unwrap_or(0);
+        grouped.entry(depth).or_default().push(*task);
+    }
+
+    grouped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, wave_tasks))| {
+            let wave_num = idx + 1;
+            let all_explorer = wave_tasks
+                .iter()
+                .all(|t| t.role == Some(OrchestrationRole::Explorer));
+            let all_verifier = wave_tasks.iter().all(|t| {
+                matches!(
+                    t.role,
+                    Some(
+                        OrchestrationRole::Critic
+                            | OrchestrationRole::Challenger
+                            | OrchestrationRole::Auditor
+                            | OrchestrationRole::SuccessAuditor
+                    )
+                )
+            });
+            let all_writer = wave_tasks.iter().all(|t| {
+                matches!(
+                    t.role.unwrap_or(OrchestrationRole::Worker),
+                    OrchestrationRole::Worker
+                )
+            });
+
+            let label = if all_explorer {
+                format!("Wave {wave_num} · Scoping (read_only)")
+            } else if all_verifier {
+                format!("Wave {wave_num} · Verification (read_only)")
+            } else if all_writer && wave_tasks.len() > 1 {
+                format!("Wave {wave_num} · Parallel writers")
+            } else if all_writer {
+                format!("Wave {wave_num} · Implementation")
+            } else {
+                format!("Wave {wave_num}")
+            };
+            (label, wave_tasks)
+        })
+        .collect()
+}
+
+fn progress_fill_width(done: usize, total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    ((done as f32 / total as f32).clamp(0.0, 1.0)) * PROGRESS_TRACK_WIDTH
+}
+
+fn progress_track(fill_width: f32, fill_color: Hsla, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    div()
+        .w(px(PROGRESS_TRACK_WIDTH))
+        .h(px(4.0))
+        .rounded(px(RADIUS_FULL))
+        .bg(p.border.subtle)
+        .overflow_hidden()
+        .flex_none()
+        .child(
+            div()
+                .h_full()
+                .w(px(fill_width))
+                .rounded(px(RADIUS_FULL))
+                .bg(fill_color),
+        )
+        .into_any_element()
+}
+
+fn subgroup_header(title: &str, theme: &Theme) -> AnyElement {
+    let p = theme.palette;
+    div()
+        .px(px(SPACE_3))
+        .py(px(SPACE_1))
+        .border_t_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.canvas)
+        .text_style(TYPE_CAPTION)
+        .text_color(p.text.tertiary)
+        .child(title.to_owned())
+        .into_any_element()
+}
+
+fn session_pill(
+    id: String,
+    label: String,
+    dot_color: Option<Hsla>,
+    session_id: Option<String>,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let base = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(SPACE_2))
+        .py(px(2.0))
+        .rounded(px(RADIUS_FULL))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.raised)
+        .text_style(TYPE_CAPTION)
+        .text_color(if session_id.is_some() {
+            p.text.primary
+        } else {
+            p.text.tertiary
+        })
+        .when_some(dot_color, |d, color| {
+            d.child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(color),
+            )
+        })
+        .child(label);
+
+    if let Some(sid) = session_id {
+        let sh = shell.clone();
+        base.id(id)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = sh.update(cx, |shell, cx| {
+                    shell.open_session(&sid, cx);
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    } else {
+        base.into_any_element()
+    }
+}
+
+fn render_teamwork_running_card(
+    snapshot: &TeamworkSnapshot,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let paused = snapshot.run.phase == Some(RunPhase::Paused);
+    let mut rows: Vec<(String, String, Option<String>, String)> = Vec::new();
+    let mut covered_task_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for dispatch in snapshot
+        .dispatches
+        .iter()
+        .filter(|d| matches!(d.status, DispatchStatus::Starting | DispatchStatus::Running))
+    {
+        let task = dispatch
+            .task_id
+            .as_deref()
+            .and_then(|tid| snapshot.tasks.iter().find(|t| t.id == tid));
+        if let Some(t) = task {
+            covered_task_ids.insert(t.id.as_str());
+        }
+        let title = task
+            .map(|t| t.title.clone())
+            .or_else(|| dispatch.summary.clone())
+            .unwrap_or_else(|| format!("Dispatch {}", dispatch.id));
+        let mut detail_parts = vec![dispatch.role.as_str().to_owned(), dispatch.kind.clone()];
+        if let Some(t) = task
+            && !t.owned_paths.is_empty()
+        {
+            detail_parts.push(t.owned_paths.join(", "));
+        } else if let Some(branch) = &dispatch.branch {
+            detail_parts.push(branch.clone());
+        }
+        if let Some(t) = task
+            && t.max_attempts > 0
+        {
+            detail_parts.push(format!("attempt {}/{}", t.attempt_count, t.max_attempts));
+        }
+        rows.push((
+            format!("tw-run-disp-{}", dispatch.id),
+            title,
+            dispatch.session_id.clone(),
+            detail_parts.join(" · "),
+        ));
+    }
+
+    for task in snapshot.tasks.iter().filter(|t| {
+        t.status == RunTaskStatus::Dispatched && !covered_task_ids.contains(t.id.as_str())
+    }) {
+        let role = task.role.unwrap_or(OrchestrationRole::Worker);
+        let mut detail_parts = vec![role.as_str().to_owned()];
+        if !task.owned_paths.is_empty() {
+            detail_parts.push(task.owned_paths.join(", "));
+        }
+        if task.max_attempts > 0 {
+            detail_parts.push(format!(
+                "attempt {}/{}",
+                task.attempt_count, task.max_attempts
+            ));
+        }
+        let latest = snapshot
+            .dispatches
+            .iter()
+            .rev()
+            .find(|d| d.task_id.as_deref() == Some(task.id.as_str()));
+        rows.push((
+            format!("tw-run-task-{}", task.id),
+            task.title.clone(),
+            latest.and_then(|d| d.session_id.clone()),
+            detail_parts.join(" · "),
+        ));
+    }
+
+    let active_count = rows.len();
+    let (dot_color, badge_label, badge_tone): (Hsla, String, BadgeTone) = if paused {
+        (
+            p.status.warning_fg.into(),
+            format!("{active_count} paused"),
+            BadgeTone::Warning,
+        )
+    } else if active_count > 0 {
+        (
+            p.accent.default.into(),
+            format!("{active_count} active"),
+            BadgeTone::Accent,
+        )
+    } else {
+        (
+            p.text.tertiary.into(),
+            "0 active".to_owned(),
+            BadgeTone::Neutral,
+        )
+    };
+
+    let mut card = div()
+        .debug_selector(|| "teamwork-overview-running".to_owned())
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(dot_color)
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child("Running"),
+                )
+                .child(Badge::tag(badge_label).tone(badge_tone)),
+        );
+
+    if rows.is_empty() {
+        return card
+            .child(
+                div()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child("No active dispatches"),
+            )
+            .into_any_element();
+    }
+
+    let (row_icon, row_icon_color): (IconName, Hsla) = if paused {
+        (IconName::Clock, p.status.warning_fg.into())
+    } else {
+        (IconName::LoaderCircle, p.accent.fg.into())
+    };
+    for (pill_id, title, session_id, detail) in rows {
+        let pill_label = if session_id.is_some() {
+            "Open session".to_owned()
+        } else {
+            "active".to_owned()
+        };
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .border_t_1()
+                .border_color(p.border.subtle)
+                .child(
+                    Icon::new(row_icon)
+                        .size(IconSize::Small)
+                        .color(row_icon_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(detail),
+                        ),
+                )
+                .child(session_pill(
+                    pill_id,
+                    pill_label,
+                    Some(row_icon_color),
+                    session_id,
+                    shell,
+                    theme,
+                )),
+        );
+    }
+
+    card.into_any_element()
+}
+
+fn task_status_icon(status: RunTaskStatus, theme: &Theme) -> (IconName, Hsla) {
+    let p = theme.palette;
+    match status {
+        RunTaskStatus::Completed => (IconName::CircleCheck, p.status.success_fg.into()),
+        RunTaskStatus::Dispatched => (IconName::LoaderCircle, p.accent.fg.into()),
+        RunTaskStatus::Blocked => (IconName::Clock, p.status.warning_fg.into()),
+        RunTaskStatus::Failed => (IconName::CircleAlert, p.status.danger_fg.into()),
+        RunTaskStatus::Ready => (IconName::CircleDot, p.status.info_fg.into()),
+        RunTaskStatus::Pending | RunTaskStatus::Unknown => {
+            (IconName::Circle, p.text.tertiary.into())
+        }
+    }
+}
+
+fn compact_task_row(
+    task: &RunTask,
+    dispatches: &[RunDispatch],
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let (icon, icon_color) = task_status_icon(task.status, theme);
+    let role = task.role.unwrap_or(OrchestrationRole::Worker);
+    let latest_dispatch = dispatches
+        .iter()
+        .rev()
+        .find(|d| d.task_id.as_deref() == Some(task.id.as_str()));
+
+    let mut meta_parts = vec![role.as_str().to_owned()];
+    if !task.owned_paths.is_empty() {
+        meta_parts.push(task.owned_paths.join(", "));
+    }
+    if task.max_attempts > 0 {
+        meta_parts.push(format!("{}/{}", task.attempt_count, task.max_attempts));
+    }
+
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .border_t_1()
+        .border_color(p.border.subtle)
+        .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.primary)
+                        .child(task.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(meta_parts.join(" · ")),
+                ),
+        );
+
+    if task.circuit_broken {
+        row = row.child(Badge::tag("Circuit broken").tone(BadgeTone::Danger));
+    }
+
+    let session_id = latest_dispatch.and_then(|d| d.session_id.clone());
+    let pill_label = latest_dispatch
+        .map(|d| d.kind.clone())
+        .unwrap_or_else(|| role.as_str().to_owned());
+    row = row.child(session_pill(
+        format!("tw-task-pill-{}", task.id),
+        pill_label,
+        session_id.as_ref().map(|_| icon_color),
+        session_id,
+        shell,
+        theme,
+    ));
+
+    row.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use massorca_protocol::methods::orchestration::{OrchestrationMode, OrchestrationRun};
+
+    fn sample_snapshot() -> TeamworkSnapshot {
+        TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                title: "Teamwork Run".to_owned(),
+                project_id: None,
+                base_workspace_id: None,
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Running),
+                pause_reason: None,
+                integrity_mode: Some(IntegrityMode::Balanced),
+                integration_branch: Some("teamwork/run-1".to_owned()),
+                integration_workspace_id: None,
+                config: None,
+                created_at_ms: 1,
+            },
+            milestones: Vec::new(),
+            tasks: Vec::new(),
+            dispatches: Vec::new(),
+            messages: Vec::new(),
+            gates: Vec::new(),
+            artifacts: Vec::new(),
+            unread_messages: 0,
+        }
+    }
+
+    fn sample_task(
+        id: &str,
+        role: OrchestrationRole,
+        status: RunTaskStatus,
+        depends_on: Vec<&str>,
+    ) -> RunTask {
+        RunTask {
+            id: id.to_owned(),
+            run_id: "run-1".to_owned(),
+            title: id.to_owned(),
+            body: String::new(),
+            status,
+            milestone_id: Some("m1".to_owned()),
+            role: Some(role),
+            depends_on: depends_on.into_iter().map(str::to_owned).collect(),
+            owned_paths: Vec::new(),
+            attempt_count: 0,
+            max_attempts: 3,
+            circuit_broken: false,
+            priority: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
 
     #[test]
     fn panel_tabs_roundtrip_indices() {
@@ -1483,5 +2682,146 @@ mod tests {
         let (label, tone) = phase_badge(RunPhase::Paused, Some(PauseReason::Quota));
         assert_eq!(label, "Paused (quota)");
         assert_eq!(tone, BadgeTone::Warning);
+    }
+
+    #[test]
+    fn overview_goal_height_clamps_and_resets() {
+        let mut ui = WorkPanelTeamworkState::default();
+        assert_eq!(
+            ui.goal_body_height("run-1", "Short goal"),
+            GOAL_BODY_MIN_HEIGHT
+        );
+        ui.set_goal_body_height("run-1", 900.0);
+        assert_eq!(ui.goal_body_height("run-1", "x"), GOAL_BODY_MAX_HEIGHT);
+        ui.set_goal_body_height("run-1", 12.0);
+        assert_eq!(ui.goal_body_height("run-1", "x"), GOAL_BODY_MIN_HEIGHT);
+        ui.reset_goal_body_height("run-1");
+        let multiline = (0..10).map(|_| "line").collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            ui.goal_body_height("run-1", &multiline),
+            GOAL_BODY_DEFAULT_HEIGHT
+        );
+    }
+
+    #[test]
+    fn overview_summary_visual_marks_waiting_on_pending_gate_or_pause() {
+        let theme = Theme::new(massorca_ui::tokens::Appearance::Dark);
+        let mut snap = sample_snapshot();
+        snap.tasks.push(sample_task(
+            "t1",
+            OrchestrationRole::Worker,
+            RunTaskStatus::Dispatched,
+            vec![],
+        ));
+        assert_eq!(overview_summary_visual(&snap, &theme).2, "running");
+
+        snap.run.phase = Some(RunPhase::Paused);
+        assert_eq!(overview_summary_visual(&snap, &theme).2, "waiting");
+
+        snap.run.phase = Some(RunPhase::Running);
+        snap.gates.push(RunGate {
+            id: "g1".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Plan".to_owned(),
+            body: "Approve?".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        });
+        assert_eq!(overview_summary_visual(&snap, &theme).2, "waiting");
+
+        snap.gates.clear();
+        snap.tasks[0].status = RunTaskStatus::Completed;
+        assert_eq!(overview_summary_visual(&snap, &theme).2, "done");
+    }
+
+    #[test]
+    fn non_running_overview_tasks_excludes_dispatched_items() {
+        let tasks = vec![
+            sample_task(
+                "t-run",
+                OrchestrationRole::Worker,
+                RunTaskStatus::Dispatched,
+                vec![],
+            ),
+            sample_task(
+                "t-q",
+                OrchestrationRole::Auditor,
+                RunTaskStatus::Blocked,
+                vec![],
+            ),
+            sample_task(
+                "t-done",
+                OrchestrationRole::Explorer,
+                RunTaskStatus::Completed,
+                vec![],
+            ),
+        ];
+        let (queued, completed) = non_running_overview_tasks(&tasks);
+        assert_eq!(
+            queued.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t-q"]
+        );
+        assert_eq!(
+            completed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t-done"]
+        );
+    }
+
+    #[test]
+    fn group_tasks_into_waves_orders_dag_dependencies_and_labels_roles() {
+        let t_explore = sample_task(
+            "t0",
+            OrchestrationRole::Explorer,
+            RunTaskStatus::Completed,
+            vec![],
+        );
+        let t_w1 = sample_task(
+            "t1",
+            OrchestrationRole::Worker,
+            RunTaskStatus::Dispatched,
+            vec!["t0"],
+        );
+        let t_w2 = sample_task(
+            "t2",
+            OrchestrationRole::Worker,
+            RunTaskStatus::Dispatched,
+            vec!["t0"],
+        );
+        let t_audit = sample_task(
+            "t3",
+            OrchestrationRole::Auditor,
+            RunTaskStatus::Pending,
+            vec!["t1", "t2"],
+        );
+
+        let waves = group_tasks_into_waves(&[&t_explore, &t_w1, &t_w2, &t_audit]);
+        assert_eq!(waves.len(), 3);
+        assert!(waves[0].0.contains("Scoping"));
+        assert!(waves[1].0.contains("Parallel writers"));
+        assert_eq!(waves[1].1.len(), 2);
+        assert!(waves[2].0.contains("Verification"));
+
+        // Cycle safety check: never recurses infinitely if malformed depends_on contains a cycle.
+        let c1 = sample_task(
+            "c1",
+            OrchestrationRole::Worker,
+            RunTaskStatus::Pending,
+            vec!["c2"],
+        );
+        let c2 = sample_task(
+            "c2",
+            OrchestrationRole::Worker,
+            RunTaskStatus::Pending,
+            vec!["c1"],
+        );
+        let cyc = group_tasks_into_waves(&[&c1, &c2]);
+        assert_eq!(cyc.iter().map(|(_, list)| list.len()).sum::<usize>(), 2);
     }
 }
