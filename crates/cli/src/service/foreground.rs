@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use massorca_profile::{Profile, RootAccess, ensure_dir, secure_root};
 use massorca_protocol::ErrorBody;
@@ -32,7 +33,18 @@ pub fn run(profile: &Profile, args: &RunArgs, output: Output) -> Result<(), CliE
         running,
         _logging,
     } = started;
-    runtime.block_on(serve(running, output))
+    let result = runtime.block_on(serve(running, output));
+    drop(_logging);
+    shutdown_runtime(runtime, RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shuts down `runtime` with a bounded wait so a stuck `spawn_blocking` task (such as a reader
+/// blocked on a wedged child pipe) cannot hang process exit after `service stopped`.
+fn shutdown_runtime(runtime: Runtime, timeout: Duration) {
+    runtime.shutdown_timeout(timeout);
 }
 
 /// A service that accepts connections, and what must live as long as it.
@@ -154,4 +166,39 @@ async fn wait_for_stop_signal() -> std::io::Result<()> {
 #[cfg(not(unix))]
 async fn wait_for_stop_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use tokio::runtime::Builder;
+
+    use super::shutdown_runtime;
+
+    #[test]
+    fn shutdown_runtime_does_not_block_forever_on_stuck_blocking_task() {
+        let runtime = Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("multi-thread runtime");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().expect("blocking task started");
+
+        let begin = Instant::now();
+        shutdown_runtime(runtime, Duration::from_millis(150));
+        let elapsed = begin.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown_runtime waited too long: {elapsed:?}"
+        );
+
+        let _ = release_tx.send(());
+    }
 }
