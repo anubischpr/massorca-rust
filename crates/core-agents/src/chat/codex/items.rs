@@ -145,7 +145,6 @@ impl CodexAdapter {
         } else {
             MessageState::Running
         };
-        let (text, _) = bounded(&text);
         let empty = text.is_empty();
         let body = if thinking {
             ChatItemBody::Thinking { text, state }

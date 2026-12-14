@@ -195,3 +195,39 @@ fn a_command_output_is_kept_to_the_summary_bound_and_output_past_it_replaces_not
     assert!(feed(&mut adapter, output("")).is_empty());
     assert!(adapter.tools["c2"].output.len() <= MAX_SUMMARY_BYTES);
 }
+
+#[test]
+fn long_assistant_message_is_not_truncated_at_summary_bound() {
+    let (mut adapter, _) = opened(&[]);
+    let long_text = format!("{}END_MARKER", "a".repeat(MAX_SUMMARY_BYTES + 2_000));
+    let first = feed(
+        &mut adapter,
+        notify(
+            "item/agentMessage/delta",
+            json!({ "threadId": "thr-1", "turnId": "t1", "itemId": "m-long", "delta": "Prefix " }),
+        ),
+    );
+    assert!(matches!(&first[0], JournalOp::Add { .. }));
+
+    let done = feed(
+        &mut adapter,
+        notify(
+            "item/completed",
+            json!({
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": { "type": "agentMessage", "id": "m-long", "text": long_text }
+            }),
+        ),
+    );
+    let Some(JournalOp::Replace {
+        body: ChatItemBody::AssistantMessage { text, state },
+        ..
+    }) = done.first()
+    else {
+        panic!("expected AssistantMessage replacement: {done:?}");
+    };
+    assert_eq!(*state, MessageState::Completed);
+    assert_eq!(text.len(), long_text.len());
+    assert!(text.ends_with("END_MARKER"));
+}
