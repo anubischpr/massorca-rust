@@ -4334,7 +4334,7 @@ then report"
     }
 
     #[test]
-    fn closed_swarm_child_notice_posts_to_board_emits_swarm_changed_without_waking_coordinator() {
+    fn closed_swarm_child_notice_is_ignored_without_mutating_state_board_or_waking_coordinator() {
         use crate::Change;
         use massorca_core_store::{WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow};
         use std::sync::{Arc, Mutex};
@@ -4429,7 +4429,7 @@ then report"
         // Coordinator queue remains empty: no visible child_notice and no wakeup!
         assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
 
-        // Member state updated to done, and Board received `[done]` message.
+        // Member state remains unchanged, Board receives no post, and no SwarmChanged is emitted.
         let snap = agents
             .store()
             .load_workspace_swarm_snapshot(&mission.id)
@@ -4440,18 +4440,14 @@ then report"
             .iter()
             .find(|m| m.name == "worker-1")
             .expect("worker-1");
-        assert_eq!(member.state, "done");
+        assert_eq!(member.state, "working");
+        assert!(snap.messages.is_empty());
         assert!(
-            snap.messages
-                .iter()
-                .any(|m| m.sender == "worker-1" && m.signal.as_deref() == Some("done"))
-        );
-        assert!(
-            changes
+            !changes
                 .lock()
                 .unwrap()
                 .contains(&Change::SwarmChanged(parent.id)),
-            "expected Change::SwarmChanged for coordinator"
+            "closed mission must not emit Change::SwarmChanged"
         );
     }
 
