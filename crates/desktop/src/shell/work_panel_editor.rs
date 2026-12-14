@@ -40,6 +40,22 @@ const AUTOCOMPLETE_DEBOUNCE: Duration = Duration::from_millis(350);
 /// Debounce delay before auto-saving edits made inside Markdown Live Edit mode.
 const LIVE_EDIT_AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 
+/// Synthetic scope key prefix for editor tabs opened against a project root with no workspace.
+const PROJECT_SCOPE_PREFIX: &str = "project:";
+
+/// Returns the `EditorTabsModel` scope key for a project-scoped file tab.
+pub(super) fn project_scope_key(project_id: &str) -> String {
+    format!("{PROJECT_SCOPE_PREFIX}{project_id}")
+}
+
+/// Splits an editor tab scope key into `(workspace, project)` RPC selectors.
+fn target_scope(scope_id: &str) -> (String, Option<String>) {
+    match scope_id.strip_prefix(PROJECT_SCOPE_PREFIX) {
+        Some(project_id) => (String::new(), Some(project_id.to_owned())),
+        None => (scope_id.to_owned(), None),
+    }
+}
+
 /// Live GPUI view state for one open editor tab in `Shell`.
 #[derive(Debug)]
 pub(super) struct EditorTabView {
@@ -65,6 +81,14 @@ impl Shell {
         self.editors.model.tabs_for_workspace(workspace_id)
     }
 
+    /// Returns all open file editor tabs belonging to `project_id` under project-root scope.
+    #[cfg(test)]
+    pub(super) fn editor_tabs_for_project(&self, project_id: &str) -> Vec<&EditorTabModel> {
+        self.editors
+            .model
+            .tabs_for_workspace(&project_scope_key(project_id))
+    }
+
     /// Selects an already-open file editor tab in `workspace_id`.
     pub(super) fn select_editor_tab(
         &mut self,
@@ -88,6 +112,16 @@ impl Shell {
         self.open_file_in_work_panel_with_mode(workspace_id, rel_path, false, cx)
     }
 
+    /// Opens `rel_path` in a Work Panel code editor tab scoped directly to `project_id`.
+    pub(super) fn open_project_file_in_work_panel(
+        &mut self,
+        project_id: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.open_file_in_work_panel_with_mode(&project_scope_key(project_id), rel_path, false, cx)
+    }
+
     /// Previews `rel_path` in an ephemeral Work Panel tab for `workspace_id`, focusing an existing
     /// tab if already open or reusing the workspace's clean ephemeral slot. Returns the tab id.
     pub(super) fn preview_file_in_work_panel(
@@ -97,6 +131,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> String {
         self.open_file_in_work_panel_with_mode(workspace_id, rel_path, true, cx)
+    }
+
+    /// Previews `rel_path` in an ephemeral Work Panel tab scoped directly to `project_id`.
+    pub(super) fn preview_project_file_in_work_panel(
+        &mut self,
+        project_id: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.open_file_in_work_panel_with_mode(&project_scope_key(project_id), rel_path, true, cx)
     }
 
     fn open_file_in_work_panel_with_mode(
@@ -369,8 +413,10 @@ impl Shell {
             return;
         };
         let load_gen = tab.load_gen;
+        let (workspace, project) = target_scope(&tab.workspace_id);
         let params = FileReadParams {
-            workspace: tab.workspace_id.clone(),
+            workspace,
+            project,
             path: tab.rel_path.clone(),
             offset: None,
             length: None,
@@ -544,8 +590,10 @@ impl Shell {
             let editor = view.editor.read(cx);
             (editor.text().to_owned(), editor.buffer().revision())
         };
+        let (workspace, project) = target_scope(&tab.workspace_id);
         let params = FileWriteParams {
-            workspace: tab.workspace_id.clone(),
+            workspace,
+            project,
             path: tab.rel_path.clone(),
             content,
             expected_modified_ms: tab.mtime,
@@ -662,8 +710,10 @@ impl Shell {
         if prefix.trim().is_empty() && suffix.trim().is_empty() {
             return;
         }
+        let (workspace, project) = target_scope(&tab.workspace_id);
         let params = FileCompleteParams {
-            workspace: tab.workspace_id.clone(),
+            workspace,
+            project,
             path: tab.rel_path.clone(),
             prefix,
             suffix,

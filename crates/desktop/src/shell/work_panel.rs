@@ -571,6 +571,41 @@ impl Shell {
         self.pinned_session_terminals.keys().cloned().collect()
     }
 
+    fn work_panel_file_scope(&self, cx: &App) -> Option<String> {
+        if let Some(workspace) = self.model.current_workspace() {
+            return Some(workspace.to_owned());
+        }
+        match self.project_files_target(cx)? {
+            super::source_control::FilesTarget::Workspace(workspace) => Some(workspace),
+            super::source_control::FilesTarget::Project(project) => {
+                Some(super::work_panel_editor::project_scope_key(&project))
+            }
+        }
+    }
+
+    fn project_files_work_strip(&self, cx: &App) -> WorkStrip {
+        let Some(scope) = self.work_panel_file_scope(cx) else {
+            return WorkStrip::default();
+        };
+        let editor_tabs: Vec<_> = self
+            .editor_tabs_for_workspace(&scope)
+            .into_iter()
+            .cloned()
+            .collect();
+        if editor_tabs.is_empty() {
+            return WorkStrip::default();
+        }
+        work_strip_with_files(
+            &crate::model::work_panel::TerminalStrip::default(),
+            &[],
+            &[],
+            &[],
+            &editor_tabs,
+            &scope,
+            &self.side_questions.selection,
+        )
+    }
+
     fn workspace_work_strip(&self, state: &StoreState, workspace: Option<&str>) -> WorkStrip {
         let pinned = self.pinned_terminal_ids();
         let Some(workspace) = workspace else {
@@ -688,7 +723,10 @@ impl Shell {
     ) -> WorkFrame {
         let state = self.store.read(cx).state();
         let workspace = self.model.current_workspace().map(str::to_owned);
-        let strip = self.workspace_work_strip(state, workspace.as_deref());
+        let strip = match workspace.as_deref() {
+            Some(ws) => self.workspace_work_strip(state, Some(ws)),
+            None => self.project_files_work_strip(cx),
+        };
         let has_side_question_parent = workspace
             .as_deref()
             .and_then(|ws| self.active_side_question_parent(ws, cx))
@@ -869,7 +907,7 @@ impl Shell {
                         cx,
                     ))
                 }
-                (Some(_), Some(WorkStripTab::File(tab))) => {
+                (_, Some(WorkStripTab::File(tab))) => {
                     WorkBody::Editor(self.render_editor_tab(&tab.tab_id, shell.clone(), cx))
                 }
                 _ => WorkBody::Empty,
@@ -1635,48 +1673,60 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.model.current_workspace().map(str::to_owned) else {
+        let current_workspace = self.model.current_workspace().map(str::to_owned);
+        let Some(scope) = self.work_panel_file_scope(cx) else {
             return;
         };
-        let strip = self.workspace_work_strip(self.store.read(cx).state(), Some(&workspace));
+        let strip = match current_workspace.as_deref() {
+            Some(ws) => self.workspace_work_strip(self.store.read(cx).state(), Some(ws)),
+            None => self.project_files_work_strip(cx),
+        };
         match action {
             WorkTabsAction::Select(index) => match strip.tabs.get(index) {
                 Some(WorkStripTab::Terminal(tab)) => {
-                    let terminal = tab.id.clone();
-                    self.select_terminal(&workspace, &terminal, window, cx);
+                    if let Some(workspace) = current_workspace {
+                        let terminal = tab.id.clone();
+                        self.select_terminal(&workspace, &terminal, window, cx);
+                    }
                 }
                 Some(WorkStripTab::Browser(tab)) => {
-                    let tab_id = tab.id.clone();
-                    self.side_questions
-                        .selection
-                        .select_browser(&workspace, &tab_id);
-                    self.browser
-                        .selected_by_workspace
-                        .insert(workspace, WorkTabId::Browser(tab_id));
-                    self.terminal_notice = None;
-                    self.publish_browser_tabs_snapshot(cx);
+                    if let Some(workspace) = current_workspace {
+                        let tab_id = tab.id.clone();
+                        self.side_questions
+                            .selection
+                            .select_browser(&workspace, &tab_id);
+                        self.browser
+                            .selected_by_workspace
+                            .insert(workspace, WorkTabId::Browser(tab_id));
+                        self.terminal_notice = None;
+                        self.publish_browser_tabs_snapshot(cx);
+                    }
                 }
                 Some(WorkStripTab::SideQuestion(tab)) => {
-                    let tab_id = tab.id.clone();
-                    self.side_questions
-                        .selection
-                        .select_side_question(&workspace, &tab_id);
-                    self.browser.selected_by_workspace.remove(&workspace);
-                    if let Some(sq) = self.side_questions.find(&tab_id) {
-                        let composer = sq.composer.clone();
-                        composer.update(cx, |composer, cx| composer.focus(window, cx));
+                    if let Some(workspace) = current_workspace {
+                        let tab_id = tab.id.clone();
+                        self.side_questions
+                            .selection
+                            .select_side_question(&workspace, &tab_id);
+                        self.browser.selected_by_workspace.remove(&workspace);
+                        if let Some(sq) = self.side_questions.find(&tab_id) {
+                            let composer = sq.composer.clone();
+                            composer.update(cx, |composer, cx| composer.focus(window, cx));
+                        }
                     }
                 }
                 Some(WorkStripTab::Swarm(tab)) => {
-                    let mission_id = tab.mission_id.clone();
-                    self.browser.selected_by_workspace.remove(&workspace);
-                    self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
+                    if let Some(workspace) = current_workspace {
+                        let mission_id = tab.mission_id.clone();
+                        self.browser.selected_by_workspace.remove(&workspace);
+                        self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
+                    }
                 }
                 Some(WorkStripTab::File(tab)) => {
                     let id = tab.tab_id.clone();
-                    self.browser.selected_by_workspace.remove(&workspace);
-                    self.select_editor_tab(&workspace, &id, cx);
-                    self.side_questions.selection.select_file(&workspace, &id);
+                    self.browser.selected_by_workspace.remove(&scope);
+                    self.select_editor_tab(&scope, &id, cx);
+                    self.side_questions.selection.select_file(&scope, &id);
                 }
                 None => {}
             },
@@ -1703,16 +1753,20 @@ impl Shell {
                     }
                 }
                 Some(WorkStripTab::Browser(tab)) => {
-                    let tab_id = tab.id.clone();
-                    self.close_browser_tab(&workspace, &tab_id, cx);
+                    if let Some(workspace) = current_workspace {
+                        let tab_id = tab.id.clone();
+                        self.close_browser_tab(&workspace, &tab_id, cx);
+                    }
                 }
                 Some(WorkStripTab::SideQuestion(tab)) => {
                     let tab_id = tab.id.clone();
                     self.close_side_question(&tab_id, cx);
                 }
                 Some(WorkStripTab::Swarm(tab)) => {
-                    let mission_id = tab.mission_id.clone();
-                    self.close_workspace_swarm_tab(&workspace, &mission_id, cx);
+                    if let Some(workspace) = current_workspace {
+                        let mission_id = tab.mission_id.clone();
+                        self.close_workspace_swarm_tab(&workspace, &mission_id, cx);
+                    }
                 }
                 Some(WorkStripTab::File(tab)) => {
                     let id = tab.tab_id.clone();
@@ -1725,24 +1779,32 @@ impl Shell {
                 self.open_work_add_menu(window, cx);
             }
             WorkTabsAction::New(WorkTabKind::Terminal) => {
-                self.create_terminal(workspace, window, cx);
+                if let Some(workspace) = current_workspace {
+                    self.create_terminal(workspace, window, cx);
+                }
             }
             WorkTabsAction::New(WorkTabKind::Browser) => {
-                self.open_browser_tab(&workspace, None, window, cx);
+                if let Some(workspace) = current_workspace {
+                    self.open_browser_tab(&workspace, None, window, cx);
+                }
             }
             WorkTabsAction::New(WorkTabKind::SideQuestion) => {
-                if let Some(parent_id) = self.active_side_question_parent(&workspace, cx) {
+                if let Some(workspace) = current_workspace
+                    && let Some(parent_id) = self.active_side_question_parent(&workspace, cx)
+                {
                     self.open_clean_side_question(&parent_id, window, cx);
                 }
             }
             WorkTabsAction::Move { from, to } => {
-                let terminal_count = strip
-                    .tabs
-                    .iter()
-                    .filter(|tab| matches!(tab, WorkStripTab::Terminal(_)))
-                    .count();
-                if let Some(browsers) = self.browser.tabs_by_workspace.get_mut(&workspace) {
-                    reorder_browser_tabs(browsers, terminal_count, from, to);
+                if let Some(workspace) = current_workspace {
+                    let terminal_count = strip
+                        .tabs
+                        .iter()
+                        .filter(|tab| matches!(tab, WorkStripTab::Terminal(_)))
+                        .count();
+                    if let Some(browsers) = self.browser.tabs_by_workspace.get_mut(&workspace) {
+                        reorder_browser_tabs(browsers, terminal_count, from, to);
+                    }
                 }
             }
             WorkTabsAction::New(_) => {}
@@ -2861,13 +2923,14 @@ impl Shell {
     /// Opens the "+" menu of core Work panel tab kinds anchored at the pointer.
     fn open_work_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let connected = self.store.read(cx).state().connection.is_connected();
+        let has_workspace = self.model.current_workspace().is_some();
         let has_session = self
             .model
             .current_workspace()
             .and_then(|ws| self.active_side_question_parent(ws, cx))
             .is_some();
         let entries = work_add_menu_entries(&work_tab_unavailable_with_session(
-            true,
+            has_workspace,
             connected,
             has_session,
         ));

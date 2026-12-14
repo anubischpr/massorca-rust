@@ -5,8 +5,10 @@ use std::path::Path;
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::files::{
-    self, FileKind, FileList, FileListParams, FileRead, FileReadParams, MAX_RANGE_BYTES,
+    self, FileComplete, FileCompleteParams, FileKind, FileList, FileListParams, FileRead,
+    FileReadParams, FileWrite, FileWriteParams, MAX_RANGE_BYTES,
 };
+use massorca_protocol::methods::projects::{self, Project, ProjectAddParams, ProjectKind};
 
 use super::common::remote_code;
 use super::git_fixture::GitService;
@@ -54,6 +56,7 @@ fn list_params(workspace: &str, path: Option<&str>) -> FileListParams {
 fn read_params(workspace: &str, path: &str) -> FileReadParams {
     FileReadParams {
         workspace: workspace.to_owned(),
+        project: None,
         path: path.to_owned(),
         offset: None,
         length: None,
@@ -402,5 +405,138 @@ async fn a_file_symlink_is_judged_by_where_it_resolves() {
         .await
         .expect("a link inside is followed");
     assert_eq!(followed.decoded(), Some(b"hello\n".to_vec()));
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn project_scoped_file_read_write_and_complete_work_without_a_workspace() {
+    let service = GitService::start().await;
+    let plain_dir = service.home.path().join("project-only");
+    std::fs::create_dir_all(plain_dir.join("src")).expect("create dir");
+    std::fs::write(plain_dir.join("src").join("notes.md"), "# initial\n").expect("write");
+    let project: Project = service
+        .client
+        .call(
+            projects::ADD,
+            &ProjectAddParams {
+                icon: None,
+                path: plain_dir.to_str().expect("utf-8").to_owned(),
+                name: Some("project-only".to_owned()),
+                kind: Some(ProjectKind::Folder),
+                workspaces_root: Some(
+                    service
+                        .home
+                        .path()
+                        .join("ws-project-only")
+                        .to_str()
+                        .expect("utf-8")
+                        .to_owned(),
+                ),
+            },
+        )
+        .await
+        .expect("add 0-workspace folder project");
+
+    let read_res = read(
+        &service,
+        &FileReadParams {
+            workspace: String::new(),
+            project: Some(project.id.clone()),
+            path: "src/notes.md".to_owned(),
+            offset: None,
+            length: None,
+        },
+    )
+    .await
+    .expect("project-scoped file.read");
+    assert_eq!(read_res.path, "src/notes.md");
+    assert_eq!(read_res.decoded_utf8().as_deref(), Some("# initial\n"));
+
+    let write_res: FileWrite = service
+        .client
+        .call(
+            files::WRITE,
+            &FileWriteParams {
+                workspace: String::new(),
+                project: Some(project.id.clone()),
+                path: "src/notes.md".to_owned(),
+                content: "# updated\n".to_owned(),
+                expected_modified_ms: None,
+            },
+        )
+        .await
+        .expect("project-scoped file.write");
+    assert_eq!(write_res.path, "src/notes.md");
+    assert_eq!(
+        std::fs::read_to_string(plain_dir.join("src").join("notes.md")).expect("read written"),
+        "# updated\n"
+    );
+
+    let complete_res: FileComplete = service
+        .client
+        .call(
+            files::COMPLETE,
+            &FileCompleteParams {
+                workspace: String::new(),
+                project: Some(project.id.clone()),
+                path: "src/notes.md".to_owned(),
+                prefix: "# updated\n".to_owned(),
+                suffix: String::new(),
+                language: Some("markdown".to_owned()),
+                max_tokens: Some(32),
+            },
+        )
+        .await
+        .expect("project-scoped file.complete");
+    assert!(complete_res.completion.is_empty() || complete_res.available);
+
+    let both = read(
+        &service,
+        &FileReadParams {
+            workspace: service.workspace.id.clone(),
+            project: Some(project.id.clone()),
+            path: "src/notes.md".to_owned(),
+            offset: None,
+            length: None,
+        },
+    )
+    .await
+    .expect_err("passing both workspace and project must be refused");
+    assert_eq!(both, codes::REQUEST_INVALID_PARAMS);
+
+    let neither = service
+        .client
+        .call::<_, FileWrite>(
+            files::WRITE,
+            &FileWriteParams {
+                workspace: String::new(),
+                project: None,
+                path: "src/notes.md".to_owned(),
+                content: "nope".to_owned(),
+                expected_modified_ms: None,
+            },
+        )
+        .await
+        .map_err(|error| remote_code(&error))
+        .expect_err("passing neither workspace nor project must be refused");
+    assert_eq!(neither, codes::REQUEST_INVALID_PARAMS);
+
+    let traversal = service
+        .client
+        .call::<_, FileWrite>(
+            files::WRITE,
+            &FileWriteParams {
+                workspace: String::new(),
+                project: Some(project.id),
+                path: "../escape.txt".to_owned(),
+                content: "nope".to_owned(),
+                expected_modified_ms: None,
+            },
+        )
+        .await
+        .map_err(|error| remote_code(&error))
+        .expect_err("traversal outside project root must be refused");
+    assert_eq!(traversal, codes::FILE_OUTSIDE_WORKSPACE);
+
     service.stop().await;
 }

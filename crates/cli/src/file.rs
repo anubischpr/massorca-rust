@@ -126,6 +126,7 @@ async fn run_cat(
     let read = client
         .file_read(&FileReadParams {
             workspace: rules.selector(&args.workspace.workspace)?,
+            project: None,
             path: args.path,
             offset: args.offset,
             length: args.length,

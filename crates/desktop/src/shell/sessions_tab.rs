@@ -30,10 +30,10 @@ const CHILD_STEP: f32 = SIZE_ICON_SM + SPACE_2;
 
 /// The Sessions tab's body: the project's sessions in their groups, or a note when it has none.
 pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
-    let import_workspace = {
+    let import_project = {
         let state = shell.store.read(cx).state();
         (state.connection.is_connected() && state.history_offered && state.history_import_offered)
-            .then(|| shell.project_sidebar_workspace(cx))
+            .then(|| shell.project_sidebar_project(cx))
             .flatten()
     };
     let sections = project_sessions(shell, cx)
@@ -42,8 +42,8 @@ pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
     if sections.is_empty() {
         let mut empty =
             EmptyState::new("project-sessions-empty", "Sessions").explanation("No sessions yet.");
-        empty = match import_workspace {
-            Some(workspace) => empty.action(import_history_button(workspace, handle)),
+        empty = match import_project {
+            Some(project_id) => empty.action(import_history_button(project_id, handle)),
             None => empty.action(new_session_button(handle)),
         };
         return div()
@@ -79,8 +79,8 @@ pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
         .pt(px(SPACE_2))
         .flex_none()
         .child(new_session_button(handle));
-    if let Some(workspace) = import_workspace {
-        actions = actions.child(import_history_button(workspace, handle));
+    if let Some(project_id) = import_project {
+        actions = actions.child(import_history_button(project_id, handle));
     }
     div()
         .flex()
@@ -105,7 +105,7 @@ fn new_session_button(handle: &WeakEntity<Shell>) -> Button {
         })
 }
 
-fn import_history_button(workspace: String, handle: &WeakEntity<Shell>) -> Button {
+fn import_history_button(project_id: String, handle: &WeakEntity<Shell>) -> Button {
     let handle = handle.clone();
     Button::new("sessions-import-history", "Import history…")
         .variant(ButtonVariant::Secondary)
@@ -113,7 +113,7 @@ fn import_history_button(workspace: String, handle: &WeakEntity<Shell>) -> Butto
         .leading_icon(IconName::History)
         .on_click(move |_, cx| {
             let _ = handle.update(cx, |shell, cx| {
-                shell.open_history_import(workspace.clone(), cx);
+                shell.open_history_import_for_project(project_id.clone(), cx);
             });
         })
 }

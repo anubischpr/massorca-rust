@@ -97,7 +97,11 @@ pub enum FileKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReadParams {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Optional project selector (id, name, or path) used instead of `workspace` to read from the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Workspace-relative, with `/` separators.
     pub path: String,
     /// With `length`, asks for a range read; absent with `length` set means 0.
@@ -167,10 +171,14 @@ impl FileRead {
     }
 }
 
-/// Params of `file.write`: writes UTF-8 text atomically to a workspace-relative path.
+/// Params of `file.write`: writes UTF-8 text atomically to a workspace-relative or project-relative path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteParams {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Optional project selector (id, name, or path) used instead of `workspace` to write inside the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Workspace-relative, with `/` separators.
     pub path: String,
     /// Full UTF-8 file contents to write.
@@ -195,7 +203,11 @@ pub struct FileWrite {
 /// Params of `file.complete`: fast fill-in-the-middle inline code completion using a lightweight agent model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCompleteParams {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// Optional project selector (id, name, or path) used instead of `workspace` to scope completion to a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Workspace-relative path of the file being edited.
     pub path: String,
     /// Code immediately before the cursor.
@@ -362,6 +374,7 @@ mod tests {
         assert_eq!(list.limit, None);
         let read: FileReadParams =
             serde_json::from_value(json!({ "workspace": "w", "path": "a.txt" })).unwrap();
+        assert_eq!(read.project, None);
         assert!(!read.is_range());
         let range: FileReadParams =
             serde_json::from_value(json!({ "workspace": "w", "path": "a", "offset": 4 })).unwrap();
@@ -369,6 +382,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&read).unwrap(),
             json!({ "workspace": "w", "path": "a.txt" })
+        );
+        let project_read: FileReadParams =
+            serde_json::from_value(json!({ "project": "p1", "path": "README.md" })).unwrap();
+        assert_eq!(project_read.workspace, "");
+        assert_eq!(project_read.project.as_deref(), Some("p1"));
+        assert_eq!(
+            serde_json::to_value(&project_read).unwrap(),
+            json!({ "project": "p1", "path": "README.md" })
         );
     }
 
@@ -428,6 +449,7 @@ mod tests {
 
         let write_params = FileWriteParams {
             workspace: "w1".to_owned(),
+            project: None,
             path: "src/lib.rs".to_owned(),
             content: "fn main() {}\n".to_owned(),
             expected_modified_ms: Some(1_700_000_000_000),
@@ -447,7 +469,25 @@ mod tests {
             "content": "ok"
         }))
         .unwrap();
+        assert_eq!(decoded_write.project, None);
         assert_eq!(decoded_write.expected_modified_ms, None);
+
+        let project_write: FileWriteParams = serde_json::from_value(json!({
+            "project": "p1",
+            "path": "README.md",
+            "content": "hi"
+        }))
+        .unwrap();
+        assert_eq!(project_write.workspace, "");
+        assert_eq!(project_write.project.as_deref(), Some("p1"));
+        assert_eq!(
+            serde_json::to_value(&project_write).unwrap(),
+            json!({
+                "project": "p1",
+                "path": "README.md",
+                "content": "hi"
+            })
+        );
 
         let write_result = FileWrite {
             path: "src/lib.rs".to_owned(),
@@ -469,9 +509,27 @@ mod tests {
             "prefix": "fn add(a: i32, b: i32) -> i32 {\n    "
         }))
         .unwrap();
+        assert_eq!(complete_params.project, None);
         assert_eq!(complete_params.suffix, "");
         assert_eq!(complete_params.language, None);
         assert_eq!(complete_params.max_tokens, None);
+
+        let project_complete: FileCompleteParams = serde_json::from_value(json!({
+            "project": "p1",
+            "path": "src/main.rs",
+            "prefix": "fn main() {"
+        }))
+        .unwrap();
+        assert_eq!(project_complete.workspace, "");
+        assert_eq!(project_complete.project.as_deref(), Some("p1"));
+        assert_eq!(
+            serde_json::to_value(&project_complete).unwrap(),
+            json!({
+                "project": "p1",
+                "path": "src/main.rs",
+                "prefix": "fn main() {"
+            })
+        );
 
         let complete_result = FileComplete {
             completion: "a + b\n}".to_owned(),

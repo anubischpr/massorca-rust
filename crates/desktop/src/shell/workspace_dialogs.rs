@@ -29,7 +29,7 @@ use massorca_protocol::methods::projects::{
     Project, ProjectAddParams, ProjectKind, ProjectRemoveParams,
 };
 use massorca_protocol::methods::terminals::TerminalState;
-use massorca_protocol::methods::workspaces::WorkspaceKind;
+use massorca_protocol::methods::workspaces::{WorkspaceCreateParams, WorkspaceKind};
 use massorca_ui::IconName;
 use massorca_ui::components::menu::{MenuChoice, MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::popover::OverlayLayer;
@@ -723,15 +723,47 @@ impl Shell {
         cx.notify();
     }
 
-    /// A new project closes the dialog and becomes the project of the page with no workspace. A
-    /// refusal keeps the dialog open with its reason shown.
-    fn finish_add_project(&mut self, result: Result<Project, Refusal>, cx: &mut Context<Self>) {
+    /// A new project closes the dialog and becomes the project of the page with no workspace.
+    /// For a git project when `workspace_in_place` is enabled, automatically registers the root
+    /// directory as an initial in-place workspace in the background. A refusal keeps the dialog
+    /// open with its reason shown.
+    pub(super) fn finish_add_project(
+        &mut self,
+        result: Result<Project, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
         self.note_refusal(result.as_ref().err());
         match result {
             Ok(project) => {
+                let is_git = project.kind == ProjectKind::Git;
+                let project_id = project.id.clone();
                 self.dialogs.add_project = None;
-                self.home_project = Some(ProjectChoice::Project(project.id));
+                self.home_project = Some(ProjectChoice::Project(project_id.clone()));
                 self.home_details.reset_for_project();
+                if is_git
+                    && self.store.read(cx).state().workspace_in_place
+                    && let Some(handle) = self.service.clone()
+                {
+                    let params = WorkspaceCreateParams {
+                        project: project_id,
+                        name: String::new(),
+                        branch: None,
+                        base: None,
+                        existing_branch: false,
+                        refresh_base: false,
+                        path: None,
+                        request_id: None,
+                        no_setup: true,
+                        unique_name: false,
+                        name_generated: false,
+                        in_place: true,
+                        startup_agent: None,
+                    };
+                    cx.spawn(async move |_, _| {
+                        let _ = handle.create_workspace(params).await;
+                    })
+                    .detach();
+                }
             }
             Err(refusal) => {
                 if let Some(dialog) = self.dialogs.add_project.as_mut() {

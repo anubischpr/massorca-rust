@@ -125,7 +125,7 @@ async fn list(ctx: RequestCtx, params: FileListParams) -> Result<FileList, Error
 
 async fn read(ctx: RequestCtx, params: FileReadParams) -> Result<FileRead, ErrorBody> {
     let spelled = spelled(&params.path)?;
-    let dir = workspace_dir(&ctx, params.workspace.clone()).await?;
+    let dir = target_dir(&ctx, params.workspace.clone(), params.project.clone()).await?;
     on_pool(move || {
         let requested = &params.path;
         let (root, located) = locate(&dir, &spelled, requested)?;
@@ -201,7 +201,7 @@ async fn write(ctx: RequestCtx, params: FileWriteParams) -> Result<FileWrite, Er
             format!("file content exceeds the {MAX_WRITE_BYTES} byte write limit"),
         ));
     }
-    let dir = workspace_dir(&ctx, params.workspace.clone()).await?;
+    let dir = target_dir(&ctx, params.workspace, params.project).await?;
     let requested = params.path;
     let content = params.content;
     let expected_modified_ms = params.expected_modified_ms;
@@ -399,7 +399,7 @@ async fn complete(ctx: RequestCtx, params: FileCompleteParams) -> Result<FileCom
     if spelled.is_empty() {
         return Err(not_a_file(&params.path));
     }
-    let _workspace_dir = workspace_dir(&ctx, params.workspace.clone()).await?;
+    let _target_dir = target_dir(&ctx, params.workspace, params.project).await?;
     let max_tokens = params
         .max_tokens
         .unwrap_or(DEFAULT_COMPLETE_MAX_TOKENS)
@@ -1007,7 +1007,8 @@ async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch,
     .await
 }
 
-/// Resolves either a workspace directory or a project root directory for `file.list` / `file.search`.
+/// Resolves either a workspace directory or a project root directory for `file.list`, `file.read`,
+/// `file.write`, `file.complete`, and `file.search`.
 async fn target_dir(
     ctx: &RequestCtx,
     workspace: String,

@@ -119,6 +119,7 @@ async fn a_host_without_files_refuses_list_and_read_before_sending() {
     let read = client
         .file_read(&FileReadParams {
             workspace: "w".to_owned(),
+            project: None,
             path: "a.txt".to_owned(),
             offset: None,
             length: None,

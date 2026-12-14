@@ -674,3 +674,135 @@ fn history_import_nested_scrolls_contain_wheel_events_without_leaking_to_dialog_
         "outer dialog-body should still scroll directly ({body_y_after:?} < {body_y_0:?})"
     );
 }
+
+#[gpui::test]
+fn sessions_tab_opens_history_import_on_zero_workspace_project_and_creates_in_place_workspace(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (updates, rx) = unbounded_channel();
+    let (handle, mut script) = ServiceHandle::scripted();
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let store = cx.new(|cx| ServiceStore::following(rx, cx));
+        Shell::with_store(
+            store,
+            Some(handle),
+            None,
+            UnavailableTeams.teams(),
+            Box::new(UnavailableMarketplace),
+            window,
+            cx,
+        )
+    });
+    updates
+        .send(StoreUpdate::Connection(ConnectionState::Connected {
+            server: "massorca".into(),
+            version: "0.1.0".into(),
+        }))
+        .expect("store listens");
+    let mut pl = project("p1", "perulaunch");
+    pl.path = r"D:\projects\perulaunch".to_owned();
+    pl.workspaces_root = r"D:\projects\perulaunch\.worktrees".to_owned();
+    updates
+        .send(StoreUpdate::Resync {
+            projects: vec![pl],
+            workspaces: Vec::new(),
+        })
+        .expect("store listens");
+    updates
+        .send(StoreUpdate::HistoryOffered(true))
+        .expect("store listens");
+    updates
+        .send(StoreUpdate::HistoryImportOffered(true))
+        .expect("store listens");
+    cx.run_until_parked();
+
+    shell.update(cx, |shell, cx| {
+        shell.home_project = Some(crate::model::workspace_flow::ProjectChoice::Project(
+            "p1".to_owned(),
+        ));
+        shell
+            .model
+            .show_region(crate::model::regions::Region::ProjectSidebar);
+        shell.select_project_tab_index(1, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("button:sessions-import-history").is_some());
+    click(cx, "button:sessions-import-history");
+    cx.run_until_parked();
+
+    let HistoryCommand::List { reply, .. } = next_history_command(&mut script, &[]) else {
+        panic!("expected history.list call");
+    };
+    let conv = sample_conv(
+        "claude/default/c-zero",
+        "claude",
+        "Zero-workspace import",
+        r"D:\projects\perulaunch",
+    );
+    reply
+        .send(Ok(HistoryList {
+            conversations: vec![conv.clone()],
+            truncated: false,
+        }))
+        .expect("list sent");
+    cx.run_until_parked();
+
+    let HistoryCommand::Show { reply, .. } = next_history_command(&mut script, &[]) else {
+        panic!("expected history.show call");
+    };
+    reply
+        .send(Ok(HistoryShow {
+            conversation: conv,
+            messages: Vec::new(),
+            total_messages: 0,
+            next_offset: None,
+            complete: true,
+        }))
+        .expect("show sent");
+    cx.run_until_parked();
+    draw(cx);
+
+    shell.read_with(cx, |shell, _| {
+        let dialog = shell.history_import.as_ref().expect("dialog open");
+        assert_eq!(dialog.model.project_id, "p1");
+        assert_eq!(dialog.model.project_name, "perulaunch");
+        assert_eq!(dialog.model.workspaces.len(), 0);
+        assert_eq!(dialog.model.filtered_conversations().len(), 1);
+    });
+
+    click(cx, "dialog-action");
+    cx.run_until_parked();
+
+    let Some(BridgeCommand::Create { params, reply }) = script.next() else {
+        panic!("expected lazy in-place workspace.create before history.import");
+    };
+    assert_eq!(params.project, "p1");
+    assert!(params.in_place);
+    reply
+        .send(Ok(workspace("w-in-place", "p1", "perulaunch", 1)))
+        .expect("workspace create reply sent");
+    cx.run_until_parked();
+
+    let HistoryCommand::Import { params, reply } = next_history_command(&mut script, &[]) else {
+        panic!("expected history.import after workspace creation");
+    };
+    assert_eq!(params.id, "claude/default/c-zero");
+    assert_eq!(params.workspace, "w-in-place");
+
+    let mut imported_session = agent("s-zero", "w-in-place", 5_000);
+    imported_session.run = RunType::Chat;
+    reply
+        .send(Ok(HistoryImportResult {
+            session: imported_session,
+            already_imported: false,
+            imported_messages: 0,
+            complete: true,
+        }))
+        .expect("import reply sent");
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| assert!(shell.history_import.is_none()));
+}
