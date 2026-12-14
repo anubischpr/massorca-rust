@@ -13,6 +13,7 @@ use gpui::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement, SharedString, Subscription,
     WeakEntity, Window, div, px,
 };
+use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
     AgentSession, AgentSetModeParams, QueuedPrompt,
@@ -1626,42 +1627,66 @@ impl Shell {
         if self.question_answered.contains_key(&key) || !self.question_sending.insert(key.clone()) {
             return;
         }
-        let should_queue = self
-            .store
-            .read(cx)
-            .state()
-            .agents
-            .iter()
-            .any(|agent| agent.id == session && session_state(agent) == AgentState::Running);
+        let chat_turn_running = self.chat_turn_runs(session, cx);
+        let should_queue =
+            !chat_turn_running
+                && self.store.read(cx).state().agents.iter().any(|agent| {
+                    agent.id == session && session_state(agent) == AgentState::Running
+                });
         self.session_notices.remove(session);
         let id = session.to_owned();
         let summary = summarize_answer(&answer_text);
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let result = if should_queue {
+            let prompt_params = |answer: String| AgentPromptParams {
+                session: id.clone(),
+                text: answer,
+                force: false,
+                attachments: Vec::new(),
+                reply_to: None,
+                wire_prompt: None,
+                annotations: Vec::new(),
+            };
+            let queue_params = |answer: String| AgentQueueParams {
+                session: id.clone(),
+                text: answer,
+                request_id: None,
+                attachments: Vec::new(),
+                reply_to: None,
+                wire_prompt: None,
+                annotations: Vec::new(),
+            };
+            let result = if chat_turn_running {
+                match service.agent_chat_interrupt(&id).await {
+                    Ok(_) => match service
+                        .agent_prompt(prompt_params(answer_text.clone()))
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(Refusal::Failed { ref code, .. }) if code == codes::AGENT_BUSY => {
+                            service
+                                .agent_queue(queue_params(answer_text))
+                                .await
+                                .map(|_| ())
+                        }
+                        Err(refusal) => Err(refusal),
+                    },
+                    Err(Refusal::Failed { ref code, .. }) if code == codes::AGENT_NOT_LIVE => {
+                        service
+                            .agent_prompt(prompt_params(answer_text))
+                            .await
+                            .map(|_| ())
+                    }
+                    Err(refusal) => Err(refusal),
+                }
+            } else if should_queue {
                 service
-                    .agent_queue(AgentQueueParams {
-                        session: id.clone(),
-                        text: answer_text,
-                        request_id: None,
-                        attachments: Vec::new(),
-                        reply_to: None,
-                        wire_prompt: None,
-                        annotations: Vec::new(),
-                    })
+                    .agent_queue(queue_params(answer_text))
                     .await
                     .map(|_| ())
             } else {
                 service
-                    .agent_prompt(AgentPromptParams {
-                        session: id.clone(),
-                        text: answer_text,
-                        force: false,
-                        attachments: Vec::new(),
-                        reply_to: None,
-                        wire_prompt: None,
-                        annotations: Vec::new(),
-                    })
+                    .agent_prompt(prompt_params(answer_text))
                     .await
                     .map(|_| ())
             };

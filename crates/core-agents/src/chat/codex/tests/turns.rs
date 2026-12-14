@@ -123,3 +123,40 @@ fn an_interrupt_asked_for_a_starting_turn_is_dropped_when_that_turn_completes_fi
     );
     assert!(sent(&ops).is_empty(), "{ops:?}");
 }
+
+#[test]
+fn a_refused_interrupt_clears_turn_hold_and_releases_waiting_prompts() {
+    let (mut adapter, _) = opened(&[]);
+    let start = lines(&adapter.encode_prompt("go"));
+    let _ = feed(
+        &mut adapter,
+        json!({ "id": start[0]["id"], "result": { "turn": { "id": "t1", "status": "inProgress" } } }),
+    );
+    let interrupt = lines(&adapter.encode_interrupt().unwrap());
+    let interrupt_id = interrupt
+        .iter()
+        .find(|line| line["method"] == "turn/interrupt")
+        .map(|line| line["id"].clone())
+        .expect("turn/interrupt must be sent");
+
+    // Prompt sent while waiting on the interrupted turn is held until that turn settles.
+    let held = adapter.encode_prompt("follow-up");
+    assert!(
+        held.is_empty(),
+        "prompt should wait while interrupted turn is open"
+    );
+
+    // If Codex refuses turn/interrupt (e.g. turn already died without turn/completed), the hold
+    // clears and the waiting prompt is released cleanly instead of wedging forever.
+    let ops = feed(
+        &mut adapter,
+        json!({
+            "id": interrupt_id,
+            "error": { "code": -32000, "message": "turn not active" }
+        }),
+    );
+    let sent_after = sent(&ops);
+    assert_eq!(sent_after.len(), 1, "{ops:?}");
+    assert_eq!(sent_after[0]["method"], "turn/start");
+    assert_eq!(sent_after[0]["params"]["input"][0]["text"], "follow-up");
+}

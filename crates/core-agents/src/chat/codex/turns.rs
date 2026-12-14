@@ -69,8 +69,20 @@ impl CodexAdapter {
                     end(TurnState::Completed, Some(Outcome::Failure)),
                 ]
             }
-            // The service ended the turn when it sent the interrupt; the answer changes nothing.
-            (Sent::Interrupt, _) => Vec::new(),
+            (Sent::Interrupt, false) => Vec::new(),
+            // If Codex refuses turn/interrupt (e.g. the turn already died without emitting
+            // turn/completed), release the hold so follow-up prompts do not stay wedged forever.
+            (Sent::Interrupt, true) => {
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| self.interrupted.remove(turn))
+                {
+                    self.end_of_turn();
+                    return self.release_prompts();
+                }
+                Vec::new()
+            }
         }
     }
 

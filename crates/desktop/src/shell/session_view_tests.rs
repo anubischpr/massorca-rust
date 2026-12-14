@@ -197,6 +197,20 @@ type PromptCall = (
 /// A session call the shell sent, with the reply that answers it.
 type SessionCallReply = (String, oneshot::Sender<Result<AgentSession, Refusal>>);
 
+fn interrupt_call(
+    script: &mut Script,
+) -> Option<(
+    String,
+    oneshot::Sender<Result<massorca_protocol::methods::chat::ChatInterrupted, Refusal>>,
+)> {
+    while let Some(command) = script.next() {
+        if let Command::Chat(crate::service::ChatCommand::Interrupt { session, reply }) = command {
+            return Some((session, reply));
+        }
+    }
+    None
+}
+
 fn prompt_call(script: &mut Script) -> Option<PromptCall> {
     while let Some(command) = script.next() {
         if let Command::AgentPrompt { params, reply } = command {
@@ -2019,11 +2033,11 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
 }
 
 #[gpui::test]
-fn massorca_question_card_queues_when_working_settles_optimistically_and_recovers_on_error(
+fn massorca_question_card_interrupts_lingering_chat_turn_sends_prompt_and_falls_back_to_queue(
     cx: &mut TestAppContext,
 ) {
     use massorca_protocol::methods::chat::{
-        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+        ChatCursor, ChatEvent, ChatInterrupted, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
     };
 
     let mut running = chat_s1(false);
@@ -2061,7 +2075,9 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
     draw(cx);
     cx.run_until_parked();
 
-    // First attempt fails: card recovers back to Pending and reports a session notice.
+    // First attempt: chat turn still reports Working -> interrupts lingering turn cleanly,
+    // then agent.prompt still refuses AGENT_BUSY -> falls back to agent.queue which fails here so
+    // the card recovers back to Pending with a session notice.
     let opt = cx
         .debug_bounds("question-option-plan-1-q-0-0")
         .expect("option bounds");
@@ -2073,8 +2089,27 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
     cx.simulate_click(submit.center(), Modifiers::none());
     cx.run_until_parked();
 
+    let (int_session, int_reply) = interrupt_call(&mut rig.script)
+        .expect("working chat session must interrupt lingering turn first");
+    assert_eq!(int_session, "s1");
+    let _ = int_reply.send(Ok(ChatInterrupted {
+        interrupted: true,
+        turn: Some("t1".to_owned()),
+    }));
+    cx.run_until_parked();
+
+    let (params, prompt_reply) =
+        prompt_call(&mut rig.script).expect("answer calls agent.prompt after interrupt");
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.text, "Canary");
+    let _ = prompt_reply.send(Err(Refusal::Failed {
+        code: codes::AGENT_BUSY.to_owned(),
+        message: "still busy".to_owned(),
+    }));
+    cx.run_until_parked();
+
     let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
-        panic!("working session must send question answer through agent.queue");
+        panic!("agent.prompt AGENT_BUSY after interrupt must fall back to agent.queue");
     };
     assert_eq!(params.session, "s1");
     assert_eq!(params.text, "Canary");
@@ -2090,23 +2125,34 @@ fn massorca_question_card_queues_when_working_settles_optimistically_and_recover
             .read_with(cx, |shell, _| shell.session_notices.contains_key("s1"))
     );
 
-    // Retry succeeds via agent.queue: card settles immediately without waiting for UserMessage stream echo.
+    // Retry succeeds directly via agent.prompt right after interrupt without wedging on the queue:
     let submit_retry = cx
         .debug_bounds("button:question-submit-plan-1-q-0")
         .expect("submit button bounds on retry");
     cx.simulate_click(submit_retry.center(), Modifiers::none());
     cx.run_until_parked();
-    let Some(QueueCommand::Add { params, reply }) = queue_call(&mut rig.script) else {
-        panic!("retry must call agent.queue");
-    };
+    let (int_session, int_reply) =
+        interrupt_call(&mut rig.script).expect("retry interrupts lingering turn");
+    assert_eq!(int_session, "s1");
+    let _ = int_reply.send(Ok(ChatInterrupted {
+        interrupted: false,
+        turn: None,
+    }));
+    cx.run_until_parked();
+
+    let (params, prompt_reply) =
+        prompt_call(&mut rig.script).expect("retry calls agent.prompt directly");
     assert_eq!(params.text, "Canary");
-    let _ = reply.send(Ok(queued("q1", "s1", 1)));
+    let _ = prompt_reply.send(Ok(PromptReceipt {
+        receipt: ReceiptKind::HandedToTerminal,
+        bytes: 6,
+    }));
     cx.run_until_parked();
     draw(cx);
     assert!(
         cx.debug_bounds("question-card-answered-plan-1-q-0")
             .is_some(),
-        "queued question answer must settle immediately to prevent duplicate submissions"
+        "question answer must settle immediately once delivered"
     );
     assert!(cx.debug_bounds("question-card-plan-1-q-0").is_none());
 }
