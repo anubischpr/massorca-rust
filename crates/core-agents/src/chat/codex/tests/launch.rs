@@ -6,6 +6,15 @@ use super::super::CodexAdapter;
 use super::{feed, lines, sent};
 use crate::chat::adapter::{ChatAdapter, JournalOp};
 
+fn expected_app_server_args(base: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = base.iter().map(|&arg| arg.to_owned()).collect();
+    if cfg!(windows) {
+        args.push("--disable".to_owned());
+        args.push("unified_exec".to_owned());
+    }
+    args
+}
+
 #[test]
 fn the_instructions_override_reaches_app_server_beside_the_effort() {
     let mut adapter = CodexAdapter::new();
@@ -21,13 +30,13 @@ fn the_instructions_override_reaches_app_server_beside_the_effort() {
     );
     assert_eq!(
         args,
-        [
+        expected_app_server_args(&[
             "app-server",
             "-c",
             "developer_instructions=\"be brief\"",
             "-c",
             "model_reasoning_effort=high",
-        ]
+        ])
     );
 }
 
@@ -55,7 +64,10 @@ fn the_launch_plan_becomes_app_server_with_its_overrides_and_the_threads_setting
         .map(str::to_owned)
         .to_vec(),
     );
-    assert_eq!(args, ["app-server", "-c", "model_reasoning_effort=high"]);
+    assert_eq!(
+        args,
+        expected_app_server_args(&["app-server", "-c", "model_reasoning_effort=high"])
+    );
     let opening = lines(&adapter.opening());
     let ops = feed(
         &mut adapter,
@@ -87,13 +99,13 @@ fn the_developer_instructions_reach_the_app_server_beside_the_effort() {
     );
     assert_eq!(
         args,
-        [
+        expected_app_server_args(&[
             "app-server",
             "-c",
             "developer_instructions=\"be brief\"",
             "-c",
-            "model_reasoning_effort=high"
-        ]
+            "model_reasoning_effort=high",
+        ])
     );
 }
 
@@ -247,4 +259,44 @@ fn set_mode_updates_thread_before_open_and_overrides_subsequent_turns_after_open
 
     // A mode without Codex policy flags is not live-switchable.
     assert_eq!(adapter.encode_set_mode(&mode("empty", &[])), None);
+}
+
+#[test]
+fn windows_app_server_disables_unified_exec_by_default() {
+    let (windows_args, _) = super::super::launch::plan_with_windows_defaults(
+        vec!["-m".to_owned(), "gpt-6.3-astra".to_owned()],
+        true,
+    );
+    assert_eq!(windows_args, ["app-server", "--disable", "unified_exec"]);
+
+    let (unix_args, _) = super::super::launch::plan_with_windows_defaults(
+        vec!["-m".to_owned(), "gpt-6.3-astra".to_owned()],
+        false,
+    );
+    assert_eq!(unix_args, ["app-server"]);
+}
+
+#[test]
+fn explicit_unified_exec_override_is_preserved_on_windows() {
+    for (input, expected) in [
+        (
+            vec!["--enable".to_owned(), "unified_exec".to_owned()],
+            vec!["app-server", "--enable", "unified_exec"],
+        ),
+        (
+            vec!["--disable".to_owned(), "unified_exec".to_owned()],
+            vec!["app-server", "--disable", "unified_exec"],
+        ),
+        (
+            vec!["-c".to_owned(), "features.unified_exec=true".to_owned()],
+            vec!["app-server", "-c", "features.unified_exec=true"],
+        ),
+        (
+            vec!["--config=features.unified_exec=true".to_owned()],
+            vec!["app-server", "-c", "features.unified_exec=true"],
+        ),
+    ] {
+        let (args, _) = super::super::launch::plan_with_windows_defaults(input, true);
+        assert_eq!(args, expected);
+    }
 }
