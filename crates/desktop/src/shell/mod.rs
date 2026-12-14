@@ -62,6 +62,7 @@ mod start_page;
 mod start_placement;
 mod status_bar;
 mod teams;
+mod teamwork_page;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
@@ -70,6 +71,7 @@ mod webview_host;
 mod work_panel;
 mod work_panel_editor;
 mod work_panel_swarm;
+mod work_panel_teamwork;
 mod workspace_dialog_views;
 mod workspace_dialogs;
 mod zones;
@@ -448,6 +450,8 @@ pub struct Shell {
     side_questions: work_panel::SideQuestionsState,
     /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
     work_panel_swarm: work_panel_swarm::WorkPanelSwarmState,
+    /// Teamwork Mode (`teamwork/1`) UI state for Work panel tabs and `Page::Teamwork`.
+    work_panel_teamwork: work_panel_teamwork::WorkPanelTeamworkState,
     /// Open lightweight code editor tabs hosted in the Work panel.
     editors: work_panel_editor::WorkPanelEditorsState,
     /// Agent-run terminals explicitly pinned in the Work panel via "Open in Work panel"
@@ -952,6 +956,7 @@ impl Shell {
             browser: work_panel::BrowserTabsState::default(),
             side_questions: work_panel::SideQuestionsState::default(),
             work_panel_swarm: work_panel_swarm::WorkPanelSwarmState::default(),
+            work_panel_teamwork: work_panel_teamwork::WorkPanelTeamworkState::default(),
             editors: work_panel_editor::WorkPanelEditorsState::default(),
             pinned_session_terminals: BTreeMap::new(),
             remote_terminal: None,
@@ -1243,6 +1248,7 @@ impl Render for Shell {
         .then(|| self.home_frame(cx))
         .flatten();
         self.sync_chat_watch(cx);
+        self.prepare_teamwork_inputs(cx);
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1532,6 +1538,8 @@ impl Render for Shell {
                     .then(|| self.automations_frame(&shell)),
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
+                teamwork: (self.model.canvas() == Canvas::Page(Page::Teamwork))
+                    .then(|| self.render_teamwork_page(shell.clone(), cx)),
                 start,
                 home,
                 setup_rows,

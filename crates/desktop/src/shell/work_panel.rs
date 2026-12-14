@@ -87,7 +87,7 @@ use crate::model::work_panel::{
     is_allowed_webview_navigation, navigation_url, new_terminal_grid,
     next_selection_after_browser_close, popup_target_url, reorder_browser_tabs,
     resolve_webview_visibility, scale_rect_to_physical, site_security, status_banner,
-    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_files,
+    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_teamwork,
 };
 use crate::service::{
     AttachRole, BrowserBridgeHandle, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle,
@@ -518,6 +518,8 @@ enum WorkBody {
     SideQuestion(Box<SideQuestionFrame>),
     /// Live Workspace Swarm panel (`Overview | Board | Members`) for `/massorca:swarm`.
     Swarm(AnyElement),
+    /// Live Teamwork Mode panel (`Overview | Milestones | Board | Gates | Artifacts`).
+    Teamwork(AnyElement),
     /// Fast lightweight code editor tab opened from a workspace file.
     Editor(AnyElement),
 }
@@ -621,16 +623,18 @@ impl Shell {
             .unwrap_or(&[]);
         let side_tabs = self.side_questions.tabs();
         let swarm_tabs = self.workspace_swarm_tabs(state, workspace);
+        let teamwork_tabs = self.workspace_teamwork_tabs(state, workspace);
         let editor_tabs: Vec<_> = self
             .editor_tabs_for_workspace(workspace)
             .into_iter()
             .cloned()
             .collect();
-        work_strip_with_files(
+        work_strip_with_teamwork(
             &terminals,
             browsers,
             &side_tabs,
             &swarm_tabs,
+            &teamwork_tabs,
             &editor_tabs,
             workspace,
             &self.side_questions.selection,
@@ -907,7 +911,9 @@ impl Shell {
                         cx,
                     ))
                 }
-                (Some(_), Some(WorkStripTab::Teamwork(_))) => WorkBody::Empty,
+                (Some(_), Some(WorkStripTab::Teamwork(tab))) => WorkBody::Teamwork(
+                    self.render_work_panel_teamwork(&tab.run_id, shell.clone(), cx),
+                ),
                 (_, Some(WorkStripTab::File(tab))) => {
                     WorkBody::Editor(self.render_editor_tab(&tab.tab_id, shell.clone(), cx))
                 }
@@ -1730,9 +1736,7 @@ impl Shell {
                     if let Some(workspace) = current_workspace {
                         let run_id = tab.run_id.clone();
                         self.browser.selected_by_workspace.remove(&workspace);
-                        self.side_questions
-                            .selection
-                            .select_teamwork(&workspace, &run_id);
+                        self.select_teamwork_tab(&workspace, &run_id, cx);
                     }
                 }
                 Some(WorkStripTab::File(tab)) => {
@@ -1783,7 +1787,7 @@ impl Shell {
                 }
                 Some(WorkStripTab::Teamwork(tab)) => {
                     let run_id = tab.run_id.clone();
-                    self.side_questions.selection.forget_teamwork(&run_id);
+                    self.close_teamwork_tab(&run_id, cx);
                 }
                 Some(WorkStripTab::File(tab)) => {
                     let id = tab.tab_id.clone();
@@ -3437,6 +3441,7 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
         }
         WorkBody::SideQuestion(sq) => side_question_body(*sq, shell, theme),
         WorkBody::Swarm(panel) => panel,
+        WorkBody::Teamwork(panel) => panel,
         WorkBody::Editor(editor) => editor,
         WorkBody::Browser(frame) => {
             let BrowserFrame {
