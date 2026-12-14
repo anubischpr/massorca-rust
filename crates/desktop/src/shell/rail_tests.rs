@@ -48,6 +48,7 @@ fn mode_button_active_only_on_workspaces_or_bot_teams_pages() {
         Page::Pairing,
         Page::Setup,
         Page::Automations,
+        Page::Teamwork,
     ] {
         assert!(
             !mode_button_active(inactive),

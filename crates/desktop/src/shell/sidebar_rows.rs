@@ -516,7 +516,10 @@ fn session_row(
 }
 
 /// A Bot Teams session row: its status glyph, its controlling bot/role character mark, then its title.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row layout parameters mirror sidebar session row inputs"
+)]
 fn team_session_row(
     id: SharedString,
     session_id: &str,
@@ -584,6 +587,7 @@ fn nav_icon(kind: NavKind) -> IconName {
         NavKind::Prototypes => IconName::Layers,
         NavKind::Tasks => IconName::ListChecks,
         NavKind::Automations => IconName::CalendarClock,
+        NavKind::Teamwork => IconName::Workflow,
         NavKind::Mobile => IconName::Smartphone,
     }
 }

@@ -45,6 +45,21 @@ const WORKSPACE_SLASH_COMMANDS: &[WorkspaceSlashCommand] = &[
         ],
     },
     WorkspaceSlashCommand {
+        id: "massorca:teamwork",
+        command: "/massorca:teamwork",
+        description: "Launch a multi-milestone autonomous Teamwork campaign with Sentinel scoping, Decision Gates, and independent verification",
+        keywords: &[
+            "teamwork",
+            "massorca",
+            "milestone",
+            "autonomous",
+            "sentinel",
+            "orchestrator",
+            "gates",
+            "scoping",
+        ],
+    },
+    WorkspaceSlashCommand {
         id: "massorca:boost",
         command: "/massorca:boost",
         description: "Deep coding with iterative challenger rounds, or read-only RCA when requested",
@@ -809,6 +824,7 @@ mod tests {
             labels,
             vec![
                 "/massorca:swarm",
+                "/massorca:teamwork",
                 "/massorca:boost",
                 "/massorca:plan",
                 "/massorca:grill-me",
@@ -826,11 +842,15 @@ mod tests {
         }
 
         let by_prefix = build_slash_command_suggestions("massorca:");
-        assert_eq!(by_prefix.len(), 4);
+        assert_eq!(by_prefix.len(), 5);
 
         let swarm = build_slash_command_suggestions("sw");
         assert_eq!(swarm.len(), 1);
         assert_eq!(swarm[0].insert, "/massorca:swarm");
+
+        let teamwork = build_slash_command_suggestions("team");
+        assert_eq!(teamwork.len(), 1);
+        assert_eq!(teamwork[0].insert, "/massorca:teamwork");
 
         let boost = build_slash_command_suggestions("massorca:bo");
         assert_eq!(boost.len(), 1);

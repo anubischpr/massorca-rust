@@ -27,6 +27,7 @@ pub enum NavKind {
     Prototypes,
     Tasks,
     Automations,
+    Teamwork,
     Mobile,
 }
 
@@ -168,6 +169,14 @@ pub fn sidebar_content(snapshot: &ShellSnapshot, mode: Mode) -> SidebarContent {
                     label: "Automations",
                     count: None,
                     page: Some(Page::Automations),
+                    chevron: false,
+                },
+                NavRow {
+                    kind: NavKind::Teamwork,
+                    label: "Teamwork",
+                    count: (snapshot.teamwork_pending_gates > 0)
+                        .then_some(snapshot.teamwork_pending_gates),
+                    page: Some(Page::Teamwork),
                     chevron: false,
                 },
                 NavRow {
@@ -446,6 +455,7 @@ mod tests {
             session_title: None,
             active_session: None,
             prototypes: 0,
+            teamwork_pending_gates: 0,
             service_status: None,
             service_notice: None,
             preflight: None,
@@ -460,11 +470,19 @@ mod tests {
         };
         assert_eq!(
             labels(&nav),
-            vec!["Prototypes", "Tasks", "Automations", "MassOrca Mobile"]
+            vec![
+                "Prototypes",
+                "Tasks",
+                "Automations",
+                "Teamwork",
+                "MassOrca Mobile"
+            ]
         );
         assert_eq!(nav[0].count, Some(3));
         assert_eq!(nav[2].page, Some(Page::Automations));
-        assert_eq!(nav[3].page, None);
+        assert_eq!(nav[3].page, Some(Page::Teamwork));
+        assert_eq!(nav[3].count, None);
+        assert_eq!(nav[4].page, None);
     }
 
     #[test]
@@ -474,7 +492,7 @@ mod tests {
             panic!("workspaces content expected");
         };
         let chevrons: Vec<bool> = nav.iter().map(|row| row.chevron).collect();
-        assert_eq!(chevrons, [true, false, false, false]);
+        assert_eq!(chevrons, [true, false, false, false, false]);
     }
 
     #[test]

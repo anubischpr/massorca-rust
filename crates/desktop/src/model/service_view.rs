@@ -119,6 +119,7 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
         session_title: None,
         active_session: None,
         prototypes: 0,
+        teamwork_pending_gates: 0,
         service_status: Some(service_status(&state.connection, now)),
         service_notice: service_notice(state),
         preflight: preflight_notice(
