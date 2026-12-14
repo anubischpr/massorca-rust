@@ -3589,7 +3589,7 @@ impl SelectableMessage {
                 } else if let Some(target) = self.clickable_pill_at(event.position) {
                     self.open_clicked_pill(target, window, cx);
                 } else if let Some(handler) = self.on_plain_click.clone() {
-                    handler(window, cx);
+                    window.defer(cx, move |window, cx| handler(window, cx));
                 }
             }
             if !self.buffer.selected().is_empty() {

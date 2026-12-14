@@ -22,9 +22,7 @@ use crate::components::transcript::{
     SelectableMessageConfig,
 };
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{
-    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TYPE_BODY, TYPE_CAPTION, TYPE_CHAT,
-};
+use crate::tokens::{RADIUS_MD, SPACE_1, SPACE_2, SPACE_4, SPACE_5, TYPE_BODY, TYPE_CHAT};
 
 /// One contiguous top-level Markdown block mapped losslessly to a UTF-8 byte range in source text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +247,8 @@ pub fn split_markdown_blocks(source: &str) -> Vec<LiveBlock> {
 pub enum MarkdownLiveEditorEvent {
     /// Emitted whenever an inline block edit changes the full Markdown document string.
     Changed(String),
+    /// Emitted when an active inline block commits back to rendered Markdown.
+    Committed,
     /// Emitted when the user presses `Ctrl+S` / `Cmd+S`.
     SaveRequested,
     /// Emitted when the user interacts with a block (focusing or editing).
@@ -266,6 +266,7 @@ pub struct MarkdownLiveEditor {
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     active_block: Option<usize>,
     active_editor: Entity<TextArea>,
+    pending_focus: bool,
     suppress_change: bool,
     read_only: bool,
     scroll_handle: ScrollHandle,
@@ -289,6 +290,7 @@ impl MarkdownLiveEditor {
                 .id((id.clone(), "active-editor"))
                 .label("Markdown block editor")
                 .heights(24.0, 520.0)
+                .emit_vertical_boundary(true)
         });
         let editor_sub = cx.subscribe(&active_editor, |this, _, event: &TextAreaEvent, cx| {
             this.on_active_editor_event(event, cx);
@@ -302,6 +304,7 @@ impl MarkdownLiveEditor {
             active_selection: Rc::new(RefCell::new(None)),
             active_block: None,
             active_editor,
+            pending_focus: false,
             suppress_change: false,
             read_only: false,
             scroll_handle: ScrollHandle::new(),
@@ -374,16 +377,31 @@ impl MarkdownLiveEditor {
     /// Opens block `index` for inline raw Markdown editing and focuses the inline [`TextArea`].
     pub fn open_block_for_edit(
         &mut self,
-        mut index: usize,
+        index: usize,
         window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_block_for_edit_internal(index, true, Some(window), cx);
+    }
+
+    fn open_block_for_edit_internal(
+        &mut self,
+        mut index: usize,
+        cursor_at_end: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if self.read_only || index >= self.blocks.len() {
             return;
         }
         if self.active_block == Some(index) {
-            let editor = self.active_editor.clone();
-            editor.update(cx, |area, cx| area.focus(window, cx));
+            if let Some(window) = window {
+                let editor = self.active_editor.clone();
+                editor.update(cx, |area, cx| area.focus(window, cx));
+            } else {
+                self.pending_focus = true;
+                cx.notify();
+            }
             return;
         }
         let target_start = self.blocks[index].raw_range.start;
@@ -406,13 +424,43 @@ impl MarkdownLiveEditor {
         let raw = self.blocks[index].raw.clone();
         self.active_block = Some(index);
         self.suppress_change = true;
+        let focus_now = window.is_some();
         self.active_editor.update(cx, |area, cx| {
             area.set_text_in_place(&raw, cx);
-            area.focus(window, cx);
+            if cursor_at_end {
+                area.move_cursor_to_end(cx);
+            } else {
+                area.move_cursor_to_start(cx);
+            }
+            if let Some(window) = window {
+                area.focus(window, cx);
+            }
         });
         self.suppress_change = false;
+        if !focus_now {
+            self.pending_focus = true;
+        }
         cx.emit(MarkdownLiveEditorEvent::Interacted);
         cx.notify();
+    }
+
+    fn step_to_adjacent_block(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(idx) = self.active_block else {
+            return;
+        };
+        let next_idx = if delta < 0 {
+            let Some(prev) = idx.checked_sub(1) else {
+                return;
+            };
+            prev
+        } else {
+            let next = idx + 1;
+            if next >= self.blocks.len() {
+                return;
+            }
+            next
+        };
+        self.open_block_for_edit_internal(next_idx, delta < 0, None, cx);
     }
 
     /// Commits the currently open inline block back into rendered GFM Markdown blocks, reconciling
@@ -432,6 +480,7 @@ impl MarkdownLiveEditor {
         }
         self.blocks = split_markdown_blocks(&self.markdown);
         self.sync_block_views(cx);
+        cx.emit(MarkdownLiveEditorEvent::Committed);
         cx.notify();
     }
 
@@ -500,6 +549,8 @@ impl MarkdownLiveEditor {
             TextAreaEvent::Key(TextAreaKey::Escape) => {
                 self.commit_active_block(cx);
             }
+            TextAreaEvent::BoundaryUp => self.step_to_adjacent_block(-1, cx),
+            TextAreaEvent::BoundaryDown => self.step_to_adjacent_block(1, cx),
             TextAreaEvent::Key(_) | TextAreaEvent::HistoryPrevious | TextAreaEvent::HistoryNext => {
             }
         }
@@ -569,7 +620,11 @@ impl MarkdownLiveEditor {
 }
 
 impl Render for MarkdownLiveEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pending_focus) && self.active_block.is_some() {
+            let editor = self.active_editor.clone();
+            editor.update(cx, |area, cx| area.focus(window, cx));
+        }
         let p = cx.theme().palette;
         let active_idx = self.active_block;
         let read_only = self.read_only;
@@ -589,16 +644,13 @@ impl Render for MarkdownLiveEditor {
                     div()
                         .id((self.id.clone(), format!("active-card-{idx}")))
                         .debug_selector(move || format!("md-live-active-{idx}"))
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_1))
                         .w_full()
                         .min_w_0()
-                        .px(px(SPACE_3))
-                        .py(px(SPACE_2))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_1))
                         .rounded(px(RADIUS_MD))
                         .bg(p.surface.raised)
-                        .border_1()
+                        .border_l_2()
                         .border_color(p.accent.r#default)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -608,14 +660,6 @@ impl Render for MarkdownLiveEditor {
                                 .text_style(TYPE_BODY)
                                 .text_color(p.text.primary)
                                 .child(self.active_editor.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .text_style(TYPE_CAPTION)
-                                .text_color(p.text.tertiary)
-                                .child("Esc to render · Ctrl+S to save"),
                         ),
                 );
             } else {
@@ -814,5 +858,82 @@ mod tests {
         });
         assert!(cx.debug_bounds("md-live-active-0").is_none());
         assert!(cx.debug_bounds("md-live-block-0").is_some());
+    }
+
+    #[gpui::test]
+    fn clicking_another_rendered_block_while_editing_never_double_leases(cx: &mut TestAppContext) {
+        let initial = "# Heading One\n\nMiddle paragraph.\n\nFinal paragraph.";
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            MarkdownLiveEditor::new("live-switch-test", cx).with_text(initial, cx)
+        });
+        draw(cx);
+
+        // Open block 0 by clicking inside its rendered SelectableMessage.
+        let r0 = cx
+            .debug_bounds("md-live-rendered-0")
+            .expect("rendered block 0 bounds");
+        cx.simulate_click(r0.center(), Modifiers::none());
+        draw(cx);
+        assert!(cx.debug_bounds("md-live-active-0").is_some());
+
+        // Modify block 0 without manually committing first.
+        view.update(cx, |ed, cx| {
+            ed.active_editor().update(cx, |area, cx| {
+                area.set_text_in_place("# Heading Edited", cx)
+            });
+        });
+        draw(cx);
+
+        // Click directly inside another block's SelectableMessage (md-live-rendered-2):
+        // previously panicked with GPUI double_lease_panic during mouse_up -> sync_block_views.
+        let r2 = cx
+            .debug_bounds("md-live-rendered-2")
+            .expect("rendered block 2 bounds");
+        cx.simulate_click(r2.center(), Modifiers::none());
+        draw(cx);
+
+        assert!(cx.debug_bounds("md-live-active-2").is_some());
+        view.read_with(cx, |ed, cx| {
+            assert_eq!(ed.active_block(), Some(2));
+            assert_eq!(ed.active_editor().read(cx).text(), "Final paragraph.");
+            assert_eq!(
+                ed.content(),
+                "# Heading Edited\n\nMiddle paragraph.\n\nFinal paragraph."
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn boundary_up_and_down_step_seamlessly_between_blocks(cx: &mut TestAppContext) {
+        cx.update(crate::components::text_editing::text_area::bind_keys);
+        let initial = "First block.\n\nSecond block.";
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            MarkdownLiveEditor::new("live-nav-test", cx).with_text(initial, cx)
+        });
+        draw(cx);
+
+        let r0 = cx
+            .debug_bounds("md-live-rendered-0")
+            .expect("rendered block 0 bounds");
+        cx.simulate_click(r0.center(), Modifiers::none());
+        draw(cx);
+
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        view.read_with(cx, |ed, cx| {
+            assert_eq!(ed.active_block(), Some(1));
+            let area = ed.active_editor().read(cx);
+            assert_eq!(area.text(), "Second block.");
+            assert_eq!(area.cursor(), 0);
+        });
+
+        cx.simulate_keystrokes("up");
+        draw(cx);
+        view.read_with(cx, |ed, cx| {
+            assert_eq!(ed.active_block(), Some(0));
+            let area = ed.active_editor().read(cx);
+            assert_eq!(area.text(), "First block.");
+            assert_eq!(area.cursor(), "First block.".len());
+        });
     }
 }

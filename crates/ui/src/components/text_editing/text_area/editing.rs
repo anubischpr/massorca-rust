@@ -192,7 +192,13 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         if self.buffer.is_empty() {
-            let event = if down {
+            let event = if self.emit_vertical_boundary && !extend {
+                if down {
+                    TextAreaEvent::BoundaryDown
+                } else {
+                    TextAreaEvent::BoundaryUp
+                }
+            } else if down {
                 TextAreaEvent::HistoryNext
             } else {
                 TextAreaEvent::HistoryPrevious
@@ -207,6 +213,16 @@ impl TextArea {
             return;
         };
         let line = shaped.line_height;
+        if self.emit_vertical_boundary && !extend {
+            if down && at.y + line * 1.5 >= shaped.content_height {
+                cx.emit(TextAreaEvent::BoundaryDown);
+                return;
+            }
+            if !down && at.y < line {
+                cx.emit(TextAreaEvent::BoundaryUp);
+                return;
+            }
+        }
         let target = if down {
             let below = at.y + line * 1.5;
             if below >= shaped.content_height {

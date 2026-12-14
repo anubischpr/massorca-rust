@@ -805,6 +805,7 @@ impl Composer {
                     self.set_draft(&text, cx);
                 }
             }
+            TextAreaEvent::BoundaryUp | TextAreaEvent::BoundaryDown => {}
         }
     }
 

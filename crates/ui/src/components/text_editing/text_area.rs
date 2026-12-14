@@ -98,6 +98,10 @@ pub enum TextAreaEvent {
     HistoryPrevious,
     /// Down in an empty area.
     HistoryNext,
+    /// Up on the top visual row when `emit_vertical_boundary` is enabled.
+    BoundaryUp,
+    /// Down on the bottom visual row when `emit_vertical_boundary` is enabled.
+    BoundaryDown,
 }
 
 /// Multi-line text input. It owns its text and focus; the owner subscribes to its events.
@@ -122,6 +126,8 @@ pub struct TextArea {
     highlight_mentions: bool,
     /// When true, Up/Down/Tab emit [`TextAreaKey`] events instead of moving the caret or tabbing away.
     intercept_menu_keys: bool,
+    /// When true, Up at the first visual row or Down at the last visual row emits boundary events.
+    emit_vertical_boundary: bool,
     /// Tracked inline mention pills embedded directly in `buffer`.
     mentions: Vec<InlineMention>,
     /// Catalog of known mention chips keyed by their `insert` token for undo/redo and draft restore.
@@ -156,6 +162,7 @@ impl TextArea {
             selecting: false,
             highlight_mentions: false,
             intercept_menu_keys: false,
+            emit_vertical_boundary: false,
             mentions: Vec::new(),
             mention_catalog: BTreeMap::new(),
             pre_edit_text: None,
@@ -171,6 +178,26 @@ impl TextArea {
     /// Enables or disables intercepting Up, Down, and Tab as [`TextAreaKey`] events for an open menu.
     pub fn set_intercept_menu_keys(&mut self, intercept: bool) {
         self.intercept_menu_keys = intercept;
+    }
+
+    /// Enables emitting `BoundaryUp` / `BoundaryDown` when vertical arrow navigation hits the top or bottom row.
+    pub fn emit_vertical_boundary(mut self, enabled: bool) -> Self {
+        self.emit_vertical_boundary = enabled;
+        self
+    }
+
+    /// Moves the caret to the start of the text without requiring a window handle.
+    pub fn move_cursor_to_start(&mut self, cx: &mut Context<Self>) {
+        self.buffer.move_home();
+        self.ensure_caret = true;
+        cx.notify();
+    }
+
+    /// Moves the caret to the end of the text without requiring a window handle.
+    pub fn move_cursor_to_end(&mut self, cx: &mut Context<Self>) {
+        self.buffer.move_end();
+        self.ensure_caret = true;
+        cx.notify();
     }
 
     /// The element id; an owner with several areas gives each its own.

@@ -37,6 +37,9 @@ use crate::service::Refusal;
 /// Debounce delay before firing automatic inline autocomplete after typing pauses.
 const AUTOCOMPLETE_DEBOUNCE: Duration = Duration::from_millis(350);
 
+/// Debounce delay before auto-saving edits made inside Markdown Live Edit mode.
+const LIVE_EDIT_AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
 /// Live GPUI view state for one open editor tab in `Shell`.
 #[derive(Debug)]
 pub(super) struct EditorTabView {
@@ -46,6 +49,7 @@ pub(super) struct EditorTabView {
     _events: Subscription,
     _live_events: Option<Subscription>,
     _debounce: Option<Task<()>>,
+    _autosave: Option<Task<()>>,
 }
 
 /// Shell-owned collection of Work Panel file editor tabs and their GPUI views.
@@ -130,6 +134,7 @@ impl Shell {
                     .unwrap_or_else(|| (CodeLanguage::from_path(rel_path), true));
                 if let Some(view) = self.editors.views.get_mut(&tab_id) {
                     view._debounce = None;
+                    view._autosave = None;
                     view.preview = None;
                     view.live_editor = None;
                     view._live_events = None;
@@ -166,6 +171,7 @@ impl Shell {
                         _events: sub,
                         _live_events: None,
                         _debounce: None,
+                        _autosave: None,
                     },
                 );
                 self.fetch_editor_tab_content(&tab_id, cx);
@@ -256,6 +262,9 @@ impl Shell {
                 MarkdownLiveEditorEvent::Changed(next_text) => {
                     shell.on_live_editor_changed(&sub_tab_id, next_text, cx);
                 }
+                MarkdownLiveEditorEvent::Committed => {
+                    shell.on_live_editor_committed(&sub_tab_id, cx);
+                }
                 MarkdownLiveEditorEvent::SaveRequested => {
                     shell.save_editor_tab(&sub_tab_id, cx);
                 }
@@ -287,7 +296,45 @@ impl Shell {
                 preview.update(cx, |p, cx| p.set_content(next_text, cx));
             }
         }
+        self.schedule_live_autosave(tab_id, cx);
         cx.notify();
+    }
+
+    fn on_live_editor_committed(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let should_save = self.editors.model.find(tab_id).is_some_and(|tab| {
+            tab.dirty && !tab.saving && !tab.loading && !tab.binary && !tab.too_large
+        });
+        if should_save {
+            if let Some(view) = self.editors.views.get_mut(tab_id) {
+                view._autosave = None;
+            }
+            self.save_editor_tab(tab_id, cx);
+        }
+    }
+
+    fn schedule_live_autosave(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let tab_id_owned = tab_id.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(LIVE_EDIT_AUTOSAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let should_save = shell.editors.model.find(&tab_id_owned).is_some_and(|tab| {
+                    tab.markdown_mode == MarkdownMode::LiveEdit
+                        && tab.dirty
+                        && !tab.saving
+                        && !tab.loading
+                        && !tab.binary
+                        && !tab.too_large
+                });
+                if should_save {
+                    shell.save_editor_tab(&tab_id_owned, cx);
+                }
+            });
+        });
+        if let Some(view) = self.editors.views.get_mut(tab_id) {
+            view._autosave = Some(task);
+        }
     }
 
     /// Reloads the file contents from disk via `file.read`, discarding unsaved in-memory edits.
@@ -302,6 +349,9 @@ impl Shell {
         tab.error = None;
         tab.binary = false;
         tab.too_large = false;
+        if let Some(view) = self.editors.views.get_mut(tab_id) {
+            view._autosave = None;
+        }
         self.fetch_editor_tab_content(tab_id, cx);
         cx.notify();
     }
@@ -486,10 +536,11 @@ impl Shell {
             cx.notify();
             return;
         };
-        let Some(view) = self.editors.views.get(tab_id) else {
-            return;
-        };
         let (content, saved_revision) = {
+            let Some(view) = self.editors.views.get_mut(tab_id) else {
+                return;
+            };
+            view._autosave = None;
             let editor = view.editor.read(cx);
             (editor.text().to_owned(), editor.buffer().revision())
         };
@@ -525,6 +576,7 @@ impl Shell {
             return;
         };
         tab.saving = false;
+        let mut retry_live_autosave = false;
         match result {
             Ok(written) => {
                 tab.mtime = written.modified_ms;
@@ -538,10 +590,14 @@ impl Shell {
                     false
                 };
                 tab.dirty = still_dirty;
+                retry_live_autosave = still_dirty && tab.markdown_mode == MarkdownMode::LiveEdit;
             }
             Err(refusal) => {
                 tab.error = Some(refusal.message());
             }
+        }
+        if retry_live_autosave {
+            self.schedule_live_autosave(tab_id, cx);
         }
         cx.notify();
     }
@@ -1729,7 +1785,8 @@ mod tests {
             assert_eq!(live.read(cx).content(), "# Updated\n");
         });
 
-        // Clicking the rendered block in MarkdownLiveEditor opens it inline, marks tab dirty on edit, and updates CodeEditor buffer.
+        // Clicking the rendered block in MarkdownLiveEditor opens it inline, updates CodeEditor buffer,
+        // and automatically saves when committed without requiring Ctrl+S.
         click(cx, "md-live-block-0");
         assert!(cx.debug_bounds("md-live-active-0").is_some());
         rig.shell.update(cx, |shell, cx| {
@@ -1746,12 +1803,26 @@ mod tests {
         });
         cx.run_until_parked();
         rig.shell.read_with(cx, |shell, cx| {
-            let tab = shell.editors.model.find(&md_id).unwrap();
-            assert!(tab.dirty);
             assert_eq!(
                 shell.editors.views[&md_id].editor.read(cx).text(),
                 "# Live Edited\n"
             );
+        });
+        let Some(Command::Files(FileCommand::Write { params, reply })) = rig.script.next() else {
+            panic!("committing a Live Edit block must auto-save via file.write without Ctrl+S");
+        };
+        assert_eq!(params.path, "docs/README.mdx");
+        assert_eq!(params.content, "# Live Edited\n");
+        let _ = reply.send(Ok(FileWrite {
+            path: "docs/README.mdx".into(),
+            size: params.content.len() as u64,
+            modified_ms: Some(1_700_000_010_000),
+        }));
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            let tab = shell.editors.model.find(&md_id).unwrap();
+            assert!(!tab.dirty);
+            assert!(!tab.saving);
         });
 
         // 3rd click: Live Edit -> Source.
