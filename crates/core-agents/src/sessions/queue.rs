@@ -156,7 +156,14 @@ impl Agents {
                 ),
             ));
         }
-        if self.store().list_queued_prompts(&row.id)?.len() >= MAX_QUEUED_PROMPTS {
+        if self
+            .store()
+            .list_queued_prompts(&row.id)?
+            .iter()
+            .filter(|item| !item.internal)
+            .count()
+            >= MAX_QUEUED_PROMPTS
+        {
             return Err(AgentError::new(
                 codes::AGENT_QUEUE_FULL,
                 format!(
@@ -244,7 +251,23 @@ impl Agents {
                 ),
             ));
         }
-        if self.store().list_queued_prompts(&row.id)?.len() >= MAX_QUEUED_PROMPTS {
+        let existing_rows = self.store().list_queued_prompts(&row.id)?;
+        if is_swarm_board_wakeup(true, text)
+            && let Some(existing) = existing_rows.iter().rev().find(|item| {
+                item.state == QueuedState::Waiting
+                    && is_swarm_board_wakeup(item.internal, &item.text)
+            })
+        {
+            let merged = coalesce_swarm_wakeup(&existing.text, text);
+            self.store()
+                .update_queued_prompt_text(&existing.id, &merged, true, now_ms())?;
+            self.notify(Change::Queue(row.id.clone()));
+            let shown = self.queued_item(&mut live, &row.id, &existing.id)?;
+            drop(live);
+            self.drain_queue(&row.id);
+            return Ok(shown);
+        }
+        if existing_rows.len() >= MAX_QUEUED_PROMPTS {
             return Err(AgentError::new(
                 codes::AGENT_QUEUE_FULL,
                 format!(
@@ -273,11 +296,12 @@ impl Agents {
         Ok(shown)
     }
 
-    /// The session's queue, head first (decision 0084).
+    /// The session's user-visible queue, head first (decision 0084).
+    /// Internal Swarm Board wakeups are omitted so background coordination never crowds the user's queue drawer.
     pub fn queue_list(&self, selector: &str) -> Result<AgentQueueList, AgentError> {
         let row = self.resolve(selector)?;
         let mut live = lock(&self.inner.status);
-        let items = self.queue_items(&mut live, &row.id)?;
+        let items = self.queue_items_visible(&mut live, &row.id)?;
         Ok(AgentQueueList {
             session: row.id,
             items,
@@ -379,10 +403,11 @@ impl Agents {
     }
 
     /// The wire view of every prompt of a session, head first, under the status lock.
-    fn queue_items(
+    fn queue_items_all(
         &self,
         live: &mut LiveRuns,
         session: &str,
+        include_internal: bool,
     ) -> Result<Vec<QueuedPrompt>, AgentError> {
         let row = self.reload(session)?;
         let view = self.view_with(live, row)?;
@@ -401,8 +426,17 @@ impl Agents {
         Ok(rows
             .iter()
             .enumerate()
+            .filter(|(_, row)| include_internal || !row.internal)
             .map(|(index, row)| queued_item(row, &rows[..index], held))
             .collect())
+    }
+
+    fn queue_items_visible(
+        &self,
+        live: &mut LiveRuns,
+        session: &str,
+    ) -> Result<Vec<QueuedPrompt>, AgentError> {
+        self.queue_items_all(live, session, false)
     }
 
     /// One prompt of a session, as the queue shows it now.
@@ -412,7 +446,7 @@ impl Agents {
         session: &str,
         id: &str,
     ) -> Result<QueuedPrompt, AgentError> {
-        self.queue_items(live, session)?
+        self.queue_items_all(live, session, true)?
             .into_iter()
             .find(|item| item.id == id)
             .ok_or_else(|| {
@@ -921,7 +955,7 @@ impl Agents {
         self.lift_pauses(&row.id);
         self.drain_queue(&row.id);
         let mut live = lock(&self.inner.status);
-        let items = self.queue_items(&mut live, &row.id)?;
+        let items = self.queue_items_visible(&mut live, &row.id)?;
         Ok(AgentQueueList {
             session: row.id,
             items,
@@ -998,8 +1032,27 @@ impl Agents {
     }
 }
 
-fn is_swarm_board_wakeup(internal: bool, text: &str) -> bool {
+pub(super) fn is_swarm_board_wakeup(internal: bool, text: &str) -> bool {
     internal && text.starts_with("[Swarm Board")
+}
+
+const MAX_COALESCED_WAKEUP_BYTES: usize = 4096;
+const SWARM_WAKEUP_TRUNCATED_NOTE: &str =
+    "\n(Additional Swarm Board updates truncated; run `massorca swarm read`.)";
+
+/// Appends a pending Swarm Board wakeup onto an already waiting wakeup row, keeping size bounded.
+pub(super) fn coalesce_swarm_wakeup(existing_text: &str, new_text: &str) -> String {
+    let candidate_len = existing_text.len() + 1 + new_text.len();
+    if candidate_len <= MAX_COALESCED_WAKEUP_BYTES {
+        return format!("{existing_text}\n{new_text}");
+    }
+    if existing_text.ends_with(SWARM_WAKEUP_TRUNCATED_NOTE) {
+        return existing_text.to_owned();
+    }
+    if existing_text.len() + SWARM_WAKEUP_TRUNCATED_NOTE.len() <= MAX_COALESCED_WAKEUP_BYTES {
+        return format!("{existing_text}{SWARM_WAKEUP_TRUNCATED_NOTE}");
+    }
+    existing_text.to_owned()
 }
 
 /// How many delivered request ids a session remembers (decision 0084).
@@ -2397,5 +2450,84 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn internal_swarm_wakeups_are_hidden_from_queue_list_and_coalesce_while_waiting() {
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let session = new_id();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id,
+                    parent_id: None,
+                    title: Some("Swarm queue".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: Some(massorca_core_store::StoredActivity {
+                        state: "working".to_owned(),
+                        outcome: None,
+                        source: "hook".to_owned(),
+                        at: now_ms(),
+                        seen_at: None,
+                    }),
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-swarm-q"),
+                false,
+            )
+            .unwrap();
+
+        let w1 = agents
+            .queue_internal_prompt(&session, "[Swarm Board #1] worker-1 [done]", Some("req-1"))
+            .unwrap();
+        let w2 = agents
+            .queue_internal_prompt(&session, "[Swarm Board #2] worker-2 [done]", Some("req-2"))
+            .unwrap();
+        assert_eq!(
+            w1.id, w2.id,
+            "waiting swarm wakeups should coalesce into one row"
+        );
+
+        // User-visible queue_list hides internal swarm wakeups while keeping user prompts visible.
+        assert!(agents.queue_list(&session).unwrap().items.is_empty());
+        let user = agents
+            .queue_add(&session, "user prompt stays visible", None, false)
+            .unwrap();
+        let visible = agents.queue_list(&session).unwrap().items;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, user.id);
+
+        // The underlying store holds the coalesced wakeup ahead of the user prompt for delivery.
+        let stored = agents.store().list_queued_prompts(&session).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored[0].internal);
+        assert!(stored[0].text.contains("[Swarm Board #1]"));
+        assert!(stored[0].text.contains("[Swarm Board #2]"));
+        assert!(!stored[1].internal);
     }
 }

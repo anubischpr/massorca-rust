@@ -601,7 +601,7 @@ impl Agents {
         session: &str,
         change: impl FnOnce(&mut JournalWriter<'_>) -> Result<(), StoreError>,
     ) -> Result<(), AgentError> {
-        self.change_journal_inner(session, false, change)
+        self.change_journal_inner_with_drain(session, false, true, change)
     }
 
     /// Applies `change` under the journal lock, optionally finalizing any orphaned running `tool_use` / `subagent`
@@ -610,6 +610,16 @@ impl Agents {
         &self,
         session: &str,
         reconcile_orphans: bool,
+        change: impl FnOnce(&mut JournalWriter<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), AgentError> {
+        self.change_journal_inner_with_drain(session, reconcile_orphans, true, change)
+    }
+
+    fn change_journal_inner_with_drain(
+        &self,
+        session: &str,
+        reconcile_orphans: bool,
+        allow_drain: bool,
         change: impl FnOnce(&mut JournalWriter<'_>) -> Result<(), StoreError>,
     ) -> Result<(), AgentError> {
         let (applied, activity) = {
@@ -722,8 +732,12 @@ impl Agents {
             if let Some(parent) = parent {
                 self.drain_parent_later(parent);
             }
-            // An idle or done agent takes the head of its queue (decision 0084, D3).
-            if matches!(activity, ChatActivity::Idle | ChatActivity::Done(_)) {
+            // An idle or done agent takes the head of its queue (decision 0084, D3), unless the caller
+            // explicitly suppressed draining (such as a user-initiated Stop) or the turn was interrupted.
+            if allow_drain
+                && matches!(activity, ChatActivity::Idle | ChatActivity::Done(_))
+                && interrupted_outcome.is_none()
+            {
                 self.drain_queue(session);
             }
         }
@@ -876,7 +890,7 @@ impl Agents {
         let mut interrupted_background = false;
         let mut open_turn_without_interrupt = false;
 
-        self.change_journal_inner(&session, false, |writer| {
+        self.change_journal_inner_with_drain(&session, false, false, |writer| {
             if let Some(turn) = writer.open_turn() {
                 if let Some(run) = &live_run
                     && let Some(bytes) = lock(&run.adapter).encode_interrupt()
@@ -901,7 +915,7 @@ impl Agents {
         })?;
 
         if (sent_turn.is_some() || interrupted_background) && !open_turn_without_interrupt {
-            self.change_journal_inner(&session, true, |_| Ok(()))?;
+            self.change_journal_inner_with_drain(&session, true, false, |_| Ok(()))?;
         }
 
         if let Some((turn, bytes)) = sent_turn {
@@ -909,6 +923,7 @@ impl Agents {
                 return Err(not_live(&session));
             };
             run.pipe.write(&bytes).map_err(|_| not_live(&session))?;
+            let _ = self.purge_swarm_wakeups(&session);
             return Ok(ChatInterrupted {
                 interrupted: true,
                 turn: Some(turn),
@@ -918,6 +933,7 @@ impl Agents {
             if let (Some(run), Some(bytes)) = (live_run, sent_background) {
                 let _ = run.pipe.write(&bytes);
             }
+            let _ = self.purge_swarm_wakeups(&session);
             return Ok(ChatInterrupted {
                 interrupted: true,
                 turn: None,
@@ -2682,6 +2698,141 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, codes::REQUEST_INVALID_PARAMS);
+
+        agents.stop_chat_run(&session_id, true);
+    }
+
+    #[test]
+    fn chat_interrupt_does_not_drain_queue_and_purges_swarm_wakeups() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                Some(b"interrupt\n".to_vec())
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, ws_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&ws_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd"),
+                vec!["/C".to_owned(), "ping -n 30 127.0.0.1 > nul".to_owned()],
+            )
+        } else {
+            (
+                std::path::PathBuf::from("sh"),
+                vec!["-c".to_owned(), "sleep 30".to_owned()],
+            )
+        };
+        let session_id = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: "claude".to_owned(),
+            workspace_id: ws_id,
+            parent_id: None,
+            title: Some("Swarm coordinator".to_owned()),
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        let run = agents.spawn_test_chat_run(
+            &session_id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state = JournalState::open(agents.store(), &session_id).unwrap();
+            journals.insert(session_id.clone(), state);
+        }
+
+        agents.prompt(&session_id, "initial task", false).unwrap();
+        agents
+            .queue_internal_prompt(&session_id, "[Swarm Board #1] @sw01 done", None)
+            .unwrap();
+        let user_followup = agents
+            .queue_add(&session_id, "wait for my next instruction", None, false)
+            .unwrap();
+
+        let interrupted = agents.chat_interrupt(&session_id).unwrap();
+        assert!(interrupted.interrupted);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        assert_eq!(
+            *encoded.lock().unwrap(),
+            vec!["initial task".to_owned()],
+            "interrupting must not auto-drain queued prompts onto stdin"
+        );
+        let raw_rows = agents.store().list_queued_prompts(&session_id).unwrap();
+        assert_eq!(
+            raw_rows.len(),
+            1,
+            "internal swarm wakeups must be purged on interrupt while user prompts stay queued"
+        );
+        assert_eq!(raw_rows[0].id, user_followup.id);
+        assert!(!raw_rows[0].internal);
 
         agents.stop_chat_run(&session_id, true);
     }

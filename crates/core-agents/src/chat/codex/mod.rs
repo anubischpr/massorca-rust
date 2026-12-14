@@ -268,6 +268,7 @@ const SKIPPED_METHODS: &[&str] = &[
     "item/reasoning/textDelta",
     "item/reasoning/summaryPartAdded",
     "item/fileChange/outputDelta",
+    "item/commandExecution/terminalInteraction",
     "item/mcpToolCall/progress",
     "item/plan/delta",
     "account/updated",
@@ -402,6 +403,7 @@ mod v0172_notification_tests {
             "thread/readState/changed",
             "thread/settings/updated",
             "thread/goal/cleared",
+            "item/commandExecution/terminalInteraction",
         ] {
             let line = json!({ "method": method, "params": { "threadId": "thr-1" } }).to_string();
             let ops = adapter.translate(&line);

@@ -1455,9 +1455,6 @@ impl Agents {
         let (notice_text, is_internal, notify_coordinator) = if let Some((mission, member)) =
             swarm_member
         {
-            if mission.status != "active" {
-                return Some(parent.id);
-            }
             let is_clean_stop = outcome == "stopped";
             let already_settled = matches!(member.state.as_str(), "done" | "stopped" | "killed");
             if outcome != "done" && already_settled {
@@ -1500,7 +1497,7 @@ impl Agents {
                 now,
             );
             self.notify(Change::SwarmChanged(mission.coordinator_session_id.clone()));
-            if is_clean_stop {
+            if is_clean_stop || mission.status != "active" {
                 return Some(parent.id);
             }
             let signal_tag = signal.unwrap_or("stopped");
@@ -1526,10 +1523,26 @@ impl Agents {
             tracing::info!(parent = %parent.id, child = %child.id, "a child finished; its parent's kind has no queue to tell it");
             return Some(parent.id);
         }
-        let full = self
-            .store()
-            .list_queued_prompts(&parent.id)
-            .map_or(true, |rows| rows.len() >= MAX_QUEUED_PROMPTS);
+        let existing_rows = self.store().list_queued_prompts(&parent.id).ok();
+        if is_internal
+            && super::queue::is_swarm_board_wakeup(true, &notice_text)
+            && let Some(rows) = &existing_rows
+            && let Some(existing) = rows.iter().rev().find(|row| {
+                row.state == QueuedState::Waiting
+                    && super::queue::is_swarm_board_wakeup(row.internal, &row.text)
+            })
+        {
+            let merged = super::queue::coalesce_swarm_wakeup(&existing.text, &notice_text);
+            if self
+                .store()
+                .update_queued_prompt_text(&existing.id, &merged, true, now_ms())
+                .is_ok()
+            {
+                self.notify(Change::Queue(parent.id.clone()));
+                return Some(parent.id);
+            }
+        }
+        let full = existing_rows.is_none_or(|rows| rows.len() >= MAX_QUEUED_PROMPTS);
         if full {
             tracing::warn!(parent = %parent.id, child = %child.id, "a child finished; its parent's queue is full or unreadable, so it is not told");
             return Some(parent.id);
@@ -4150,6 +4163,10 @@ then report"
         assert_eq!(queued.len(), 1);
         assert!(queued[0].internal, "swarm wakeup must set internal = true");
         assert!(queued[0].text.contains("[Swarm Board #"));
+        assert!(
+            agents.queue_list(&parent.id).unwrap().items.is_empty(),
+            "internal swarm wakeups must remain hidden from user-visible queue_list"
+        );
     }
 
     #[test]
