@@ -87,7 +87,7 @@ pub use teams::TeamRow;
 pub use terminal_refs::TerminalReferenceRow;
 pub use workspace_swarm::{
     WorkspaceSwarmMemberRow, WorkspaceSwarmMessageRow, WorkspaceSwarmMissionRow,
-    WorkspaceSwarmSnapshotRow,
+    WorkspaceSwarmSnapshotRow, WorkspaceSwarmTaskRow, WorkspaceSwarmThreadRow,
 };
 pub use workspaces::{
     TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceFlags, WorkspaceKind,

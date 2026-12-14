@@ -12,7 +12,10 @@ use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmMemberState, WorkspaceSwarmMessage, WorkspaceSwarmMission,
     WorkspaceSwarmMissionStatus, WorkspaceSwarmModelParams, WorkspaceSwarmPostParams,
     WorkspaceSwarmReadParams, WorkspaceSwarmReadResult, WorkspaceSwarmSnapshot,
-    WorkspaceSwarmStatusParams,
+    WorkspaceSwarmStatusParams, WorkspaceSwarmTask, WorkspaceSwarmTaskCreateParams,
+    WorkspaceSwarmTaskListParams, WorkspaceSwarmTaskStatus, WorkspaceSwarmTaskUpdateParams,
+    WorkspaceSwarmThread, WorkspaceSwarmThreadCreateParams, WorkspaceSwarmThreadListParams,
+    WorkspaceSwarmThreadUpdateParams,
 };
 use massorca_protocol::{capabilities, codes};
 
@@ -42,6 +45,136 @@ pub enum SwarmCommand {
     Kill(SwarmKillArgs),
     /// Closes the active Workspace Swarm mission and puts its Monitor to sleep.
     Close(SwarmCloseArgs),
+    /// Manages execution threads (waves) for a Workspace Swarm mission.
+    #[command(subcommand)]
+    Thread(SwarmThreadCommand),
+    /// Manages tasks for a Workspace Swarm mission.
+    #[command(subcommand)]
+    Task(SwarmTaskCommand),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SwarmTaskStatusArg {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl From<SwarmTaskStatusArg> for WorkspaceSwarmTaskStatus {
+    fn from(status: SwarmTaskStatusArg) -> Self {
+        match status {
+            SwarmTaskStatusArg::Pending => Self::Pending,
+            SwarmTaskStatusArg::Running => Self::Running,
+            SwarmTaskStatusArg::Done => Self::Done,
+            SwarmTaskStatusArg::Failed => Self::Failed,
+            SwarmTaskStatusArg::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwarmThreadCommand {
+    /// Creates an execution thread (wave) in the Swarm mission.
+    Create(SwarmThreadCreateArgs),
+    /// Updates an execution thread (wave) in the Swarm mission.
+    Update(SwarmThreadUpdateArgs),
+    /// Lists execution threads (waves) in the Swarm mission.
+    List(SwarmTargetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmThreadCreateArgs {
+    /// Thread/wave title.
+    pub title: String,
+    /// Zero-based wave index (defaults to 0).
+    #[arg(long, value_name = "INDEX")]
+    pub wave: Option<i64>,
+    /// Initial thread status.
+    #[arg(long, value_enum)]
+    pub status: Option<SwarmTaskStatusArg>,
+    #[command(flatten)]
+    pub target: SwarmTargetArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmThreadUpdateArgs {
+    /// Thread id to update.
+    pub id: String,
+    /// Updated thread/wave title.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+    /// Updated wave index.
+    #[arg(long, value_name = "INDEX")]
+    pub wave: Option<i64>,
+    /// Updated thread status.
+    #[arg(long, value_enum)]
+    pub status: Option<SwarmTaskStatusArg>,
+    #[command(flatten)]
+    pub target: SwarmTargetArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwarmTaskCommand {
+    /// Creates a task in the Swarm mission.
+    Create(SwarmTaskCreateArgs),
+    /// Updates a task in the Swarm mission.
+    Update(SwarmTaskUpdateArgs),
+    /// Lists tasks in the Swarm mission.
+    List(SwarmTaskListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmTaskCreateArgs {
+    /// Task title.
+    pub title: String,
+    /// Optional thread id this task belongs to.
+    #[arg(long, value_name = "THREAD")]
+    pub thread: Option<String>,
+    /// Optional member name assigned to this task.
+    #[arg(long, value_name = "MEMBER")]
+    pub member: Option<String>,
+    /// Initial task status (defaults to pending).
+    #[arg(long, value_enum)]
+    pub status: Option<SwarmTaskStatusArg>,
+    /// Ordering index within the mission/thread.
+    #[arg(long, value_name = "N")]
+    pub ordinal: Option<i64>,
+    #[command(flatten)]
+    pub target: SwarmTargetArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmTaskUpdateArgs {
+    /// Task id to update.
+    pub id: String,
+    /// Reassign to a different thread id.
+    #[arg(long, value_name = "THREAD")]
+    pub thread: Option<String>,
+    /// Assign or reassign member name.
+    #[arg(long, value_name = "MEMBER")]
+    pub member: Option<String>,
+    /// Updated task title.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+    /// Updated task status.
+    #[arg(long, value_enum)]
+    pub status: Option<SwarmTaskStatusArg>,
+    /// Updated ordering index.
+    #[arg(long, value_name = "N")]
+    pub ordinal: Option<i64>,
+    #[command(flatten)]
+    pub target: SwarmTargetArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmTaskListArgs {
+    /// Filter tasks by thread id.
+    #[arg(long, value_name = "THREAD")]
+    pub thread: Option<String>,
+    #[command(flatten)]
+    pub target: SwarmTargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -108,6 +241,12 @@ pub struct SwarmAddArgs {
     /// Short task title shown in the Swarm Overview & Members tabs.
     #[arg(long, value_name = "TITLE")]
     pub task_title: Option<String>,
+    /// Optional execution thread id to attach this worker's task to.
+    #[arg(long, value_name = "THREAD")]
+    pub thread: Option<String>,
+    /// Optional wave index (defaults to 0 when creating a thread automatically).
+    #[arg(long, value_name = "INDEX")]
+    pub wave: Option<i64>,
     #[command(flatten)]
     pub target: SwarmTargetArgs,
 }
@@ -142,7 +281,7 @@ pub struct SwarmWaitArgs {
     #[arg(long, value_name = "SEQ")]
     pub since: Option<i64>,
     /// Wake on any new board message instead of only `@<member>` / `@all` mentions.
-    #[arg(long)]
+    #[arg(long, short = 'a')]
     pub all: bool,
     /// Member name used for mention filtering (defaults to caller member or `coordinator`).
     #[arg(long = "as", value_name = "NAME")]
@@ -180,6 +319,9 @@ pub struct SwarmCloseArgs {
     /// Optional closing synthesis summary posted to the board.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub summary: Option<String>,
+    /// Force close even if unresolved verifier `[changes-requested]` or open tasks remain.
+    #[arg(long)]
+    pub force: bool,
     #[command(flatten)]
     pub target: SwarmTargetArgs,
 }
@@ -227,6 +369,8 @@ pub async fn execute(
                     effort: args.effort,
                     read_only: args.read_only,
                     task_title: args.task_title,
+                    thread_id: args.thread,
+                    wave_index: args.wave,
                     token: run_token,
                 })
                 .await?;
@@ -296,10 +440,90 @@ pub async fn execute(
                     mission_id: args.target.mission,
                     coordinator_session_id: args.target.coordinator.or(default_session),
                     summary: args.summary,
+                    force: args.force,
                 })
                 .await?;
             output.success(&closed, &mission_lines(&closed));
         }
+        SwarmCommand::Thread(sub) => match sub {
+            SwarmThreadCommand::Create(args) => {
+                let thread = client
+                    .workspace_swarm_thread_create(&WorkspaceSwarmThreadCreateParams {
+                        mission_id: args.target.mission,
+                        coordinator_session_id: args.target.coordinator.or(default_session),
+                        title: args.title,
+                        wave_index: args.wave,
+                        status: args.status.map(Into::into),
+                    })
+                    .await?;
+                output.success(&thread, &[thread_line(&thread)]);
+            }
+            SwarmThreadCommand::Update(args) => {
+                let thread = client
+                    .workspace_swarm_thread_update(&WorkspaceSwarmThreadUpdateParams {
+                        mission_id: args.target.mission,
+                        coordinator_session_id: args.target.coordinator.or(default_session),
+                        id: args.id,
+                        title: args.title,
+                        wave_index: args.wave,
+                        status: args.status.map(Into::into),
+                    })
+                    .await?;
+                output.success(&thread, &[thread_line(&thread)]);
+            }
+            SwarmThreadCommand::List(args) => {
+                let list = client
+                    .workspace_swarm_thread_list(&WorkspaceSwarmThreadListParams {
+                        mission_id: args.mission,
+                        coordinator_session_id: args.coordinator.or(default_session),
+                    })
+                    .await?;
+                let lines: Vec<String> = list.threads.iter().map(thread_line).collect();
+                output.success(&list, &lines);
+            }
+        },
+        SwarmCommand::Task(sub) => match sub {
+            SwarmTaskCommand::Create(args) => {
+                let task = client
+                    .workspace_swarm_task_create(&WorkspaceSwarmTaskCreateParams {
+                        mission_id: args.target.mission,
+                        coordinator_session_id: args.target.coordinator.or(default_session),
+                        thread_id: args.thread,
+                        member_name: args.member,
+                        title: args.title,
+                        status: args.status.map(Into::into),
+                        ordinal: args.ordinal,
+                    })
+                    .await?;
+                output.success(&task, &[task_line(&task)]);
+            }
+            SwarmTaskCommand::Update(args) => {
+                let task = client
+                    .workspace_swarm_task_update(&WorkspaceSwarmTaskUpdateParams {
+                        mission_id: args.target.mission,
+                        coordinator_session_id: args.target.coordinator.or(default_session),
+                        id: args.id,
+                        thread_id: args.thread,
+                        member_name: args.member,
+                        title: args.title,
+                        status: args.status.map(Into::into),
+                        ordinal: args.ordinal,
+                    })
+                    .await?;
+                output.success(&task, &[task_line(&task)]);
+            }
+            SwarmTaskCommand::List(args) => {
+                let list = client
+                    .workspace_swarm_task_list(&WorkspaceSwarmTaskListParams {
+                        mission_id: args.target.mission,
+                        coordinator_session_id: args.target.coordinator.or(default_session),
+                        thread_id: args.thread,
+                    })
+                    .await?;
+                let lines: Vec<String> = list.tasks.iter().map(task_line).collect();
+                output.success(&list, &lines);
+            }
+        },
     }
     Ok(())
 }
@@ -333,6 +557,13 @@ async fn wait_for_board(
     let mentions_only = !args.all;
 
     let mut events = client.subscribe_events().await?;
+    if args.since.is_none() && snapshot.mission.status != WorkspaceSwarmMissionStatus::Active {
+        return Ok(WorkspaceSwarmReadResult {
+            mission_id,
+            head_seq: snapshot.head_seq,
+            messages: Vec::new(),
+        });
+    }
     let wait_fut = async {
         loop {
             let read = client
@@ -355,10 +586,34 @@ async fn wait_for_board(
                     messages: matched,
                 });
             }
-            while let Some(item) = events.next_as::<ChangeEvent>().await {
-                let event = item?;
-                if event.topic == TOPIC_WORKSPACE_SWARM_CHANGED && event.id == coord_id {
-                    break;
+            let status_now = client
+                .workspace_swarm_status(&WorkspaceSwarmStatusParams {
+                    mission_id: Some(mission_id.clone()),
+                    coordinator_session_id: Some(coord_id.clone()),
+                })
+                .await?;
+            if status_now.mission.status != WorkspaceSwarmMissionStatus::Active {
+                return Ok(WorkspaceSwarmReadResult {
+                    mission_id: read.mission_id,
+                    head_seq: read.head_seq,
+                    messages: Vec::new(),
+                });
+            }
+            loop {
+                match events.next_as::<ChangeEvent>().await {
+                    Some(Ok(event)) => {
+                        if event.topic == TOPIC_WORKSPACE_SWARM_CHANGED && event.id == coord_id {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None => {
+                        return Err(CliError::new(
+                            "swarm.wait_disconnected",
+                            "event stream closed while waiting for swarm board update",
+                            exit::ERROR,
+                        ));
+                    }
                 }
             }
         }
@@ -460,6 +715,18 @@ fn snapshot_lines(snapshot: &WorkspaceSwarmSnapshot) -> Vec<String> {
     for member in &snapshot.members {
         lines.push(format!("  {}", member_line(member)));
     }
+    if !snapshot.threads.is_empty() {
+        lines.push(format!("threads ({}):", snapshot.threads.len()));
+        for thread in &snapshot.threads {
+            lines.push(format!("  {}", thread_line(thread)));
+        }
+    }
+    if !snapshot.tasks.is_empty() {
+        lines.push(format!("tasks ({}):", snapshot.tasks.len()));
+        for task in &snapshot.tasks {
+            lines.push(format!("  {}", task_line(task)));
+        }
+    }
     lines.push(format!(
         "board ({} messages, head #{}):",
         snapshot.messages.len(),
@@ -469,6 +736,38 @@ fn snapshot_lines(snapshot: &WorkspaceSwarmSnapshot) -> Vec<String> {
         lines.push(format!("  {}", message_line(msg)));
     }
     lines
+}
+
+fn thread_line(thread: &WorkspaceSwarmThread) -> String {
+    format!(
+        "{}\twave {}\t{}\t{}",
+        thread.id,
+        thread.wave_index,
+        task_status_label(thread.status),
+        thread.title
+    )
+}
+
+fn task_line(task: &WorkspaceSwarmTask) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        task.id,
+        task_status_label(task.status),
+        task.member_name.as_deref().unwrap_or("-"),
+        task.thread_id.as_deref().unwrap_or("-"),
+        task.title
+    )
+}
+
+fn task_status_label(status: WorkspaceSwarmTaskStatus) -> &'static str {
+    match status {
+        WorkspaceSwarmTaskStatus::Pending => "pending",
+        WorkspaceSwarmTaskStatus::Running => "running",
+        WorkspaceSwarmTaskStatus::Done => "done",
+        WorkspaceSwarmTaskStatus::Failed => "failed",
+        WorkspaceSwarmTaskStatus::Cancelled => "cancelled",
+        WorkspaceSwarmTaskStatus::Unknown => "unknown",
+    }
 }
 
 fn mission_status_label(status: WorkspaceSwarmMissionStatus) -> &'static str {
@@ -546,5 +845,101 @@ mod tests {
             read_lines(&empty_read),
             vec!["no messages after head_seq 4 (mission m1)".to_owned()]
         );
+
+        let snap = WorkspaceSwarmSnapshot {
+            mission: WorkspaceSwarmMission {
+                id: "m1".to_owned(),
+                workspace_id: "w1".to_owned(),
+                coordinator_session_id: "s1".to_owned(),
+                title: "Wave 16".to_owned(),
+                goal: "Parity".to_owned(),
+                status: WorkspaceSwarmMissionStatus::Active,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+                closed_at_ms: None,
+            },
+            members: Vec::new(),
+            messages: Vec::new(),
+            head_seq: 0,
+            threads: vec![WorkspaceSwarmThread {
+                id: "th-1".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Wave 1".to_owned(),
+                wave_index: 0,
+                status: WorkspaceSwarmTaskStatus::Running,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_500,
+            }],
+            tasks: vec![WorkspaceSwarmTask {
+                id: "tk-1".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-1".to_owned()),
+                member_name: Some("backend".to_owned()),
+                title: "Implement threads/tasks".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Done,
+                ordinal: 0,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_600,
+            }],
+        };
+        let rendered = snapshot_lines(&snap).join("\n");
+        assert!(rendered.contains("threads (1):"));
+        assert!(rendered.contains("Wave 1"));
+        assert!(rendered.contains("tasks (1):"));
+        assert!(rendered.contains("Implement threads/tasks"));
+    }
+
+    #[test]
+    fn parses_swarm_wait_all_close_force_and_thread_task_subcommands() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: SwarmCommand,
+        }
+
+        let wait_all =
+            TestCli::try_parse_from(["swarm", "wait", "--all", "--since", "10"]).unwrap();
+        match wait_all.cmd {
+            SwarmCommand::Wait(args) => {
+                assert!(args.all);
+                assert_eq!(args.since, Some(10));
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        let close_force =
+            TestCli::try_parse_from(["swarm", "close", "--force", "--summary", "done"]).unwrap();
+        match close_force.cmd {
+            SwarmCommand::Close(args) => {
+                assert!(args.force);
+                assert_eq!(args.summary.as_deref(), Some("done"));
+            }
+            other => panic!("expected Close, got {other:?}"),
+        }
+
+        let thread_create =
+            TestCli::try_parse_from(["swarm", "thread", "create", "Wave 2", "--wave", "1"])
+                .unwrap();
+        assert!(matches!(
+            thread_create.cmd,
+            SwarmCommand::Thread(SwarmThreadCommand::Create(SwarmThreadCreateArgs {
+                wave: Some(1),
+                ..
+            }))
+        ));
+
+        let task_update = TestCli::try_parse_from([
+            "swarm", "task", "update", "tk-1", "--status", "done", "--member", "backend",
+        ])
+        .unwrap();
+        assert!(matches!(
+            task_update.cmd,
+            SwarmCommand::Task(SwarmTaskCommand::Update(SwarmTaskUpdateArgs {
+                status: Some(SwarmTaskStatusArg::Done),
+                ..
+            }))
+        ));
     }
 }

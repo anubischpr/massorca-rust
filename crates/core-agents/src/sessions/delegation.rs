@@ -865,10 +865,21 @@ impl Agents {
                     "the request id belongs to a call in another project",
                 ));
             }
+            if self.store().workspace_parent(&row.id)?.is_none()
+                && let Err(error) = workspaces.set_workspace_parent(&row.id, Some(&parent.id))
+            {
+                tracing::warn!(
+                    child = %row.id,
+                    parent = %parent.id,
+                    code = error.code(),
+                    "could not link parent_workspace_id on retried child worktree: {}",
+                    error.message()
+                );
+            }
             return Ok(workspaces.show_workspace(&row.id)?);
         }
-        let create = |name: String| {
-            workspaces.create_workspace(WorkspaceCreateParams {
+        let create = |name: String| -> Result<Workspace, AgentError> {
+            let created = workspaces.create_workspace(WorkspaceCreateParams {
                 startup_agent: None,
                 in_place: false,
                 project: parent.project_id.clone(),
@@ -882,10 +893,15 @@ impl Agents {
                 no_setup: false,
                 unique_name: false,
                 name_generated: false,
-            })
+            })?;
+            if created.parent.as_ref().map(|p| p.id.as_str()) != Some(parent.id.as_str()) {
+                workspaces.set_workspace_parent(&created.id, Some(&parent.id))?;
+                return Ok(workspaces.show_workspace(&created.id)?);
+            }
+            Ok(created)
         };
         if let Some(name) = name {
-            return Ok(create(name.to_owned())?);
+            return create(name.to_owned());
         }
         let taken: HashSet<String> = workspaces
             .list_workspaces(Some(&parent.project_id))?
@@ -902,12 +918,12 @@ impl Agents {
                 // A branch or directory of that name left from earlier work: try the next number.
                 Err(error)
                     if matches!(
-                        error.code(),
+                        error.code,
                         codes::BRANCH_EXISTS
                             | codes::WORKSPACE_NAME_TAKEN
                             | codes::WORKSPACE_PATH_TAKEN
                     ) => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
         Err(AgentError::new(
@@ -917,6 +933,45 @@ impl Agents {
                 parent.name, parent.name
             ),
         ))
+    }
+
+    /// Archives child worktrees created for a Workspace Swarm mission once its workers finish,
+    /// hiding them from the default workspace list while keeping their `agent_sessions` rows and
+    /// transcripts intact. Returns the archived workspace ids.
+    pub fn archive_swarm_child_workspaces(
+        &self,
+        coord_workspace_id: &str,
+        candidate_workspace_ids: &[String],
+    ) -> Vec<String> {
+        let workspaces = &self.inner.config.workspaces;
+        let mut archived = Vec::new();
+        let mut seen = HashSet::new();
+        for ws_id in candidate_workspace_ids {
+            if ws_id == coord_workspace_id || !seen.insert(ws_id.clone()) {
+                continue;
+            }
+            let Ok(ws) = workspaces.show_workspace(ws_id) else {
+                continue;
+            };
+            if ws.kind != WorkspaceKind::Worktree
+                || ws.parent.as_ref().map(|p| p.id.as_str()) != Some(coord_workspace_id)
+                || ws.archived
+            {
+                continue;
+            }
+            match workspaces.set_workspace_archived(&ws.id, true) {
+                Ok(_) => archived.push(ws.id),
+                Err(error) => {
+                    tracing::warn!(
+                        workspace = %ws.id,
+                        code = error.code(),
+                        "could not archive swarm child worktree on mission close: {}",
+                        error.message()
+                    );
+                }
+            }
+        }
+        archived
     }
 
     /// The delegation depth limit now stored under `agents.delegation_depth`, or the default when unset (decision 0070).
@@ -1461,6 +1516,17 @@ impl Agents {
                 return Some(parent.id);
             }
             let new_state = if outcome == "done" { "done" } else { "stopped" };
+            let task_status = if outcome == "done" {
+                "done"
+            } else if is_clean_stop {
+                if member.state == "done" {
+                    "done"
+                } else {
+                    "cancelled"
+                }
+            } else {
+                "failed"
+            };
             let signal = if outcome == "done" {
                 Some("done")
             } else if is_clean_stop {
@@ -1473,6 +1539,12 @@ impl Agents {
                 &mission.id,
                 &member.name,
                 new_state,
+                now,
+            );
+            let _ = self.store().sync_workspace_swarm_member_task_status(
+                &mission.id,
+                &member.name,
+                task_status,
                 now,
             );
             let board_text = if outcome == "done" {
@@ -4380,6 +4452,248 @@ then report"
                 .unwrap()
                 .contains(&Change::SwarmChanged(parent.id)),
             "expected Change::SwarmChanged for coordinator"
+        );
+    }
+
+    #[test]
+    fn queue_child_notice_syncs_workspace_swarm_thread_and_task_status_and_child_worktree_cleanup()
+    {
+        use massorca_core_store::{
+            WorkspaceKind as StoreWsKind, WorkspaceRow, WorkspaceState as StoreWsState,
+            WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow, WorkspaceSwarmTaskRow,
+            WorkspaceSwarmThreadRow,
+        };
+
+        let (agents, workspace_id, profile) = service();
+        let parent = claude_row(&workspace_id, None);
+        agents.store().insert_agent_session(&parent).unwrap();
+
+        let child_ws = WorkspaceRow {
+            in_place: false,
+            id: "ws-child-1".to_owned(),
+            project_id: agents
+                .inner
+                .config
+                .workspaces
+                .show_workspace(&workspace_id)
+                .unwrap()
+                .project_id,
+            kind: StoreWsKind::Worktree,
+            name: "main-1".to_owned(),
+            path: profile.path().join("child-wt").display().to_string(),
+            path_key: profile.path().join("child-wt").display().to_string(),
+            branch: Some("main-1".to_owned()),
+            base_ref: Some("main".to_owned()),
+            created_branch: true,
+            state: StoreWsState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        };
+        agents.store().insert_workspace(&child_ws).unwrap();
+        agents
+            .inner
+            .config
+            .workspaces
+            .set_workspace_parent(&child_ws.id, Some(&workspace_id))
+            .unwrap();
+        assert_eq!(
+            agents
+                .inner
+                .config
+                .workspaces
+                .show_workspace(&child_ws.id)
+                .unwrap()
+                .parent
+                .as_ref()
+                .map(|p| p.id.as_str()),
+            Some(workspace_id.as_str())
+        );
+
+        let worker_done = AgentSessionRow {
+            unlisted: true,
+            ..session_row(&child_ws.id, Some(&parent.id))
+        };
+        let worker_fail = AgentSessionRow {
+            id: "child-fail".to_owned(),
+            unlisted: true,
+            ..session_row(&workspace_id, Some(&parent.id))
+        };
+        agents.store().insert_agent_session(&worker_done).unwrap();
+        agents.store().insert_agent_session(&worker_fail).unwrap();
+
+        let mission = WorkspaceSwarmMissionRow {
+            id: "m-sync".to_owned(),
+            workspace_id: workspace_id.clone(),
+            coordinator_session_id: parent.id.clone(),
+            title: "Sync".to_owned(),
+            goal: "Sync tasks".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 10,
+            updated_at_ms: 10,
+            closed_at_ms: None,
+        };
+        agents
+            .store()
+            .init_workspace_swarm_mission(
+                &mission,
+                &WorkspaceSwarmMemberRow {
+                    id: "mc".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "coordinator".to_owned(),
+                    role: "coordinator".to_owned(),
+                    session_id: Some(parent.id.clone()),
+                    kind: Some("claude".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "working".to_owned(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                },
+                &WorkspaceSwarmMemberRow {
+                    id: "mm".to_owned(),
+                    mission_id: mission.id.clone(),
+                    name: "monitor".to_owned(),
+                    role: "monitor".to_owned(),
+                    session_id: None,
+                    kind: None,
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state: "awake".to_owned(),
+                    created_at_ms: 11,
+                    updated_at_ms: 11,
+                },
+            )
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                id: "mw1".to_owned(),
+                mission_id: mission.id.clone(),
+                name: "lane-done".to_owned(),
+                role: "worker".to_owned(),
+                session_id: Some(worker_done.id.clone()),
+                kind: Some("codex".to_owned()),
+                model: None,
+                effort: None,
+                task_title: Some("Done task".to_owned()),
+                state: "working".to_owned(),
+                created_at_ms: 12,
+                updated_at_ms: 12,
+            })
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_member(&WorkspaceSwarmMemberRow {
+                id: "mw2".to_owned(),
+                mission_id: mission.id.clone(),
+                name: "lane-fail".to_owned(),
+                role: "worker".to_owned(),
+                session_id: Some(worker_fail.id.clone()),
+                kind: Some("codex".to_owned()),
+                model: None,
+                effort: None,
+                task_title: Some("Fail task".to_owned()),
+                state: "working".to_owned(),
+                created_at_ms: 13,
+                updated_at_ms: 13,
+            })
+            .unwrap();
+
+        agents
+            .store()
+            .insert_workspace_swarm_thread(&WorkspaceSwarmThreadRow {
+                id: "th-1".to_owned(),
+                mission_id: mission.id.clone(),
+                title: "Wave 1".to_owned(),
+                wave_index: 0,
+                status: "running".to_owned(),
+                created_at_ms: 15,
+                updated_at_ms: 15,
+            })
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_task(&WorkspaceSwarmTaskRow {
+                id: "tk-done".to_owned(),
+                mission_id: mission.id.clone(),
+                thread_id: Some("th-1".to_owned()),
+                member_name: Some("lane-done".to_owned()),
+                title: "Done task".to_owned(),
+                status: "running".to_owned(),
+                ordinal: 0,
+                created_at_ms: 16,
+                updated_at_ms: 16,
+            })
+            .unwrap();
+        agents
+            .store()
+            .insert_workspace_swarm_task(&WorkspaceSwarmTaskRow {
+                id: "tk-fail".to_owned(),
+                mission_id: mission.id.clone(),
+                thread_id: Some("th-1".to_owned()),
+                member_name: Some("lane-fail".to_owned()),
+                title: "Fail task".to_owned(),
+                status: "running".to_owned(),
+                ordinal: 1,
+                created_at_ms: 17,
+                updated_at_ms: 17,
+            })
+            .unwrap();
+
+        {
+            let live = lock(&agents.inner.status);
+            agents.queue_child_notice(&live, &worker_done, "done", "done:1");
+            agents.queue_child_notice(&live, &worker_fail, "failed", "failed:1");
+        }
+
+        let snap = agents
+            .store()
+            .load_workspace_swarm_snapshot(&mission.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snap.tasks
+                .iter()
+                .find(|t| t.id == "tk-done")
+                .unwrap()
+                .status,
+            "done"
+        );
+        assert_eq!(
+            snap.tasks
+                .iter()
+                .find(|t| t.id == "tk-fail")
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(snap.threads[0].status, "failed");
+
+        // Archiving child worktrees on close hides `ws-child-1` while keeping `worker_done` session intact.
+        let archived = agents.archive_swarm_child_workspaces(
+            &workspace_id,
+            &[workspace_id.clone(), child_ws.id.clone()],
+        );
+        assert_eq!(archived, vec![child_ws.id.clone()]);
+        assert!(
+            agents
+                .inner
+                .config
+                .workspaces
+                .show_workspace(&child_ws.id)
+                .unwrap()
+                .archived
+        );
+        assert!(
+            agents
+                .store()
+                .get_agent_session(&worker_done.id)
+                .unwrap()
+                .is_some()
         );
     }
 }

@@ -2091,6 +2091,8 @@ mod tests {
                 },
             ],
             head_seq: 3,
+            threads: Vec::new(),
+            tasks: Vec::new(),
         }
     }
 
@@ -2603,6 +2605,8 @@ mod tests {
                 members,
                 messages: Vec::new(),
                 head_seq: 0,
+                threads: Vec::new(),
+                tasks: Vec::new(),
             }
         };
 
@@ -2769,6 +2773,8 @@ mod tests {
             }],
             messages: Vec::new(),
             head_seq: 0,
+            threads: Vec::new(),
+            tasks: Vec::new(),
         };
         rig.updates
             .send(StoreUpdate::WorkspaceSwarmRead {

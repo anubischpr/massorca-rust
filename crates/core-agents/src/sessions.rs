@@ -404,6 +404,8 @@ struct Inner {
     hook_meta: Mutex<HashMap<String, HookRunMeta>>,
     /// Captured stdout/stderr tail recorded at run exit so fast-exiting terminal/chat runs never lose output before `release`.
     exit_outputs: Mutex<HashMap<String, ArchivedOutput>>,
+    /// Sessions currently retiring gracefully (swarm close), so exit keeps `Exited` and preserves `outcome=success`.
+    retiring_gracefully: Mutex<HashSet<String>>,
 }
 
 /// Session metadata kept while a run is live so extension lifecycle hooks can fire cleanly without holding `status`.
@@ -598,6 +600,7 @@ impl Agents {
                 extension_runtime: OnceLock::new(),
                 hook_meta: Mutex::new(HashMap::new()),
                 exit_outputs: Mutex::new(HashMap::new()),
+                retiring_gracefully: Mutex::new(HashSet::new()),
             }),
             caller: None,
         };
@@ -721,6 +724,33 @@ impl Agents {
     /// The search path agent programs are found on: the host's, or the one the config names (decision 0164).
     pub(crate) fn program_search(&self) -> SearchEnv {
         self.inner.config.vendor_search.env()
+    }
+
+    /// Host merged `PATH` and Windows `PATHEXT` inherited by spawned agent runs (`codex`, `claude`,
+    /// `antigravity`, `gentle-shell`), respecting `MASSORCA_VENDOR_PATH=process`.
+    pub(crate) fn inherited_search_env(&self) -> (Option<String>, Option<String>) {
+        let search = self.program_search();
+        let path = search
+            .path
+            .or_else(|| crate::resolve::vendor_search_env().0.path)
+            .or_else(|| std::env::var_os("PATH"))
+            .map(|p| p.to_string_lossy().into_owned());
+        let pathext = if cfg!(windows) {
+            Some(
+                search
+                    .pathext
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("PATHEXT")
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned()),
+            )
+        } else {
+            None
+        };
+        (path, pathext)
     }
 
     /// Every declared kind, read again from the profile, with programs resolved on the program search (decision 0164).
@@ -980,7 +1010,7 @@ impl Agents {
         } else {
             None
         };
-        let inherited_path = std::env::var("PATH").ok();
+        let (inherited_path, inherited_pathext) = self.inherited_search_env();
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
@@ -1016,7 +1046,7 @@ impl Agents {
             trust_vendor,
         );
         let launch_prompt = params.wire_prompt.as_deref().or(params.prompt.as_deref());
-        let plan = launch::plan(&LaunchInput {
+        let mut plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
             session_id: &session_id,
@@ -1045,6 +1075,11 @@ impl Agents {
             fast,
             extensions: launch_extensions.as_ref(),
         })?;
+        Self::apply_launch_search_env(
+            &mut plan,
+            inherited_path.as_deref(),
+            inherited_pathext.as_deref(),
+        );
 
         let hook_meta =
             HookRunMeta::from_launch(&decl, &workspace, grant, parent_id.is_some(), chat);
@@ -1414,7 +1449,7 @@ impl Agents {
         } else {
             None
         };
-        let inherited_path = std::env::var("PATH").ok();
+        let (inherited_path, inherited_pathext) = self.inherited_search_env();
         // Before the homes gate and the status lock, as in `start`.
         let provided = self.provided_env(&workspace.project_id, grant)?;
         let parent_holds = match &row.parent_id {
@@ -1456,7 +1491,7 @@ impl Agents {
         ]
         .concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
-        let plan = launch::plan(&LaunchInput {
+        let mut plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
             session_id: &row.id,
@@ -1479,6 +1514,11 @@ impl Agents {
             fast,
             extensions: launch_extensions.as_ref(),
         })?;
+        Self::apply_launch_search_env(
+            &mut plan,
+            inherited_path.as_deref(),
+            inherited_pathext.as_deref(),
+        );
         // The record names what the run uses from now on (decision 0168); a plan that fails leaves it as it was.
         if kept.model != origin.model || kept.effort != origin.effort {
             self.store().set_agent_session_options(
@@ -1692,6 +1732,34 @@ impl Agents {
             holds_secrets: plan.holds_secrets,
         };
         Ok(self.inner.config.terminals.create(spec)?.id)
+    }
+
+    /// Ensures spawned runs inherit the host merged `PATH` (even when `massorca_bin` has no parent
+    /// segment) and a valid Windows `PATHEXT`.
+    fn apply_launch_search_env(
+        plan: &mut LaunchPlan,
+        inherited_path: Option<&str>,
+        pathext: Option<&str>,
+    ) {
+        if let Some(path) = inherited_path
+            && !plan.env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
+        {
+            plan.env.insert(
+                "PATH".to_owned(),
+                massorca_core_terminal::EnvValue::new(path.to_owned()),
+            );
+        }
+        if cfg!(windows)
+            && let Some(ext) = pathext
+            && !plan.env.keys().any(|k| k.eq_ignore_ascii_case("PATHEXT"))
+        {
+            plan.remove_env
+                .retain(|k| !k.eq_ignore_ascii_case("PATHEXT"));
+            plan.env.insert(
+                "PATHEXT".to_owned(),
+                massorca_core_terminal::EnvValue::new(ext.to_owned()),
+            );
+        }
     }
 
     /// The declaration and program a resume starts with: declared, valid, with a resume form, and installed (0054).
@@ -2750,6 +2818,26 @@ impl Agents {
             self.notify(Change::Updated(Box::new(session.clone())));
         }
         Ok(session)
+    }
+
+    /// Gracefully retires a session that is already idle or done without force-killing it or
+    /// overwriting `outcome=success` with `killed`/`interrupted`.
+    pub fn retire_idle_session(&self, selector: &str) -> Result<AgentSession, AgentError> {
+        let root = self.resolve(selector)?;
+        if root.exit.is_some() {
+            return self.view(root);
+        }
+        struct RetireGuard<'a>(&'a Mutex<HashSet<String>>, String);
+        impl Drop for RetireGuard<'_> {
+            fn drop(&mut self) {
+                lock(self.0).remove(&self.1);
+            }
+        }
+        lock(&self.inner.retiring_gracefully).insert(root.id.clone());
+        let _guard = RetireGuard(&self.inner.retiring_gracefully, root.id.clone());
+        self.stop_run(&root.id, false)?;
+        let row = self.reload(&root.id)?;
+        self.view(row)
     }
 
     /// Ends the current run (graceful, or at once with `force`). The record stays, exited with reason `killed`.
@@ -3909,8 +3997,12 @@ impl Agents {
         live: &mut LiveRuns,
         row: &mut AgentSessionRow,
         run: RunRef<'_>,
-        exit: RunExit,
+        mut exit: RunExit,
     ) -> Result<Execution, AgentError> {
+        let retiring = lock(&self.inner.retiring_gracefully).remove(&row.id);
+        if retiring {
+            exit.reason = RunExitReason::Exited;
+        }
         let changed = match run {
             RunRef::Terminal(terminal) => self
                 .store()
@@ -3966,7 +4058,11 @@ impl Agents {
                     RunRef::Chat(_) => self.chat_output(&row.id),
                 },
             );
-            let cut = status::on_exit(row.activity.as_ref(), exit.at);
+            let cut = if retiring {
+                None
+            } else {
+                status::on_exit(row.activity.as_ref(), exit.at)
+            };
             if let Some(activity) = &cut {
                 self.store().set_agent_session_status(
                     &row.id,
@@ -7162,5 +7258,123 @@ mod extension_runtime_tests {
                 "parent-1".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn inherited_search_env_populates_vendor_search_path_and_windows_pathext() {
+        use super::tests::service_searching;
+        let vendor_bin = if cfg!(windows) {
+            r"C:\CustomTools;C:\Nodejs"
+        } else {
+            "/custom/tools:/usr/local/bin"
+        };
+        let search = VendorSearch::fixed(SearchEnv {
+            path: Some(std::ffi::OsString::from(vendor_bin)),
+            pathext: None,
+        });
+        let (agents, _ws, _profile) = service_searching(Arc::new(crate::BuiltInPackages), search);
+
+        let (inherited_path, pathext) = agents.inherited_search_env();
+        assert_eq!(inherited_path.as_deref(), Some(vendor_bin));
+        if cfg!(windows) {
+            let ext = pathext.as_ref().expect("Windows PATHEXT must be populated");
+            assert!(ext.contains(".CMD"));
+            assert!(ext.contains(".EXE"));
+        }
+
+        let mut plan = LaunchPlan {
+            program: PathBuf::from("codex"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            remove_env: vec!["PATHEXT".to_owned()],
+            files: Vec::new(),
+            agent_ref: None,
+            pending_prompt: None,
+            holds_secrets: false,
+            mcp_servers: Vec::new(),
+            subagents: Vec::new(),
+        };
+        Agents::apply_launch_search_env(&mut plan, inherited_path.as_deref(), pathext.as_deref());
+        assert_eq!(
+            plan.env.get("PATH").map(|v| v.as_str()),
+            Some(vendor_bin),
+            "launch env must inherit merged VendorSearch PATH even when massorca_bin has no parent"
+        );
+        if cfg!(windows) {
+            assert!(plan.env.contains_key("PATHEXT"));
+            assert!(
+                !plan
+                    .remove_env
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("PATHEXT"))
+            );
+        }
+    }
+
+    #[test]
+    fn retire_idle_session_preserves_done_outcome_success_and_exited_reason() {
+        use super::tests::service;
+        use massorca_protocol::methods::agents::Outcome;
+        let (agents, workspace_id, _profile) = service();
+        let term = agents
+            .terminals()
+            .create(CreateSpec {
+                workspace_id: workspace_id.clone(),
+                cwd: std::env::temp_dir(),
+                shell: None,
+                env: BTreeMap::new(),
+                size: PtySize { cols: 80, rows: 24 },
+                title: Some("worker".to_owned()),
+                request_id: None,
+                holds_secrets: false,
+            })
+            .expect("terminal");
+
+        let row = AgentSessionRow {
+            id: "s-retire".to_owned(),
+            kind: "codex".to_owned(),
+            workspace_id,
+            parent_id: None,
+            title: Some("worker".to_owned()),
+            read_only: false,
+            agent_ref: None,
+            terminal_id: Some(term.id.clone()),
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: Some(StoredActivity {
+                state: "done".to_owned(),
+                outcome: Some("success".to_owned()),
+                source: "hook".to_owned(),
+                at: 5,
+                seen_at: None,
+            }),
+            result: Some("done ok".to_owned()),
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: true,
+            side_question_of: None,
+        };
+        agents.store().insert_agent_session(&row).unwrap();
+
+        let retired = agents
+            .retire_idle_session("s-retire")
+            .expect("retire idle session");
+        assert_eq!(retired.execution.state, TerminalState::Exited);
+        assert_eq!(
+            retired.execution.exit.as_ref().map(|e| e.reason),
+            Some(ExitReason::Exited),
+            "graceful retirement must record ExitReason::Exited, not Killed"
+        );
+        assert_eq!(
+            retired.activity.as_ref().map(|a| (a.state, a.outcome)),
+            Some((ActivityState::Done, Some(Outcome::Success))),
+            "graceful retirement must preserve Done/Success"
+        );
+        let _ = agents.terminals().close(&term.id);
     }
 }

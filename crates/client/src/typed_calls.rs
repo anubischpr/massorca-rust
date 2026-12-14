@@ -47,7 +47,11 @@ use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmGetResult, WorkspaceSwarmInitParams, WorkspaceSwarmKillParams,
     WorkspaceSwarmMember, WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmModelParams,
     WorkspaceSwarmPostParams, WorkspaceSwarmReadParams, WorkspaceSwarmReadResult,
-    WorkspaceSwarmSnapshot, WorkspaceSwarmStatusParams,
+    WorkspaceSwarmSnapshot, WorkspaceSwarmStatusParams, WorkspaceSwarmTask,
+    WorkspaceSwarmTaskCreateParams, WorkspaceSwarmTaskListParams, WorkspaceSwarmTaskListResult,
+    WorkspaceSwarmTaskUpdateParams, WorkspaceSwarmThread, WorkspaceSwarmThreadCreateParams,
+    WorkspaceSwarmThreadListParams, WorkspaceSwarmThreadListResult,
+    WorkspaceSwarmThreadUpdateParams,
 };
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
@@ -1209,6 +1213,48 @@ impl Client {
         params: &WorkspaceSwarmCloseParams,
     ) -> Result<WorkspaceSwarmMission, ClientError> {
         self.call(workspace_swarm::CLOSE, params).await
+    }
+
+    pub async fn workspace_swarm_thread_create(
+        &self,
+        params: &WorkspaceSwarmThreadCreateParams,
+    ) -> Result<WorkspaceSwarmThread, ClientError> {
+        self.call(workspace_swarm::THREAD_CREATE, params).await
+    }
+
+    pub async fn workspace_swarm_thread_update(
+        &self,
+        params: &WorkspaceSwarmThreadUpdateParams,
+    ) -> Result<WorkspaceSwarmThread, ClientError> {
+        self.call(workspace_swarm::THREAD_UPDATE, params).await
+    }
+
+    pub async fn workspace_swarm_thread_list(
+        &self,
+        params: &WorkspaceSwarmThreadListParams,
+    ) -> Result<WorkspaceSwarmThreadListResult, ClientError> {
+        self.call(workspace_swarm::THREAD_LIST, params).await
+    }
+
+    pub async fn workspace_swarm_task_create(
+        &self,
+        params: &WorkspaceSwarmTaskCreateParams,
+    ) -> Result<WorkspaceSwarmTask, ClientError> {
+        self.call(workspace_swarm::TASK_CREATE, params).await
+    }
+
+    pub async fn workspace_swarm_task_update(
+        &self,
+        params: &WorkspaceSwarmTaskUpdateParams,
+    ) -> Result<WorkspaceSwarmTask, ClientError> {
+        self.call(workspace_swarm::TASK_UPDATE, params).await
+    }
+
+    pub async fn workspace_swarm_task_list(
+        &self,
+        params: &WorkspaceSwarmTaskListParams,
+    ) -> Result<WorkspaceSwarmTaskListResult, ClientError> {
+        self.call(workspace_swarm::TASK_LIST, params).await
     }
 }
 

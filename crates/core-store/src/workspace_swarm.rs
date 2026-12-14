@@ -1,5 +1,5 @@
-//! SQLite persistence for Workspace `/massorca:swarm` missions, members, and board messages
-//! (migration 0248).
+//! SQLite persistence for Workspace `/massorca:swarm` missions, members, board messages,
+//! execution threads (waves), and tasks (migrations 0248, 0251).
 
 use rusqlite::{Row, params};
 
@@ -49,18 +49,48 @@ pub struct WorkspaceSwarmMessageRow {
     pub created_at_ms: i64,
 }
 
-/// Full mission snapshot with members and board messages.
+/// Persisted row in `workspace_swarm_threads`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSwarmThreadRow {
+    pub id: String,
+    pub mission_id: String,
+    pub title: String,
+    pub wave_index: i64,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Persisted row in `workspace_swarm_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSwarmTaskRow {
+    pub id: String,
+    pub mission_id: String,
+    pub thread_id: Option<String>,
+    pub member_name: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub ordinal: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Full mission snapshot with members, board messages, threads, and tasks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSwarmSnapshotRow {
     pub mission: WorkspaceSwarmMissionRow,
     pub members: Vec<WorkspaceSwarmMemberRow>,
     pub messages: Vec<WorkspaceSwarmMessageRow>,
     pub head_seq: i64,
+    pub threads: Vec<WorkspaceSwarmThreadRow>,
+    pub tasks: Vec<WorkspaceSwarmTaskRow>,
 }
 
 const SELECT_MISSIONS: &str = "SELECT id, workspace_id, coordinator_session_id, title, goal, status, created_at_ms, updated_at_ms, closed_at_ms FROM workspace_swarm_missions";
 const SELECT_MEMBERS: &str = "SELECT id, mission_id, name, role, session_id, kind, model, effort, task_title, state, created_at_ms, updated_at_ms FROM workspace_swarm_members";
 const SELECT_MESSAGES: &str = "SELECT seq, mission_id, sender, text, signal, mentions_json, created_at_ms FROM workspace_swarm_board_messages";
+const SELECT_THREADS: &str = "SELECT id, mission_id, title, wave_index, status, created_at_ms, updated_at_ms FROM workspace_swarm_threads";
+const SELECT_TASKS: &str = "SELECT id, mission_id, thread_id, member_name, title, status, ordinal, created_at_ms, updated_at_ms FROM workspace_swarm_tasks";
 
 fn mission_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceSwarmMissionRow> {
     Ok(WorkspaceSwarmMissionRow {
@@ -102,6 +132,32 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceSwarmMessageRow>
         signal: row.get("signal")?,
         mentions_json: row.get("mentions_json")?,
         created_at_ms: row.get("created_at_ms")?,
+    })
+}
+
+fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceSwarmThreadRow> {
+    Ok(WorkspaceSwarmThreadRow {
+        id: row.get("id")?,
+        mission_id: row.get("mission_id")?,
+        title: row.get("title")?,
+        wave_index: row.get("wave_index")?,
+        status: row.get("status")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    })
+}
+
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceSwarmTaskRow> {
+    Ok(WorkspaceSwarmTaskRow {
+        id: row.get("id")?,
+        mission_id: row.get("mission_id")?,
+        thread_id: row.get("thread_id")?,
+        member_name: row.get("member_name")?,
+        title: row.get("title")?,
+        status: row.get("status")?,
+        ordinal: row.get("ordinal")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
     })
 }
 
@@ -242,6 +298,19 @@ impl Store {
         let changed = self.lock().execute(
             "UPDATE workspace_swarm_missions SET updated_at_ms = ?2 WHERE id = ?1",
             params![id, updated_at_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_workspace_swarm_mission_title(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE workspace_swarm_missions SET title = ?2, updated_at_ms = ?3 WHERE id = ?1 AND title != ?2",
+            params![id, title, updated_at_ms],
         )?;
         Ok(changed > 0)
     }
@@ -400,6 +469,289 @@ impl Store {
         Ok(head.unwrap_or(0))
     }
 
+    pub fn insert_workspace_swarm_thread(
+        &self,
+        thread: &WorkspaceSwarmThreadRow,
+    ) -> Result<(), StoreError> {
+        self.lock().execute(
+            "INSERT INTO workspace_swarm_threads (id, mission_id, title, wave_index, status, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                thread.id,
+                thread.mission_id,
+                thread.title,
+                thread.wave_index,
+                thread.status,
+                thread.created_at_ms,
+                thread.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_workspace_swarm_thread(
+        &self,
+        mission_id: &str,
+        id: &str,
+    ) -> Result<Option<WorkspaceSwarmThreadRow>, StoreError> {
+        self.query_optional(
+            &format!("{SELECT_THREADS} WHERE mission_id = ?1 AND id = ?2"),
+            params![mission_id, id],
+            thread_from_row,
+        )
+    }
+
+    pub fn get_workspace_swarm_thread_by_wave(
+        &self,
+        mission_id: &str,
+        wave_index: i64,
+    ) -> Result<Option<WorkspaceSwarmThreadRow>, StoreError> {
+        self.query_optional(
+            &format!(
+                "{SELECT_THREADS} WHERE mission_id = ?1 AND wave_index = ?2 ORDER BY created_at_ms ASC, rowid ASC LIMIT 1"
+            ),
+            params![mission_id, wave_index],
+            thread_from_row,
+        )
+    }
+
+    pub fn list_workspace_swarm_threads(
+        &self,
+        mission_id: &str,
+    ) -> Result<Vec<WorkspaceSwarmThreadRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_THREADS} WHERE mission_id = ?1 ORDER BY wave_index ASC, created_at_ms ASC, rowid ASC"
+            ),
+            [mission_id],
+            thread_from_row,
+        )
+    }
+
+    pub fn update_workspace_swarm_thread(
+        &self,
+        mission_id: &str,
+        id: &str,
+        title: Option<&str>,
+        wave_index: Option<i64>,
+        status: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE workspace_swarm_threads \
+             SET title = COALESCE(?3, title), \
+                 wave_index = COALESCE(?4, wave_index), \
+                 status = COALESCE(?5, status), \
+                 updated_at_ms = ?6 \
+             WHERE mission_id = ?1 AND id = ?2",
+            params![mission_id, id, title, wave_index, status, updated_at_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn insert_workspace_swarm_task(
+        &self,
+        task: &WorkspaceSwarmTaskRow,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO workspace_swarm_tasks (id, mission_id, thread_id, member_name, title, status, ordinal, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                task.id,
+                task.mission_id,
+                task.thread_id,
+                task.member_name,
+                task.title,
+                task.status,
+                task.ordinal,
+                task.created_at_ms,
+                task.updated_at_ms
+            ],
+        )?;
+        if let Some(thread_id) = task.thread_id.as_deref() {
+            recompute_workspace_swarm_thread_status_in(
+                &transaction,
+                &task.mission_id,
+                thread_id,
+                task.updated_at_ms,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn get_workspace_swarm_task(
+        &self,
+        mission_id: &str,
+        id: &str,
+    ) -> Result<Option<WorkspaceSwarmTaskRow>, StoreError> {
+        self.query_optional(
+            &format!("{SELECT_TASKS} WHERE mission_id = ?1 AND id = ?2"),
+            params![mission_id, id],
+            task_from_row,
+        )
+    }
+
+    pub fn list_workspace_swarm_tasks(
+        &self,
+        mission_id: &str,
+    ) -> Result<Vec<WorkspaceSwarmTaskRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_TASKS} WHERE mission_id = ?1 ORDER BY ordinal ASC, created_at_ms ASC, rowid ASC"
+            ),
+            [mission_id],
+            task_from_row,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "updates all optional fields of a workspace swarm task atomically"
+    )]
+    pub fn update_workspace_swarm_task(
+        &self,
+        mission_id: &str,
+        id: &str,
+        thread_id: Option<&str>,
+        member_name: Option<&str>,
+        title: Option<&str>,
+        status: Option<&str>,
+        ordinal: Option<i64>,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        let old_thread_id: Option<String> = {
+            let mut stmt = transaction.prepare(
+                "SELECT thread_id FROM workspace_swarm_tasks WHERE mission_id = ?1 AND id = ?2",
+            )?;
+            let mut rows = stmt.query_map(params![mission_id, id], |row| row.get(0))?;
+            match rows.next().transpose()? {
+                Some(found) => found,
+                None => return Ok(false),
+            }
+        };
+        let changed = transaction.execute(
+            "UPDATE workspace_swarm_tasks \
+             SET thread_id = COALESCE(?3, thread_id), \
+                 member_name = COALESCE(?4, member_name), \
+                 title = COALESCE(?5, title), \
+                 status = COALESCE(?6, status), \
+                 ordinal = COALESCE(?7, ordinal), \
+                 updated_at_ms = ?8 \
+             WHERE mission_id = ?1 AND id = ?2",
+            params![
+                mission_id,
+                id,
+                thread_id,
+                member_name,
+                title,
+                status,
+                ordinal,
+                updated_at_ms
+            ],
+        )?;
+        let effective_thread = thread_id.or(old_thread_id.as_deref());
+        if let Some(tid) = effective_thread {
+            recompute_workspace_swarm_thread_status_in(
+                &transaction,
+                mission_id,
+                tid,
+                updated_at_ms,
+            )?;
+        }
+        if let Some(old_tid) = old_thread_id.as_deref()
+            && Some(old_tid) != effective_thread
+        {
+            recompute_workspace_swarm_thread_status_in(
+                &transaction,
+                mission_id,
+                old_tid,
+                updated_at_ms,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Syncs tasks assigned to `member_name` (from `pending`/`running` -> `next_status`, or
+    /// reopening `done` -> `running` when the worker starts a new turn) and recomputes their
+    /// parent threads' statuses.
+    pub fn sync_workspace_swarm_member_task_status(
+        &self,
+        mission_id: &str,
+        member_name: &str,
+        next_status: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        let affected_threads: Vec<Option<String>> = {
+            let sql = if next_status == "running" {
+                "SELECT DISTINCT thread_id FROM workspace_swarm_tasks \
+                 WHERE mission_id = ?1 AND LOWER(member_name) = LOWER(?2) \
+                   AND status IN ('pending', 'done')"
+            } else {
+                "SELECT DISTINCT thread_id FROM workspace_swarm_tasks \
+                 WHERE mission_id = ?1 AND LOWER(member_name) = LOWER(?2) \
+                   AND status IN ('pending', 'running')"
+            };
+            let mut stmt = transaction.prepare(sql)?;
+            let rows = stmt.query_map(params![mission_id, member_name], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let update_sql = if next_status == "running" {
+            "UPDATE workspace_swarm_tasks \
+             SET status = ?3, updated_at_ms = ?4 \
+             WHERE mission_id = ?1 AND LOWER(member_name) = LOWER(?2) \
+               AND status IN ('pending', 'done')"
+        } else {
+            "UPDATE workspace_swarm_tasks \
+             SET status = ?3, updated_at_ms = ?4 \
+             WHERE mission_id = ?1 AND LOWER(member_name) = LOWER(?2) \
+               AND status IN ('pending', 'running')"
+        };
+        let changed = transaction.execute(
+            update_sql,
+            params![mission_id, member_name, next_status, updated_at_ms],
+        )?;
+        for thread_id in affected_threads.into_iter().flatten() {
+            recompute_workspace_swarm_thread_status_in(
+                &transaction,
+                mission_id,
+                &thread_id,
+                updated_at_ms,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Cancels any remaining `pending` or `running` tasks and threads on forced mission close.
+    pub fn cancel_open_workspace_swarm_work(
+        &self,
+        mission_id: &str,
+        updated_at_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE workspace_swarm_tasks \
+             SET status = 'cancelled', updated_at_ms = ?2 \
+             WHERE mission_id = ?1 AND status IN ('pending', 'running')",
+            params![mission_id, updated_at_ms],
+        )?;
+        transaction.execute(
+            "UPDATE workspace_swarm_threads \
+             SET status = 'cancelled', updated_at_ms = ?2 \
+             WHERE mission_id = ?1 AND status IN ('pending', 'running')",
+            params![mission_id, updated_at_ms],
+        )?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     pub fn load_workspace_swarm_snapshot(
         &self,
         mission_id: &str,
@@ -410,13 +762,60 @@ impl Store {
         let members = self.list_workspace_swarm_members(mission_id)?;
         let messages = self.list_workspace_swarm_messages(mission_id, None, None)?;
         let head_seq = messages.last().map_or(0, |msg| msg.seq);
+        let threads = self.list_workspace_swarm_threads(mission_id)?;
+        let tasks = self.list_workspace_swarm_tasks(mission_id)?;
         Ok(Some(WorkspaceSwarmSnapshotRow {
             mission,
             members,
             messages,
             head_seq,
+            threads,
+            tasks,
         }))
     }
+}
+
+fn recompute_workspace_swarm_thread_status_in(
+    connection: &rusqlite::Connection,
+    mission_id: &str,
+    thread_id: &str,
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    let statuses: Vec<String> = {
+        let mut stmt = connection.prepare(
+            "SELECT status FROM workspace_swarm_tasks WHERE mission_id = ?1 AND thread_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![mission_id, thread_id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if statuses.is_empty() {
+        return Ok(());
+    }
+    let has_running = statuses.iter().any(|s| s == "running");
+    let has_pending = statuses.iter().any(|s| s == "pending");
+    let has_failed = statuses.iter().any(|s| s == "failed");
+    let has_done = statuses.iter().any(|s| s == "done");
+    let all_cancelled = statuses.iter().all(|s| s == "cancelled");
+    let next_status = if has_running {
+        "running"
+    } else if has_pending {
+        if has_done || has_failed {
+            "running"
+        } else {
+            "pending"
+        }
+    } else if has_failed {
+        "failed"
+    } else if all_cancelled {
+        "cancelled"
+    } else {
+        "done"
+    };
+    connection.execute(
+        "UPDATE workspace_swarm_threads SET status = ?3, updated_at_ms = ?4 WHERE mission_id = ?1 AND id = ?2",
+        params![mission_id, thread_id, next_status, updated_at_ms],
+    )?;
+    Ok(())
 }
 
 fn insert_member_in(
@@ -712,5 +1111,216 @@ mod tests {
                 .state,
             "done"
         );
+    }
+
+    #[test]
+    fn workspace_swarm_threads_and_tasks_sync_and_load_in_snapshot() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let mission = WorkspaceSwarmMissionRow {
+            id: "m-threads".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            coordinator_session_id: "coord-t".to_owned(),
+            title: "Initial title".to_owned(),
+            goal: "Test waves and tasks".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        let coord = WorkspaceSwarmMemberRow {
+            id: "mc".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "coordinator".to_owned(),
+            role: "coordinator".to_owned(),
+            session_id: Some("coord-t".to_owned()),
+            kind: Some("claude".to_owned()),
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "working".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let monitor = WorkspaceSwarmMemberRow {
+            id: "mm".to_owned(),
+            mission_id: mission.id.clone(),
+            name: "monitor".to_owned(),
+            role: "monitor".to_owned(),
+            session_id: None,
+            kind: None,
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "awake".to_owned(),
+            created_at_ms: 1_001,
+            updated_at_ms: 1_001,
+        };
+        store
+            .init_workspace_swarm_mission(&mission, &coord, &monitor)
+            .unwrap();
+        assert!(
+            store
+                .update_workspace_swarm_mission_title(&mission.id, "Renamed title", 1_050)
+                .unwrap()
+        );
+
+        let wave1 = WorkspaceSwarmThreadRow {
+            id: "th-1".to_owned(),
+            mission_id: mission.id.clone(),
+            title: "Wave 1".to_owned(),
+            wave_index: 0,
+            status: "pending".to_owned(),
+            created_at_ms: 1_100,
+            updated_at_ms: 1_100,
+        };
+        store.insert_workspace_swarm_thread(&wave1).unwrap();
+
+        let t1 = WorkspaceSwarmTaskRow {
+            id: "tk-1".to_owned(),
+            mission_id: mission.id.clone(),
+            thread_id: Some("th-1".to_owned()),
+            member_name: Some("lane-a".to_owned()),
+            title: "Build backend".to_owned(),
+            status: "pending".to_owned(),
+            ordinal: 0,
+            created_at_ms: 1_200,
+            updated_at_ms: 1_200,
+        };
+        let t2 = WorkspaceSwarmTaskRow {
+            id: "tk-2".to_owned(),
+            mission_id: mission.id.clone(),
+            thread_id: Some("th-1".to_owned()),
+            member_name: Some("lane-b".to_owned()),
+            title: "Audit diff".to_owned(),
+            status: "pending".to_owned(),
+            ordinal: 1,
+            created_at_ms: 1_201,
+            updated_at_ms: 1_201,
+        };
+        store.insert_workspace_swarm_task(&t1).unwrap();
+        store.insert_workspace_swarm_task(&t2).unwrap();
+
+        // Starting lane-a transitions tk-1 and th-1 to `running`.
+        assert!(
+            store
+                .sync_workspace_swarm_member_task_status(&mission.id, "lane-a", "running", 1_300)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_workspace_swarm_thread(&mission.id, "th-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        // Finishing lane-a marks tk-1 done, while th-1 stays running until lane-b finishes.
+        assert!(
+            store
+                .sync_workspace_swarm_member_task_status(&mission.id, "lane-a", "done", 1_400)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_workspace_swarm_task(&mission.id, "tk-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "done"
+        );
+        assert_eq!(
+            store
+                .get_workspace_swarm_thread(&mission.id, "th-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "running"
+        );
+
+        // Finishing lane-b completes th-1 automatically.
+        store
+            .sync_workspace_swarm_member_task_status(&mission.id, "lane-b", "running", 1_450)
+            .unwrap();
+        store
+            .sync_workspace_swarm_member_task_status(&mission.id, "lane-b", "done", 1_500)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_workspace_swarm_thread(&mission.id, "th-1")
+                .unwrap()
+                .unwrap()
+                .status,
+            "done"
+        );
+
+        // A failed task in Wave 2 marks Wave 2 `failed`, and forced close cancels open work.
+        let wave2 = WorkspaceSwarmThreadRow {
+            id: "th-2".to_owned(),
+            mission_id: mission.id.clone(),
+            title: "Wave 2".to_owned(),
+            wave_index: 1,
+            status: "pending".to_owned(),
+            created_at_ms: 1_600,
+            updated_at_ms: 1_600,
+        };
+        store.insert_workspace_swarm_thread(&wave2).unwrap();
+        let t3 = WorkspaceSwarmTaskRow {
+            id: "tk-3".to_owned(),
+            mission_id: mission.id.clone(),
+            thread_id: Some("th-2".to_owned()),
+            member_name: Some("lane-c".to_owned()),
+            title: "Run deploy".to_owned(),
+            status: "running".to_owned(),
+            ordinal: 2,
+            created_at_ms: 1_610,
+            updated_at_ms: 1_610,
+        };
+        let t4 = WorkspaceSwarmTaskRow {
+            id: "tk-4".to_owned(),
+            mission_id: mission.id.clone(),
+            thread_id: Some("th-2".to_owned()),
+            member_name: None,
+            title: "Final cleanup".to_owned(),
+            status: "pending".to_owned(),
+            ordinal: 3,
+            created_at_ms: 1_611,
+            updated_at_ms: 1_611,
+        };
+        store.insert_workspace_swarm_task(&t3).unwrap();
+        store.insert_workspace_swarm_task(&t4).unwrap();
+        store
+            .sync_workspace_swarm_member_task_status(&mission.id, "lane-c", "failed", 1_700)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_workspace_swarm_task(&mission.id, "tk-3")
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(
+            store
+                .cancel_open_workspace_swarm_work(&mission.id, 1_800)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_workspace_swarm_task(&mission.id, "tk-4")
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+
+        let snap = store
+            .load_workspace_swarm_snapshot(&mission.id)
+            .unwrap()
+            .expect("snapshot");
+        assert_eq!(snap.mission.title, "Renamed title");
+        assert_eq!(snap.threads.len(), 2);
+        assert_eq!(snap.tasks.len(), 4);
     }
 }

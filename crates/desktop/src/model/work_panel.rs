@@ -750,6 +750,8 @@ mod tests {
             members: Vec::new(),
             messages: Vec::new(),
             head_seq: 0,
+            threads: Vec::new(),
+            tasks: Vec::new(),
         }
     }
 

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use massorca_core_agents::{Agents, Change};
 use massorca_core_store::{
-    Store, TeamMissionTaskRow, WorkspaceSwarmMemberRow, WorkspaceSwarmMissionRow, now_ms,
+    Store, TeamMissionTaskRow, WorkspaceSwarmMemberRow, WorkspaceSwarmMessageRow,
+    WorkspaceSwarmMissionRow, now_ms,
 };
 use massorca_protocol::methods::agents::{ActivityState, AgentSession};
 use massorca_protocol::methods::events::{
@@ -544,11 +545,16 @@ pub(crate) fn check_workspace_swarms(
         let persisted = store
             .get_workspace_swarm_mission_by_coordinator(&mission.coordinator_session_id)
             .map_err(store_error)?;
-        let members = match persisted.as_ref() {
-            Some(row) => store
-                .list_workspace_swarm_members(&row.id)
-                .map_err(store_error)?,
-            None => Vec::new(),
+        let (members, board_messages) = match persisted.as_ref() {
+            Some(row) => (
+                store
+                    .list_workspace_swarm_members(&row.id)
+                    .map_err(store_error)?,
+                store
+                    .list_workspace_swarm_messages(&row.id, None, None)
+                    .map_err(store_error)?,
+            ),
+            None => (Vec::new(), Vec::new()),
         };
 
         let children: Vec<AgentSession> = match agents.tree(&mission.coordinator_session_id) {
@@ -576,6 +582,8 @@ pub(crate) fn check_workspace_swarms(
             &children,
             persisted.as_ref(),
             &members,
+            &board_messages,
+            store,
             agents,
             now,
             stall_threshold_ms,
@@ -711,6 +719,8 @@ fn evaluate_workspace_mission(
     children: &[AgentSession],
     persisted: Option<&WorkspaceSwarmMissionRow>,
     members: &[WorkspaceSwarmMemberRow],
+    board_messages: &[WorkspaceSwarmMessageRow],
+    store: &Store,
     agents: &Agents,
     now: i64,
     stall_threshold_ms: i64,
@@ -789,10 +799,34 @@ fn evaluate_workspace_mission(
             continue;
         }
 
-        let last_activity_ms = child
+        let activity_at_ms = child
             .activity
             .as_ref()
             .map_or(child.created_at_ms, |activity| activity.at_ms);
+        let latest_agent_chat_item_at_ms = store
+            .chat_items_before(&child.id, None, 1)
+            .ok()
+            .and_then(|(items, _)| items.first().map(|item| item.at_ms))
+            .unwrap_or(0);
+        let latest_board_post_at_ms = board_messages
+            .iter()
+            .filter(|msg| {
+                !msg.sender.eq_ignore_ascii_case("monitor")
+                    && (msg.sender.eq_ignore_ascii_case(&target_member)
+                        || serde_json::from_str::<Vec<String>>(&msg.mentions_json)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|m| {
+                                m.eq_ignore_ascii_case(&target_member)
+                                    || m.eq_ignore_ascii_case("all")
+                            }))
+            })
+            .map(|msg| msg.created_at_ms)
+            .max()
+            .unwrap_or(0);
+        let last_activity_ms = activity_at_ms
+            .max(latest_agent_chat_item_at_ms)
+            .max(latest_board_post_at_ms);
         let age_ms = now.saturating_sub(last_activity_ms);
         let stall_reason = match child.activity.as_ref().map(|activity| activity.state) {
             Some(ActivityState::Waiting) if age_ms >= stall_threshold_ms => Some(format!(
@@ -1512,6 +1546,8 @@ mod tests {
             &[child_stall.clone(), child_appr.clone()],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             early_now,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1533,6 +1569,8 @@ mod tests {
             &[child_stall.clone(), child_appr.clone()],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             stall_now,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1552,6 +1590,8 @@ mod tests {
             &[child_stall.clone(), child_appr.clone()],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             stall_now + 60_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1565,6 +1605,8 @@ mod tests {
             &[child_stall, child_appr],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             stall_now + ALERT_COOLDOWN_MS + 1_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1595,6 +1637,8 @@ mod tests {
             &[done_a.clone(), done_b.clone()],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             510_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1613,6 +1657,8 @@ mod tests {
             &[done_a.clone(), done_b.clone()],
             Some(&closed),
             &members,
+            &[],
+            &store,
             &agents,
             520_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1630,6 +1676,8 @@ mod tests {
             &[done_a, done_b],
             Some(&persisted),
             &members,
+            &[],
+            &store,
             &agents,
             530_000,
             DEFAULT_STALL_THRESHOLD_MS,
@@ -1915,5 +1963,211 @@ mod tests {
             !registry.has_active(),
             "forgotten coordinator must put workspace monitor back to sleep"
         );
+    }
+
+    #[test]
+    fn active_streaming_chat_item_and_board_post_prevent_false_stall_while_monitor_post_does_not() {
+        use massorca_core_store::{
+            NewChatItem, ProjectKind, ProjectRow, WorkspaceKind, WorkspaceRow, WorkspaceState,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = agents_over(&store, dir.path());
+
+        store
+            .insert_project(&ProjectRow {
+                id: "p-rec".to_owned(),
+                kind: ProjectKind::Folder,
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                name: "rec".to_owned(),
+                workspaces_root: dir.path().display().to_string(),
+                added_at: 1_000,
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "w-rec".to_owned(),
+                project_id: "p-rec".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                branch: Some("main".to_owned()),
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: 1_000,
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        for (sid, parent) in [("coord-r", None), ("child-stream", Some("coord-r"))] {
+            store
+                .insert_agent_session(&massorca_core_store::AgentSessionRow {
+                    id: sid.to_owned(),
+                    kind: "claude".to_owned(),
+                    workspace_id: "w-rec".to_owned(),
+                    parent_id: parent.map(str::to_owned),
+                    title: Some(sid.to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: 1_000,
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: massorca_core_store::RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: parent.is_some(),
+                    side_question_of: None,
+                })
+                .unwrap();
+        }
+        store.open_chat_journal("child-stream", "e1").unwrap();
+        store
+            .add_chat_item(
+                "child-stream",
+                &NewChatItem {
+                    id: "item-1",
+                    turn: None,
+                    parent: None,
+                    at_ms: 480_000,
+                    item_type: "assistant_message",
+                    body: "{}",
+                    text: Some("streaming..."),
+                },
+                500,
+            )
+            .unwrap();
+
+        let coord = workspace_session_snapshot(
+            "coord-r",
+            None,
+            Some("Coord"),
+            TerminalState::Live,
+            Some((ActivityState::Working, 1_000)),
+            1_000,
+        );
+        // `child.activity.at_ms` is stale (1_000), well past 3x 120s at now=500_000,
+        // but `agent_chat_items` has an item at 480_000 -> no stall!
+        let child_stream = workspace_session_snapshot(
+            "child-stream",
+            Some("coord-r"),
+            Some("Stream Worker"),
+            TerminalState::Live,
+            Some((ActivityState::Working, 1_000)),
+            1_000,
+        );
+        let persisted = WorkspaceSwarmMissionRow {
+            id: "m-rec".to_owned(),
+            workspace_id: "w-rec".to_owned(),
+            coordinator_session_id: "coord-r".to_owned(),
+            title: "Recency".to_owned(),
+            goal: "Prevent false stalls".to_owned(),
+            status: "active".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            closed_at_ms: None,
+        };
+        let members = vec![WorkspaceSwarmMemberRow {
+            id: "mw".to_owned(),
+            mission_id: persisted.id.clone(),
+            name: "stream-worker".to_owned(),
+            role: "worker".to_owned(),
+            session_id: Some("child-stream".to_owned()),
+            kind: Some("claude".to_owned()),
+            model: None,
+            effort: None,
+            task_title: None,
+            state: "working".to_owned(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }];
+        let mut mission = WorkspaceSwarmMission {
+            coordinator_session_id: "coord-r".to_owned(),
+            kind: WorkspaceCommandKind::Swarm,
+            started_at_ms: 1_000,
+            saw_children: true,
+            monitor_state: WorkspaceMonitorState::Awake,
+            last_check_at_ms: None,
+            last_nudge_by_key: std::collections::HashMap::new(),
+        };
+
+        let nudges_streaming = evaluate_workspace_mission(
+            &mut mission,
+            &coord,
+            std::slice::from_ref(&child_stream),
+            Some(&persisted),
+            &members,
+            &[],
+            &store,
+            &agents,
+            500_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        );
+        assert!(
+            nudges_streaming.is_empty(),
+            "recent chat item at 480s must prevent false stall at 500s: {nudges_streaming:?}"
+        );
+
+        // Once both activity and chat item are >360s old, a recent worker board post still prevents stall,
+        // whereas a monitor `[stall]` post does NOT mask the real stall.
+        let board_worker_post = WorkspaceSwarmMessageRow {
+            seq: 1,
+            mission_id: persisted.id.clone(),
+            sender: "stream-worker".to_owned(),
+            text: "still crunching tests".to_owned(),
+            signal: None,
+            mentions_json: "[]".to_owned(),
+            created_at_ms: 880_000,
+        };
+        let nudges_board = evaluate_workspace_mission(
+            &mut mission,
+            &coord,
+            std::slice::from_ref(&child_stream),
+            Some(&persisted),
+            &members,
+            &[board_worker_post],
+            &store,
+            &agents,
+            900_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        );
+        assert!(nudges_board.is_empty());
+
+        let monitor_only_post = WorkspaceSwarmMessageRow {
+            seq: 2,
+            mission_id: persisted.id.clone(),
+            sender: "monitor".to_owned(),
+            text: "@stream-worker [stall] old alert".to_owned(),
+            signal: Some("stall".to_owned()),
+            mentions_json: r#"["stream-worker"]"#.to_owned(),
+            created_at_ms: 890_000,
+        };
+        let nudges_real_stall = evaluate_workspace_mission(
+            &mut mission,
+            &coord,
+            &[child_stream],
+            Some(&persisted),
+            &members,
+            &[monitor_only_post],
+            &store,
+            &agents,
+            900_000,
+            DEFAULT_STALL_THRESHOLD_MS,
+        );
+        assert_eq!(nudges_real_stall.len(), 1);
+        assert_eq!(nudges_real_stall[0].0, "stall:child-stream");
     }
 }

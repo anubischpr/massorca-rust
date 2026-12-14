@@ -105,11 +105,11 @@ Objective:\n\
 {objective_line}\n\
 \n\
 Operating rules:\n\
-1. Map scope first: briefly inspect the relevant files and partition the work into disjoint parallel per-task lanes with strict, non-overlapping file ownership.\n\
-2. Dynamic worker spawning & smart model/effort sizing via `massorca swarm`: spawn each per-task worker with `massorca swarm add <name> --brief \"...\"` (cap at most {SWARM_MAX_CONCURRENT_WORKERS} concurrent active workers at once). Prefer omitting `--kind`, `--model`, and `--effort` (or passing `auto`) so MassOrca's smart task-complexity picker selects lightweight fast models + `low` effort for simple read/explore/list/summarize lanes, balanced models + `medium` effort for standard coding/verification, and top-tier models + `high` effort only for deep architecture, concurrency, security, or complex debugging. NEVER waste heavy models (`opus`, `pro`, `high` effort) on trivial file-reading or exploration workers. Pass `--read-only` for exploration/audit lanes and let writing workers run in isolated worktrees (never pass `--same-workspace` for writing children on git worktrees). If spawning directly via `massorca agent delegate`, always pass `--unlisted`.\n\
+1. Map scope first: briefly inspect the relevant files and partition the work into disjoint parallel per-task lanes with strict, non-overlapping file ownership. Plan waves/tasks with `massorca swarm thread` / `massorca swarm task` when organizing multi-wave execution.\n\
+2. Dynamic worker spawning & smart model/effort sizing via `massorca swarm`: spawn each per-task worker with `massorca swarm add <name> --brief \"...\"` (cap at most {SWARM_MAX_CONCURRENT_WORKERS} concurrent active workers at once). Prefer omitting `--kind`, `--model`, and `--effort` (or passing `auto`) so MassOrca's smart task-complexity picker selects lightweight fast models + `low` effort for simple read/explore/list/summarize lanes, balanced models + `medium` effort for standard coding/verification, and top-tier models + `high` effort only for deep architecture, concurrency, security, or complex debugging. NEVER waste heavy models (`opus`, `pro`, `high` effort) on trivial file-reading or exploration workers. Pass `--read-only` for exploration/audit lanes and let writing workers run in isolated git worktrees (never pass `--same-workspace` for writing children on git worktrees; worktrees stay isolated with no automatic `node_modules`/`.venv` symlinks — prefer `pnpm`, `bun`, or `uv` when fast global package cache reuse is desired). If spawning directly via `massorca agent delegate`, always pass `--unlisted`.\n\
 3. Dedicated verifier lane: whenever any code/config edits occur or 3+ workers run, spawn a dedicated read-only `verifier` (`massorca swarm add verifier --role verifier --read-only --brief \"...\"`) to independently audit diffs, formatting, lints, and tests before final sign-off.\n\
-4. Swarm Board & waiting: coordinate peer handoffs and completion signals (`[done]`, `[blocked]`, `[ready-for-review]`, `[changes-requested]`) on the Swarm Board (`massorca swarm post`, `massorca swarm read`, `massorca swarm wait`). Rely on automatic internal board wakeups or wait with `massorca swarm wait` / `massorca agent status <CHILD> --until done --timeout <SECS>`. NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
-5. Model failover & cleanup: switch a stalled/quota-limited worker's model with `massorca swarm model <member> <model>`, stop unneeded workers with `massorca swarm kill <member>`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, close the mission with `massorca swarm close --summary \"...\"`, and deliver one concise final synthesis.\n\
+4. Swarm Board & waiting (NO polling loops, NO chained PowerShell calls): coordinate peer handoffs and completion signals (`[done]`, `[blocked]`, `[ready-for-review]`, `[changes-requested]`) on the Swarm Board (`massorca swarm post`, `massorca swarm wait --all`). Rely on automatic internal board wakeups or passively block with `massorca swarm wait --all` (or `massorca agent status <CHILD> --until done --timeout <SECS>`). NEVER run `massorca swarm read` in a polling loop, NEVER chain `massorca swarm` with repository/test commands in PowerShell (`;`, `&&`, `||`) — run each `massorca swarm` command in its own standalone invocation — and NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
+5. Model failover & cleanup: switch a stalled/quota-limited worker's model with `massorca swarm model <member> <model>`, stop unneeded workers with `massorca swarm kill <member>`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, close the mission with `massorca swarm close --summary \"...\"` (after resolving any verifier `[changes-requested]` and completing/cancelling pending/running tasks), and deliver one concise final synthesis.\n\
 6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) as waves complete so Session summary stays accurate.\n\
 7. Continuous Monitor: MassOrca's Monitor (`Awake`/`Sleeping`, 0 cost at rest) stays awake across waves until `massorca swarm close` or Coordinator exit, posting `[stall]` with `#seq` to the Swarm Board (never polluting main chat) and never editing code or killing processes."
         ),
@@ -394,6 +394,15 @@ mod tests {
         assert!(intercepted.prompt.contains("Session summary"));
         assert!(intercepted.prompt.contains("smart task-complexity picker"));
         assert!(intercepted.prompt.contains("NEVER waste heavy models"));
+        assert!(intercepted.prompt.contains("massorca swarm wait --all"));
+        assert!(
+            intercepted
+                .prompt
+                .contains("NEVER run `massorca swarm read` in a polling loop")
+        );
+        assert!(intercepted.prompt.contains("NEVER chain `massorca swarm`"));
+        assert!(intercepted.prompt.contains("pnpm"));
+        assert!(intercepted.prompt.contains("uv"));
     }
 
     #[test]

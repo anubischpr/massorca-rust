@@ -53,7 +53,9 @@ pub(super) mod commands {
                         "model": { "type": "string" },
                         "effort": { "type": "string" },
                         "read_only": { "type": "boolean" },
-                        "task_title": { "type": "string" }
+                        "task_title": { "type": "string" },
+                        "thread_id": { "type": "string" },
+                        "wave_index": { "type": "integer" }
                     }
                 }),
             ),
@@ -107,7 +109,8 @@ pub(super) mod commands {
                     "properties": {
                         "mission_id": { "type": "string" },
                         "coordinator_session_id": { "type": "string" },
-                        "since": { "type": "integer" }
+                        "since": { "type": "integer" },
+                        "all": { "type": "boolean" }
                     }
                 }),
             ),
@@ -150,7 +153,103 @@ pub(super) mod commands {
                     "properties": {
                         "mission_id": { "type": "string" },
                         "coordinator_session_id": { "type": "string" },
-                        "summary": { "type": "string" }
+                        "summary": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.thread.create",
+                "Create a Workspace Swarm execution thread (wave)",
+                workspace_swarm::THREAD_CREATE,
+                json!({
+                    "type": "object",
+                    "required": ["title"],
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "wave_index": { "type": "integer" },
+                        "status": { "type": "string" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.thread.update",
+                "Update a Workspace Swarm execution thread (wave)",
+                workspace_swarm::THREAD_UPDATE,
+                json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" },
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "wave_index": { "type": "integer" },
+                        "status": { "type": "string" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.thread.list",
+                "List Workspace Swarm execution threads (waves) for a mission",
+                workspace_swarm::THREAD_LIST,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.task.create",
+                "Create a Workspace Swarm task inside a mission or thread",
+                workspace_swarm::TASK_CREATE,
+                json!({
+                    "type": "object",
+                    "required": ["title"],
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" },
+                        "thread_id": { "type": "string" },
+                        "member_name": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": { "type": "string" },
+                        "ordinal": { "type": "integer" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.task.update",
+                "Update a Workspace Swarm task",
+                workspace_swarm::TASK_UPDATE,
+                json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" },
+                        "id": { "type": "string" },
+                        "thread_id": { "type": "string" },
+                        "member_name": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": { "type": "string" },
+                        "ordinal": { "type": "integer" }
+                    }
+                }),
+            ),
+            command(
+                "swarm.task.list",
+                "List Workspace Swarm tasks for a mission",
+                workspace_swarm::TASK_LIST,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "mission_id": { "type": "string" },
+                        "coordinator_session_id": { "type": "string" },
+                        "thread_id": { "type": "string" }
                     }
                 }),
             ),
@@ -158,18 +257,21 @@ pub(super) mod commands {
     }
 }
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use massorca_core_agents::Agents;
 use massorca_core_store::{
     Store, WorkspaceSwarmMemberRow, WorkspaceSwarmMessageRow, WorkspaceSwarmMissionRow,
-    WorkspaceSwarmSnapshotRow, new_id, now_ms,
+    WorkspaceSwarmSnapshotRow, WorkspaceSwarmTaskRow, WorkspaceSwarmThreadRow, new_id, now_ms,
 };
 use massorca_protocol::methods::agents::{
     ActivityState, AgentDelegateParams, AgentSession, AgentSetOptionsParams, Outcome,
 };
-use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_SWARM_CHANGED};
+use massorca_protocol::methods::events::{
+    ChangeEvent, TOPIC_WORKSPACE_SWARM_CHANGED, TOPIC_WORKSPACE_UPDATED,
+};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::usage::UsageState;
 use massorca_protocol::methods::workspace_swarm::{
@@ -179,6 +281,10 @@ use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmMissionStatus,
     WorkspaceSwarmModelParams, WorkspaceSwarmPostParams, WorkspaceSwarmReadParams,
     WorkspaceSwarmReadResult, WorkspaceSwarmSnapshot, WorkspaceSwarmStatusParams,
+    WorkspaceSwarmTask, WorkspaceSwarmTaskCreateParams, WorkspaceSwarmTaskListParams,
+    WorkspaceSwarmTaskListResult, WorkspaceSwarmTaskStatus, WorkspaceSwarmTaskUpdateParams,
+    WorkspaceSwarmThread, WorkspaceSwarmThreadCreateParams, WorkspaceSwarmThreadListParams,
+    WorkspaceSwarmThreadListResult, WorkspaceSwarmThreadStatus, WorkspaceSwarmThreadUpdateParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -267,8 +373,55 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Workspace,
             close_handler,
         )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::THREAD_CREATE,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Workspace,
+            thread_create_handler,
+        )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::THREAD_UPDATE,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Workspace,
+            thread_update_handler,
+        )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::THREAD_LIST,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Read,
+            thread_list_handler,
+        )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::TASK_CREATE,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Workspace,
+            task_create_handler,
+        )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::TASK_UPDATE,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Workspace,
+            task_update_handler,
+        )?,
+        methods.register(
+            Owner::Core,
+            workspace_swarm::TASK_LIST,
+            capabilities::WORKSPACE_SWARM,
+            Permission::Read,
+            task_list_handler,
+        )?,
     ])
 }
+
+/// Last coordinator session title observed for each coordinator session id so explicit `swarm init --title`
+/// values are preserved until the coordinator session itself is actually renamed.
+static LAST_SEEN_COORD_TITLES: LazyLock<Mutex<HashMap<String, Option<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Publishes `TOPIC_WORKSPACE_SWARM_CHANGED` keyed by `coordinator_session_id`.
 pub(crate) fn publish_swarm_changed(state: &AppState, coordinator_session_id: &str) {
@@ -305,7 +458,76 @@ pub(crate) fn auto_init_for_session(state: &AppState, session_id: &str, objectiv
     }
 }
 
-/// Updates a Workspace Swarm member's persisted state when its underlying session reports a change.
+/// Syncs coordinator title and member/task state directly against `store` (shared with tests).
+fn sync_member_row_with_store(
+    store: &Store,
+    member: &WorkspaceSwarmMemberRow,
+    mission: &WorkspaceSwarmMissionRow,
+    session: &AgentSession,
+    now: i64,
+) {
+    if member.role == "coordinator"
+        && let Some(title) = session
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    {
+        let mut seen = LAST_SEEN_COORD_TITLES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let title_changed = match seen.get(&session.id) {
+            Some(prev) => prev.as_deref() != Some(title),
+            None => mission.title != title,
+        };
+        seen.insert(session.id.clone(), Some(title.to_owned()));
+        drop(seen);
+        if title_changed {
+            let derived = truncate_chars(title, MAX_TITLE_CHARS);
+            let _ = store.update_workspace_swarm_mission_title(&mission.id, &derived, now);
+        }
+    }
+    let next_state = session_member_state(session, &member.state);
+    if next_state != member.state {
+        let _ =
+            store.update_workspace_swarm_member_state(&mission.id, &member.name, next_state, now);
+        if member.role != "coordinator" {
+            let task_status = match next_state {
+                "working" => Some("running"),
+                "done" => Some("done"),
+                "killed" => Some("failed"),
+                "stopped" => Some(if session_has_failure(session) {
+                    "failed"
+                } else {
+                    "cancelled"
+                }),
+                _ => None,
+            };
+            if let Some(task_status) = task_status {
+                let _ = store.sync_workspace_swarm_member_task_status(
+                    &mission.id,
+                    &member.name,
+                    task_status,
+                    now,
+                );
+            }
+        }
+    }
+    let missing_model = member.model.is_none() && session.meta.model.is_some();
+    let missing_effort = member.effort.is_none() && session.meta.effort.is_some();
+    if missing_model || missing_effort {
+        let _ = store.update_workspace_swarm_member_options(
+            &mission.id,
+            &member.name,
+            session.meta.model.as_deref().or(member.model.as_deref()),
+            session.meta.effort.as_deref().or(member.effort.as_deref()),
+            now,
+        );
+    }
+}
+
+/// Updates a Workspace Swarm member's persisted state (and mission title / task status) when its
+/// underlying session reports a change.
 pub(crate) fn sync_member_from_session(state: &AppState, session: &AgentSession) -> Option<String> {
     let member = state
         .store
@@ -323,26 +545,7 @@ pub(crate) fn sync_member_from_session(state: &AppState, session: &AgentSession)
     if mission.status != "active" {
         return None;
     }
-    let next_state = session_member_state(session, &member.state);
-    if next_state != member.state {
-        let _ = state.store.update_workspace_swarm_member_state(
-            &mission.id,
-            &member.name,
-            next_state,
-            now_ms(),
-        );
-    }
-    let missing_model = member.model.is_none() && session.meta.model.is_some();
-    let missing_effort = member.effort.is_none() && session.meta.effort.is_some();
-    if missing_model || missing_effort {
-        let _ = state.store.update_workspace_swarm_member_options(
-            &mission.id,
-            &member.name,
-            session.meta.model.as_deref().or(member.model.as_deref()),
-            session.meta.effort.as_deref().or(member.effort.as_deref()),
-            now_ms(),
-        );
-    }
+    sync_member_row_with_store(&state.store, &member, &mission, session, now_ms());
     Some(mission.coordinator_session_id)
 }
 
@@ -906,6 +1109,12 @@ async fn init_handler(
     };
     let title = derive_title(Some(&params.title), &goal);
     let coord_id = coord.id.clone();
+    if !params.title.trim().is_empty() {
+        LAST_SEEN_COORD_TITLES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(coord.id.clone(), coord.title.clone());
+    }
     let (mission, _created) = run_store(&ctx.state, move |store| {
         init_mission_rows(store, &coord, &title, &goal)
     })
@@ -1139,6 +1348,7 @@ async fn add_handler(
     })??;
 
     let now = now_ms();
+    let task_title_for_row = task_title.clone();
     let member_row = WorkspaceSwarmMemberRow {
         id: new_id(),
         mission_id: mission_id.clone(),
@@ -1157,13 +1367,102 @@ async fn add_handler(
     let board_text = format!("@{member_name} {brief}");
     let mentions_json =
         serde_json::to_string(&vec![member_name.clone()]).unwrap_or_else(|_| "[]".to_owned());
+    let requested_thread_id = params
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_wave_index = params.wave_index;
     let stored_member = run_store(&ctx.state, {
         let member_row = member_row.clone();
         let mission_id = mission_id.clone();
+        let member_name = member_name.clone();
         move |store| {
+            let thread_id = if let Some(tid) = requested_thread_id {
+                let thread = store
+                    .get_workspace_swarm_thread(&mission_id, &tid)
+                    .map_err(store_error)?
+                    .ok_or_else(|| {
+                        ErrorBody::new(
+                            codes::REQUEST_INVALID_PARAMS,
+                            format!("unknown swarm thread `{tid}` in mission {mission_id}"),
+                        )
+                    })?;
+                if thread.status == "pending" {
+                    let _ = store.update_workspace_swarm_thread(
+                        &mission_id,
+                        &thread.id,
+                        None,
+                        None,
+                        Some("running"),
+                        now,
+                    );
+                }
+                thread.id
+            } else {
+                let wave_index = requested_wave_index.unwrap_or(0);
+                match store
+                    .get_workspace_swarm_thread_by_wave(&mission_id, wave_index)
+                    .map_err(store_error)?
+                {
+                    Some(existing) => {
+                        if existing.status == "pending" {
+                            let _ = store.update_workspace_swarm_thread(
+                                &mission_id,
+                                &existing.id,
+                                None,
+                                None,
+                                Some("running"),
+                                now,
+                            );
+                        }
+                        existing.id
+                    }
+                    None => {
+                        let new_thread = WorkspaceSwarmThreadRow {
+                            id: new_id(),
+                            mission_id: mission_id.clone(),
+                            title: format!("Wave {}", wave_index + 1),
+                            wave_index,
+                            status: "running".to_owned(),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                        };
+                        store
+                            .insert_workspace_swarm_thread(&new_thread)
+                            .map_err(store_error)?;
+                        new_thread.id
+                    }
+                }
+            };
+
             store
                 .insert_workspace_swarm_member(&member_row)
                 .map_err(store_error)?;
+            let promoted_existing = store
+                .sync_workspace_swarm_member_task_status(&mission_id, &member_name, "running", now)
+                .map_err(store_error)?;
+            if !promoted_existing {
+                let existing_tasks = store
+                    .list_workspace_swarm_tasks(&mission_id)
+                    .map_err(store_error)?;
+                let ordinal = i64::try_from(existing_tasks.len()).unwrap_or(i64::MAX);
+                let task_row = WorkspaceSwarmTaskRow {
+                    id: new_id(),
+                    mission_id: mission_id.clone(),
+                    thread_id: Some(thread_id),
+                    member_name: Some(member_name.clone()),
+                    title: task_title_for_row.unwrap_or_else(|| member_name.clone()),
+                    status: "running".to_owned(),
+                    ordinal,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                store
+                    .insert_workspace_swarm_task(&task_row)
+                    .map_err(store_error)?;
+            }
             store
                 .insert_workspace_swarm_message(
                     &mission_id,
@@ -1242,37 +1541,16 @@ async fn post_handler(
             )
             .map_err(store_error)?;
 
-        let sender_is_verifier = members
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case(&sender) && m.role == "verifier");
-        let marks_done = signal.as_deref() == Some("done")
-            || (sender_is_verifier
-                && matches!(
-                    signal.as_deref(),
-                    Some("ready-for-review") | Some("changes-requested")
-                ));
-        if marks_done {
-            let _ = store.update_workspace_swarm_member_state(&mission.id, &sender, "done", now);
-        }
-
-        let is_done_broadcast =
-            signal.as_deref() == Some("done") && mentions.iter().any(|m| m == "all");
-        let targets = if mission.status == "active" && !is_done_broadcast {
-            let targets = collect_wake_targets(&members, &sender, &mentions);
-            for target in &targets {
-                if matches!(target.state.as_str(), "waiting" | "done") {
-                    let _ = store.update_workspace_swarm_member_state(
-                        &mission.id,
-                        &target.name,
-                        "working",
-                        now,
-                    );
-                }
-            }
-            targets
-        } else {
-            Vec::new()
-        };
+        let targets = apply_post_board_effects(
+            store,
+            &mission,
+            &members,
+            &sender,
+            &text,
+            signal.as_deref(),
+            &mentions,
+            now,
+        );
         Ok((mission, posted, targets))
     })
     .await?;
@@ -1537,6 +1815,13 @@ async fn kill_handler(
             store
                 .update_workspace_swarm_member_state(&mission_id, &name, next_state, now)
                 .map_err(store_error)?;
+            let task_status = match next_state {
+                "done" => "done",
+                "killed" => "failed",
+                _ => "cancelled",
+            };
+            let _ =
+                store.sync_workspace_swarm_member_task_status(&mission_id, &name, task_status, now);
             let (notice, signal) = match next_state {
                 "done" => (format!("@{name} finished and session stopped."), None),
                 "killed" => (
@@ -1589,6 +1874,7 @@ async fn close_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let force = params.force;
 
     let mission = run_store(&ctx.state, {
         let agents = agents.clone();
@@ -1608,81 +1894,510 @@ async fn close_handler(
 
     require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
     let now = now_ms();
-    let (closed, worker_sessions_to_stop) = run_store(&ctx.state, {
-        let mission_id = mission.id.clone();
-        let agents = agents.clone();
-        move |store| {
-            let members = store
-                .list_workspace_swarm_members(&mission_id)
-                .map_err(store_error)?;
-            let messages = store
-                .list_workspace_swarm_messages(&mission_id, None, None)
-                .map_err(store_error)?;
-            let mut live_worker_sessions = Vec::new();
-            for member in &members {
-                if matches!(member.role.as_str(), "coordinator" | "monitor") {
-                    continue;
+    let (closed, sessions_to_retire, sessions_to_force_stop, worker_workspace_ids) =
+        run_store(&ctx.state, {
+            let mission_id = mission.id.clone();
+            let agents = agents.clone();
+            move |store| {
+                let members = store
+                    .list_workspace_swarm_members(&mission_id)
+                    .map_err(store_error)?;
+                let messages = store
+                    .list_workspace_swarm_messages(&mission_id, None, None)
+                    .map_err(store_error)?;
+                let tasks = store
+                    .list_workspace_swarm_tasks(&mission_id)
+                    .map_err(store_error)?;
+
+                if !force {
+                    check_close_preconditions(&mission_id, &members, &messages, &tasks, &agents)?;
                 }
-                let session = member
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| agents.show(sid).ok());
-                if let Some(ref sess) = session
-                    && sess.execution.state != TerminalState::Exited
-                {
-                    live_worker_sessions.push(sess.id.clone());
+
+                let mut sessions_to_retire = Vec::new();
+                let mut sessions_to_force_stop = Vec::new();
+                let mut worker_workspace_ids = Vec::new();
+                for member in &members {
+                    if matches!(member.role.as_str(), "coordinator" | "monitor") {
+                        continue;
+                    }
+                    let session = member
+                        .session_id
+                        .as_deref()
+                        .and_then(|sid| agents.show(sid).ok());
+                    let final_state =
+                        finalize_member_state_on_close(member, &messages, session.as_ref());
+                    if let Some(ref sess) = session {
+                        worker_workspace_ids.push(sess.workspace_id.clone());
+                        if sess.execution.state != TerminalState::Exited {
+                            let failed = session_has_failure(sess);
+                            let blocked =
+                                board_shows_member_blocked(&member.name, &member.role, &messages);
+                            let is_idle_or_done = matches!(
+                                sess.activity.as_ref().map(|a| a.state),
+                                Some(
+                                    ActivityState::Done
+                                        | ActivityState::Idle
+                                        | ActivityState::Waiting
+                                )
+                            );
+                            if !failed && !blocked && (final_state == "done" || is_idle_or_done) {
+                                sessions_to_retire.push(sess.id.clone());
+                            } else {
+                                sessions_to_force_stop.push(sess.id.clone());
+                            }
+                        }
+                    }
+                    if final_state != member.state {
+                        let _ = store.update_workspace_swarm_member_state(
+                            &mission_id,
+                            &member.name,
+                            final_state,
+                            now,
+                        );
+                    }
+                    if final_state == "done" {
+                        let _ = store.sync_workspace_swarm_member_task_status(
+                            &mission_id,
+                            &member.name,
+                            "done",
+                            now,
+                        );
+                    }
                 }
-                let final_state =
-                    finalize_member_state_on_close(member, &messages, session.as_ref());
-                if final_state != member.state {
-                    let _ = store.update_workspace_swarm_member_state(
+                if force {
+                    let _ = store.cancel_open_workspace_swarm_work(&mission_id, now);
+                }
+                store
+                    .update_workspace_swarm_mission_status(
                         &mission_id,
-                        &member.name,
-                        final_state,
+                        "closed",
+                        None,
+                        now,
+                        Some(now),
+                    )
+                    .map_err(store_error)?;
+                let _ = store.update_workspace_swarm_member_state(
+                    &mission_id,
+                    "monitor",
+                    "sleeping",
+                    now,
+                );
+                let _ = store.update_workspace_swarm_member_state(
+                    &mission_id,
+                    "coordinator",
+                    "done",
+                    now,
+                );
+                if let Some(summary) = summary {
+                    let _ = store.insert_workspace_swarm_message(
+                        &mission_id,
+                        "coordinator",
+                        &format!("@all [done] {summary}"),
+                        Some("done"),
+                        r#"["all"]"#,
                         now,
                     );
                 }
+                let closed = store
+                    .get_workspace_swarm_mission(&mission_id)
+                    .map_err(store_error)?
+                    .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "closed mission missing"))?;
+                Ok((
+                    closed,
+                    sessions_to_retire,
+                    sessions_to_force_stop,
+                    worker_workspace_ids,
+                ))
             }
-            store
-                .update_workspace_swarm_mission_status(&mission_id, "closed", None, now, Some(now))
-                .map_err(store_error)?;
-            let _ =
-                store.update_workspace_swarm_member_state(&mission_id, "monitor", "sleeping", now);
-            let _ =
-                store.update_workspace_swarm_member_state(&mission_id, "coordinator", "done", now);
-            if let Some(summary) = summary {
-                let _ = store.insert_workspace_swarm_message(
-                    &mission_id,
-                    "coordinator",
-                    &format!("@all [done] {summary}"),
-                    Some("done"),
-                    r#"["all"]"#,
-                    now,
-                );
-            }
-            let closed = store
-                .get_workspace_swarm_mission(&mission_id)
-                .map_err(store_error)?
-                .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "closed mission missing"))?;
-            Ok((closed, live_worker_sessions))
-        }
-    })
-    .await?;
+        })
+        .await?;
 
     let coord_id = mission.coordinator_session_id.clone();
-    let _ = on_agents(&ctx, move |agents| {
-        for sid in worker_sessions_to_stop {
+    let coord_workspace_id = mission.workspace_id.clone();
+    let archived_workspaces = on_agents(&ctx, move |agents| {
+        for sid in sessions_to_retire {
+            let _ = agents.retire_idle_session(&sid);
+        }
+        for sid in sessions_to_force_stop {
             let _ = agents.stop(&sid, true);
         }
+        let archived =
+            agents.archive_swarm_child_workspaces(&coord_workspace_id, &worker_workspace_ids);
         let _ = agents.purge_swarm_wakeups(&coord_id);
-        Ok(())
+        Ok(archived)
     })
-    .await;
+    .await
+    .unwrap_or_default();
 
+    for ws_id in archived_workspaces {
+        ctx.state.events.publish(ChangeEvent {
+            topic: TOPIC_WORKSPACE_UPDATED.to_owned(),
+            id: ws_id,
+        });
+    }
     workspace_swarm_registry().sleep(&mission.coordinator_session_id);
     ctx.state.swarm_wakeup.notify_one();
     publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
     Ok(mission_to_wire(closed))
+}
+
+async fn thread_create_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmThreadCreateParams,
+) -> Result<WorkspaceSwarmThread, ErrorBody> {
+    let title = params.title.trim().to_owned();
+    if title.is_empty() {
+        return Err(invalid("thread title must not be empty"));
+    }
+    let status = parse_task_status(params.status.unwrap_or(WorkspaceSwarmThreadStatus::Pending))?;
+    let wave_index = params.wave_index.unwrap_or(0);
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    let mission = run_store(&ctx.state, {
+        let agents = agents.clone();
+        let mission_id = params.mission_id.clone();
+        let coord = params.coordinator_session_id.clone();
+        move |store| {
+            resolve_mission_required(
+                store,
+                &agents,
+                mission_id.as_deref(),
+                coord.as_deref(),
+                run_session.as_deref(),
+            )
+        }
+    })
+    .await?;
+    require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
+
+    let now = now_ms();
+    let row = WorkspaceSwarmThreadRow {
+        id: new_id(),
+        mission_id: mission.id.clone(),
+        title,
+        wave_index,
+        status: status.to_owned(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let created = run_store(&ctx.state, {
+        let row = row.clone();
+        move |store| {
+            store
+                .insert_workspace_swarm_thread(&row)
+                .map_err(store_error)?;
+            Ok(row)
+        }
+    })
+    .await?;
+    publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
+    Ok(thread_to_wire(created))
+}
+
+async fn thread_update_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmThreadUpdateParams,
+) -> Result<WorkspaceSwarmThread, ErrorBody> {
+    let id = params.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(invalid("thread id is required"));
+    }
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = params.status.map(parse_task_status).transpose()?;
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    let mission = run_store(&ctx.state, {
+        let agents = agents.clone();
+        let mission_id = params.mission_id.clone();
+        let coord = params.coordinator_session_id.clone();
+        move |store| {
+            resolve_mission_required(
+                store,
+                &agents,
+                mission_id.as_deref(),
+                coord.as_deref(),
+                run_session.as_deref(),
+            )
+        }
+    })
+    .await?;
+    require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
+
+    let now = now_ms();
+    let updated = run_store(&ctx.state, {
+        let mission_id = mission.id.clone();
+        move |store| {
+            let changed = store
+                .update_workspace_swarm_thread(
+                    &mission_id,
+                    &id,
+                    title.as_deref(),
+                    params.wave_index,
+                    status,
+                    now,
+                )
+                .map_err(store_error)?;
+            if !changed {
+                return Err(ErrorBody::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!("unknown swarm thread `{id}`"),
+                ));
+            }
+            store
+                .get_workspace_swarm_thread(&mission_id, &id)
+                .map_err(store_error)?
+                .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "updated thread missing"))
+        }
+    })
+    .await?;
+    publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
+    Ok(thread_to_wire(updated))
+}
+
+async fn thread_list_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmThreadListParams,
+) -> Result<WorkspaceSwarmThreadListResult, ErrorBody> {
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    run_store(&ctx.state, move |store| {
+        let mission = resolve_mission_required(
+            store,
+            &agents,
+            params.mission_id.as_deref(),
+            params.coordinator_session_id.as_deref(),
+            run_session.as_deref(),
+        )?;
+        let threads = store
+            .list_workspace_swarm_threads(&mission.id)
+            .map_err(store_error)?;
+        Ok(WorkspaceSwarmThreadListResult {
+            mission_id: mission.id,
+            threads: threads.into_iter().map(thread_to_wire).collect(),
+        })
+    })
+    .await
+}
+
+async fn task_create_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmTaskCreateParams,
+) -> Result<WorkspaceSwarmTask, ErrorBody> {
+    let title = params.title.trim().to_owned();
+    if title.is_empty() {
+        return Err(invalid("task title must not be empty"));
+    }
+    let status = parse_task_status(params.status.unwrap_or(WorkspaceSwarmTaskStatus::Pending))?;
+    let thread_id = params
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let member_name = params
+        .member_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    let mission = run_store(&ctx.state, {
+        let agents = agents.clone();
+        let mission_id = params.mission_id.clone();
+        let coord = params.coordinator_session_id.clone();
+        move |store| {
+            resolve_mission_required(
+                store,
+                &agents,
+                mission_id.as_deref(),
+                coord.as_deref(),
+                run_session.as_deref(),
+            )
+        }
+    })
+    .await?;
+    require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
+
+    let now = now_ms();
+    let created = run_store(&ctx.state, {
+        let mission_id = mission.id.clone();
+        move |store| {
+            if let Some(ref tid) = thread_id
+                && store
+                    .get_workspace_swarm_thread(&mission_id, tid)
+                    .map_err(store_error)?
+                    .is_none()
+            {
+                return Err(ErrorBody::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!("unknown swarm thread `{tid}` in mission {mission_id}"),
+                ));
+            }
+            let ordinal = match params.ordinal {
+                Some(ord) => ord,
+                None => {
+                    let existing = store
+                        .list_workspace_swarm_tasks(&mission_id)
+                        .map_err(store_error)?;
+                    i64::try_from(existing.len()).unwrap_or(i64::MAX)
+                }
+            };
+            let row = WorkspaceSwarmTaskRow {
+                id: new_id(),
+                mission_id: mission_id.clone(),
+                thread_id,
+                member_name,
+                title,
+                status: status.to_owned(),
+                ordinal,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            store
+                .insert_workspace_swarm_task(&row)
+                .map_err(store_error)?;
+            Ok(row)
+        }
+    })
+    .await?;
+    publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
+    Ok(task_to_wire(created))
+}
+
+async fn task_update_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmTaskUpdateParams,
+) -> Result<WorkspaceSwarmTask, ErrorBody> {
+    let id = params.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(invalid("task id is required"));
+    }
+    let thread_id = params
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let member_name = params
+        .member_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = params.status.map(parse_task_status).transpose()?;
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    let mission = run_store(&ctx.state, {
+        let agents = agents.clone();
+        let mission_id = params.mission_id.clone();
+        let coord = params.coordinator_session_id.clone();
+        move |store| {
+            resolve_mission_required(
+                store,
+                &agents,
+                mission_id.as_deref(),
+                coord.as_deref(),
+                run_session.as_deref(),
+            )
+        }
+    })
+    .await?;
+    require_admin_for_session(&ctx, mission.coordinator_session_id.clone()).await?;
+
+    let now = now_ms();
+    let updated = run_store(&ctx.state, {
+        let mission_id = mission.id.clone();
+        move |store| {
+            if let Some(ref tid) = thread_id
+                && store
+                    .get_workspace_swarm_thread(&mission_id, tid)
+                    .map_err(store_error)?
+                    .is_none()
+            {
+                return Err(ErrorBody::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!("unknown swarm thread `{tid}` in mission {mission_id}"),
+                ));
+            }
+            let changed = store
+                .update_workspace_swarm_task(
+                    &mission_id,
+                    &id,
+                    thread_id.as_deref(),
+                    member_name.as_deref(),
+                    title.as_deref(),
+                    status,
+                    params.ordinal,
+                    now,
+                )
+                .map_err(store_error)?;
+            if !changed {
+                return Err(ErrorBody::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!("unknown swarm task `{id}`"),
+                ));
+            }
+            store
+                .get_workspace_swarm_task(&mission_id, &id)
+                .map_err(store_error)?
+                .ok_or_else(|| ErrorBody::new(codes::INTERNAL, "updated task missing"))
+        }
+    })
+    .await?;
+    publish_swarm_changed(&ctx.state, &mission.coordinator_session_id);
+    Ok(task_to_wire(updated))
+}
+
+async fn task_list_handler(
+    ctx: RequestCtx,
+    params: WorkspaceSwarmTaskListParams,
+) -> Result<WorkspaceSwarmTaskListResult, ErrorBody> {
+    let thread_filter = params
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let agents = agents_for(&ctx);
+    let run_session = ctx.principal.run().map(|run| run.session.clone());
+    run_store(&ctx.state, move |store| {
+        let mission = resolve_mission_required(
+            store,
+            &agents,
+            params.mission_id.as_deref(),
+            params.coordinator_session_id.as_deref(),
+            run_session.as_deref(),
+        )?;
+        let tasks = store
+            .list_workspace_swarm_tasks(&mission.id)
+            .map_err(store_error)?;
+        let filtered: Vec<WorkspaceSwarmTask> = tasks
+            .into_iter()
+            .filter(|task| {
+                thread_filter
+                    .as_ref()
+                    .is_none_or(|tid| task.thread_id.as_deref() == Some(tid.as_str()))
+            })
+            .map(task_to_wire)
+            .collect();
+        Ok(WorkspaceSwarmTaskListResult {
+            mission_id: mission.id,
+            tasks: filtered,
+        })
+    })
+    .await
 }
 
 fn init_mission_rows(
@@ -2102,12 +2817,196 @@ fn message_to_wire(row: WorkspaceSwarmMessageRow) -> WorkspaceSwarmMessage {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies state and task transitions for one board post"
+)]
+fn apply_post_board_effects(
+    store: &Store,
+    mission: &WorkspaceSwarmMissionRow,
+    members: &[WorkspaceSwarmMemberRow],
+    sender: &str,
+    text: &str,
+    signal: Option<&str>,
+    mentions: &[String],
+    now: i64,
+) -> Vec<WorkspaceSwarmMemberRow> {
+    let sender_is_coordinator = members
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(sender) && m.role == "coordinator")
+        || sender.eq_ignore_ascii_case("coordinator");
+    let sender_is_verifier = members
+        .iter()
+        .any(|m| m.name.eq_ignore_ascii_case(sender) && m.role == "verifier");
+    let marks_done = !sender_is_coordinator
+        && (signal == Some("done")
+            || (sender_is_verifier
+                && matches!(signal, Some("ready-for-review") | Some("changes-requested"))));
+    if marks_done {
+        let _ = store.update_workspace_swarm_member_state(&mission.id, sender, "done", now);
+        let _ = store.sync_workspace_swarm_member_task_status(&mission.id, sender, "done", now);
+    } else if !sender_is_coordinator && signal == Some("blocked") && !is_synthetic_stop_notice(text)
+    {
+        let _ = store.sync_workspace_swarm_member_task_status(&mission.id, sender, "failed", now);
+    }
+
+    let is_done_broadcast = signal == Some("done") && mentions.iter().any(|m| m == "all");
+    if mission.status == "active" && !is_done_broadcast {
+        let targets = collect_wake_targets(members, sender, mentions);
+        for target in &targets {
+            if matches!(target.state.as_str(), "waiting" | "done") {
+                let _ = store.update_workspace_swarm_member_state(
+                    &mission.id,
+                    &target.name,
+                    "working",
+                    now,
+                );
+                let _ = store.sync_workspace_swarm_member_task_status(
+                    &mission.id,
+                    &target.name,
+                    "running",
+                    now,
+                );
+            }
+        }
+        targets
+    } else {
+        Vec::new()
+    }
+}
+
+fn check_close_preconditions(
+    mission_id: &str,
+    members: &[WorkspaceSwarmMemberRow],
+    messages: &[WorkspaceSwarmMessageRow],
+    tasks: &[WorkspaceSwarmTaskRow],
+    agents: &Agents,
+) -> Result<(), ErrorBody> {
+    if let Some(seq) = unresolved_verifier_changes_requested(members, messages) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "cannot close swarm mission {mission_id}: unresolved verifier [changes-requested] at board #{seq}; resolve it or pass --force"
+            ),
+        ));
+    }
+    let open_tasks = tasks
+        .iter()
+        .filter(|t| matches!(t.status.as_str(), "pending" | "running"))
+        .count();
+    let mut working_workers = 0usize;
+    for member in members {
+        if matches!(member.role.as_str(), "coordinator" | "monitor") {
+            continue;
+        }
+        let session = member
+            .session_id
+            .as_deref()
+            .and_then(|sid| agents.show(sid).ok());
+        let is_working = session.as_ref().is_some_and(|s| {
+            s.execution.state != TerminalState::Exited
+                && matches!(
+                    s.activity.as_ref().map(|a| a.state),
+                    Some(ActivityState::Working)
+                )
+        });
+        if is_working
+            && finalize_member_state_on_close(member, messages, session.as_ref()) != "done"
+        {
+            working_workers += 1;
+        }
+    }
+    if open_tasks > 0 || working_workers > 0 {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "cannot close swarm mission {mission_id}: {open_tasks} pending/running task(s) and {working_workers} active worker(s) remain; finish/cancel them or pass --force"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn unresolved_verifier_changes_requested(
+    members: &[WorkspaceSwarmMemberRow],
+    messages: &[WorkspaceSwarmMessageRow],
+) -> Option<i64> {
+    let mut pending_seq = None;
+    for msg in messages {
+        let sender_is_verifier = members
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case(&msg.sender) && m.role == "verifier");
+        if !sender_is_verifier {
+            continue;
+        }
+        match msg.signal.as_deref() {
+            Some("changes-requested") => pending_seq = Some(msg.seq),
+            Some("done") | Some("ready-for-review") => pending_seq = None,
+            _ if msg.text.to_ascii_lowercase().contains("[approved]") => pending_seq = None,
+            _ => {}
+        }
+    }
+    pending_seq
+}
+
+fn parse_task_status(status: WorkspaceSwarmTaskStatus) -> Result<&'static str, ErrorBody> {
+    match status {
+        WorkspaceSwarmTaskStatus::Pending => Ok("pending"),
+        WorkspaceSwarmTaskStatus::Running => Ok("running"),
+        WorkspaceSwarmTaskStatus::Done => Ok("done"),
+        WorkspaceSwarmTaskStatus::Failed => Ok("failed"),
+        WorkspaceSwarmTaskStatus::Cancelled => Ok("cancelled"),
+        WorkspaceSwarmTaskStatus::Unknown => Err(invalid(
+            "status must be one of pending, running, done, failed, or cancelled",
+        )),
+    }
+}
+
+fn task_status_to_wire(status: &str) -> WorkspaceSwarmTaskStatus {
+    match status {
+        "pending" => WorkspaceSwarmTaskStatus::Pending,
+        "running" => WorkspaceSwarmTaskStatus::Running,
+        "done" => WorkspaceSwarmTaskStatus::Done,
+        "failed" => WorkspaceSwarmTaskStatus::Failed,
+        "cancelled" => WorkspaceSwarmTaskStatus::Cancelled,
+        _ => WorkspaceSwarmTaskStatus::Unknown,
+    }
+}
+
+fn thread_to_wire(row: WorkspaceSwarmThreadRow) -> WorkspaceSwarmThread {
+    WorkspaceSwarmThread {
+        id: row.id,
+        mission_id: row.mission_id,
+        title: row.title,
+        wave_index: row.wave_index,
+        status: task_status_to_wire(&row.status),
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
+fn task_to_wire(row: WorkspaceSwarmTaskRow) -> WorkspaceSwarmTask {
+    WorkspaceSwarmTask {
+        id: row.id,
+        mission_id: row.mission_id,
+        thread_id: row.thread_id,
+        member_name: row.member_name,
+        title: row.title,
+        status: task_status_to_wire(&row.status),
+        ordinal: row.ordinal,
+        created_at_ms: row.created_at_ms,
+        updated_at_ms: row.updated_at_ms,
+    }
+}
+
 fn snapshot_to_wire(row: WorkspaceSwarmSnapshotRow) -> WorkspaceSwarmSnapshot {
     WorkspaceSwarmSnapshot {
         mission: mission_to_wire(row.mission),
         members: row.members.into_iter().map(member_to_wire).collect(),
         messages: row.messages.into_iter().map(message_to_wire).collect(),
         head_seq: row.head_seq,
+        threads: row.threads.into_iter().map(thread_to_wire).collect(),
+        tasks: row.tasks.into_iter().map(task_to_wire).collect(),
     }
 }
 
@@ -3073,5 +3972,252 @@ massorca swarm post $msg";
             finalize_member_state_on_close(&stale_killed_ver, &messages, None),
             "done"
         );
+    }
+
+    #[test]
+    fn post_never_marks_coordinator_done_and_rename_syncs_mission_title() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::{
+            AgentSessionRow, ProjectKind, ProjectRow, RunMode, WorkspaceKind, WorkspaceRow,
+            WorkspaceState,
+        };
+        use massorca_core_terminal::{
+            ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+        };
+        use massorca_core_workspace::Workspaces;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces: Arc::new(Workspaces::new(
+                store.clone(),
+                Git::with_binary("git"),
+                dir.path().join("workspaces"),
+            )),
+            profile_dir: dir.path().join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: dir.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(KindSettingsStore::in_memory()),
+        });
+
+        let now = 3_000_000;
+        store
+            .insert_project(&ProjectRow {
+                id: "proj-p".to_owned(),
+                kind: ProjectKind::Folder,
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                name: "Proj".to_owned(),
+                workspaces_root: dir.path().display().to_string(),
+                added_at: now,
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: "ws-p".to_owned(),
+                project_id: "proj-p".to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: dir.path().display().to_string(),
+                path_key: dir.path().display().to_string(),
+                branch: Some("main".to_owned()),
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now,
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: "coord-p".to_owned(),
+                kind: "claude".to_owned(),
+                workspace_id: "ws-p".to_owned(),
+                parent_id: None,
+                title: Some("Original Swarm".to_owned()),
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now,
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .unwrap();
+
+        let coord = agents.show("coord-p").unwrap();
+        let (mission, _) =
+            init_mission_rows(&store, &coord, "Initial Mission Title", "Ship Wave 16").unwrap();
+        let mission_row = store
+            .get_workspace_swarm_mission(&mission.id)
+            .unwrap()
+            .unwrap();
+        let members = store.list_workspace_swarm_members(&mission.id).unwrap();
+
+        // Posting `@all [done] Wave 1 complete` as coordinator must NOT mark coordinator "done".
+        apply_post_board_effects(
+            &store,
+            &mission_row,
+            &members,
+            "coordinator",
+            "@all [done] Wave 1 complete",
+            Some("done"),
+            &["all".to_owned()],
+            now + 10,
+        );
+        let coord_member = store
+            .get_workspace_swarm_member(&mission.id, "coordinator")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coord_member.state, "working",
+            "coordinator must remain working mid-mission even when posting [done]"
+        );
+
+        // Renaming the coordinator session syncs `workspace_swarm_missions.title`.
+        let renamed = agents.rename("coord-p", "Renamed Swarm Title").unwrap();
+        sync_member_row_with_store(&store, &coord_member, &mission_row, &renamed, now + 20);
+        let refreshed = store
+            .get_workspace_swarm_mission(&mission.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.title, "Renamed Swarm Title");
+    }
+
+    #[test]
+    fn close_preconditions_block_unresolved_verifier_and_open_tasks() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::{
+            AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+        };
+        use massorca_core_git::Git;
+        use massorca_core_store::WorkspaceSwarmTaskRow;
+        use massorca_core_terminal::{
+            ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+        };
+        use massorca_core_workspace::Workspaces;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_in_memory().expect("in-memory store");
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
+            workspaces: Arc::new(Workspaces::new(
+                store.clone(),
+                Git::with_binary("git"),
+                dir.path().join("workspaces"),
+            )),
+            profile_dir: dir.path().join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: dir.path().join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(KindSettingsStore::in_memory()),
+        });
+
+        let members = vec![
+            member("coordinator", "coordinator", Some("s-coord"), "working"),
+            member("verifier", "verifier", Some("s-ver"), "done"),
+            member("backend", "worker", Some("s-back"), "done"),
+        ];
+        let cr_messages = vec![WorkspaceSwarmMessageRow {
+            seq: 7,
+            mission_id: "m1".to_owned(),
+            sender: "verifier".to_owned(),
+            text: "@backend [changes-requested] missing unit test".to_owned(),
+            signal: Some("changes-requested".to_owned()),
+            mentions_json: r#"["backend"]"#.to_owned(),
+            created_at_ms: 1_000,
+        }];
+        let err = check_close_preconditions("m1", &members, &cr_messages, &[], &agents)
+            .expect_err("unresolved verifier [changes-requested] must block close");
+        assert!(err.message.contains("#7"));
+
+        // Non-verifier posting [done] does not resolve verifier's [changes-requested].
+        let mut still_cr = cr_messages.clone();
+        still_cr.push(WorkspaceSwarmMessageRow {
+            seq: 8,
+            mission_id: "m1".to_owned(),
+            sender: "backend".to_owned(),
+            text: "@verifier [done] added test".to_owned(),
+            signal: Some("done".to_owned()),
+            mentions_json: r#"["verifier"]"#.to_owned(),
+            created_at_ms: 1_100,
+        });
+        assert!(check_close_preconditions("m1", &members, &still_cr, &[], &agents).is_err());
+
+        // Verifier posting [ready-for-review] resolves it, unless an open task remains.
+        let mut resolved = still_cr;
+        resolved.push(WorkspaceSwarmMessageRow {
+            seq: 9,
+            mission_id: "m1".to_owned(),
+            sender: "verifier".to_owned(),
+            text: "@coordinator [ready-for-review] approved".to_owned(),
+            signal: Some("ready-for-review".to_owned()),
+            mentions_json: r#"["coordinator"]"#.to_owned(),
+            created_at_ms: 1_200,
+        });
+        let open_task = WorkspaceSwarmTaskRow {
+            id: "tk-open".to_owned(),
+            mission_id: "m1".to_owned(),
+            thread_id: None,
+            member_name: Some("backend".to_owned()),
+            title: "Pending step".to_owned(),
+            status: "pending".to_owned(),
+            ordinal: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let task_err = check_close_preconditions("m1", &members, &resolved, &[open_task], &agents)
+            .expect_err("pending/running task must block close");
+        assert!(task_err.message.contains("1 pending/running task"));
+
+        let done_task = WorkspaceSwarmTaskRow {
+            id: "tk-done".to_owned(),
+            mission_id: "m1".to_owned(),
+            thread_id: None,
+            member_name: Some("backend".to_owned()),
+            title: "Finished step".to_owned(),
+            status: "done".to_owned(),
+            ordinal: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_200,
+        };
+        check_close_preconditions("m1", &members, &resolved, &[done_task], &agents)
+            .expect("resolved verifier and no open tasks allow close");
     }
 }

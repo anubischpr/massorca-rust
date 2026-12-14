@@ -1874,6 +1874,8 @@ fn chat_swarm_link_keeps_work_panel_closed_until_clicked_then_opens_swarm_tab(
                 }],
                 messages: Vec::new(),
                 head_seq: 0,
+                threads: Vec::new(),
+                tasks: Vec::new(),
             }),
         })
         .expect("send swarm snapshot");
