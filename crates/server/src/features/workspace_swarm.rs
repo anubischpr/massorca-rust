@@ -704,12 +704,29 @@ pub(super) fn assess_swarm_task_profile(
         "ui",
         "frontend",
     ];
+    let is_orchestrator = {
+        let trimmed = role.trim();
+        trimmed.eq_ignore_ascii_case("coordinator")
+            || trimmed.eq_ignore_ascii_case("orchestrator")
+            || trimmed.eq_ignore_ascii_case("lead")
+            || trimmed.eq_ignore_ascii_case("planner")
+            || trimmed.eq_ignore_ascii_case("architect")
+    } || has_any(&[
+        "orchestrate",
+        "orchestrator",
+        "orquestador",
+        "orquestar",
+        "coordinator",
+        "coordinador",
+    ]) || contains_any(&["swarm coordinator", "coordinador del swarm"]);
+
     let is_substantial_write = !read_only
         && !role.eq_ignore_ascii_case("verifier")
         && has_any(&impl_action_tokens)
         && (has_any(&substantial_deliverable_tokens) || cleaned_len >= 280 || cleaned_lines >= 4);
 
-    let is_heavy = has_any(&heavy_tokens)
+    let is_heavy = is_orchestrator
+        || has_any(&heavy_tokens)
         || contains_any(&heavy_phrases)
         || (!read_only && (has_any(&write_heavy_tokens) || contains_any(&write_heavy_phrases)))
         || is_substantial_write;
@@ -2939,6 +2956,20 @@ massorca swarm post $msg";
         );
         assert_eq!(sw01_profile.tier(), agent_routing::TaskTier::Heavy);
         assert_eq!(sw01_profile.desired_effort(), "high");
+
+        // Orchestrators / Coordinators always escalate to Heavy + high effort.
+        let coord_profile = assess_swarm_task_profile(
+            "Coordinate workers and merge results safely.",
+            Some("Coordinate swarm"),
+            "coordinator",
+            false,
+        );
+        assert_eq!(coord_profile.tier(), agent_routing::TaskTier::Heavy);
+        assert_eq!(coord_profile.desired_effort(), "high");
+        let orch_profile =
+            assess_swarm_task_profile("Supervise tasks", Some("Lead"), "orchestrator", false);
+        assert_eq!(orch_profile.tier(), agent_routing::TaskTier::Heavy);
+        assert_eq!(orch_profile.desired_effort(), "high");
 
         // Explicit "auto" is normalized to omitted so smart selection runs.
         assert_eq!(normalize_optional_selector(Some("auto".to_owned())), None);

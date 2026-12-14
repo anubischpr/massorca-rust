@@ -554,8 +554,8 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
             default_effort: None,
         },
         AgentModel {
-            id: "nan/deepseek-v4-pro".into(),
-            label: "deepseek-v4-pro".into(),
+            id: "nan/kimi-k3.1-pro".into(),
+            label: "kimi-k3.1-pro".into(),
             default: false,
             efforts: None,
             source: ModelSource::Discovered,
@@ -579,7 +579,10 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&gentle, &pi_models, balanced, None, None),
-        (Some("nan/glm5.3".to_owned()), Some("medium".to_owned()))
+        (
+            Some("nan/kimi-k3.1-pro".to_owned()),
+            Some("medium".to_owned())
+        )
     );
     let heavy = TaskProfile::assess(
         "Refactor auth protocol migration and fix race condition in security layer",
@@ -589,14 +592,16 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
     assert_eq!(
         super::select_model_and_effort_with_listed(&gentle, &pi_models, heavy, None, None),
         (
-            Some("nan/deepseek-v4-pro".to_owned()),
+            Some("nan/kimi-k3.1-pro".to_owned()),
             Some("xhigh".to_owned())
         )
     );
 
     // Antigravity: grouped variant container row is skipped, native featured models (`gemini-*`) take
-    // precedence over `More models` (`claude-opus-5-5` / `claude-sonnet-5-5`), `gemini-4-neon` wins Heavy
-    // with `xhigh`, `gemini-4-carbon` wins Balanced, and `gemini-3-flash` (`efforts: Some([])`) wins Lightweight.
+    // precedence over `More models` (`claude-opus-5-5` / `claude-sonnet-5-5`):
+    // Heavy -> `gemini-4-neon` (`xhigh`) fallback `gemini-4-carbon` (`high`),
+    // Balanced -> `gemini-4-neon` (`medium`) fallback `gemini-4-hydrogen` (`high`),
+    // Lightweight -> `gemini-3-flash` (`None`) fallback `gemini-4-hydrogen` (`low`).
     let agy: KindDecl = KindDecl::from_json(include_str!(
         "../../../../core-agents/kinds/antigravity.json"
     ))
@@ -672,21 +677,37 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
         },
     ];
 
-    // Without a Flash model in the live list, Lightweight picks non-heavy native `gemini-4-carbon` (`low`).
+    // Without a Flash model in the live list:
+    // - Lightweight picks `gemini-4-hydrogen` (`low`, never `carbon`).
+    // - Balanced picks `gemini-4-neon` (`medium`) first, falling back to `gemini-4-hydrogen` (`high`).
+    // - Heavy picks `gemini-4-neon` (`xhigh`) first, falling back to `gemini-4-carbon` (`high`, never `hydrogen`).
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, light, None, None),
-        (Some("gemini-4-carbon".to_owned()), Some("low".to_owned()))
+        (Some("gemini-4-hydrogen".to_owned()), Some("low".to_owned()))
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, balanced, None, None),
+        (Some("gemini-4-neon".to_owned()), Some("medium".to_owned()))
+    );
+    let agy_without_neon: Vec<AgentModel> = agy_models
+        .iter()
+        .filter(|m| m.id != "gemini-4-neon")
+        .cloned()
+        .collect();
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_without_neon, balanced, None, None),
         (
-            Some("gemini-4-carbon".to_owned()),
-            Some("medium".to_owned())
+            Some("gemini-4-hydrogen".to_owned()),
+            Some("high".to_owned())
         )
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, heavy, None, None),
         (Some("gemini-4-neon".to_owned()), Some("xhigh".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_without_neon, heavy, None, None),
+        (Some("gemini-4-carbon".to_owned()), Some("high".to_owned()))
     );
 
     // Partial-specification matrix: preserving caller model or effort while routing the omitted attribute.
@@ -859,8 +880,10 @@ fn rigorous_model_ranking_never_picks_gemma4_for_coding_and_respects_agent_tiers
         default_effort: None,
     };
 
-    // 1. Full live 11-model Gentle Shell catalog: alphabetical order puts nan/gemma4 third,
-    // yet Lightweight -> nan/deepseek-v4-flash, Balanced -> nan/glm5.3, Heavy -> nan/deepseek-v4-pro.
+    // 1. Full live 11-model Gentle Shell catalog:
+    //    - Lightweight -> nan/deepseek-v4-flash · low
+    //    - Balanced -> nan/kimi-k3.1-pro · medium (fallbacks: nan/qwen3.8-max · high -> nan/glm5.3 · high)
+    //    - Heavy -> nan/kimi-k3.1-pro · high (fallback: nan/qwen3.8-max · high)
     let gentle: KindDecl = KindDecl::from_json(include_str!(
         "../../../../core-agents/kinds/gentle-shell.json"
     ))
@@ -902,17 +925,45 @@ fn rigorous_model_ranking_never_picks_gemma4_for_coding_and_respects_agent_tiers
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&gentle, &full_pi, balanced, None, None),
-        (Some("nan/glm5.3".to_owned()), Some("medium".to_owned()))
+        (
+            Some("nan/kimi-k3.1-pro".to_owned()),
+            Some("medium".to_owned())
+        )
+    );
+    let pi_no_kimi: Vec<AgentModel> = full_pi
+        .iter()
+        .filter(|m| m.id != "nan/kimi-k3.1-pro")
+        .cloned()
+        .collect();
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_no_kimi, balanced, None, None),
+        (Some("nan/qwen3.8-max".to_owned()), Some("high".to_owned()))
+    );
+    let pi_glm_fallback: Vec<AgentModel> = pi_no_kimi
+        .iter()
+        .filter(|m| m.id != "nan/qwen3.8-max")
+        .cloned()
+        .collect();
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_glm_fallback, balanced, None, None),
+        (Some("nan/glm5.3".to_owned()), Some("high".to_owned()))
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&gentle, &full_pi, heavy, None, None),
         (
-            Some("nan/deepseek-v4-pro".to_owned()),
+            Some("nan/kimi-k3.1-pro".to_owned()),
             Some("high".to_owned())
         )
     );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&gentle, &pi_no_kimi, heavy, None, None),
+        (Some("nan/qwen3.8-max".to_owned()), Some("high".to_owned()))
+    );
 
-    // 2. Full 4-model Codex declared catalog: Lightweight -> luna, Balanced -> terra, Heavy -> astra.
+    // 2. Full 4-model Codex declared catalog:
+    //    - Lightweight -> gpt-6-luna · low (fallback gpt-6.1-terra · low, never Sol)
+    //    - Balanced -> gpt-6.2-sol · medium (fallback gpt-6.1-terra · high)
+    //    - Heavy -> gpt-6.3-astra · high
     let codex: KindDecl =
         KindDecl::from_json(include_str!("../../../../core-agents/kinds/codex.json"))
             .expect("codex kind");
@@ -922,11 +973,42 @@ fn rigorous_model_ranking_never_picks_gemma4_for_coding_and_respects_agent_tiers
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&codex, &[], balanced, None, None),
-        (Some("gpt-6.1-terra".to_owned()), Some("medium".to_owned()))
+        (Some("gpt-6.2-sol".to_owned()), Some("medium".to_owned()))
+    );
+    let codex_no_luna_or_sol = vec![model("gpt-6.3-astra"), model("gpt-6.1-terra")];
+    assert_eq!(
+        super::select_model_and_effort_with_listed(
+            &codex,
+            &codex_no_luna_or_sol,
+            light,
+            None,
+            None
+        ),
+        (Some("gpt-6.1-terra".to_owned()), Some("low".to_owned()))
+    );
+    assert_eq!(
+        super::select_model_and_effort_with_listed(
+            &codex,
+            &codex_no_luna_or_sol,
+            balanced,
+            None,
+            None
+        ),
+        (Some("gpt-6.1-terra".to_owned()), Some("high".to_owned()))
     );
     assert_eq!(
         super::select_model_and_effort_with_listed(&codex, &[], heavy, None, None),
         (Some("gpt-6.3-astra".to_owned()), Some("high".to_owned()))
+    );
+
+    // Orchestrators / coordinators escalate to TaskTier::Heavy regardless of brief brevity.
+    assert_eq!(
+        TaskProfile::assess("Manage swarm workers", Some("coordinator"), false).tier(),
+        TaskTier::Heavy
+    );
+    assert_eq!(
+        TaskProfile::assess("Supervise run", Some("orchestrator"), false).tier(),
+        TaskTier::Heavy
     );
 
     // 3. Capability tier routing: absent gentle-shell (60%) must NOT beat Frontier agents (62-65%) on

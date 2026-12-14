@@ -264,12 +264,24 @@ impl TaskProfile {
             TaskLevel::Medium
         };
 
+        let orchestrator_role = role.map(str::trim).is_some_and(|r| {
+            r.eq_ignore_ascii_case("coordinator")
+                || r.eq_ignore_ascii_case("orchestrator")
+                || r.eq_ignore_ascii_case("lead")
+                || r.eq_ignore_ascii_case("planner")
+                || r.eq_ignore_ascii_case("architect")
+        });
         let high_complexity_cues = [
             "architecture",
             "arquitectura",
             "refactor",
             "refactoriza",
             "orchestrate",
+            "orchestrator",
+            "orquestador",
+            "orquestar",
+            "coordinator",
+            "coordinador",
             "distributed",
             "concurrency",
             "concurrencia",
@@ -305,9 +317,18 @@ impl TaskProfile {
             "functional code and tests",
             "worktree independiente",
             "independent worktree",
+            "swarm coordinator",
+            "coordinador del swarm",
         ];
-        let complexity = if has_any(&high_complexity_cues)
-            || contains_any(&["root cause", "end-to-end", "state machine"])
+        let complexity = if orchestrator_role
+            || has_any(&high_complexity_cues)
+            || contains_any(&[
+                "root cause",
+                "end-to-end",
+                "state machine",
+                "swarm coordinator",
+                "coordinador del swarm",
+            ])
             || (!read_only && contains_any(&full_impl_phrases))
             || multi_clause
         {
@@ -1048,9 +1069,7 @@ fn is_lightweight_model(id: &str, label: &str, efforts: Option<&[String]>) -> bo
     has_model_token(
         id,
         label,
-        &[
-            "haiku", "mini", "nano", "flash", "lite", "luna", "sol", "fast", "hy4",
-        ],
+        &["haiku", "mini", "nano", "flash", "lite", "luna", "fast"],
     ) || has_model_prefix(id, label, &["gemma", "mimo"])
 }
 
@@ -1059,9 +1078,26 @@ fn is_heavy_model(id: &str, label: &str) -> bool {
         id,
         label,
         &[
-            "opus", "astra", "ultra", "pro", "fable", "max", "neon", "hydrogen",
+            "opus", "astra", "ultra", "pro", "fable", "max", "neon", "carbon",
         ],
     )
+}
+
+fn is_deepseek_pro(id: &str, label: &str) -> bool {
+    has_model_prefix(id, label, &["deepseek"]) && has_model_token(id, label, &["pro"])
+}
+
+fn is_legacy_qwen36(id: &str, label: &str) -> bool {
+    id.to_ascii_lowercase().contains("qwen3.6") || label.to_ascii_lowercase().contains("qwen3.6")
+}
+
+/// Smaller fallback models inside the Balanced band (`Terra`, `Hydrogen`, `Qwen3.8-Max`, `GLM5.3`,
+/// `HY4`) compensate by promoting `medium` desired effort up to `high`.
+fn needs_balanced_high_effort(model_id: &str) -> bool {
+    has_model_token(model_id, "", &["terra", "hydrogen", "hy4"])
+        || (has_model_prefix(model_id, "", &["qwen"]) && has_model_token(model_id, "", &["max"]))
+        || (has_model_prefix(model_id, "", &["glm"]) && !has_model_token(model_id, "", &["flash"]))
+        || is_deepseek_pro(model_id, "")
 }
 
 fn model_rank(
@@ -1076,51 +1112,53 @@ fn model_rank(
     let lightweight = is_lightweight_model(id, label, efforts);
     let heavy = is_heavy_model(id, label);
     let fable = has(&["fable"]);
+    let deepseek_pro = is_deepseek_pro(id, label);
+    let legacy_qwen36 = is_legacy_qwen36(id, label);
     let gemini_flash = has_prefix(&["gemini"]) && has(&["flash"]);
     let primary_flash = has(&["haiku", "luna"])
         || (!has_prefix(&["mimo"])
             && (gemini_flash || (has_prefix(&["deepseek", "qwen", "glm"]) && has(&["flash"]))));
-    let secondary_flash = has(&["sol", "mini", "nano", "lite", "fast"])
+    let small_mid_fallback = has(&["hydrogen", "terra", "mini", "nano", "lite", "fast"])
         || efforts.is_some_and(|list| list.is_empty());
-    let strong_balanced =
-        !lightweight && (has(&["sonnet", "terra", "carbon"]) || (!heavy && has_prefix(&["glm"])));
 
     match tier {
         TaskTier::Heavy => {
             if (!fable && has(&["opus"]))
                 || has(&["astra", "neon"])
-                || (has_prefix(&["deepseek"]) && has(&["pro"]))
+                || (has_prefix(&["kimi"]) && has(&["pro"]))
             {
                 0
-            } else if (has_prefix(&["kimi"]) && has(&["pro"]))
-                || has(&["hydrogen"])
-                || (has_prefix(&["qwen"]) && has(&["max"]))
-            {
+            } else if has(&["carbon"]) || (has_prefix(&["qwen"]) && has(&["max"])) {
                 1
-            } else if heavy && !fable {
+            } else if (!lightweight && has_prefix(&["glm"])) || has(&["hy4"]) {
                 2
-            } else if fable {
+            } else if heavy && !fable && !deepseek_pro {
                 3
-            } else if strong_balanced || (!lightweight && !heavy && has_prefix(&["qwen"])) {
+            } else if fable || deepseek_pro {
                 4
-            } else if !lightweight {
+            } else if has(&["sonnet", "sol", "terra"]) {
                 5
             } else {
                 9
             }
         }
         TaskTier::Balanced => {
-            if is_default && !lightweight && !fable {
+            if (is_default && !lightweight && !fable && !deepseek_pro && !legacy_qwen36)
+                || has(&["sol", "neon"])
+                || (has_prefix(&["kimi"]) && has(&["pro"]))
+            {
                 0
-            } else if strong_balanced {
+            } else if has(&["sonnet", "terra", "hydrogen"])
+                || (has_prefix(&["qwen"]) && has(&["max"]))
+            {
                 1
-            } else if !lightweight && !heavy && has_prefix(&["qwen"]) {
+            } else if (!lightweight && has_prefix(&["glm"])) || has(&["hy4"]) {
                 2
-            } else if !lightweight && !heavy {
+            } else if !lightweight && !heavy && !legacy_qwen36 {
                 3
-            } else if heavy && !fable {
+            } else if heavy && !fable && !deepseek_pro {
                 4
-            } else if fable {
+            } else if fable || deepseek_pro || legacy_qwen36 {
                 5
             } else {
                 9
@@ -1129,11 +1167,21 @@ fn model_rank(
         TaskTier::Lightweight => {
             if primary_flash {
                 0
-            } else if secondary_flash && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+            } else if small_mid_fallback && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
                 1
-            } else if !heavy && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+            } else if has(&["sol"])
+                || (!heavy
+                    && !has_prefix(&["gemma", "mimo"])
+                    && !has(&["hy4"])
+                    && !legacy_qwen36
+                    && !deepseek_pro)
+            {
                 2
-            } else if has_prefix(&["gemma", "mimo"]) || has(&["hy4"]) {
+            } else if has_prefix(&["gemma", "mimo"])
+                || has(&["hy4"])
+                || legacy_qwen36
+                || deepseek_pro
+            {
                 3
             } else {
                 4
@@ -1173,6 +1221,7 @@ fn pick_effort_from_levels(
     model_efforts: Option<&[String]>,
     default_effort: Option<&str>,
     profile: TaskProfile,
+    selected_model: Option<&str>,
 ) -> Option<String> {
     if model_efforts.is_some_and(|allowed| allowed.is_empty()) || allowed_levels.is_empty() {
         return None;
@@ -1185,7 +1234,14 @@ fn pick_effort_from_levels(
     if filtered.is_empty() {
         return None;
     }
-    let preference: &[&str] = match profile.desired_effort() {
+    let mut wanted = profile.desired_effort();
+    if profile.tier() == TaskTier::Balanced
+        && wanted == "medium"
+        && selected_model.is_some_and(needs_balanced_high_effort)
+    {
+        wanted = "high";
+    }
+    let preference: &[&str] = match wanted {
         "xhigh" => &["xhigh", "high", "max", "medium"],
         "high" => &["high", "xhigh", "medium", "max"],
         "medium" => &["medium", "high", "low"],
@@ -1234,7 +1290,13 @@ fn select_model_and_effort_for_view(
     let default_effort = chosen
         .and_then(|c| c.default_effort.as_deref())
         .or_else(|| kind.effort.as_ref().and_then(|e| e.default.as_deref()));
-    let effort = pick_effort_from_levels(&levels, model_efforts, default_effort, profile);
+    let effort = pick_effort_from_levels(
+        &levels,
+        model_efforts,
+        default_effort,
+        profile,
+        model.as_deref(),
+    );
     (model, effort)
 }
 
@@ -1317,7 +1379,13 @@ fn choose_effort_for_profile(
         .and_then(|m| m.default_effort.as_deref())
         .or(effort_decl.default.as_deref());
     let allowed_levels: Vec<&str> = effort_decl.levels.iter().map(|l| l.id.as_str()).collect();
-    pick_effort_from_levels(&allowed_levels, model_efforts, default_effort, profile)
+    pick_effort_from_levels(
+        &allowed_levels,
+        model_efforts,
+        default_effort,
+        profile,
+        selected_model,
+    )
 }
 
 fn enrich_decision_reason(
