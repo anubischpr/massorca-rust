@@ -320,6 +320,35 @@ pub fn workspace_swarm_tabs(
     tabs.into_iter().map(|(_, _, tab)| tab).collect()
 }
 
+/// Builds the [`TeamworkTab`] entries visible in `workspace`'s Work panel strip from
+/// `state.teamwork_runs`, excluding locally dismissed runs and sorting active runs first.
+pub fn workspace_teamwork_tabs(
+    state: &StoreState,
+    workspace: &str,
+    dismissed_runs: &BTreeSet<String>,
+) -> Vec<TeamworkTab> {
+    state
+        .teamwork_runs_for_workspace(workspace)
+        .into_iter()
+        .filter(|snapshot| !dismissed_runs.contains(&snapshot.run.id))
+        .map(|snapshot| {
+            let title = if snapshot.run.title.trim().is_empty() {
+                "Teamwork".to_owned()
+            } else {
+                snapshot.run.title.clone()
+            };
+            TeamworkTab {
+                run_id: snapshot.run.id.clone(),
+                workspace_id: workspace.to_owned(),
+                title,
+                phase: snapshot.run.phase.unwrap_or_default().as_str().to_owned(),
+                pending_gates: snapshot.pending_gates_count(),
+                active: snapshot.is_active(),
+            }
+        })
+        .collect()
+}
+
 /// Combines a workspace's terminal tabs and ephemeral side-question tabs into one ordered strip.
 pub fn work_strip(
     terminals: &TerminalStrip,
@@ -1057,5 +1086,90 @@ mod tests {
 
         selection.forget_teamwork("run-1");
         assert_eq!(selection.selected_teamwork("w1"), None);
+    }
+
+    #[test]
+    fn workspace_teamwork_tabs_filters_by_workspace_and_dismissed_and_counts_pending_gates() {
+        use massorca_protocol::methods::orchestration::{
+            GateStatus, GateType, IntegrityMode, OrchestrationMode, OrchestrationRun, RunGate,
+            RunPhase,
+        };
+
+        let mut state = StoreState::default();
+        let make_snap = |id: &str, ws: &str, phase: RunPhase, pending_gate: bool| {
+            crate::service::TeamworkSnapshot {
+                run: OrchestrationRun {
+                    id: id.to_owned(),
+                    title: if id == "r-empty" {
+                        String::new()
+                    } else {
+                        format!("Title {id}")
+                    },
+                    project_id: Some("p1".to_owned()),
+                    base_workspace_id: Some(ws.to_owned()),
+                    mode: Some(OrchestrationMode::Teamwork),
+                    phase: Some(phase),
+                    pause_reason: None,
+                    integrity_mode: Some(IntegrityMode::Balanced),
+                    integration_branch: None,
+                    integration_workspace_id: None,
+                    config: None,
+                    created_at_ms: 100,
+                },
+                milestones: Vec::new(),
+                tasks: Vec::new(),
+                dispatches: Vec::new(),
+                messages: Vec::new(),
+                gates: if pending_gate {
+                    vec![RunGate {
+                        id: format!("gate-{id}"),
+                        run_id: id.to_owned(),
+                        milestone_id: None,
+                        task_id: None,
+                        gate_type: GateType::PlanApproval,
+                        title: "Plan".to_owned(),
+                        body: "Approve?".to_owned(),
+                        options: Vec::new(),
+                        status: GateStatus::Pending,
+                        decision: None,
+                        resolved_by: None,
+                        created_at_ms: 101,
+                        resolved_at_ms: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                artifacts: Vec::new(),
+                unread_messages: 0,
+            }
+        };
+        state.teamwork_runs.insert(
+            "r-active".to_owned(),
+            make_snap("r-active", "w1", RunPhase::Running, true),
+        );
+        state.teamwork_runs.insert(
+            "r-empty".to_owned(),
+            make_snap("r-empty", "w1", RunPhase::Completed, false),
+        );
+        state.teamwork_runs.insert(
+            "r-other".to_owned(),
+            make_snap("r-other", "w2", RunPhase::Running, true),
+        );
+
+        assert_eq!(state.pending_teamwork_gates_count(), 2);
+
+        let tabs = workspace_teamwork_tabs(&state, "w1", &BTreeSet::new());
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].run_id, "r-active");
+        assert!(tabs[0].active);
+        assert_eq!(tabs[0].pending_gates, 1);
+        assert_eq!(tabs[1].run_id, "r-empty");
+        assert_eq!(tabs[1].title, "Teamwork");
+        assert!(!tabs[1].active);
+
+        let dismissed = BTreeSet::from(["r-active".to_owned()]);
+        let after = workspace_teamwork_tabs(&state, "w1", &dismissed);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].run_id, "r-empty");
     }
 }

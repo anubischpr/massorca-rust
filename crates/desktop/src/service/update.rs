@@ -159,6 +159,8 @@ pub enum StoreUpdate {
     TeamSwarmOffered(bool),
     /// Whether the service offers Workspace `/massorca:swarm` (`workspace-swarm/1`).
     WorkspaceSwarmOffered(bool),
+    /// Whether the service offers Teamwork Mode (`teamwork/1`).
+    TeamworkOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -173,6 +175,13 @@ pub enum StoreUpdate {
     WorkspaceSwarmRead {
         coordinator_session_id: String,
         swarm: Option<massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot>,
+    },
+    /// Every Teamwork Run snapshot loaded on connect or full refresh.
+    TeamworkRunsResync(Vec<super::teamwork::TeamworkSnapshot>),
+    /// One Teamwork Run snapshot refreshed after `orchestration.changed` or a mutation.
+    TeamworkSnapshotRead {
+        run_id: String,
+        snapshot: Option<super::teamwork::TeamworkSnapshot>,
     },
     /// What the extension reads learned: the installed packages and the catalogue, each replaced as a whole.
     Extensions(ExtensionsRead),
@@ -389,6 +398,10 @@ pub struct StoreState {
     /// Workspace `/massorca:swarm` snapshots read so far, keyed by `coordinator_session_id`.
     pub workspace_swarms:
         BTreeMap<String, massorca_protocol::methods::workspace_swarm::WorkspaceSwarmSnapshot>,
+    /// Whether the service offers Teamwork Mode (`teamwork/1`).
+    pub teamwork_offered: bool,
+    /// Teamwork Run snapshots read so far, keyed by `run.id`.
+    pub teamwork_runs: BTreeMap<String, super::teamwork::TeamworkSnapshot>,
     /// The hosts this computer paired with, by name.
     pub hosts: Vec<HostEntry>,
     /// The devices paired with this computer's service, once listed.
@@ -530,6 +543,8 @@ impl Default for StoreState {
             team_swarms: TeamSwarms::new(),
             workspace_swarm_offered: false,
             workspace_swarms: BTreeMap::new(),
+            teamwork_offered: false,
+            teamwork_runs: BTreeMap::new(),
             hosts: Vec::new(),
             devices: None,
             network: None,
@@ -613,6 +628,8 @@ impl StoreState {
                     self.team_swarms.clear();
                     self.workspace_swarm_offered = false;
                     self.workspace_swarms.clear();
+                    self.teamwork_offered = false;
+                    self.teamwork_runs.clear();
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
@@ -686,6 +703,9 @@ impl StoreState {
                 self.awaiting_session.remove(&id);
                 self.workspace_swarms
                     .retain(|_, snapshot| snapshot.mission.workspace_id != id);
+                self.teamwork_runs.retain(|_, snapshot| {
+                    snapshot.run.base_workspace_id.as_deref() != Some(id.as_str())
+                });
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
                 terminals.sort_by(terminal_order);
@@ -799,6 +819,7 @@ impl StoreState {
             StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
             StoreUpdate::TeamSwarmOffered(offered) => self.team_swarm_offered = offered,
             StoreUpdate::WorkspaceSwarmOffered(offered) => self.workspace_swarm_offered = offered,
+            StoreUpdate::TeamworkOffered(offered) => self.teamwork_offered = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -846,6 +867,20 @@ impl StoreState {
                 }
                 None => {
                     self.workspace_swarms.remove(&coordinator_session_id);
+                }
+            },
+            StoreUpdate::TeamworkRunsResync(runs) => {
+                self.teamwork_runs = runs
+                    .into_iter()
+                    .map(|snapshot| (snapshot.run.id.clone(), snapshot))
+                    .collect();
+            }
+            StoreUpdate::TeamworkSnapshotRead { run_id, snapshot } => match snapshot {
+                Some(snapshot) => {
+                    self.teamwork_runs.insert(snapshot.run.id.clone(), snapshot);
+                }
+                None => {
+                    self.teamwork_runs.remove(&run_id);
                 }
             },
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
@@ -1077,6 +1112,42 @@ impl StoreState {
 
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
+    }
+
+    /// All Teamwork Runs sorted with active runs first, then newest `created_at_ms` first.
+    pub fn teamwork_runs(&self) -> Vec<&super::teamwork::TeamworkSnapshot> {
+        let mut runs: Vec<&super::teamwork::TeamworkSnapshot> =
+            self.teamwork_runs.values().collect();
+        runs.sort_by(|a, b| {
+            b.is_active()
+                .cmp(&a.is_active())
+                .then_with(|| b.run.created_at_ms.cmp(&a.run.created_at_ms))
+                .then_with(|| a.run.id.cmp(&b.run.id))
+        });
+        runs
+    }
+
+    pub fn teamwork_run(&self, run_id: &str) -> Option<&super::teamwork::TeamworkSnapshot> {
+        self.teamwork_runs.get(run_id)
+    }
+
+    /// Teamwork Runs whose `base_workspace_id` matches `workspace_id`, sorted newest/active first.
+    pub fn teamwork_runs_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Vec<&super::teamwork::TeamworkSnapshot> {
+        self.teamwork_runs()
+            .into_iter()
+            .filter(|snapshot| snapshot.run.base_workspace_id.as_deref() == Some(workspace_id))
+            .collect()
+    }
+
+    /// Total pending Decision Gates across all stored Teamwork Runs.
+    pub fn pending_teamwork_gates_count(&self) -> usize {
+        self.teamwork_runs
+            .values()
+            .map(super::teamwork::TeamworkSnapshot::pending_gates_count)
+            .sum()
     }
 }
 

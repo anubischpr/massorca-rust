@@ -34,6 +34,7 @@ mod team_room;
 mod team_routines;
 mod team_swarm;
 mod teams;
+mod teamwork;
 mod terminals;
 mod update;
 mod workspace_create;
@@ -100,6 +101,7 @@ pub use team_swarm::{NO_SWARM, TeamSwarmRead, TeamSwarms};
 #[cfg(test)]
 pub(crate) use teams::TeamCommand;
 pub use teams::{ProjectRecord, TeamIds, TeamRecord, TeamsRead};
+pub use teamwork::{NO_TEAMWORK, TeamworkSnapshot};
 pub use terminals::{AttachRole, StreamEnd, TerminalStream, TerminalStreamItem, feed_events};
 #[cfg(test)]
 pub(crate) use terminals::{TerminalCommand, TerminalWrite};
