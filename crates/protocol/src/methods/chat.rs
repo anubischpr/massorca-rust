@@ -102,12 +102,16 @@ pub enum ChatUnsupportedReason {
     Unknown,
 }
 
-/// Params of `agent.chat.start`: the `agent.start` params, at the top level. `cols`, `rows` and `args` do not apply to
-/// a chat and are refused with `request.invalid_params`; every other field means what it means for `agent.start`.
+/// Params of `agent.chat.start`: the `agent.start` params, at the top level, with optional workspace-relative
+/// attachments for the first prompt. `cols`, `rows` and `args` do not apply to a chat and are refused with
+/// `request.invalid_params`; every other field means what it means for `agent.start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentChatStartParams {
     #[serde(flatten)]
     pub start: AgentStartParams,
+    /// Workspace-relative file paths attached to the first prompt, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// A position in one session's transcript journal. `seq` grows by one for every change; 0 is "before the first change".

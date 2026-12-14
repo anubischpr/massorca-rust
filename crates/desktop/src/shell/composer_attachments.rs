@@ -60,12 +60,15 @@ impl PendingComposerAttachments {
         std::mem::take(&mut self.items)
     }
 
-    pub(super) fn restore(&mut self, items: Vec<PendingAttachment>) {
+    pub(super) fn restore(&mut self, mut items: Vec<PendingAttachment>) {
         if items.is_empty() {
             return;
         }
         let max_id = items.iter().map(|item| item.id).max().unwrap_or(0);
         self.next_id = self.next_id.max(max_id);
+        if !self.items.is_empty() {
+            items.append(&mut self.items);
+        }
         self.items = items;
     }
 
@@ -581,7 +584,6 @@ fn apply_clipboard_to_bucket(
 
 impl Shell {
     /// Takes and clears pending start attachments for `workspace` (or `HOME_START`).
-    #[allow(dead_code)]
     pub(super) fn take_pending_start_attachments(
         &mut self,
         workspace: &str,
@@ -604,7 +606,6 @@ impl Shell {
     }
 
     /// Stages `items` into `<workspace_root>/.massorca/attachments/` and returns workspace-relative paths.
-    #[allow(dead_code)]
     pub(super) fn stage_pending_attachments_into(
         items: &[PendingAttachment],
         workspace_root: &Path,
@@ -883,5 +884,37 @@ mod tests {
             image::guess_format(&disk_bytes).expect("valid png on disk"),
             image::ImageFormat::Png
         );
+    }
+
+    #[test]
+    fn pending_start_attachments_take_and_restore_preserves_order_and_in_flight_additions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, b"one").expect("write first");
+        std::fs::write(&second, b"two").expect("write second");
+
+        let mut pending = PendingStartAttachments::default();
+        pending
+            .entry_mut("home")
+            .add_paths(&[first])
+            .expect("add first");
+        let taken = pending.take("home");
+        assert_eq!(taken.len(), 1);
+        assert!(pending.entry_mut("home").is_empty());
+
+        pending
+            .entry_mut("home")
+            .add_paths(&[second])
+            .expect("add second while in flight");
+        pending.entry_mut("home").restore(taken);
+
+        let names: Vec<&str> = pending
+            .entry_mut("home")
+            .items()
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["first.txt", "second.txt"]);
     }
 }

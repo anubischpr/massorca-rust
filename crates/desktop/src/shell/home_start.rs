@@ -2,10 +2,12 @@
 //! the host, project and branch, and the start composer with its agent pick and access chip. Send creates a
 //! workspace in the project, named from the prompt, then starts the agent in it.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Subscription, WeakEntity, Window, div, px};
+use massorca_protocol::codes;
 use massorca_protocol::methods::git::branch::GitBranch;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_ui::components::composer::Composer;
@@ -39,8 +41,8 @@ use crate::model::regions::Region;
 use crate::model::service_view::{LOCAL_HOST, is_teams_folder};
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
-use crate::service::StoreUpdate;
 use crate::service::create_for_start;
+use crate::service::{Refusal, StoreUpdate};
 
 /// One local branch shown in the Home start branch popover.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -763,7 +765,7 @@ impl Shell {
                     .iter()
                     .find(|project| &project.id == id)
                     .and_then(|project| folder_start_workspace(project, &state.workspaces))
-                    .map(|workspace| workspace.id.clone())
+                    .map(|workspace| (workspace.id.clone(), PathBuf::from(&workspace.path)))
             }
             ProjectChoice::NoProject => None,
         };
@@ -781,6 +783,10 @@ impl Shell {
             );
         }
         let chat = self.start_mode(HOME_START, cx) == StartMode::Chat;
+        let pending_attachments = self.take_pending_start_attachments(HOME_START);
+        if !pending_attachments.is_empty() {
+            composer.update(cx, |composer, cx| composer.set_attachments(Vec::new(), cx));
+        }
         self.start_pending = Some(StartingSession {
             workspace: HOME_START.to_owned(),
             kind_name: kind.name,
@@ -801,41 +807,94 @@ impl Shell {
         cx.spawn(async move |_, cx| {
             let answer = match choice {
                 ProjectChoice::NoProject => {
-                    let params =
-                        no_project_start_params(&kind.id, &prompt, permission_mode, options, grid);
-                    service.start_session(params, chat).await
-                }
-                ProjectChoice::Project(project) => {
-                    let started = match existing_folder {
-                        Some(workspace) => Ok(workspace),
-                        None => create_for_start(
-                            &service,
-                            create_params(&project, &prompt, &details, offers),
-                            derived,
+                    let staged = if pending_attachments.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        super::composer_attachments::stage_attachments_into_or_fallback(
+                            &pending_attachments,
+                            None,
                         )
-                        .await
-                        .map(|workspace| workspace.id),
+                        .map_err(|message| Refusal::Failed {
+                            code: codes::REQUEST_INVALID_PARAMS.to_owned(),
+                            message,
+                        })
                     };
-                    match started {
-                        Ok(workspace) => {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.remember_chosen_kind(&workspace, &kind.id, cx);
-                            });
-                            let params = home_start_params(
-                                &workspace,
+                    match staged {
+                        Ok(attachments) => {
+                            let params = no_project_start_params(
                                 &kind.id,
                                 &prompt,
                                 permission_mode,
                                 options,
                                 grid,
                             );
-                            service.start_session(params, chat).await
+                            service
+                                .start_session_with_attachments(params, attachments, chat)
+                                .await
+                        }
+                        Err(refusal) => Err(refusal),
+                    }
+                }
+                ProjectChoice::Project(project) => {
+                    let started = match existing_folder {
+                        Some(found) => Ok(found),
+                        None => create_for_start(
+                            &service,
+                            create_params(&project, &prompt, &details, offers),
+                            derived,
+                        )
+                        .await
+                        .map(|workspace| (workspace.id, PathBuf::from(workspace.path))),
+                    };
+                    match started {
+                        Ok((workspace, workspace_root)) => {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.remember_chosen_kind(&workspace, &kind.id, cx);
+                            });
+                            let staged = if pending_attachments.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                Shell::stage_pending_attachments_into(
+                                    &pending_attachments,
+                                    &workspace_root,
+                                )
+                                .map_err(|message| {
+                                    Refusal::Failed {
+                                        code: codes::REQUEST_INVALID_PARAMS.to_owned(),
+                                        message,
+                                    }
+                                })
+                            };
+                            match staged {
+                                Ok(attachments) => {
+                                    let params = home_start_params(
+                                        &workspace,
+                                        &kind.id,
+                                        &prompt,
+                                        permission_mode,
+                                        options,
+                                        grid,
+                                    );
+                                    service
+                                        .start_session_with_attachments(params, attachments, chat)
+                                        .await
+                                }
+                                Err(refusal) => Err(refusal),
+                            }
                         }
                         Err(refusal) => Err(refusal),
                     }
                 }
             };
             let _ = shell.update(cx, |shell, cx| {
+                if answer.is_err() && !pending_attachments.is_empty() {
+                    shell.restore_pending_start_attachments(
+                        HOME_START,
+                        pending_attachments,
+                        &composer,
+                        cx,
+                    );
+                }
                 shell.finish_start(&prompt, composer, answer, cx);
             });
         })

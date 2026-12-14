@@ -135,3 +135,90 @@ fn unwatching_forgets_the_session_and_tells_the_store_to_drop_its_transcript() {
         Some(StoreUpdate::ChatClosed("s1".to_owned()))
     );
 }
+
+#[tokio::test]
+async fn start_session_with_attachments_uses_start_with_attachments_when_non_empty() {
+    let (handle, mut script) = ServiceHandle::scripted();
+    let expected_attachments = vec![
+        ".massorca/attachments/pasted.png".to_owned(),
+        "notes.txt".to_owned(),
+    ];
+    let attachments = expected_attachments.clone();
+    let task = tokio::spawn(async move {
+        handle
+            .start_session_with_attachments(start_params(), attachments, true)
+            .await
+    });
+
+    let Command::Chat(ChatCommand::StartWithAttachments {
+        params,
+        attachments,
+        reply,
+    }) = next_call(&mut script).await
+    else {
+        panic!("a chat start with attachments is sent first");
+    };
+    assert_eq!((params.cols, params.rows), (None, None));
+    assert_eq!(attachments, expected_attachments);
+    let mut session = agent("s1", "w1", 1);
+    session.run = RunType::Chat;
+    let _ = reply.send(Ok(session));
+
+    let started = task.await.expect("the task ends").expect("the start works");
+    assert_eq!(started.session.run, RunType::Chat);
+    assert_eq!(started.fell_back, None);
+}
+
+#[tokio::test]
+async fn start_session_with_attachments_falls_back_to_plain_start_when_empty() {
+    let (handle, mut script) = ServiceHandle::scripted();
+    let task = tokio::spawn(async move {
+        handle
+            .start_session_with_attachments(start_params(), Vec::new(), true)
+            .await
+    });
+
+    let Command::Chat(ChatCommand::Start { params, reply }) = next_call(&mut script).await else {
+        panic!("empty attachments use ChatCommand::Start");
+    };
+    assert_eq!((params.cols, params.rows), (None, None));
+    let mut session = agent("s1", "w1", 1);
+    session.run = RunType::Chat;
+    let _ = reply.send(Ok(session));
+
+    assert!(task.await.expect("the task ends").is_ok());
+}
+
+#[tokio::test]
+async fn start_session_with_attachments_does_not_drop_attachments_on_chat_unsupported() {
+    let (handle, mut script) = ServiceHandle::scripted();
+    let task = tokio::spawn(async move {
+        handle
+            .start_session_with_attachments(
+                start_params(),
+                vec![".massorca/attachments/pasted.png".to_owned()],
+                true,
+            )
+            .await
+    });
+
+    let Command::Chat(ChatCommand::StartWithAttachments { reply, .. }) =
+        next_call(&mut script).await
+    else {
+        panic!("a chat start with attachments is sent first");
+    };
+    let _ = reply.send(Err(refused(
+        codes::AGENT_CHAT_UNSUPPORTED,
+        "claude 2.0.1 is outside the supported range",
+    )));
+
+    let answer = task.await.expect("the task ends");
+    assert_eq!(
+        answer.expect_err("refused").code(),
+        Some(codes::AGENT_CHAT_UNSUPPORTED)
+    );
+    assert!(
+        script.next().is_none(),
+        "must not silently fall back to terminal start without attachments"
+    );
+}

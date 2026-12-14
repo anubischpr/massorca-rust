@@ -105,6 +105,7 @@ fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
             side_question_of: None,
             wire_prompt: None,
         },
+        attachments: Vec::new(),
     };
     assert_wire(
         &params,
@@ -115,6 +116,26 @@ fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
             "read_only": false,
             "request_id": "r-1",
             "permission_mode": "default"
+        }),
+    );
+
+    let with_attachments = AgentChatStartParams {
+        attachments: vec![
+            ".massorca/attachments/pasted-1.png".to_owned(),
+            "notes.txt".to_owned(),
+        ],
+        ..params
+    };
+    assert_wire(
+        &with_attachments,
+        &json!({
+            "workspace": "w-1",
+            "kind": "claude",
+            "prompt": "fix the build",
+            "read_only": false,
+            "request_id": "r-1",
+            "permission_mode": "default",
+            "attachments": [".massorca/attachments/pasted-1.png", "notes.txt"]
         }),
     );
 }

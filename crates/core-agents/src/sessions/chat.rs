@@ -210,7 +210,17 @@ impl Agents {
         params: AgentStartParams,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
-        self.start_chat_session_as(params, None, grant)
+        self.start_chat_session_with_attachments(params, &[], grant)
+    }
+
+    /// [`Self::start_chat_session`] with workspace-relative `attachments` on the first prompt.
+    pub fn start_chat_session_with_attachments(
+        &self,
+        params: AgentStartParams,
+        attachments: &[String],
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
+        self.start_chat_session_as_with_attachments(params, None, attachments, grant)
     }
 
     /// Starts a chat session, optionally delegated from `parent`. Returns `agent.chat_unsupported` when the kind
@@ -221,13 +231,30 @@ impl Agents {
         parent: Option<&AgentSessionRow>,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
+        self.start_chat_session_as_with_attachments(params, parent, &[], grant)
+    }
+
+    fn start_chat_session_as_with_attachments(
+        &self,
+        params: AgentStartParams,
+        parent: Option<&AgentSessionRow>,
+        attachments: &[String],
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
         let (decl, program) = self.startable_kind(&params.kind)?;
         if decl.chat.is_some() {
             // No gate is held yet, so pending version and help probes are waited for.
             let _ = crate::instructions::help_output(&decl, &program);
         }
         let adapter = chat_adapter_for(self, &decl, &program, true)?;
-        self.start_session_as(params, parent, grant, RunStart::Chat(adapter), None)
+        self.start_session_as_with_attachments(
+            params,
+            parent,
+            grant,
+            RunStart::Chat(adapter),
+            None,
+            attachments,
+        )
     }
 
     /// Writes a run's files and starts its program with piped standard streams in the workspace root. The run is
@@ -319,6 +346,18 @@ impl Agents {
         prompt: Option<&str>,
         wire_prompt: Option<&str>,
     ) -> Result<(), AgentError> {
+        self.begin_chat_with_attachments(session, run, prompt, wire_prompt, &[])
+    }
+
+    /// [`Self::begin_chat`] with validated workspace `files` attached to the opening prompt.
+    pub(super) fn begin_chat_with_attachments(
+        &self,
+        session: &str,
+        run: &ChatRun,
+        prompt: Option<&str>,
+        wire_prompt: Option<&str>,
+        files: &[Attachment],
+    ) -> Result<(), AgentError> {
         let opened = JournalState::open(self.store(), session).map(|state| {
             // A change applied meanwhile opened the same journal; its writer state stays.
             lock(&self.inner.journals)
@@ -345,9 +384,21 @@ impl Agents {
             })?;
         }
         if let Some(text) = prompt {
-            self.send_chat_prompt(session, run, text, wire_prompt, &[], true, None, &[], false)?;
+            self.send_chat_prompt(
+                session,
+                run,
+                text,
+                wire_prompt,
+                files,
+                true,
+                None,
+                &[],
+                false,
+            )?;
         } else if let Some(wire) = wire_prompt {
-            self.send_chat_prompt(session, run, wire, None, &[], true, None, &[], false)?;
+            self.send_chat_prompt(session, run, wire, None, files, true, None, &[], false)?;
+        } else if !files.is_empty() {
+            self.send_chat_prompt(session, run, "", None, files, true, None, &[], false)?;
         }
         Ok(())
     }
@@ -2835,5 +2886,383 @@ mod tests {
         assert!(!raw_rows[0].internal);
 
         agents.stop_chat_run(&session_id, true);
+    }
+
+    #[test]
+    fn begin_chat_with_attachments_sends_mentions_and_images_even_without_prompt_text() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
+        use std::sync::{Arc, Mutex};
+
+        type ImageCallLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+        struct RecordingImageAdapter {
+            calls: ImageCallLog,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingImageAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((text.to_owned(), Vec::new()));
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_prompt_with_images(
+                &mut self,
+                text: &str,
+                images: &[crate::chat::adapter::PromptImage],
+            ) -> Option<Vec<u8>> {
+                let media_types = images.iter().map(|img| img.media_type.to_owned()).collect();
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((text.to_owned(), media_types));
+                Some(format!("{text}\n").into_bytes())
+            }
+
+            fn carries_images(&self) -> bool {
+                true
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let notes = std::path::Path::new(&workspace_path).join("notes.txt");
+        let shot = std::path::Path::new(&workspace_path).join("shot.png");
+        std::fs::write(&notes, b"hello").unwrap();
+        std::fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let files = crate::attachments::resolve(
+            std::path::Path::new(&workspace_path),
+            &["notes.txt".to_owned(), "shot.png".to_owned()],
+        )
+        .unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let session_id = new_id();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: "claude".to_owned(),
+            workspace_id,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        let run = agents.spawn_test_chat_run(
+            &session_id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingImageAdapter {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        agents
+            .begin_chat_with_attachments(&session_id, &run, None, None, &files)
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(
+                "(attached: notes.txt)".to_owned(),
+                vec!["image/png".to_owned()]
+            )]
+        );
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        let user_texts: Vec<&str> = history
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["(attached: notes.txt)"]);
+
+        agents.stop_chat_run(&session_id, true);
+    }
+
+    #[test]
+    fn start_chat_session_with_attachments_validates_files_and_propagates_to_first_turn() {
+        use massorca_protocol::codes;
+        use massorca_protocol::methods::agents::AgentStartParams;
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody, RunType};
+
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, profile) = super::super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let ws_root = std::path::Path::new(&workspace_path);
+        std::fs::write(ws_root.join("notes.txt"), b"check this file").unwrap();
+        let staged_dir = ws_root.join(".massorca").join("attachments");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::write(staged_dir.join("pasted.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(staged_dir.join("bad.bmp"), b"BM").unwrap();
+
+        let log_path = profile.path().join("chat-start-attachments.log");
+        let wrapper = {
+            let log = log_path.display().to_string();
+            #[cfg(windows)]
+            {
+                let log_ps = log.replace('\'', "''");
+                let ps_path = profile.path().join("fake-chat-att.ps1");
+                std::fs::write(
+                    &ps_path,
+                    format!(
+                        "if ($args -contains '--version') {{ Write-Output '2.1.300 (Fake Claude)'; exit 0 }}; while (($l = [Console]::In.ReadLine()) -ne $null) {{ [IO.File]::AppendAllText('{log_ps}', $l + \"`n\") }}"
+                    ),
+                )
+                .unwrap();
+                let cmd_path = profile.path().join("fake-chat-att.cmd");
+                std::fs::write(
+                    &cmd_path,
+                    format!(
+                        "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                        ps_path.display()
+                    ),
+                )
+                .unwrap();
+                cmd_path
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let log_sh = log.replace('\'', "'\\''");
+                let sh_path = profile.path().join("fake-chat-att.sh");
+                std::fs::write(
+                    &sh_path,
+                    format!(
+                        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"--version\" ]; then echo '2.1.300 (Fake Claude)'; exit 0; fi; done\ncat >> '{log_sh}'\n"
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&sh_path, perms).unwrap();
+                sh_path
+            }
+        };
+        crate::chat::version::allow_test_version_probe(&wrapper);
+
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds_dir).unwrap();
+        std::fs::write(
+            kinds_dir.join("claude.json"),
+            serde_json::json!({
+                "id": "claude",
+                "name": "Claude",
+                "program": [wrapper.to_string_lossy()],
+                "args": [],
+                "prompt": { "mode": "argv", "mention": "@{path}" },
+                "chat": { "adapter": "claude-stream-json", "min_version": "0.0.0", "max_major": 99 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            kinds_dir.join("codex.json"),
+            serde_json::json!({
+                "id": "codex",
+                "name": "Codex",
+                "program": [wrapper.to_string_lossy()],
+                "args": [],
+                "prompt": { "mode": "argv" },
+                "chat": { "adapter": "codex-app-server", "min_version": "0.0.0", "max_major": 99 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base_params = AgentStartParams {
+            account: None,
+            workspace: Some(workspace_id.clone()),
+            kind: "claude".to_owned(),
+            prompt: Some("fix this".to_owned()),
+            args: Vec::new(),
+            env: Default::default(),
+            read_only: false,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: None,
+            model: None,
+            fast: None,
+            effort: None,
+            trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
+            wire_prompt: None,
+        };
+
+        // 1. Rejects path traversal outside workspace before spawning.
+        let outside_err = agents
+            .start_chat_session_with_attachments(
+                base_params.clone(),
+                &["../outside.txt".to_owned()],
+                crate::SecretGrant::Provide,
+            )
+            .unwrap_err();
+        assert_eq!(outside_err.code, codes::AGENT_ATTACHMENT_INVALID);
+
+        // 2. Rejects unsupported image extensions before spawning.
+        let bmp_err = agents
+            .start_chat_session_with_attachments(
+                base_params.clone(),
+                &[".massorca/attachments/bad.bmp".to_owned()],
+                crate::SecretGrant::Provide,
+            )
+            .unwrap_err();
+        assert_eq!(bmp_err.code, codes::AGENT_ATTACHMENT_UNSUPPORTED);
+
+        // 3. Rejects image attachments for a chat adapter that does not carry images before spawning.
+        let codex_err = agents
+            .start_chat_session_with_attachments(
+                AgentStartParams {
+                    kind: "codex".to_owned(),
+                    ..base_params.clone()
+                },
+                &[".massorca/attachments/pasted.png".to_owned()],
+                crate::SecretGrant::Provide,
+            )
+            .unwrap_err();
+        assert_eq!(codex_err.code, codes::AGENT_ATTACHMENT_UNSUPPORTED);
+        assert!(
+            agents.list(Some(&workspace_id)).unwrap().is_empty(),
+            "rejected attachment validation must not insert any session"
+        );
+
+        // 4. Valid text + PNG attachments propagate through to the journal and stdin stream.
+        let started = agents
+            .start_chat_session_with_attachments(
+                base_params,
+                &[
+                    "notes.txt".to_owned(),
+                    ".massorca/attachments/pasted.png".to_owned(),
+                ],
+                crate::SecretGrant::Provide,
+            )
+            .expect("valid start attachments succeed");
+        assert_eq!(started.run, RunType::Chat);
+
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: started.id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        let user_texts: Vec<&str> = history
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["fix this @notes.txt"]);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut logged = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(&log_path)
+                && content.contains("image/png")
+                && content.contains("fix this @notes.txt")
+            {
+                logged = content;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            logged.contains("fix this @notes.txt") && logged.contains("image/png"),
+            "expected stream-json prompt with mention and image block, got: {logged:?}"
+        );
+
+        agents.stop_chat_run(&started.id, true);
     }
 }

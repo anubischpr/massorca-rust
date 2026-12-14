@@ -905,6 +905,18 @@ impl Agents {
         run: RunStart,
         fork: Option<&ForkFrom>,
     ) -> Result<AgentSession, AgentError> {
+        self.start_session_as_with_attachments(params, parent, grant, run, fork, &[])
+    }
+
+    pub(super) fn start_session_as_with_attachments(
+        &self,
+        params: AgentStartParams,
+        parent: Option<&AgentSessionRow>,
+        grant: SecretGrant,
+        run: RunStart,
+        fork: Option<&ForkFrom>,
+        attachments: &[String],
+    ) -> Result<AgentSession, AgentError> {
         let chat = matches!(run, RunStart::Chat(_));
         // A fork's conversation is a copy of its source's, so it holds what the source holds (decision 0168).
         let parent_holds = parent.is_some_and(|parent| parent.holds_secrets)
@@ -997,6 +1009,25 @@ impl Agents {
             error.data = Some(json!({ "session": holder }));
             return Err(error);
         }
+        let files = if attachments.is_empty() {
+            Vec::new()
+        } else {
+            let files = attachments::resolve(Path::new(&workspace.path), attachments)?;
+            if !chat {
+                attachments::refuse_images(&files, attachments::TERMINAL_IMAGE_REFUSAL)?;
+            }
+            if matches!(&run, RunStart::Chat(adapter) if !adapter.carries_images())
+                && files
+                    .iter()
+                    .any(|file| matches!(file.kind, attachments::Kind::Image { .. }))
+            {
+                return Err(AgentError::new(
+                    codes::AGENT_ATTACHMENT_UNSUPPORTED,
+                    "this agent cannot take an image",
+                ));
+            }
+            files
+        };
         // The run is told how to delegate only when it may (decision 0161).
         let depth = match parent {
             Some(parent) => self.delegation_depth_of(parent)? + 1,
@@ -1248,11 +1279,12 @@ impl Agents {
         let begun = match (&started, &viewed) {
             // Its journal opens, its output is read and its first prompt is sent only now that its row exists.
             (Started::Chat(chat_run), Ok(_)) => self
-                .begin_chat(
+                .begin_chat_with_attachments(
                     &session_id,
                     chat_run,
                     params.prompt.as_deref(),
                     params.wire_prompt.as_deref(),
+                    &files,
                 )
                 .and_then(|()| self.show(&session_id)),
             _ => viewed.clone(),

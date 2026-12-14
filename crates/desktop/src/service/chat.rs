@@ -28,6 +28,11 @@ pub(crate) enum ChatCommand {
         params: Box<AgentStartParams>,
         reply: oneshot::Sender<Result<AgentSession, Refusal>>,
     },
+    StartWithAttachments {
+        params: Box<AgentStartParams>,
+        attachments: Vec<String>,
+        reply: oneshot::Sender<Result<AgentSession, Refusal>>,
+    },
     Answer {
         params: ChatApprovalAnswerParams,
         reply: oneshot::Sender<Result<ChatItem, Refusal>>,
@@ -66,20 +71,38 @@ impl ServiceHandle {
         params: AgentStartParams,
         chat: bool,
     ) -> Result<StartedSession, Refusal> {
+        self.start_session_with_attachments(params, Vec::new(), chat)
+            .await
+    }
+
+    /// [`Self::start_session`] carrying workspace-relative `attachments` on the first chat prompt.
+    pub async fn start_session_with_attachments(
+        &self,
+        params: AgentStartParams,
+        attachments: Vec<String>,
+        chat: bool,
+    ) -> Result<StartedSession, Refusal> {
         if chat {
             let chat_params = AgentStartParams {
                 cols: None,
                 rows: None,
                 ..params.clone()
             };
-            match self.agent_chat_start(chat_params).await {
+            let has_attachments = !attachments.is_empty();
+            let result = if !has_attachments {
+                self.agent_chat_start(chat_params).await
+            } else {
+                self.agent_chat_start_with_attachments(chat_params, attachments)
+                    .await
+            };
+            match result {
                 Ok(session) => {
                     return Ok(StartedSession {
                         session,
                         fell_back: None,
                     });
                 }
-                Err(refusal) if cannot_chat(&refusal) => {
+                Err(refusal) if !has_attachments && cannot_chat(&refusal) => {
                     let session = self.agent_start(params).await?;
                     return Ok(StartedSession {
                         session,
@@ -96,7 +119,7 @@ impl ServiceHandle {
         })
     }
 
-    /// `agent.chat.start`: starts a session whose run is a chat, with the first prompt in the same call. The store takes
+    /// `agent.chat.start`: starts a session whose run is a structured chat, with the first prompt in the same call. The store takes
     /// the session from the answer. Refused with `agent.chat_unsupported` when the kind cannot chat.
     pub async fn agent_chat_start(
         &self,
@@ -105,6 +128,22 @@ impl ServiceHandle {
         self.ask(|reply| {
             Command::Chat(ChatCommand::Start {
                 params: Box::new(params),
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// [`Self::agent_chat_start`] carrying workspace-relative `attachments` on the first prompt.
+    pub async fn agent_chat_start_with_attachments(
+        &self,
+        params: AgentStartParams,
+        attachments: Vec<String>,
+    ) -> Result<AgentSession, Refusal> {
+        self.ask(|reply| {
+            Command::Chat(ChatCommand::StartWithAttachments {
+                params: Box::new(params),
+                attachments,
                 reply,
             })
         })
@@ -349,12 +388,20 @@ pub(super) fn spawn_call(
     tokio::spawn(async move {
         match command {
             ChatCommand::Start { params, reply } => {
-                let result = client.agent_chat_start(&params).await;
-                // The store hears of the session before the caller does, as it does for `agent.start`.
-                if let Ok(session) = &result {
-                    let _ = updates.send(StoreUpdate::AgentChanged(Box::new(session.clone())));
-                }
-                answer(reply, result);
+                finish_chat_start(client.agent_chat_start(&params).await, &updates, reply);
+            }
+            ChatCommand::StartWithAttachments {
+                params,
+                attachments,
+                reply,
+            } => {
+                finish_chat_start(
+                    client
+                        .agent_chat_start_with_attachments(&params, &attachments)
+                        .await,
+                    &updates,
+                    reply,
+                );
             }
             ChatCommand::Answer { params, reply } => {
                 answer(reply, client.agent_chat_answer(&params).await);
@@ -378,6 +425,18 @@ pub(super) fn spawn_call(
     });
 }
 
+fn finish_chat_start(
+    result: Result<AgentSession, ClientError>,
+    updates: &mpsc::UnboundedSender<StoreUpdate>,
+    reply: oneshot::Sender<Result<AgentSession, Refusal>>,
+) {
+    // The store hears of the session before the caller does, as it does for `agent.start`.
+    if let Ok(session) = &result {
+        let _ = updates.send(StoreUpdate::AgentChanged(Box::new(session.clone())));
+    }
+    answer(reply, result);
+}
+
 fn answer<T>(reply: oneshot::Sender<Result<T, Refusal>>, result: Result<T, ClientError>) {
     let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
 }
@@ -385,7 +444,7 @@ fn answer<T>(reply: oneshot::Sender<Result<T, Refusal>>, result: Result<T, Clien
 /// While there is no connection a chat call cannot run, and says so at once.
 pub(super) fn refuse_while_down(command: ChatCommand, refusal: Refusal) {
     match command {
-        ChatCommand::Start { reply, .. } => {
+        ChatCommand::Start { reply, .. } | ChatCommand::StartWithAttachments { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         ChatCommand::Answer { reply, .. } => {

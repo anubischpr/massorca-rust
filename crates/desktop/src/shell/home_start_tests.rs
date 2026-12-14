@@ -1234,3 +1234,153 @@ fn a_git_project_still_creates_its_worktree_with_a_workspace_at_its_path(cx: &mu
     let (create, _reply) = expect_create(&mut rig.script);
     assert_eq!(create.project, "p1", "a git project makes its own worktree");
 }
+
+type StartWithAttachmentsCall = (
+    AgentStartParams,
+    Vec<String>,
+    oneshot::Sender<Result<AgentSession, Refusal>>,
+);
+
+fn expect_start_with_attachments(script: &mut Script) -> StartWithAttachmentsCall {
+    while let Some(command) = script.next() {
+        if let Command::Chat(ChatCommand::StartWithAttachments {
+            params,
+            attachments,
+            reply,
+        }) = command
+        {
+            return (*params, attachments, reply);
+        }
+    }
+    panic!("a chat start with attachments call was expected");
+}
+
+#[gpui::test]
+fn home_start_stages_pending_attachments_into_created_workspace_and_sends_them(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{ClipboardItem, Image, ImageFormat};
+    use massorca_ui::components::composer::ComposerEvent;
+    use std::io::Cursor;
+
+    let (mut rig, cx) = home_rig(cx);
+    offer_chat(&rig);
+    cx.run_until_parked();
+
+    let ext_dir = tempfile::tempdir().expect("external tempdir");
+    let ext_file = ext_dir.path().join("brief.md");
+    std::fs::write(&ext_file, b"# Brief").expect("write brief");
+
+    let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+        4,
+        4,
+        image::Rgba([20, 120, 220, 255]),
+    ));
+    let mut bmp = Vec::new();
+    img.write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .expect("encode bmp");
+    let gpui_bmp = Image::from_bytes(ImageFormat::Bmp, bmp);
+
+    let composer = home_composer(&rig, cx);
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&gpui_bmp)));
+    composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![ext_file]));
+        cx.emit(ComposerEvent::PasteFromClipboard);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 2);
+
+    type_and_send(&rig, cx, "Fix the login bug");
+    assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 0);
+
+    let (_, create_reply) = expect_create(&mut rig.script);
+    let created_dir = tempfile::tempdir().expect("created workspace tempdir");
+    let mut created = workspace("w9", "p1", "fix-the-login-bug", 9);
+    created.path = created_dir.path().to_string_lossy().into_owned();
+    create_reply
+        .send(Ok(created.clone()))
+        .expect("the shell waits for the create");
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(created))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    let (start, attachments, start_reply) = expect_start_with_attachments(&mut rig.script);
+    assert_eq!(start.workspace.as_deref(), Some("w9"));
+    assert_eq!(attachments.len(), 2);
+    assert!(attachments[0].starts_with(".massorca/attachments/"));
+    assert!(attachments[0].ends_with("brief.md"));
+    assert!(attachments[1].starts_with(".massorca/attachments/"));
+    assert!(attachments[1].ends_with(".png"));
+    for rel in &attachments {
+        assert!(
+            created_dir.path().join(rel).is_file(),
+            "staged file {rel} must exist inside created workspace"
+        );
+    }
+
+    let mut session = agent("s9", "w9", 9);
+    session.run = massorca_protocol::methods::chat::RunType::Chat;
+    start_reply
+        .send(Ok(session))
+        .expect("the shell waits for the start");
+    cx.run_until_parked();
+    assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 0);
+}
+
+#[gpui::test]
+fn home_start_restores_pending_attachments_when_start_or_create_fails(cx: &mut TestAppContext) {
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = home_rig(cx);
+    offer_chat(&rig);
+    cx.run_until_parked();
+
+    let ext_dir = tempfile::tempdir().expect("external tempdir");
+    let ext_file = ext_dir.path().join("brief.md");
+    std::fs::write(&ext_file, b"# Brief").expect("write brief");
+
+    let composer = home_composer(&rig, cx);
+    composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![ext_file]));
+    });
+    cx.run_until_parked();
+    assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 1);
+
+    type_and_send(&rig, cx, "Fix the login bug");
+    assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 0);
+
+    let (_, create_reply) = expect_create(&mut rig.script);
+    let created_dir = tempfile::tempdir().expect("created workspace tempdir");
+    let mut created = workspace("w9", "p1", "fix-the-login-bug", 9);
+    created.path = created_dir.path().to_string_lossy().into_owned();
+    create_reply
+        .send(Ok(created.clone()))
+        .expect("the shell waits for the create");
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(created))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    let (_, _, start_reply) = expect_start_with_attachments(&mut rig.script);
+    let refusal = Refusal::Failed {
+        code: "agent.start_refused".to_owned(),
+        message: "the agent refused to start".to_owned(),
+    };
+    start_reply
+        .send(Err(refusal.clone()))
+        .expect("the shell waits for the start");
+    cx.run_until_parked();
+
+    let (atts, draft, error) = composer.read_with(cx, |c, cx| {
+        (
+            c.attachments().to_vec(),
+            c.draft(cx),
+            c.error_reason().map(|r| r.to_string()),
+        )
+    });
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].name.as_ref(), "brief.md");
+    assert_eq!(draft, "Fix the login bug");
+    assert_eq!(error, Some(refusal.sentence()));
+}

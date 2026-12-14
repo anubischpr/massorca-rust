@@ -1070,22 +1070,29 @@ impl Shell {
         let options = self.chosen_options(&composer, cx);
         let grid = self.start_grid(cx);
         let pending_attachments = self.take_pending_start_attachments(workspace);
-        if !pending_attachments.is_empty() {
+        let staged_attachments = if !pending_attachments.is_empty() {
             let root = self.workspace_root_for_id(workspace, cx);
-            if let Err(reason) = super::composer_attachments::stage_attachments_into_or_fallback(
+            match super::composer_attachments::stage_attachments_into_or_fallback(
                 &pending_attachments,
                 root.as_deref(),
             ) {
-                self.restore_pending_start_attachments(
-                    workspace,
-                    pending_attachments,
-                    &composer,
-                    cx,
-                );
-                return refuse_send(prompt, &composer, reason, cx);
+                Ok(paths) => {
+                    composer.update(cx, |composer, cx| composer.set_attachments(Vec::new(), cx));
+                    paths
+                }
+                Err(reason) => {
+                    self.restore_pending_start_attachments(
+                        workspace,
+                        pending_attachments,
+                        &composer,
+                        cx,
+                    );
+                    return refuse_send(prompt, &composer, reason, cx);
+                }
             }
-            composer.update(cx, |composer, cx| composer.set_attachments(Vec::new(), cx));
-        }
+        } else {
+            Vec::new()
+        };
         let params = start_params(
             Some(workspace),
             &kind.id,
@@ -1103,7 +1110,9 @@ impl Shell {
         let prompt = prompt.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let answer = service.start_session(params, chat).await;
+            let answer = service
+                .start_session_with_attachments(params, staged_attachments, chat)
+                .await;
             let _ = shell.update(cx, |shell, cx| {
                 if answer.is_err() && !pending_attachments.is_empty() {
                     shell.restore_pending_start_attachments(

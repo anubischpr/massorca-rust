@@ -601,6 +601,15 @@ impl Client {
         &self,
         params: &AgentStartParams,
     ) -> Result<AgentSession, ClientError> {
+        self.agent_chat_start_with_attachments(params, &[]).await
+    }
+
+    /// [`Self::agent_chat_start`] with workspace-relative `attachments` on the first prompt.
+    pub async fn agent_chat_start_with_attachments(
+        &self,
+        params: &AgentStartParams,
+        attachments: &[String],
+    ) -> Result<AgentSession, ClientError> {
         require_offered(
             self.has_capability(capabilities::AGENT_CHAT),
             capabilities::AGENT_CHAT,
@@ -608,6 +617,7 @@ impl Client {
         )?;
         let params = chat::AgentChatStartParams {
             start: params.clone(),
+            attachments: attachments.to_vec(),
         };
         self.call(chat::START, &params).await
     }

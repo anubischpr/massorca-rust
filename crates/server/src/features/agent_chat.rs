@@ -79,6 +79,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 /// refused; a kind that cannot run as one is refused with `agent.chat_unsupported`, whose data is its chat support.
 async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSession, ErrorBody> {
     let mut start = params.start;
+    let attachments = params.attachments;
     for (name, given) in [
         ("cols", start.cols.is_some()),
         ("rows", start.rows.is_some()),
@@ -97,7 +98,7 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
     let session = on_agents(&ctx, move |agents| {
         // A run never picks a bypass mode itself; where it starts is checked by the agents core (decision 0191).
         agents.refuse_requested_bypass(&start.kind, start.permission_mode.as_deref())?;
-        agents.start_chat_session(start, grant)
+        agents.start_chat_session_with_attachments(start, &attachments, grant)
     })
     .await?;
     if let Some(cmd) = intercepted {
