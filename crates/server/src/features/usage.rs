@@ -184,7 +184,7 @@ impl UsageBook {
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&key)
             && (entry.usage.state != UsageState::SignedOut
-                || entry.auth.refused.is_some()
+                || entry.auth.read_signed_out()
                 || host::is_host_row(row))
         {
             entry.usage.label.clone_from(&row.label);
@@ -353,10 +353,10 @@ impl UsageBook {
             }
             let usage = &entry.usage;
             let host_row = host::is_host_row_key(key);
-            if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() && !host_row {
+            if usage.state == UsageState::SignedOut && !entry.auth.read_signed_out() && !host_row {
                 return false;
             }
-            if asked && usage.state == UsageState::Error {
+            if asked && (usage.state == UsageState::Error || entry.auth.token_missing) {
                 return false;
             }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
@@ -1249,7 +1249,7 @@ mod tests {
                 refused: Some(massorca_core_agents::account_credential::Fingerprint::of(
                     b"fake",
                 )),
-                refreshed: None,
+                ..AuthMarks::default()
             },
         );
         book.record(&signed_in, Outcome::SignInRefused, READ_AT + 1);

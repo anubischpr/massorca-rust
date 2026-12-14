@@ -64,6 +64,9 @@ pub(super) enum Failure {
     /// sent, or the endpoint refused it with HTTP 401, or it is a token the endpoint already refused, which is not sent
     /// again. `fingerprint` says which token, without it.
     SignIn { fingerprint: Fingerprint },
+    /// The credential file holds no usable access token (for example, the vendor CLI cleared it after an OAuth
+    /// refresh failed): there is no sign-in to send or refresh headlessly, so the account reads as signed out.
+    SignedOut,
     /// Any other failure, with a short reason that names no value.
     Other(String),
 }
@@ -111,6 +114,7 @@ pub(super) fn read(
             })
             .map_err(Failure::Other),
         Ok(Err(failure)) => Err(failure),
+        Err(CredentialAccessError::TokenMissing { .. }) => Err(Failure::SignedOut),
         Err(error) => Err(Failure::Other(credential_reason(&error).to_owned())),
     })
 }

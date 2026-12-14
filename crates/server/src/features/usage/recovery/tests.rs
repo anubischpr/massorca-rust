@@ -170,7 +170,7 @@ fn a_5xx_is_an_endpoint_error_with_no_refresh() {
     let fake = Fake::new(false, Vec::new());
     let marks = AuthMarks {
         refused: Some(token("x")),
-        refreshed: None,
+        ..AuthMarks::default()
     };
     let failure = Some(Err(Failure::Other(
         "the vendor's usage endpoint answered HTTP 503".to_owned(),
@@ -221,7 +221,7 @@ fn a_run_a_launch_stopped_keeps_the_refused_token_and_no_run_for_it() {
         marks,
         AuthMarks {
             refused: Some(token("old")),
-            refreshed: None,
+            ..AuthMarks::default()
         },
         "the refused token is not sent again, and no run is counted for it"
     );
@@ -269,4 +269,44 @@ fn each_read_logs_the_path_that_resolved_it_and_no_token() {
     assert!(logs.contains("run=\"completed\""), "{logs}");
     assert!(logs.contains("kind=\"fake-kind\""), "{logs}");
     assert!(!logs.contains("zqxmarker"), "{logs}");
+}
+
+#[test]
+fn a_missing_access_token_reads_signed_out_without_refresh_and_recovers_after_sign_in() {
+    let fake = Fake::new(true, Vec::new());
+    let prior_marks = AuthMarks {
+        refused: Some(token("old")),
+        refreshed: Some((token("old"), RunEnd::Completed)),
+        ..AuthMarks::default()
+    };
+    let (outcome, marks) = fake.settle(Some(Err(Failure::SignedOut)), prior_marks);
+    assert!(matches!(outcome, Outcome::SignInRefused), "{outcome:?}");
+    assert_eq!(fake.refreshes.get(), 0, "no refresh without a token");
+    assert_eq!(
+        marks,
+        AuthMarks {
+            token_missing: true,
+            ..AuthMarks::default()
+        },
+        "marks token missing while clearing stale refused/refreshed state"
+    );
+
+    let (outcome, marks) = fake.settle(Some(Ok(reading())), marks);
+    assert!(matches!(outcome, Outcome::Read(Some(_))), "{outcome:?}");
+    assert_eq!(marks, AuthMarks::default());
+}
+
+#[test]
+fn a_refresh_that_clears_the_access_token_reads_signed_out() {
+    let fake = Fake::new(false, vec![Some(Err(Failure::SignedOut))]);
+    let (outcome, marks) = fake.settle(refused("old"), AuthMarks::default());
+    assert!(matches!(outcome, Outcome::SignInRefused), "{outcome:?}");
+    assert_eq!(fake.refreshes.get(), 1);
+    assert_eq!(
+        marks,
+        AuthMarks {
+            token_missing: true,
+            ..AuthMarks::default()
+        }
+    );
 }

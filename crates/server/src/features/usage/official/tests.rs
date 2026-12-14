@@ -263,3 +263,14 @@ fn the_subscription_type_is_in_no_log_line() {
     assert!(!logs.contains(PLAN_MARKER), "{logs}");
     assert!(!logs.contains(CLAUDE_TOKEN), "{logs}");
 }
+
+#[test]
+fn a_claude_file_with_empty_access_token_returns_signed_out_without_network() {
+    let fake = Fake::serve(reply("500 Internal Server Error", "", b""));
+    let empty_token_file = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"scopes":["user:inference"]}}"#;
+    let result = read_claude(empty_token_file, &fake);
+    assert!(
+        matches!(result, Some(Err(super::Failure::SignedOut))),
+        "{result:?}"
+    );
+}

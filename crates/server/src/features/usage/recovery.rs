@@ -26,6 +26,17 @@ pub(super) struct AuthMarks {
     pub(super) refused: Option<Fingerprint>,
     /// The token a delegated refresh ran for, and how its run ended: one run per token at most.
     pub(super) refreshed: Option<(Fingerprint, RunEnd)>,
+    /// The credential file on disk held no usable access token during the last read.
+    pub(super) token_missing: bool,
+}
+
+impl AuthMarks {
+    /// Whether the last usage read itself proved the account is signed out (either a refused token or a
+    /// missing/empty access token on disk), distinguishing it from an entry parked only because the
+    /// account row in the store was `needs_sign_in`.
+    pub(super) fn read_signed_out(self) -> bool {
+        self.refused.is_some() || self.token_missing
+    }
 }
 
 /// How a delegated refresh's run ended, as the marks keep it.
@@ -85,6 +96,8 @@ enum Path {
     DelegatedRefresh(&'static str),
     /// The endpoint refused the sign-in again after a run that completed, now or earlier for the same token.
     EndpointRefused(&'static str),
+    /// The credential file had no usable access token, so the account is signed out.
+    SignedOut,
 }
 
 impl Path {
@@ -96,13 +109,18 @@ impl Path {
             Self::LiveSessionWait => "live_session_wait",
             Self::DelegatedRefresh(_) => "delegated_refresh",
             Self::EndpointRefused(_) => "endpoint_refused",
+            Self::SignedOut => "signed_out",
         }
     }
 
     fn run(self) -> &'static str {
         match self {
             Self::DelegatedRefresh(run) | Self::EndpointRefused(run) => run,
-            Self::NoEndpoint | Self::Valid | Self::OtherFailure | Self::LiveSessionWait => "none",
+            Self::NoEndpoint
+            | Self::Valid
+            | Self::OtherFailure
+            | Self::LiveSessionWait
+            | Self::SignedOut => "none",
         }
     }
 }
@@ -154,10 +172,21 @@ fn resolve(
                 Path::OtherFailure,
             );
         }
+        Some(Err(Failure::SignedOut)) => {
+            return (
+                Outcome::SignInRefused,
+                AuthMarks {
+                    token_missing: true,
+                    ..AuthMarks::default()
+                },
+                Path::SignedOut,
+            );
+        }
         Some(Err(Failure::SignIn { fingerprint })) => fingerprint,
     };
     let mut kept = AuthMarks {
         refused: Some(fingerprint),
+        token_missing: false,
         ..marks
     };
     if (with.live)() {
@@ -234,6 +263,16 @@ fn resolve(
             AuthMarks {
                 refused: Some(fingerprint),
                 refreshed: Some((fingerprint, RunEnd::Completed)),
+                token_missing: false,
+            },
+            Path::EndpointRefused("completed"),
+        ),
+        // The refresh run cleared the access token instead of rotating it: signed out with missing token marked.
+        Some(Err(Failure::SignedOut)) => (
+            Outcome::SignInRefused,
+            AuthMarks {
+                token_missing: true,
+                ..AuthMarks::default()
             },
             Path::EndpointRefused("completed"),
         ),

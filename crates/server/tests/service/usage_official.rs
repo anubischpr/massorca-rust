@@ -535,3 +535,43 @@ async fn claude_and_codex_recover_immediately_on_manual_refresh_after_network_ou
     assert_eq!(codex_vendor.requests_with(CODEX_TOKEN).len(), 3);
     stop(running).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_in_account_with_empty_access_token_reads_signed_out_and_recovers() {
+    let _serial = serial().await;
+    let vendor = FakeVendor::start(reply("200 OK", &claude_answer()));
+    let _fake = test_hooks::override_origin("claude", &vendor.origin);
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let empty_token_file = json!({
+        "claudeAiOauth": {
+            "accessToken": "",
+            "refreshToken": "",
+            "expiresAt": 0,
+            "scopes": ["user:inference"]
+        }
+    });
+    write_credential(
+        home.path(),
+        "claude",
+        CLAUDE,
+        ".credentials.json",
+        &empty_token_file.to_string(),
+    );
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
+
+    let claude = refresh_one(&client).await;
+    assert_eq!(claude.state, UsageState::SignedOut, "{claude:?}");
+    assert_eq!(claude.error, None);
+    assert!(vendor.requests_with(CLAUDE_TOKEN).is_empty());
+
+    // Signing back in writes a valid access token; the next refresh recovers immediately.
+    write_claude_credential(home.path());
+    let claude = refresh_one(&client).await;
+    assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
+    assert_eq!(claude.source, UsageSource::OfficialApi);
+    assert_eq!(claude.error, None);
+    assert_eq!(vendor.requests_with(CLAUDE_TOKEN).len(), 1);
+    stop(running).await;
+}
