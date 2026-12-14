@@ -28,11 +28,12 @@ use massorca_protocol::methods::devices::{
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_AGENT_CHANGED, TOPIC_AGENT_QUEUE_CHANGED,
     TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
-    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED,
-    TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
-    TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
-    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_SWARM_CHANGED, TOPIC_WORKSPACE_UPDATED,
+    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_ORCHESTRATION_CHANGED,
+    TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED,
+    TOPIC_SECRET_REQUEST_CHANGED, TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED,
+    TOPIC_TEAM_ROOM_CHANGED, TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED,
+    TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_SWARM_CHANGED,
+    TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -87,6 +88,7 @@ use super::team_room::{self, RoomCommand};
 use super::team_routines::{self, RoutineCommand};
 use super::team_swarm::{self, SwarmCommand};
 use super::teams::{self, Sequence, TeamCommand};
+use super::teamwork::{self, TeamworkCommand};
 use super::terminals::{self, TerminalCommand};
 use super::update::StoreUpdate;
 use super::workspace_swarm::{self, WorkspaceSwarmCommand};
@@ -224,6 +226,8 @@ pub(crate) enum Command {
     Swarm(SwarmCommand),
     /// A Workspace `/massorca:swarm` call (`workspace-swarm/1`).
     WorkspaceSwarm(WorkspaceSwarmCommand),
+    /// A Teamwork orchestration call (`orchestration/2` + `teamwork/1`).
+    Teamwork(TeamworkCommand),
     /// A Marketplace extension call, answered on its oneshot.
     Extension(ExtensionCommand),
     /// A scheduled automation call (decision 0123), answered on its oneshot.
@@ -1350,12 +1354,16 @@ impl Link {
         let workspace_swarm_offered =
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_SWARM);
         let workspace_swarms = workspace_swarm::read_all(client, &sessions).await?;
+        let teamwork_offered = client.has_capability(massorca_protocol::capabilities::TEAMWORK);
+        let teamwork_runs = teamwork::read_all(client).await?;
         self.emit(StoreUpdate::AgentsResync(sessions));
         self.emit(StoreUpdate::AgentQueuesResync(queues));
         self.emit(StoreUpdate::WorkspaceSwarmOffered(workspace_swarm_offered));
         for update in workspace_swarms {
             self.emit(update);
         }
+        self.emit(StoreUpdate::TeamworkOffered(teamwork_offered));
+        self.emit(StoreUpdate::TeamworkRunsResync(teamwork_runs));
         self.emit(StoreUpdate::AgentSeenOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_SEEN),
         ));
@@ -1564,6 +1572,9 @@ impl Link {
                             Some(Command::WorkspaceSwarm(command)) => {
                                 workspace_swarm::spawn_call(client, command, &self.updates);
                             }
+                            Some(Command::Teamwork(command)) => {
+                                teamwork::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::Extension(command)) => {
                                 extensions::spawn_call(
                                     client,
@@ -1749,6 +1760,18 @@ impl Link {
                     return Outcome::Continue;
                 }
                 workspace_swarm::read_for_session(client, &id).await
+            }
+            TOPIC_ORCHESTRATION_CHANGED => {
+                if !client.has_capability(massorca_protocol::capabilities::TEAMWORK) {
+                    return Outcome::Continue;
+                }
+                if id.is_empty() || id == "*" {
+                    teamwork::read_all(client)
+                        .await
+                        .map(StoreUpdate::TeamworkRunsResync)
+                } else {
+                    teamwork::read_run(client, &id).await
+                }
             }
             // The events carry only the package id, so both lists are read again (decision 0062). A package can
             // carry an agent kind, and there is no kind event, so the kinds are read again too.
@@ -2389,6 +2412,7 @@ fn refuse_while_down(command: Command) {
         Command::Routine(command) => team_routines::refuse(command, refusal),
         Command::Swarm(command) => team_swarm::refuse(command, refusal),
         Command::WorkspaceSwarm(command) => workspace_swarm::refuse(command, refusal),
+        Command::Teamwork(command) => teamwork::refuse(command, refusal),
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
