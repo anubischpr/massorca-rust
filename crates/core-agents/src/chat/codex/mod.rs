@@ -263,6 +263,7 @@ const SKIPPED_METHODS: &[&str] = &[
     "hook/completed",
     "remoteControl/status/changed",
     "thread/readState/changed",
+    "thread/settings/updated",
     "thread/goal/cleared",
     "item/reasoning/textDelta",
     "item/reasoning/summaryPartAdded",
@@ -399,6 +400,7 @@ mod v0172_notification_tests {
             "hook/completed",
             "remoteControl/status/changed",
             "thread/readState/changed",
+            "thread/settings/updated",
             "thread/goal/cleared",
         ] {
             let line = json!({ "method": method, "params": { "threadId": "thr-1" } }).to_string();
