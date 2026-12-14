@@ -11,6 +11,8 @@ fn expected_app_server_args(base: &[&str]) -> Vec<String> {
     if cfg!(windows) {
         args.push("--disable".to_owned());
         args.push("unified_exec".to_owned());
+        args.push("--disable".to_owned());
+        args.push("unified_exec_tty".to_owned());
     }
     args
 }
@@ -267,7 +269,16 @@ fn windows_app_server_disables_unified_exec_by_default() {
         vec!["-m".to_owned(), "gpt-6.3-astra".to_owned()],
         true,
     );
-    assert_eq!(windows_args, ["app-server", "--disable", "unified_exec"]);
+    assert_eq!(
+        windows_args,
+        [
+            "app-server",
+            "--disable",
+            "unified_exec",
+            "--disable",
+            "unified_exec_tty"
+        ]
+    );
 
     let (unix_args, _) = super::super::launch::plan_with_windows_defaults(
         vec!["-m".to_owned(), "gpt-6.3-astra".to_owned()],
@@ -281,19 +292,78 @@ fn explicit_unified_exec_override_is_preserved_on_windows() {
     for (input, expected) in [
         (
             vec!["--enable".to_owned(), "unified_exec".to_owned()],
-            vec!["app-server", "--enable", "unified_exec"],
+            vec![
+                "app-server",
+                "--enable",
+                "unified_exec",
+                "--disable",
+                "unified_exec_tty",
+            ],
         ),
         (
             vec!["--disable".to_owned(), "unified_exec".to_owned()],
-            vec!["app-server", "--disable", "unified_exec"],
+            vec![
+                "app-server",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "unified_exec_tty",
+            ],
         ),
         (
             vec!["-c".to_owned(), "features.unified_exec=true".to_owned()],
-            vec!["app-server", "-c", "features.unified_exec=true"],
+            vec![
+                "app-server",
+                "-c",
+                "features.unified_exec=true",
+                "--disable",
+                "unified_exec_tty",
+            ],
         ),
         (
             vec!["--config=features.unified_exec=true".to_owned()],
-            vec!["app-server", "-c", "features.unified_exec=true"],
+            vec![
+                "app-server",
+                "-c",
+                "features.unified_exec=true",
+                "--disable",
+                "unified_exec_tty",
+            ],
+        ),
+        (
+            vec!["--enable".to_owned(), "unified_exec_tty".to_owned()],
+            vec![
+                "app-server",
+                "--enable",
+                "unified_exec_tty",
+                "--disable",
+                "unified_exec",
+            ],
+        ),
+        (
+            vec!["-c".to_owned(), "features.unified_exec_tty=true".to_owned()],
+            vec![
+                "app-server",
+                "-c",
+                "features.unified_exec_tty=true",
+                "--disable",
+                "unified_exec",
+            ],
+        ),
+        (
+            vec![
+                "--enable".to_owned(),
+                "unified_exec".to_owned(),
+                "--enable".to_owned(),
+                "unified_exec_tty".to_owned(),
+            ],
+            vec![
+                "app-server",
+                "--enable",
+                "unified_exec",
+                "--enable",
+                "unified_exec_tty",
+            ],
         ),
     ] {
         let (args, _) = super::super::launch::plan_with_windows_defaults(input, true);

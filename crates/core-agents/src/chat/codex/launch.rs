@@ -60,9 +60,10 @@ impl ThreadPlan {
     }
 }
 
-/// Feature flag disabled by default on Windows `app-server` runs because ConPTY `unified_exec`
-/// can wedge Microsoft Store `pwsh.exe` aliases in `Suspended` state and stall `turn/completed`.
+/// Feature flags disabled by default on Windows `app-server` runs because ConPTY `unified_exec`
+/// and `unified_exec_tty` can wedge Microsoft Store `pwsh.exe` aliases in `Suspended` state and stall `turn/completed`.
 const UNIFIED_EXEC_FEATURE: &str = "unified_exec";
+const UNIFIED_EXEC_TTY_FEATURE: &str = "unified_exec_tty";
 
 /// The arguments of `app-server`, and the thread to open, from the arguments the kind's launch plan built.
 pub(super) fn plan(planned: Vec<String>) -> (Vec<String>, ThreadPlan) {
@@ -70,7 +71,7 @@ pub(super) fn plan(planned: Vec<String>) -> (Vec<String>, ThreadPlan) {
 }
 
 /// Builds the `app-server` launch arguments and thread plan, optionally disabling `unified_exec`
-/// unless the caller already configured it via `-c`/`--config` or `--enable`/`--disable`.
+/// and `unified_exec_tty` unless the caller already configured them via `-c`/`--config` or `--enable`/`--disable`.
 pub(super) fn plan_with_windows_defaults(
     planned: Vec<String>,
     disable_unified_exec_by_default: bool,
@@ -78,6 +79,7 @@ pub(super) fn plan_with_windows_defaults(
     let mut args = vec![APP_SERVER_ARG.to_owned()];
     let mut thread = ThreadPlan::default();
     let mut unified_exec_configured = false;
+    let mut unified_exec_tty_configured = false;
     let mut tokens = planned.into_iter();
     while let Some(token) = tokens.next() {
         let (name, inline) = match token.split_once('=') {
@@ -103,8 +105,11 @@ pub(super) fn plan_with_windows_defaults(
             }
             "-c" | "--config" => {
                 if let Some(value) = value() {
-                    if is_unified_exec_config(&value) {
+                    if is_feature_config(&value, UNIFIED_EXEC_FEATURE) {
                         unified_exec_configured = true;
+                    }
+                    if is_feature_config(&value, UNIFIED_EXEC_TTY_FEATURE) {
+                        unified_exec_tty_configured = true;
                     }
                     if !is_thread_config(&value) {
                         args.push("-c".to_owned());
@@ -117,6 +122,9 @@ pub(super) fn plan_with_windows_defaults(
                     if value == UNIFIED_EXEC_FEATURE {
                         unified_exec_configured = true;
                     }
+                    if value == UNIFIED_EXEC_TTY_FEATURE {
+                        unified_exec_tty_configured = true;
+                    }
                     args.push(name.clone());
                     args.push(value);
                 }
@@ -124,15 +132,21 @@ pub(super) fn plan_with_windows_defaults(
             _ => {}
         }
     }
-    if disable_unified_exec_by_default && !unified_exec_configured {
-        args.push("--disable".to_owned());
-        args.push(UNIFIED_EXEC_FEATURE.to_owned());
+    if disable_unified_exec_by_default {
+        if !unified_exec_configured {
+            args.push("--disable".to_owned());
+            args.push(UNIFIED_EXEC_FEATURE.to_owned());
+        }
+        if !unified_exec_tty_configured {
+            args.push("--disable".to_owned());
+            args.push(UNIFIED_EXEC_TTY_FEATURE.to_owned());
+        }
     }
     (args, thread)
 }
 
-/// Whether a `-c key=value` override explicitly configures `features.unified_exec`.
-fn is_unified_exec_config(value: &str) -> bool {
+/// Whether a `-c key=value` override explicitly configures `features.<feature>`.
+fn is_feature_config(value: &str, feature: &str) -> bool {
     let key = value.split('=').next().unwrap_or_default().trim();
     let mut segments = key.split('.').map(|segment| {
         let trimmed = segment.trim();
@@ -148,7 +162,7 @@ fn is_unified_exec_config(value: &str) -> bool {
     });
     matches!(
         (segments.next(), segments.next(), segments.next()),
-        (Some("features"), Some(UNIFIED_EXEC_FEATURE), None)
+        (Some("features"), Some(name), None) if name == feature
     )
 }
 
