@@ -107,6 +107,17 @@ pub struct SwarmTab {
     pub active: bool,
 }
 
+/// Metadata for a Teamwork Run (`teamwork/1`) panel tab shown in the Work panel strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamworkTab {
+    pub run_id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub phase: String,
+    pub pending_gates: usize,
+    pub active: bool,
+}
+
 /// Identifies a tab in the Work panel strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkTabId {
@@ -114,13 +125,14 @@ pub enum WorkTabId {
     Browser(String),
 }
 
-/// One tab in a workspace's Work panel strip: a terminal, browser, side question, Swarm panel, or file editor.
+/// One tab in a workspace's Work panel strip: a terminal, browser, side question, Swarm panel, Teamwork Run, or file editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkStripTab {
     Terminal(TerminalTab),
     Browser(BrowserTabModel),
     SideQuestion(SideQuestionTab),
     Swarm(SwarmTab),
+    Teamwork(TeamworkTab),
     File(EditorTabModel),
 }
 
@@ -130,6 +142,7 @@ pub enum WorkPanelTabOverride {
     Browser(String),
     SideQuestion(String),
     Swarm(String),
+    Teamwork(String),
     File(String),
 }
 
@@ -168,6 +181,14 @@ impl WorkPanelSelection {
         );
     }
 
+    /// Selects the Teamwork Run tab (`run_id`) in `workspace`'s Work panel strip.
+    pub fn select_teamwork(&mut self, workspace: &str, run_id: &str) {
+        self.override_by_workspace.insert(
+            workspace.to_owned(),
+            WorkPanelTabOverride::Teamwork(run_id.to_owned()),
+        );
+    }
+
     /// Selects an open file editor tab (`tab_id`) in `workspace`'s Work panel strip.
     pub fn select_file(&mut self, workspace: &str, tab_id: &str) {
         self.override_by_workspace.insert(
@@ -202,6 +223,13 @@ impl WorkPanelSelection {
         );
     }
 
+    /// Drops any workspace override referencing a closed or dismissed Teamwork Run tab.
+    pub fn forget_teamwork(&mut self, run_id: &str) {
+        self.override_by_workspace.retain(
+            |_, selected| !matches!(selected, WorkPanelTabOverride::Teamwork(id) if id == run_id),
+        );
+    }
+
     /// Drops any workspace override referencing a closed file editor tab.
     pub fn forget_file(&mut self, tab_id: &str) {
         self.override_by_workspace.retain(
@@ -226,6 +254,13 @@ impl WorkPanelSelection {
     pub fn selected_swarm(&self, workspace: &str) -> Option<&str> {
         match self.override_by_workspace.get(workspace) {
             Some(WorkPanelTabOverride::Swarm(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn selected_teamwork(&self, workspace: &str) -> Option<&str> {
+        match self.override_by_workspace.get(workspace) {
+            Some(WorkPanelTabOverride::Teamwork(id)) => Some(id.as_str()),
             _ => None,
         }
     }
@@ -339,6 +374,34 @@ pub fn work_strip_with_files(
     workspace: &str,
     selection: &WorkPanelSelection,
 ) -> WorkStrip {
+    work_strip_with_teamwork(
+        terminals,
+        browsers,
+        side_questions,
+        swarms,
+        &[],
+        files,
+        workspace,
+        selection,
+    )
+}
+
+/// Combines a workspace's terminal, browser, ephemeral side-question, Workspace Swarm, Teamwork Run,
+/// and file editor tabs into one ordered strip.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "strip composition takes each Work panel tab family slice explicitly"
+)]
+pub fn work_strip_with_teamwork(
+    terminals: &TerminalStrip,
+    browsers: &[BrowserTabModel],
+    side_questions: &[SideQuestionTab],
+    swarms: &[SwarmTab],
+    teamwork: &[TeamworkTab],
+    files: &[EditorTabModel],
+    workspace: &str,
+    selection: &WorkPanelSelection,
+) -> WorkStrip {
     let mut tabs: Vec<WorkStripTab> = terminals
         .tabs
         .iter()
@@ -361,6 +424,13 @@ pub fn work_strip_with_files(
             .map(WorkStripTab::Swarm),
     );
     tabs.extend(
+        teamwork
+            .iter()
+            .filter(|tab| tab.workspace_id == workspace)
+            .cloned()
+            .map(WorkStripTab::Teamwork),
+    );
+    tabs.extend(
         files
             .iter()
             .filter(|tab| tab.workspace_id == workspace)
@@ -378,6 +448,10 @@ pub fn work_strip_with_files(
         }),
         Some(WorkPanelTabOverride::Swarm(mission_id)) => tabs.iter().position(|tab| match tab {
             WorkStripTab::Swarm(sw) => sw.mission_id == *mission_id,
+            _ => false,
+        }),
+        Some(WorkPanelTabOverride::Teamwork(run_id)) => tabs.iter().position(|tab| match tab {
+            WorkStripTab::Teamwork(tw) => tw.run_id == *run_id,
             _ => false,
         }),
         Some(WorkPanelTabOverride::File(tab_id)) => tabs.iter().position(|tab| match tab {
@@ -943,5 +1017,45 @@ mod tests {
         );
         browsers.clear();
         assert_eq!(next_selection_after_browser_close(&browsers, 0), None);
+    }
+
+    #[test]
+    fn work_strip_with_teamwork_filters_by_workspace_and_tracks_selection() {
+        let terminals = terminal_strip(&two_in_w1(), "w1", &TerminalSelection::default());
+        let teamwork = vec![
+            TeamworkTab {
+                run_id: "run-1".to_owned(),
+                workspace_id: "w1".to_owned(),
+                title: "Auth Rewrite".to_owned(),
+                phase: "awaiting_plan_approval".to_owned(),
+                pending_gates: 1,
+                active: true,
+            },
+            TeamworkTab {
+                run_id: "run-2".to_owned(),
+                workspace_id: "w2".to_owned(),
+                title: "Other Workspace".to_owned(),
+                phase: "running".to_owned(),
+                pending_gates: 0,
+                active: true,
+            },
+        ];
+        let mut selection = WorkPanelSelection::default();
+        let initial =
+            work_strip_with_teamwork(&terminals, &[], &[], &[], &teamwork, &[], "w1", &selection);
+        assert_eq!(initial.tabs.len(), 3);
+        assert!(matches!(
+            initial.tabs[2],
+            WorkStripTab::Teamwork(ref tw) if tw.run_id == "run-1" && tw.pending_gates == 1
+        ));
+
+        selection.select_teamwork("w1", "run-1");
+        assert_eq!(selection.selected_teamwork("w1"), Some("run-1"));
+        let selected =
+            work_strip_with_teamwork(&terminals, &[], &[], &[], &teamwork, &[], "w1", &selection);
+        assert_eq!(selected.selected, Some(2));
+
+        selection.forget_teamwork("run-1");
+        assert_eq!(selection.selected_teamwork("w1"), None);
     }
 }

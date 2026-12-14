@@ -907,6 +907,7 @@ impl Shell {
                         cx,
                     ))
                 }
+                (Some(_), Some(WorkStripTab::Teamwork(_))) => WorkBody::Empty,
                 (_, Some(WorkStripTab::File(tab))) => {
                     WorkBody::Editor(self.render_editor_tab(&tab.tab_id, shell.clone(), cx))
                 }
@@ -936,6 +937,9 @@ impl Shell {
                             work_tab = work_tab.close_disabled_reason(reason);
                         }
                         work_tab
+                    }
+                    WorkStripTab::Teamwork(tab) => {
+                        WorkTab::new(WorkTabKind::Teamwork, tab.title.clone()).loading(tab.active)
                     }
                     WorkStripTab::File(tab) => {
                         let mut work_tab = WorkTab::new(WorkTabKind::File, tab.title.clone())
@@ -1722,6 +1726,15 @@ impl Shell {
                         self.select_workspace_swarm_tab(&workspace, &mission_id, cx);
                     }
                 }
+                Some(WorkStripTab::Teamwork(tab)) => {
+                    if let Some(workspace) = current_workspace {
+                        let run_id = tab.run_id.clone();
+                        self.browser.selected_by_workspace.remove(&workspace);
+                        self.side_questions
+                            .selection
+                            .select_teamwork(&workspace, &run_id);
+                    }
+                }
                 Some(WorkStripTab::File(tab)) => {
                     let id = tab.tab_id.clone();
                     self.browser.selected_by_workspace.remove(&scope);
@@ -1767,6 +1780,10 @@ impl Shell {
                         let mission_id = tab.mission_id.clone();
                         self.close_workspace_swarm_tab(&workspace, &mission_id, cx);
                     }
+                }
+                Some(WorkStripTab::Teamwork(tab)) => {
+                    let run_id = tab.run_id.clone();
+                    self.side_questions.selection.forget_teamwork(&run_id);
                 }
                 Some(WorkStripTab::File(tab)) => {
                     let id = tab.tab_id.clone();

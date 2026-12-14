@@ -31,6 +31,7 @@ pub enum WorkTabKind {
     MobileEmulator,
     SideQuestion,
     Swarm,
+    Teamwork,
     File,
 }
 
@@ -53,6 +54,7 @@ impl WorkTabKind {
             Self::MobileEmulator => "New mobile emulator",
             Self::SideQuestion => "New side question",
             Self::Swarm => "Swarm",
+            Self::Teamwork => "Teamwork",
             Self::File => "File",
         }
     }
@@ -65,6 +67,7 @@ impl WorkTabKind {
             Self::MobileEmulator => IconName::Smartphone,
             Self::SideQuestion => IconName::MessageSquare,
             Self::Swarm => IconName::Sparkles,
+            Self::Teamwork => IconName::Workflow,
             Self::File => IconName::File,
         }
     }
@@ -633,6 +636,13 @@ mod tests {
             .dirty(true);
         assert!(tab.ephemeral);
         assert_eq!(tab.accessible_name(), "main.rs, unsaved changes");
+    }
+
+    #[test]
+    fn teamwork_tab_kind_is_excluded_from_all_and_uses_workflow_icon() {
+        assert!(!WorkTabKind::ALL.contains(&WorkTabKind::Teamwork));
+        assert_eq!(WorkTabKind::Teamwork.label(), "Teamwork");
+        assert_eq!(WorkTabKind::Teamwork.icon(), IconName::Workflow);
     }
 
     #[gpui::test]
