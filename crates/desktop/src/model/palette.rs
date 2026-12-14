@@ -494,7 +494,7 @@ mod tests {
         let count = |group| items.iter().filter(|item| item.group == group).count();
         assert_eq!(count(PaletteGroup::Workspaces), 4);
         assert_eq!(count(PaletteGroup::Sessions), 6);
-        assert_eq!(count(PaletteGroup::Commands), 10);
+        assert_eq!(count(PaletteGroup::Commands), 11);
         assert_eq!(
             items.first().map(|item| item.group),
             Some(PaletteGroup::Workspaces)
