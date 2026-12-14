@@ -3,9 +3,11 @@
 //! Conference Room and Workspaces session transcripts.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -19,8 +21,11 @@ use gpui::{
 
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
-use crate::components::icon_button::IconButton;
+use crate::components::icon_button::{IconButton, IconButtonVariant};
 use crate::components::popover::OverlayLayer;
+use crate::components::segmented_control::{
+    Segment, SegmentedControl, SegmentedSize, SegmentedStyle,
+};
 use crate::components::text_editing::layout::{
     InlinePillSpec, InlinePillTarget, inline_mention_pill,
 };
@@ -249,6 +254,340 @@ pub fn parse_markdown<P: PillParser>(text: &str, parser: &P) -> ParsedMarkdown {
         pills: ctx.pills,
         plain_text: ctx.plain,
     }
+}
+
+const CODE_HEADER_HEIGHT: f32 = 34.0;
+const CODE_COPY_FEEDBACK_MS: u64 = 1500;
+
+/// Metadata for one top-level fenced code block in a [`ParsedMarkdown`] document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OuterCodeBlockMeta {
+    index: usize,
+    language: Option<String>,
+    raw_text: String,
+    supports_preview: bool,
+}
+
+/// Returns whether a fenced code block with `language` supports toggling between Raw and Markdown Preview.
+pub(super) fn code_block_supports_preview(language: Option<&str>) -> bool {
+    let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let primary = lang.split_whitespace().next().unwrap_or(lang);
+    matches!(
+        primary.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "mdx" | "txt" | "text" | "plain" | "plaintext" | "prompt"
+    )
+}
+
+fn collect_outer_code_blocks(blocks: &[MdBlock]) -> Vec<OuterCodeBlockMeta> {
+    fn walk(blocks: &[MdBlock], out: &mut Vec<OuterCodeBlockMeta>) {
+        for block in blocks {
+            match block {
+                MdBlock::Code { language, text, .. } => {
+                    out.push(OuterCodeBlockMeta {
+                        index: out.len(),
+                        language: language.clone(),
+                        raw_text: text.clone(),
+                        supports_preview: code_block_supports_preview(language.as_deref()),
+                    });
+                }
+                MdBlock::Quote { blocks } => walk(blocks, out),
+                MdBlock::List { items, .. } => {
+                    for item in items {
+                        walk(&item.blocks, out);
+                    }
+                }
+                MdBlock::Heading { .. }
+                | MdBlock::Paragraph { .. }
+                | MdBlock::Table(_)
+                | MdBlock::Rule => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
+}
+
+fn shift_range_by(range: &Range<usize>, delta: usize) -> Range<usize> {
+    (range.start + delta)..(range.end + delta)
+}
+
+fn shift_inlines(inlines: &[MdInline], delta: usize) -> Vec<MdInline> {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            MdInline::Text { range, text, style } => MdInline::Text {
+                range: shift_range_by(range, delta),
+                text: text.clone(),
+                style: style.clone(),
+            },
+            MdInline::Mention {
+                range,
+                raw,
+                pill_index,
+            } => MdInline::Mention {
+                range: shift_range_by(range, delta),
+                raw: raw.clone(),
+                pill_index: *pill_index,
+            },
+        })
+        .collect()
+}
+
+fn shift_blocks(blocks: &[MdBlock], delta: usize) -> Vec<MdBlock> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            MdBlock::Heading { level, inlines } => MdBlock::Heading {
+                level: *level,
+                inlines: shift_inlines(inlines, delta),
+            },
+            MdBlock::Paragraph { inlines } => MdBlock::Paragraph {
+                inlines: shift_inlines(inlines, delta),
+            },
+            MdBlock::Code {
+                language,
+                range,
+                text,
+            } => MdBlock::Code {
+                language: language.clone(),
+                range: shift_range_by(range, delta),
+                text: text.clone(),
+            },
+            MdBlock::List { ordered, items } => MdBlock::List {
+                ordered: *ordered,
+                items: items
+                    .iter()
+                    .map(|item| MdListItem {
+                        number: item.number,
+                        blocks: shift_blocks(&item.blocks, delta),
+                    })
+                    .collect(),
+            },
+            MdBlock::Quote { blocks } => MdBlock::Quote {
+                blocks: shift_blocks(blocks, delta),
+            },
+            MdBlock::Table(table) => MdBlock::Table(MdTable {
+                alignments: table.alignments.clone(),
+                headers: table
+                    .headers
+                    .iter()
+                    .map(|cell| shift_inlines(cell, delta))
+                    .collect(),
+                rows: table
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(|cell| shift_inlines(cell, delta)).collect())
+                    .collect(),
+            }),
+            MdBlock::Rule => MdBlock::Rule,
+        })
+        .collect()
+}
+
+fn remap_offset(pos: usize, shifts: &[(usize, isize)], max_len: usize) -> usize {
+    let mut delta = 0isize;
+    for &(old_end, shift) in shifts {
+        if old_end <= pos {
+            delta += shift;
+        }
+    }
+    pos.saturating_add_signed(delta).min(max_len)
+}
+
+fn remap_range(range: &Range<usize>, shifts: &[(usize, isize)], max_len: usize) -> Range<usize> {
+    remap_offset(range.start, shifts, max_len)..remap_offset(range.end, shifts, max_len)
+}
+
+fn remap_inlines(inlines: &[MdInline], shifts: &[(usize, isize)], max_len: usize) -> Vec<MdInline> {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            MdInline::Text { range, text, style } => MdInline::Text {
+                range: remap_range(range, shifts, max_len),
+                text: text.clone(),
+                style: style.clone(),
+            },
+            MdInline::Mention {
+                range,
+                raw,
+                pill_index,
+            } => MdInline::Mention {
+                range: remap_range(range, shifts, max_len),
+                raw: raw.clone(),
+                pill_index: *pill_index,
+            },
+        })
+        .collect()
+}
+
+fn remap_blocks(
+    blocks: &[MdBlock],
+    shifts: &[(usize, isize)],
+    preview_ranges: &HashMap<usize, Range<usize>>,
+    max_len: usize,
+    next_code_idx: &mut usize,
+) -> Vec<MdBlock> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            MdBlock::Heading { level, inlines } => MdBlock::Heading {
+                level: *level,
+                inlines: remap_inlines(inlines, shifts, max_len),
+            },
+            MdBlock::Paragraph { inlines } => MdBlock::Paragraph {
+                inlines: remap_inlines(inlines, shifts, max_len),
+            },
+            MdBlock::Code {
+                language,
+                range,
+                text,
+            } => {
+                let idx = *next_code_idx;
+                *next_code_idx += 1;
+                let next_range = preview_ranges
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| remap_range(range, shifts, max_len));
+                MdBlock::Code {
+                    language: language.clone(),
+                    range: next_range,
+                    text: text.clone(),
+                }
+            }
+            MdBlock::List { ordered, items } => MdBlock::List {
+                ordered: *ordered,
+                items: items
+                    .iter()
+                    .map(|item| MdListItem {
+                        number: item.number,
+                        blocks: remap_blocks(
+                            &item.blocks,
+                            shifts,
+                            preview_ranges,
+                            max_len,
+                            next_code_idx,
+                        ),
+                    })
+                    .collect(),
+            },
+            MdBlock::Quote { blocks } => MdBlock::Quote {
+                blocks: remap_blocks(blocks, shifts, preview_ranges, max_len, next_code_idx),
+            },
+            MdBlock::Table(table) => MdBlock::Table(MdTable {
+                alignments: table.alignments.clone(),
+                headers: table
+                    .headers
+                    .iter()
+                    .map(|cell| remap_inlines(cell, shifts, max_len))
+                    .collect(),
+                rows: table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| remap_inlines(cell, shifts, max_len))
+                            .collect()
+                    })
+                    .collect(),
+            }),
+            MdBlock::Rule => MdBlock::Rule,
+        })
+        .collect()
+}
+
+/// Rebuilds `doc` when one or more outer code blocks are switched into Markdown preview mode,
+/// updating `plain_text`, remapping block and pill ranges, and returning the parsed subtrees per
+/// previewed code block index.
+pub(super) fn rebuild_doc_for_previews(
+    base: &ParsedMarkdown,
+    preview_blocks: &HashSet<usize>,
+) -> (ParsedMarkdown, HashMap<usize, Vec<MdBlock>>) {
+    if preview_blocks.is_empty() {
+        return (base.clone(), HashMap::new());
+    }
+
+    fn collect_ranges<'a>(blocks: &'a [MdBlock], out: &mut Vec<(usize, Range<usize>, &'a str)>) {
+        for block in blocks {
+            match block {
+                MdBlock::Code { range, text, .. } => {
+                    out.push((out.len(), range.clone(), text.as_str()));
+                }
+                MdBlock::Quote { blocks } => collect_ranges(blocks, out),
+                MdBlock::List { items, .. } => {
+                    for item in items {
+                        collect_ranges(&item.blocks, out);
+                    }
+                }
+                MdBlock::Heading { .. }
+                | MdBlock::Paragraph { .. }
+                | MdBlock::Table(_)
+                | MdBlock::Rule => {}
+            }
+        }
+    }
+
+    let mut code_entries = Vec::new();
+    collect_ranges(&base.blocks, &mut code_entries);
+
+    let mut new_plain = String::new();
+    let mut cursor = 0usize;
+    let mut shifts = Vec::new();
+    let mut preview_ranges = HashMap::new();
+    let mut preview_trees = HashMap::new();
+
+    for (idx, old_range, raw_text) in code_entries {
+        if !preview_blocks.contains(&idx) {
+            continue;
+        }
+        if old_range.start < cursor || old_range.end > base.plain_text.len() {
+            continue;
+        }
+        new_plain.push_str(&base.plain_text[cursor..old_range.start]);
+        let new_start = new_plain.len();
+        let parsed = parse_markdown(raw_text, &NoPills);
+        new_plain.push_str(&parsed.plain_text);
+        let new_end = new_plain.len();
+
+        let old_len = old_range.end - old_range.start;
+        let new_len = new_end - new_start;
+        let delta = new_len as isize - old_len as isize;
+        shifts.push((old_range.end, delta));
+        preview_ranges.insert(idx, new_start..new_end);
+        preview_trees.insert(idx, shift_blocks(&parsed.blocks, new_start));
+        cursor = old_range.end;
+    }
+    new_plain.push_str(&base.plain_text[cursor..]);
+
+    let max_len = new_plain.len();
+    let mut next_code_idx = 0usize;
+    let blocks = remap_blocks(
+        &base.blocks,
+        &shifts,
+        &preview_ranges,
+        max_len,
+        &mut next_code_idx,
+    );
+    let pills = base
+        .pills
+        .iter()
+        .map(|pill| {
+            let mut next = pill.clone();
+            next.range = remap_range(&pill.range, &shifts, max_len);
+            next
+        })
+        .collect();
+
+    (
+        ParsedMarkdown {
+            blocks,
+            pills,
+            plain_text: new_plain,
+        },
+        preview_trees,
+    )
 }
 
 /// Parses verbatim plain text together with inline pills from `parser`, keeping `plain_text`
@@ -1079,11 +1418,18 @@ struct DocRow {
     segments: Vec<DocSegment>,
 }
 
+struct CodeBlockLayout {
+    index: usize,
+    header_bounds: Bounds<Pixels>,
+    toolbar_size: Size<Pixels>,
+}
+
 /// Shaped and wrapped layout of a [`ParsedMarkdown`] document, supporting hit testing, link lookup,
 /// and selection geometry.
 pub struct DocShaped {
     rows: Vec<DocRow>,
     boxes: Vec<DocBox>,
+    code_blocks: Vec<CodeBlockLayout>,
     content_width: Pixels,
     content_height: Pixels,
     text_len: usize,
@@ -1094,6 +1440,7 @@ impl std::fmt::Debug for DocShaped {
         f.debug_struct("DocShaped")
             .field("rows", &self.rows.len())
             .field("boxes", &self.boxes.len())
+            .field("code_blocks", &self.code_blocks.len())
             .field("content_width", &self.content_width)
             .field("content_height", &self.content_height)
             .field("text_len", &self.text_len)
@@ -1102,10 +1449,16 @@ impl std::fmt::Debug for DocShaped {
 }
 
 impl DocShaped {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shapes document layout with measured pill and code-header sizes and preview trees"
+    )]
     fn shape(
         doc: &ParsedMarkdown,
         wrap_width: Option<Pixels>,
         pill_sizes: &[(Range<usize>, Size<Pixels>)],
+        preview_trees: &HashMap<usize, Vec<MdBlock>>,
+        code_header_sizes: &[Size<Pixels>],
         colors: BubbleColors,
         body_token: TextStyleToken,
         on_shape: Option<fn()>,
@@ -1117,9 +1470,14 @@ impl DocShaped {
         let mut builder = DocLayoutBuilder {
             boxes: Vec::new(),
             rows: Vec::new(),
+            code_blocks: Vec::new(),
             y: px(0.),
             max_width: px(0.),
             pill_sizes,
+            preview_trees,
+            code_header_sizes,
+            next_code_index: 0,
+            in_code_preview: false,
             colors,
             body_token,
             window,
@@ -1129,10 +1487,17 @@ impl DocShaped {
         Self {
             rows: builder.rows,
             boxes: builder.boxes,
+            code_blocks: builder.code_blocks,
             content_width: builder.max_width.ceil(),
             content_height,
             text_len: doc.plain_text.len(),
         }
+    }
+
+    fn point_in_code_header(&self, at: Point<Pixels>) -> bool {
+        self.code_blocks
+            .iter()
+            .any(|cb| cb.header_bounds.contains(&at))
     }
 
     fn offset_for_point(&self, at: Point<Pixels>) -> usize {
@@ -1443,6 +1808,27 @@ impl DocShaped {
         }
     }
 
+    fn prepaint_code_headers(
+        &self,
+        headers: &mut [AnyElement],
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for cb in &self.code_blocks {
+            let Some(header) = headers.get_mut(cb.index) else {
+                continue;
+            };
+            let x = origin.x + cb.header_bounds.right() - px(SPACE_2) - cb.toolbar_size.width;
+            let dy = px(((f32::from(cb.header_bounds.size.height)
+                - f32::from(cb.toolbar_size.height))
+                * 0.5)
+                .max(0.));
+            let y = origin.y + cb.header_bounds.top() + dy;
+            header.prepaint_at(point(x, y), window, cx);
+        }
+    }
+
     fn paint(
         &self,
         bounds: Bounds<Pixels>,
@@ -1589,9 +1975,14 @@ impl DocShaped {
 struct DocLayoutBuilder<'a> {
     boxes: Vec<DocBox>,
     rows: Vec<DocRow>,
+    code_blocks: Vec<CodeBlockLayout>,
     y: Pixels,
     max_width: Pixels,
     pill_sizes: &'a [(Range<usize>, Size<Pixels>)],
+    preview_trees: &'a HashMap<usize, Vec<MdBlock>>,
+    code_header_sizes: &'a [Size<Pixels>],
+    next_code_index: usize,
+    in_code_preview: bool,
     colors: BubbleColors,
     body_token: TextStyleToken,
     window: &'a Window,
@@ -1690,13 +2081,19 @@ impl DocLayoutBuilder<'_> {
         let pad_x_total = f32::from(cell_pad_x) * 2.0;
 
         let mut intrinsic_widths = vec![min_col_w; cols];
+        let empty_previews = HashMap::new();
         let measure_cell = |inlines: &[MdInline], force_bold: bool| -> f32 {
             let mut probe = DocLayoutBuilder {
                 boxes: Vec::new(),
                 rows: Vec::new(),
+                code_blocks: Vec::new(),
                 y: px(0.),
                 max_width: px(0.),
                 pill_sizes: self.pill_sizes,
+                preview_trees: &empty_previews,
+                code_header_sizes: &[],
+                next_code_index: 0,
+                in_code_preview: true,
                 colors: self.colors,
                 body_token: self.body_token,
                 window: self.window,
@@ -1776,9 +2173,14 @@ impl DocLayoutBuilder<'_> {
                 let mut cell_builder = DocLayoutBuilder {
                     boxes: Vec::new(),
                     rows: Vec::new(),
+                    code_blocks: Vec::new(),
                     y: content_top,
                     max_width: px(0.),
                     pill_sizes: self.pill_sizes,
+                    preview_trees: &empty_previews,
+                    code_header_sizes: &[],
+                    next_code_index: 0,
+                    in_code_preview: true,
                     colors: self.colors,
                     body_token: self.body_token,
                     window: self.window,
@@ -1926,7 +2328,74 @@ impl DocLayoutBuilder<'_> {
         let box_top = self.y;
         let inner_left = left + pad;
         let inner_wrap = wrap_width.map(|w| px((f32::from(w) - SPACE_3 * 2.0).max(40.)));
-        self.y += pad;
+
+        if self.in_code_preview {
+            self.y += pad;
+            if let Some(lang) = language {
+                let cap_lh = px(TYPE_CAPTION.line_height);
+                let cap_font = font_for_style(false, false, false, TYPE_CAPTION);
+                let cap_run = TextRun {
+                    len: lang.len(),
+                    font: cap_font,
+                    color: Hsla::from(self.colors.muted),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_cap = self.window.text_system().shape_line(
+                    SharedString::from(lang.to_owned()),
+                    px(TYPE_CAPTION.size),
+                    &[cap_run],
+                    None,
+                );
+                self.max_width = self.max_width.max(inner_left + shaped_cap.width() + pad);
+                self.boxes.push(DocBox::Label {
+                    x: inner_left,
+                    y: self.y,
+                    line_height: cap_lh,
+                    line: Box::new(shaped_cap),
+                });
+                self.y += cap_lh + px(SPACE_1);
+            }
+            let code_inline = MdInline::Text {
+                range,
+                text: text.to_owned(),
+                style: MdStyle::default(),
+            };
+            self.layout_inlines(
+                &[code_inline],
+                TYPE_MONO,
+                inner_left,
+                inner_wrap,
+                false,
+                false,
+            );
+            self.y += pad;
+            let box_width = wrap_width
+                .unwrap_or_else(|| (self.max_width - left + pad).max(px(120.)))
+                .max(px(80.));
+            self.max_width = self.max_width.max(left + box_width);
+            self.boxes.push(DocBox::RoundedPanel {
+                top: box_top,
+                left,
+                width: box_width,
+                height: self.y - box_top,
+                bg: Hsla::from(self.colors.code_block_bg),
+                border: Hsla::from(self.colors.code_block_border),
+                radius: px(RADIUS_MD),
+            });
+            return;
+        }
+
+        let code_index = self.next_code_index;
+        self.next_code_index += 1;
+        let toolbar_size = self
+            .code_header_sizes
+            .get(code_index)
+            .copied()
+            .unwrap_or_default();
+        let header_h = px(CODE_HEADER_HEIGHT);
+        let mut label_w = px(0.);
 
         if let Some(lang) = language {
             let cap_lh = px(TYPE_CAPTION.line_height);
@@ -1945,32 +2414,48 @@ impl DocLayoutBuilder<'_> {
                 &[cap_run],
                 None,
             );
-            self.max_width = self.max_width.max(inner_left + shaped_cap.width() + pad);
+            label_w = shaped_cap.width();
+            let cap_y =
+                box_top + px(((CODE_HEADER_HEIGHT - TYPE_CAPTION.line_height) * 0.5).max(0.));
             self.boxes.push(DocBox::Label {
                 x: inner_left,
-                y: self.y,
+                y: cap_y,
                 line_height: cap_lh,
                 line: Box::new(shaped_cap),
             });
-            self.y += cap_lh + px(SPACE_1);
         }
 
-        let code_inline = MdInline::Text {
-            range,
-            text: text.to_owned(),
-            style: MdStyle::default(),
-        };
-        self.layout_inlines(
-            &[code_inline],
-            TYPE_MONO,
-            inner_left,
-            inner_wrap,
-            false,
-            false,
-        );
+        let min_header_width = pad + label_w + px(SPACE_2) + toolbar_size.width + px(SPACE_2);
+        self.max_width = self.max_width.max(left + min_header_width);
+        self.y = box_top + header_h + px(1.0) + px(SPACE_2);
+
+        if let Some(inner_blocks) = self.preview_trees.get(&code_index).cloned() {
+            self.in_code_preview = true;
+            self.layout_blocks(&inner_blocks, inner_left, inner_wrap, false);
+            self.in_code_preview = false;
+        } else {
+            let code_inline = MdInline::Text {
+                range,
+                text: text.to_owned(),
+                style: MdStyle::default(),
+            };
+            self.layout_inlines(
+                &[code_inline],
+                TYPE_MONO,
+                inner_left,
+                inner_wrap,
+                false,
+                false,
+            );
+        }
+
         self.y += pad;
         let box_width = wrap_width
-            .unwrap_or_else(|| (self.max_width - left + pad).max(px(120.)))
+            .unwrap_or_else(|| {
+                (self.max_width - left + pad)
+                    .max(min_header_width)
+                    .max(px(120.))
+            })
             .max(px(80.));
         self.max_width = self.max_width.max(left + box_width);
         self.boxes.push(DocBox::RoundedPanel {
@@ -1981,6 +2466,17 @@ impl DocLayoutBuilder<'_> {
             bg: Hsla::from(self.colors.code_block_bg),
             border: Hsla::from(self.colors.code_block_border),
             radius: px(RADIUS_MD),
+        });
+        self.boxes.push(DocBox::Rule {
+            top: box_top + header_h,
+            left: left + px(1.0),
+            width: (box_width - px(2.0)).max(px(0.)),
+            color: Hsla::from(self.colors.code_block_border),
+        });
+        self.code_blocks.push(CodeBlockLayout {
+            index: code_index,
+            header_bounds: Bounds::new(point(left, box_top), size(box_width, header_h)),
+            toolbar_size,
         });
     }
 
@@ -2468,6 +2964,8 @@ struct CachedDocShaped {
     colors: BubbleColors,
     body_token: TextStyleToken,
     pill_sizes: Vec<(Range<usize>, Size<Pixels>)>,
+    code_header_sizes: Vec<Size<Pixels>>,
+    preview_gen: u64,
     shaped: Rc<DocShaped>,
 }
 
@@ -2515,7 +3013,14 @@ pub struct SelectableMessage {
     body_token: TextStyleToken,
     fill_width: bool,
     link_feedback_prefix: String,
+    base_doc: ParsedMarkdown,
     doc: ParsedMarkdown,
+    code_blocks: Vec<OuterCodeBlockMeta>,
+    preview_blocks: HashSet<usize>,
+    preview_trees: HashMap<usize, Vec<MdBlock>>,
+    preview_gen: u64,
+    copied_code_block: Option<usize>,
+    copied_code_gen: u64,
     buffer: TextBuffer,
     shaped: Option<Rc<DocShaped>>,
     shaped_cache: RefCell<Vec<CachedDocShaped>>,
@@ -2525,6 +3030,7 @@ pub struct SelectableMessage {
     mouse_down_pos: Option<Point<Pixels>>,
     hovered_link: Option<String>,
     hovered_pill: Option<InlinePillTarget>,
+    hovered_code_header: bool,
     link_feedback: Option<(String, bool)>,
     active_selection: Rc<RefCell<Option<WeakEntity<SelectableMessage>>>>,
     on_selection_change: Rc<dyn Fn(&mut App)>,
@@ -2560,8 +3066,9 @@ impl SelectableMessage {
         if let Some(hook) = on_parse {
             hook();
         }
-        let doc = parse_for_mode(text, mode, parser);
-        let buffer = TextBuffer::new(doc.plain_text.clone());
+        let base_doc = parse_for_mode(text, mode, parser);
+        let code_blocks = collect_outer_code_blocks(&base_doc.blocks);
+        let buffer = TextBuffer::new(base_doc.plain_text.clone());
         Self {
             id: config.id,
             selector: config.selector,
@@ -2574,7 +3081,14 @@ impl SelectableMessage {
             body_token: config.body_token,
             fill_width: config.fill_width,
             link_feedback_prefix: config.link_feedback_prefix,
-            doc,
+            doc: base_doc.clone(),
+            base_doc,
+            code_blocks,
+            preview_blocks: HashSet::new(),
+            preview_trees: HashMap::new(),
+            preview_gen: 0,
+            copied_code_block: None,
+            copied_code_gen: 0,
             buffer,
             shaped: None,
             shaped_cache: RefCell::new(Vec::new()),
@@ -2584,6 +3098,7 @@ impl SelectableMessage {
             mouse_down_pos: None,
             hovered_link: None,
             hovered_pill: None,
+            hovered_code_header: false,
             link_feedback: None,
             active_selection: config.active_selection,
             on_selection_change: config.on_selection_change,
@@ -2622,21 +3137,40 @@ impl SelectableMessage {
         if let Some(hook) = on_parse {
             hook();
         }
-        let next_doc = parse_for_mode(text, mode, parser);
+        let next_base = parse_for_mode(text, mode, parser);
+        let message_changed = self.message_id != message_id;
         self.message_id = message_id.to_owned();
         self.content_fingerprint = content_fingerprint;
-        if self.raw_text != text || self.doc != next_doc || self.tone != tone {
+        if message_changed {
+            self.preview_blocks.clear();
+            self.preview_trees.clear();
+            self.copied_code_block = None;
+            self.copied_code_gen = self.copied_code_gen.wrapping_add(1);
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+        }
+        if self.raw_text != text || self.base_doc != next_base || self.tone != tone {
+            self.code_blocks = collect_outer_code_blocks(&next_base.blocks);
+            self.preview_blocks.retain(|idx| {
+                self.code_blocks
+                    .get(*idx)
+                    .is_some_and(|meta| meta.supports_preview)
+            });
+            let (next_doc, next_trees) = rebuild_doc_for_previews(&next_base, &self.preview_blocks);
             if self.buffer.text() != next_doc.plain_text {
                 self.buffer.set_text(&next_doc.plain_text);
             }
             self.raw_text = text.to_owned();
             self.tone = tone;
+            self.base_doc = next_base;
             self.doc = next_doc;
+            self.preview_trees = next_trees;
+            self.preview_gen = self.preview_gen.wrapping_add(1);
             self.shaped = None;
             self.shaped_cache.borrow_mut().clear();
             self.selection_bounds = None;
             self.hovered_link = None;
             self.hovered_pill = None;
+            self.hovered_code_header = false;
             self.link_feedback = None;
             cx.notify();
         }
@@ -2672,6 +3206,72 @@ impl SelectableMessage {
 
     pub fn set_on_file_click(&mut self, handler: Option<FileClickHandler>) {
         self.on_file_click = handler;
+    }
+
+    pub fn code_block_count(&self) -> usize {
+        self.code_blocks.len()
+    }
+
+    pub fn code_block_raw_text(&self, index: usize) -> Option<&str> {
+        self.code_blocks
+            .get(index)
+            .map(|meta| meta.raw_text.as_str())
+    }
+
+    pub fn is_code_block_preview(&self, index: usize) -> bool {
+        self.preview_blocks.contains(&index)
+    }
+
+    pub fn set_code_block_preview(&mut self, index: usize, preview: bool, cx: &mut Context<Self>) {
+        let Some(meta) = self.code_blocks.get(index) else {
+            return;
+        };
+        if preview && !meta.supports_preview {
+            return;
+        }
+        let changed = if preview {
+            self.preview_blocks.insert(index)
+        } else {
+            self.preview_blocks.remove(&index)
+        };
+        if !changed {
+            return;
+        }
+        let (next_doc, next_trees) = rebuild_doc_for_previews(&self.base_doc, &self.preview_blocks);
+        self.doc = next_doc;
+        self.preview_trees = next_trees;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.buffer.set_text(&self.doc.plain_text);
+        self.selection_bounds = None;
+        self.shaped = None;
+        self.shaped_cache.borrow_mut().clear();
+        self.hovered_link = None;
+        self.hovered_pill = None;
+        self.notify_owner(cx);
+        cx.notify();
+    }
+
+    pub fn copy_code_block(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(raw) = self.code_block_raw_text(index).map(str::to_owned) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(raw));
+        self.copied_code_block = Some(index);
+        self.copied_code_gen = self.copied_code_gen.wrapping_add(1);
+        let generation = self.copied_code_gen;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CODE_COPY_FEEDBACK_MS))
+                .await;
+            let _ = weak.update(cx, |msg, cx| {
+                if msg.copied_code_gen == generation && msg.copied_code_block.take().is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     pub fn link_feedback(&self) -> Option<(&str, bool)> {
@@ -2753,16 +3353,20 @@ impl SelectableMessage {
         &self,
         wrap_width: Option<Pixels>,
         pills: &[(Range<usize>, Size<Pixels>)],
+        code_header_sizes: &[Size<Pixels>],
         window: &Window,
         cx: &App,
     ) -> Rc<DocShaped> {
         let colors = bubble_colors(self.tone, &cx.theme().palette);
         let body_token = self.body_token;
+        let preview_gen = self.preview_gen;
         if let Some(cached) = self.shaped_cache.borrow().iter().find(|cached| {
             cached.wrap_width == wrap_width
                 && cached.colors == colors
                 && cached.body_token == body_token
+                && cached.preview_gen == preview_gen
                 && cached.pill_sizes == pills
+                && cached.code_header_sizes == code_header_sizes
         }) {
             return cached.shaped.clone();
         }
@@ -2770,6 +3374,8 @@ impl SelectableMessage {
             &self.doc,
             wrap_width,
             pills,
+            &self.preview_trees,
+            code_header_sizes,
             colors,
             body_token,
             self.on_shape,
@@ -2784,6 +3390,8 @@ impl SelectableMessage {
             colors,
             body_token,
             pill_sizes: pills.to_vec(),
+            code_header_sizes: code_header_sizes.to_vec(),
+            preview_gen,
             shaped: shaped.clone(),
         });
         shaped
@@ -2825,7 +3433,18 @@ impl SelectableMessage {
             .and_then(|spec| spec.click_target.clone())
     }
 
+    fn point_in_code_header(&self, position: Point<Pixels>) -> bool {
+        let (Some(bounds), Some(shaped)) = (self.bounds, self.shaped.as_ref()) else {
+            return false;
+        };
+        let at = point(position.x - bounds.left(), position.y - bounds.top());
+        shaped.point_in_code_header(at)
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.point_in_code_header(event.position) {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         self.claim_active_selection(cx);
         self.selecting = true;
@@ -2854,15 +3473,22 @@ impl SelectableMessage {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (next_hover, next_pill) = if self.selecting {
-            (None, None)
+        let (next_header, next_hover, next_pill) = if self.selecting {
+            (false, None, None)
+        } else if self.point_in_code_header(event.position) {
+            (true, None, None)
         } else {
             (
+                false,
                 self.link_at(event.position).map(str::to_owned),
                 self.clickable_pill_at(event.position),
             )
         };
         let mut changed = false;
+        if self.hovered_code_header != next_header {
+            self.hovered_code_header = next_header;
+            changed = true;
+        }
         if self.hovered_link != next_hover {
             self.hovered_link = next_hover;
             changed = true;
@@ -2886,7 +3512,14 @@ impl SelectableMessage {
     }
 
     fn hover_changed(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
-        if !*hovered && (self.hovered_link.take().is_some() || self.hovered_pill.take().is_some()) {
+        if !*hovered
+            && (self.hovered_code_header
+                || self.hovered_link.is_some()
+                || self.hovered_pill.is_some())
+        {
+            self.hovered_code_header = false;
+            self.hovered_link = None;
+            self.hovered_pill = None;
             cx.notify();
         }
     }
@@ -2997,7 +3630,9 @@ impl Render for SelectableMessage {
         let selector = self.selector.clone();
         let theme = *cx.theme();
         let colors = bubble_colors(self.tone, &theme.palette);
-        let cursor = if self.hovered_link.is_some() || self.hovered_pill.is_some() {
+        let cursor = if self.hovered_code_header {
+            CursorStyle::Arrow
+        } else if self.hovered_link.is_some() || self.hovered_pill.is_some() {
             CursorStyle::PointingHand
         } else {
             CursorStyle::IBeam
@@ -3039,6 +3674,75 @@ impl Render for SelectableMessage {
     }
 }
 
+fn build_code_block_toolbar(
+    message: &Entity<SelectableMessage>,
+    msg_id: &ElementId,
+    meta: &OuterCodeBlockMeta,
+    is_preview: bool,
+    is_copied: bool,
+) -> AnyElement {
+    let code_index = meta.index;
+    let copy_label = if is_copied { "Copied" } else { "Copy" };
+    let copy_icon = if is_copied {
+        IconName::Check
+    } else {
+        IconName::Copy
+    };
+    let copy_entity = message.clone();
+    let copy_btn = IconButton::new(
+        (msg_id.clone(), format!("code-copy-btn-{code_index}")),
+        copy_icon,
+        copy_label,
+    )
+    .size(ButtonSize::Compact)
+    .variant(IconButtonVariant::Ghost)
+    .toggle(is_copied)
+    .on_click(move |_, cx| {
+        copy_entity.update(cx, |msg, cx| {
+            msg.copy_code_block(code_index, cx);
+        });
+    });
+
+    let mut row = div()
+        .id((msg_id.clone(), format!("code-header-{code_index}")))
+        .debug_selector(move || format!("code-block-header-{code_index}"))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1))
+        .cursor_default()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    if meta.supports_preview {
+        let preview_entity = message.clone();
+        row = row.child(
+            SegmentedControl::new(
+                (msg_id.clone(), format!("code-mode-{code_index}")),
+                "Code block view mode",
+                vec![Segment::text("Preview"), Segment::text("Raw")],
+            )
+            .style(SegmentedStyle::Pill)
+            .size(SegmentedSize::Compact)
+            .selected(if is_preview { 0 } else { 1 })
+            .on_change(move |selected, _, cx| {
+                preview_entity.update(cx, |msg, cx| {
+                    msg.set_code_block_preview(code_index, selected == 0, cx);
+                });
+            }),
+        );
+    }
+
+    row.child(
+        div()
+            .debug_selector(move || format!("code-copy-{code_index}"))
+            .child(TooltipTrigger::new(
+                (msg_id.clone(), format!("code-copy-tip-{code_index}")),
+                copy_label,
+                copy_btn,
+            )),
+    )
+    .into_any_element()
+}
+
 struct SelectableMessageElement {
     message: Entity<SelectableMessage>,
 }
@@ -3046,6 +3750,8 @@ struct SelectableMessageElement {
 struct SelectableRequestState {
     pills: Vec<AnyElement>,
     pill_sizes: Vec<(Range<usize>, Size<Pixels>)>,
+    code_headers: Vec<AnyElement>,
+    code_header_sizes: Vec<Size<Pixels>>,
 }
 
 struct DocPaintQuads {
@@ -3058,6 +3764,7 @@ struct SelectablePrepaint {
     shaped: Rc<DocShaped>,
     quads: DocPaintQuads,
     pills: Vec<AnyElement>,
+    code_headers: Vec<AnyElement>,
 }
 
 impl Element for SelectableMessageElement {
@@ -3079,9 +3786,16 @@ impl Element for SelectableMessageElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let (selected, specs) = {
+        let (selected, specs, msg_id, code_metas, preview_blocks, copied_block) = {
             let msg = self.message.read(cx);
-            (msg.buffer.selected(), msg.doc.pills.clone())
+            (
+                msg.buffer.selected(),
+                msg.doc.pills.clone(),
+                msg.id.clone(),
+                msg.code_blocks.clone(),
+                msg.preview_blocks.clone(),
+                msg.copied_code_block,
+            )
         };
         let mut pills = Vec::with_capacity(specs.len());
         let mut pill_sizes = Vec::with_capacity(specs.len());
@@ -3097,21 +3811,50 @@ impl Element for SelectableMessageElement {
             pill_sizes.push((spec.range.clone(), measured));
         }
 
+        let mut code_headers = Vec::with_capacity(code_metas.len());
+        let mut code_header_sizes = Vec::with_capacity(code_metas.len());
+        for meta in &code_metas {
+            let mut el = build_code_block_toolbar(
+                &self.message,
+                &msg_id,
+                meta,
+                preview_blocks.contains(&meta.index),
+                copied_block == Some(meta.index),
+            );
+            let measured = el.layout_as_root(
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                window,
+                cx,
+            );
+            code_headers.push(el);
+            code_header_sizes.push(measured);
+        }
+
         let style = Style::default();
         let message = self.message.clone();
         let sizes = pill_sizes.clone();
+        let header_sizes = code_header_sizes.clone();
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let wrap_width = known.width.or(match available.width {
                 AvailableSpace::Definite(width) => Some(width),
                 AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
             });
-            let shaped = message
-                .read(cx)
-                .shape_doc_cached(wrap_width, &sizes, window, cx);
+            let shaped =
+                message
+                    .read(cx)
+                    .shape_doc_cached(wrap_width, &sizes, &header_sizes, window, cx);
             let width = known.width.unwrap_or(shaped.content_width);
             size(width, shaped.content_height)
         });
-        (layout, SelectableRequestState { pills, pill_sizes })
+        (
+            layout,
+            SelectableRequestState {
+                pills,
+                pill_sizes,
+                code_headers,
+                code_header_sizes,
+            },
+        )
     }
 
     fn prepaint(
@@ -3125,8 +3868,13 @@ impl Element for SelectableMessageElement {
     ) -> SelectablePrepaint {
         let msg_ref = self.message.read(cx);
         let colors = bubble_colors(msg_ref.tone, &cx.theme().palette);
-        let shaped =
-            msg_ref.shape_doc_cached(Some(bounds.size.width), &state.pill_sizes, window, cx);
+        let shaped = msg_ref.shape_doc_cached(
+            Some(bounds.size.width),
+            &state.pill_sizes,
+            &state.code_header_sizes,
+            window,
+            cx,
+        );
         let selected = msg_ref.buffer.selected();
         let selection = if !selected.is_empty() {
             shaped.selection_quads(selected, bounds.origin, Hsla::from(colors.selection_bg))
@@ -3138,6 +3886,8 @@ impl Element for SelectableMessageElement {
         let selection_bounds = selection_bounds_from_quads(&selection);
         let mut pills = std::mem::take(&mut state.pills);
         shaped.prepaint_pills(&mut pills, bounds.origin, window, cx);
+        let mut code_headers = std::mem::take(&mut state.code_headers);
+        shaped.prepaint_code_headers(&mut code_headers, bounds.origin, window, cx);
         let stored = shaped.clone();
         self.message.update(cx, |msg, _| {
             msg.bounds = Some(bounds);
@@ -3152,6 +3902,7 @@ impl Element for SelectableMessageElement {
                 link_underlines,
             },
             pills,
+            code_headers,
         }
     }
 
@@ -3188,6 +3939,13 @@ impl Element for SelectableMessageElement {
         prepaint
             .shaped
             .paint(bounds, quads, &mut prepaint.pills, window, cx);
+        if !prepaint.code_headers.is_empty() {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                for header in &mut prepaint.code_headers {
+                    header.paint(window, cx);
+                }
+            });
+        }
     }
 }
 

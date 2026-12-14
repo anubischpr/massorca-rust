@@ -1561,3 +1561,162 @@ fn annotated_user_message_renders_comments_pill_and_floating_popover_with_dismis
     draw(cx);
     assert!(cx.debug_bounds("transcript-comments-popover").is_none());
 }
+
+#[test]
+fn code_block_supports_preview_matches_markdown_text_and_untagged_only() {
+    for lang in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("md"),
+        Some("MD"),
+        Some("markdown"),
+        Some("mdx"),
+        Some("txt"),
+        Some("text"),
+        Some("plain"),
+        Some("plaintext"),
+        Some("prompt"),
+        Some("markdown title=\"Prompt\""),
+    ] {
+        assert!(
+            selectable::code_block_supports_preview(lang),
+            "expected {lang:?} to support preview"
+        );
+    }
+
+    for lang in [
+        Some("rust"),
+        Some("json"),
+        Some("bash"),
+        Some("python"),
+        Some("toml"),
+        Some("sql"),
+    ] {
+        assert!(
+            !selectable::code_block_supports_preview(lang),
+            "expected {lang:?} NOT to support preview"
+        );
+    }
+}
+
+#[test]
+fn rebuild_doc_for_previews_remaps_plain_text_and_subsequent_pills() {
+    let parser = ProseMentionParser {
+        msg_id: "m-remap",
+        descriptions: None,
+    };
+    let source = concat!(
+        "Intro paragraph.\n\n",
+        "```markdown\n",
+        "# Prompt Title\n\n",
+        "**Bold** and `inline`\n",
+        "```\n\n",
+        "Then inspect `src/lib.rs:12` now.",
+    );
+    let base = parse_markdown(source, &parser);
+    assert_eq!(base.pills.len(), 1);
+    let old_pill_text = &base.plain_text[base.pills[0].range.clone()];
+    assert_eq!(old_pill_text, "`src/lib.rs:12`");
+
+    let preview_set = std::collections::HashSet::from([0]);
+    let (rebuilt, trees) = selectable::rebuild_doc_for_previews(&base, &preview_set);
+
+    assert!(trees.contains_key(&0));
+    assert_eq!(rebuilt.pills.len(), 1);
+    assert_eq!(
+        &rebuilt.plain_text[rebuilt.pills[0].range.clone()],
+        "`src/lib.rs:12`"
+    );
+    assert!(rebuilt.plain_text.contains("Prompt Title"));
+    assert!(rebuilt.plain_text.contains("Bold and inline"));
+    assert!(!rebuilt.plain_text.contains("# Prompt Title"));
+    assert!(!rebuilt.plain_text.contains("**Bold**"));
+}
+
+#[gpui::test]
+fn code_block_copy_and_markdown_preview_toggle(cx: &mut TestAppContext) {
+    let active_selection = Rc::new(RefCell::new(None));
+    let raw_md = "# Heading\n\n**Bold** item\n\n- Bullet one";
+    let raw_rust = "fn main() {\n    println!(\"hi\");\n}";
+    let body = format!("```markdown\n{raw_md}\n```\n\n```rust\n{raw_rust}\n```");
+
+    let (msg_entity, cx) = cx.add_window_view(|_, cx| {
+        SelectableMessage::new(
+            SelectableMessageConfig {
+                id: "code-test-msg".into(),
+                selector: "code-test-msg".to_owned(),
+                message_id: "code-test-msg".to_owned(),
+                speaker_name: "Assistant".to_owned(),
+                content_fingerprint: 1,
+                tone: MessageBubbleTone::Bot,
+                body_token: crate::tokens::TYPE_CHAT,
+                fill_width: true,
+                link_feedback_prefix: "link-fb-".to_owned(),
+                active_selection: active_selection.clone(),
+                on_selection_change: Rc::new(|_| {}),
+                on_shape: None,
+            },
+            &body,
+            ParseMode::Markdown,
+            &NoPills,
+            None,
+            cx,
+        )
+    });
+    draw(cx);
+
+    msg_entity.read_with(cx, |msg, _| {
+        assert_eq!(msg.code_block_count(), 2);
+        assert_eq!(msg.code_block_raw_text(0), Some(raw_md));
+        assert_eq!(msg.code_block_raw_text(1), Some(raw_rust));
+        assert!(!msg.is_code_block_preview(0));
+        assert!(!msg.is_code_block_preview(1));
+    });
+    assert!(cx.debug_bounds("code-block-header-0").is_some());
+    assert!(cx.debug_bounds("code-block-header-1").is_some());
+    assert!(cx.debug_bounds("code-copy-0").is_some());
+    assert!(cx.debug_bounds("code-copy-1").is_some());
+    assert!(cx.debug_bounds("segment-label-0").is_some());
+    assert!(cx.debug_bounds("segment-label-1").is_some());
+
+    // Copy button on block 0 copies raw Markdown source in Raw mode.
+    click(cx, "code-copy-0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(raw_md.to_owned())
+    );
+
+    // Click "Preview" pill segment on block 0 -> toggles to Preview mode and renders formatted text.
+    click(cx, "segment-label-0");
+    msg_entity.read_with(cx, |msg, _| {
+        assert!(msg.is_code_block_preview(0));
+    });
+
+    // Even in Preview mode, clicking Copy on block 0 copies the exact raw Markdown source verbatim.
+    click(cx, "code-copy-0");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(raw_md.to_owned())
+    );
+
+    // Click "Raw" pill segment on block 0 -> restores Raw mode.
+    click(cx, "segment-label-1");
+    msg_entity.read_with(cx, |msg, _| {
+        assert!(!msg.is_code_block_preview(0));
+    });
+
+    // Rust block rejects preview mode and still copies verbatim Rust code.
+    msg_entity.update(cx, |msg, cx| {
+        msg.set_code_block_preview(1, true, cx);
+    });
+    draw(cx);
+    msg_entity.read_with(cx, |msg, _| {
+        assert!(!msg.is_code_block_preview(1));
+    });
+    click(cx, "code-copy-1");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(raw_rust.to_owned())
+    );
+}
