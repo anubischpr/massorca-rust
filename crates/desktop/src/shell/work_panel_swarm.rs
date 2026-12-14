@@ -15,7 +15,8 @@ use jiff::tz::TimeZone;
 use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmMember, WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState,
     WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmMissionStatus,
-    WorkspaceSwarmSnapshot,
+    WorkspaceSwarmSnapshot, WorkspaceSwarmTask, WorkspaceSwarmTaskStatus, WorkspaceSwarmThread,
+    WorkspaceSwarmThreadStatus,
 };
 use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind as UiAgentKind};
 use massorca_ui::components::badge::{Badge, BadgeTone};
@@ -534,12 +535,7 @@ impl Shell {
     ) -> AnyElement {
         let p = theme.palette;
         let mission = &snapshot.mission;
-        let tasks = worker_tasks(&snapshot.members);
-        let total = tasks.len();
-        let done = tasks
-            .iter()
-            .filter(|member| member.state == WorkspaceSwarmMemberState::Done)
-            .count();
+        let overview = build_overview_model(snapshot);
 
         let mut col = div()
             .debug_selector(|| "workspace-swarm-overview".to_owned())
@@ -547,14 +543,123 @@ impl Shell {
             .flex_col()
             .gap(px(SPACE_3));
 
-        // Mission goal header
-        let title_text = if mission.title.trim().is_empty() {
-            "Workspace Swarm".to_owned()
-        } else {
-            mission.title.clone()
-        };
-        let has_goal = !mission.goal.trim().is_empty();
-        let mut goal_card = div()
+        // 1. Goal: initial prompt inside compact/scrollable/resizable container (no title duplication).
+        col = col.child(self.render_overview_goal_card(mission, shell, theme));
+
+        // 2. Running: ONLY actively running tasks/workers right now (clickable to inspect).
+        col = col.child(self.render_overview_running_card(mission, &overview, shell, theme));
+
+        // 3. Tasks done: X of Y counter, completed + brief visibility of pending tasks (no active Running duplicates).
+        col = col.child(self.render_overview_summary_card(mission, &overview, shell, theme));
+
+        // 4. Threads: parallel waves/lanes grouped by wave_index/thread with child tasks and inspect links.
+        col = col.child(
+            div()
+                .debug_selector(|| "workspace-swarm-threads-heading".to_owned())
+                .pt(px(SPACE_1))
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(p.text.primary)
+                .child("Threads"),
+        );
+        col = col.child(self.render_overview_threads_section(mission, &overview, shell, theme));
+
+        col.into_any_element()
+    }
+
+    fn render_overview_goal_card(
+        &self,
+        mission: &WorkspaceSwarmMission,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let goal_text = overview_goal_text(mission);
+        let body_height = self
+            .work_panel_swarm
+            .goal_body_height(&mission.id, &goal_text);
+        let resizing = self.work_panel_swarm.goal_resize_drag.is_some();
+        let shell_down = shell.clone();
+        let shell_up = shell.clone();
+        let shell_up_out = shell.clone();
+        let shell_dbl = shell.clone();
+        let dbl_mission = mission.id.clone();
+
+        let goal_body = div()
+            .debug_selector(|| "workspace-swarm-goal-body".to_owned())
+            .h(px(body_height))
+            .w_full()
+            .min_h_0()
+            .child(
+                ScrollArea::new(format!("workspace-swarm-goal-scroll-{}", mission.id))
+                    .axis(ScrollAxis::Vertical)
+                    .child(
+                        div()
+                            .px(px(SPACE_3))
+                            .pb(px(SPACE_2))
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(goal_text),
+                    ),
+            );
+
+        let resize_handle = div()
+            .id(format!("workspace-swarm-goal-resize-{}", mission.id))
+            .debug_selector(|| "workspace-swarm-goal-resize-handle".to_owned())
+            .h(px(12.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeUpDown)
+            .border_t_1()
+            .border_color(p.border.subtle)
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                let y = f32::from(event.position.y);
+                let _ = shell_down.update(cx, |shell, cx| {
+                    shell.work_panel_swarm.goal_resize_drag = Some(GoalResizeDrag {
+                        start_y: y,
+                        start_height: body_height,
+                    });
+                    cx.notify();
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = shell_up.update(cx, |shell, cx| {
+                    shell.work_panel_swarm.goal_resize_drag = None;
+                    cx.notify();
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                let _ = shell_up_out.update(cx, |shell, cx| {
+                    shell.work_panel_swarm.goal_resize_drag = None;
+                    cx.notify();
+                });
+            })
+            .on_drag(SwarmGoalResizeDrag(mission.id.clone()), |_, _, _, cx| {
+                cx.new(|_| EmptyView)
+            })
+            .on_click(move |event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    let _ = shell_dbl.update(cx, |shell, cx| {
+                        shell.work_panel_swarm.reset_goal_body_height(&dbl_mission);
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(3.0))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(if resizing {
+                        p.accent.r#default
+                    } else {
+                        p.border.r#default
+                    }),
+            );
+
+        div()
             .debug_selector(|| "workspace-swarm-goal-header".to_owned())
             .flex()
             .flex_col()
@@ -567,137 +672,122 @@ impl Shell {
                 div()
                     .px(px(SPACE_3))
                     .pt(px(SPACE_3))
-                    .pb(px(if has_goal { SPACE_1 } else { SPACE_3 }))
+                    .pb(px(SPACE_1))
                     .text_style(TYPE_BODY_STRONG)
                     .text_color(p.text.primary)
-                    .child(title_text),
+                    .child("Goal"),
+            )
+            .child(goal_body)
+            .child(resize_handle)
+            .into_any_element()
+    }
+
+    fn render_overview_running_card(
+        &self,
+        mission: &WorkspaceSwarmMission,
+        overview: &OverviewModel,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let running_count = overview.running_tasks.len();
+        let (header_icon, header_color) = if running_count > 0 {
+            (IconName::LoaderCircle, p.accent.fg)
+        } else {
+            (IconName::CircleDashed, p.text.tertiary)
+        };
+
+        let header = div()
+            .debug_selector(|| "workspace-swarm-running-header".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .child(
+                Icon::new(header_icon)
+                    .size(IconSize::Small)
+                    .color(header_color),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_BODY_STRONG)
+                    .text_color(p.text.primary)
+                    .child("Running"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .debug_selector(move || {
+                        format!("workspace-swarm-running-count-{running_count}")
+                    })
+                    .tabular_figures()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(if running_count > 0 {
+                        p.accent.fg
+                    } else {
+                        p.text.tertiary
+                    })
+                    .child(format!("{running_count}")),
             );
-        if has_goal {
-            let body_height = self
-                .work_panel_swarm
-                .goal_body_height(&mission.id, &mission.goal);
-            let resizing = self.work_panel_swarm.goal_resize_drag.is_some();
-            let shell_down = shell.clone();
-            let shell_up = shell.clone();
-            let shell_up_out = shell.clone();
-            let shell_dbl = shell.clone();
-            let dbl_mission = mission.id.clone();
 
-            let goal_body = div()
-                .debug_selector(|| "workspace-swarm-goal-body".to_owned())
-                .h(px(body_height))
-                .w_full()
-                .min_h_0()
-                .child(
-                    ScrollArea::new(format!("workspace-swarm-goal-scroll-{}", mission.id))
-                        .axis(ScrollAxis::Vertical)
-                        .child(
-                            div()
-                                .px(px(SPACE_3))
-                                .pb(px(SPACE_2))
-                                .text_style(TYPE_BODY_SM)
-                                .text_color(p.text.secondary)
-                                .child(mission.goal.clone()),
-                        ),
-                );
+        let mut card = div()
+            .debug_selector(|| "workspace-swarm-overview-running".to_owned())
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_MD))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
 
-            let resize_handle = div()
-                .id(format!("workspace-swarm-goal-resize-{}", mission.id))
-                .debug_selector(|| "workspace-swarm-goal-resize-handle".to_owned())
-                .h(px(12.0))
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor(CursorStyle::ResizeUpDown)
-                .border_t_1()
-                .border_color(p.border.subtle)
-                .hover(move |s| s.bg(p.fill.hover_raised))
-                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
-                    let y = f32::from(event.position.y);
-                    let _ = shell_down.update(cx, |shell, cx| {
-                        shell.work_panel_swarm.goal_resize_drag = Some(GoalResizeDrag {
-                            start_y: y,
-                            start_height: body_height,
-                        });
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    let _ = shell_up.update(cx, |shell, cx| {
-                        shell.work_panel_swarm.goal_resize_drag = None;
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                    let _ = shell_up_out.update(cx, |shell, cx| {
-                        shell.work_panel_swarm.goal_resize_drag = None;
-                        cx.notify();
-                    });
-                })
-                .on_drag(SwarmGoalResizeDrag(mission.id.clone()), |_, _, _, cx| {
-                    cx.new(|_| EmptyView)
-                })
-                .on_click(move |event: &ClickEvent, _, cx| {
-                    if event.click_count() == 2 {
-                        let _ = shell_dbl.update(cx, |shell, cx| {
-                            shell.work_panel_swarm.reset_goal_body_height(&dbl_mission);
-                            cx.notify();
-                        });
-                    }
-                })
+        if overview.running_tasks.is_empty() {
+            return card
                 .child(
                     div()
-                        .w(px(28.0))
-                        .h(px(3.0))
-                        .rounded(px(RADIUS_FULL))
-                        .bg(if resizing {
-                            p.accent.default
-                        } else {
-                            p.border.default
-                        }),
-                );
-
-            goal_card = goal_card.child(goal_body).child(resize_handle);
+                        .debug_selector(|| "workspace-swarm-running-empty".to_owned())
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .border_t_1()
+                        .border_color(p.border.subtle)
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("No tasks currently running."),
+                )
+                .into_any_element();
         }
-        col = col.child(goal_card);
 
-        // Collapsible summary card "{done} of {total} tasks done"
-        col = col
-            .child(self.render_overview_summary_card(mission, &tasks, done, total, shell, theme));
+        for task in &overview.running_tasks {
+            card = card.child(render_overview_task_row(
+                OverviewTaskRowKind::Running,
+                mission,
+                task,
+                shell,
+                theme,
+            ));
+        }
 
-        // Collapsible work group / thread card with progress bar + "{done}/{total}" + worker pills
-        col = col.child(
-            div()
-                .debug_selector(|| "workspace-swarm-threads-heading".to_owned())
-                .pt(px(SPACE_1))
-                .text_style(TYPE_BODY_STRONG)
-                .text_color(p.text.primary)
-                .child("Work groups"),
-        );
-        col =
-            col.child(self.render_overview_group_card(mission, &tasks, done, total, shell, theme));
-
-        col.into_any_element()
+        card.into_any_element()
     }
 
     fn render_overview_summary_card(
         &self,
         mission: &WorkspaceSwarmMission,
-        tasks: &[&WorkspaceSwarmMember],
-        done: usize,
-        total: usize,
+        overview: &OverviewModel,
         shell: &WeakEntity<Shell>,
         theme: &Theme,
     ) -> AnyElement {
         let p = theme.palette;
+        let done = overview.done_count;
+        let total = overview.total_count;
         let collapsed = self
             .work_panel_swarm
             .summary_collapsed
             .contains(&mission.id);
         let show_all = self.work_panel_swarm.show_all_tasks.contains(&mission.id);
         let (summary_icon, summary_icon_color, summary_state_key) =
-            summary_header_visual(done, total, tasks, theme);
+            summary_header_visual(done, total, &overview.all_tasks, theme);
 
         let chevron = if collapsed {
             IconName::ChevronDown
@@ -787,7 +877,7 @@ impl Shell {
             return card.into_any_element();
         }
 
-        if tasks.is_empty() {
+        if total == 0 {
             card = card.child(
                 div()
                     .px(px(SPACE_3))
@@ -801,85 +891,47 @@ impl Shell {
             return card.into_any_element();
         }
 
-        let visible_count = if show_all {
-            tasks.len()
-        } else {
-            tasks.len().min(OVERVIEW_COMPACT_LIMIT)
-        };
-        let shell_inspect = shell.clone();
-
-        for member in &tasks[..visible_count] {
-            let task_label = member_task_label(member);
-            let meta = format_member_meta(
-                Some(member_role_label(member.role)),
-                member.kind.as_deref(),
-                member.model.as_deref(),
-                member.effort.as_deref(),
-            );
-            let pill = worker_pill(
-                format!("workspace-swarm-summary-pill-{}", member.id),
-                format!("workspace-swarm-summary-pill-{}", member.id),
-                member,
-                &mission.id,
-                &shell_inspect,
-                theme,
-            );
-            let member_id = member.id.clone();
-            let icon_member_id = member.id.clone();
-            let state_key = member_state_icon_key(member.state);
+        if overview.summary_tasks.is_empty() {
             card = card.child(
                 div()
-                    .debug_selector(move || format!("workspace-swarm-summary-row-{member_id}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_2))
+                    .debug_selector(|| "workspace-swarm-summary-all-running".to_owned())
                     .px(px(SPACE_3))
-                    .py(px(8.0))
+                    .py(px(SPACE_2))
                     .border_t_1()
                     .border_color(p.border.subtle)
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                format!(
-                                    "workspace-swarm-summary-row-icon-{icon_member_id}-{state_key}"
-                                )
-                            })
-                            .flex_none()
-                            .child(member_state_icon(member.state, theme)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_style(TYPE_BODY_SM)
-                                    .text_color(p.text.primary)
-                                    .child(task_label),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_style(TYPE_CAPTION)
-                                    .text_color(p.text.tertiary)
-                                    .child(meta),
-                            ),
-                    )
-                    .child(pill),
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.tertiary)
+                    .child("Active tasks are shown in Running above."),
             );
+            return card.into_any_element();
         }
 
-        if tasks.len() > OVERVIEW_COMPACT_LIMIT {
+        let visible_count = if show_all {
+            overview.summary_tasks.len()
+        } else {
+            overview.summary_tasks.len().min(OVERVIEW_COMPACT_LIMIT)
+        };
+
+        for task in &overview.summary_tasks[..visible_count] {
+            card = card.child(render_overview_task_row(
+                OverviewTaskRowKind::Summary,
+                mission,
+                task,
+                shell,
+                theme,
+            ));
+        }
+
+        if overview.summary_tasks.len() > OVERVIEW_COMPACT_LIMIT {
             let toggle_more = shell.clone();
             let more_mission = mission.id.clone();
             let toggle_label = if show_all {
                 "Show less".to_owned()
             } else {
-                format!("+{} more", tasks.len() - OVERVIEW_COMPACT_LIMIT)
+                format!(
+                    "+{} more",
+                    overview.summary_tasks.len() - OVERVIEW_COMPACT_LIMIT
+                )
             };
             card = card.child(
                 div()
@@ -916,42 +968,107 @@ impl Shell {
         card.into_any_element()
     }
 
-    fn render_overview_group_card(
+    fn render_overview_threads_section(
         &self,
         mission: &WorkspaceSwarmMission,
-        tasks: &[&WorkspaceSwarmMember],
-        done: usize,
-        total: usize,
+        overview: &OverviewModel,
         shell: &WeakEntity<Shell>,
         theme: &Theme,
     ) -> AnyElement {
         let p = theme.palette;
-        let collapsed = self.work_panel_swarm.group_collapsed.contains(&mission.id);
-        let (status_word, dot_color) = match mission.status {
-            WorkspaceSwarmMissionStatus::Active => ("Active", p.accent.r#default),
-            WorkspaceSwarmMissionStatus::Completed => ("Done", p.status.success_fg),
-            WorkspaceSwarmMissionStatus::Closed => (
-                "Closed",
-                if total > 0 && done == total {
-                    p.status.success_fg
-                } else {
-                    p.text.tertiary
-                },
-            ),
-            WorkspaceSwarmMissionStatus::Unknown => ("Pending", p.text.tertiary),
-        };
+        if overview.threads.is_empty() {
+            return div()
+                .debug_selector(|| "workspace-swarm-threads-empty".to_owned())
+                .px(px(SPACE_3))
+                .py(px(SPACE_2))
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child("No execution threads yet.")
+                .into_any_element();
+        }
+
+        let mut wave_counts: BTreeMap<i64, usize> = BTreeMap::new();
+        for thread in &overview.threads {
+            if thread.wave_index != i64::MAX {
+                *wave_counts.entry(thread.wave_index).or_default() += 1;
+            }
+        }
+
+        let mut list = div()
+            .debug_selector(|| "workspace-swarm-threads-list".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2));
+
+        let mut last_wave_header: Option<i64> = None;
+        for (idx, thread) in overview.threads.iter().enumerate() {
+            let parallel_wave = thread.wave_index != i64::MAX
+                && wave_counts.get(&thread.wave_index).copied().unwrap_or(0) > 1;
+            if parallel_wave && last_wave_header != Some(thread.wave_index) {
+                last_wave_header = Some(thread.wave_index);
+                let wave_num = thread.wave_index + 1;
+                let wave_index = thread.wave_index;
+                list = list.child(
+                    div()
+                        .debug_selector(move || format!("workspace-swarm-wave-{wave_index}"))
+                        .pt(px(if idx == 0 { 0.0 } else { SPACE_1 }))
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(format!("Wave {wave_num} · parallel threads")),
+                );
+            }
+            let show_wave_badge = !parallel_wave
+                && thread.wave_index != i64::MAX
+                && !thread.title.to_ascii_lowercase().contains("wave");
+            list = list.child(self.render_overview_thread_card(
+                mission,
+                thread,
+                idx == 0,
+                show_wave_badge,
+                shell,
+                theme,
+            ));
+        }
+
+        list.into_any_element()
+    }
+
+    fn render_overview_thread_card(
+        &self,
+        mission: &WorkspaceSwarmMission,
+        thread: &OverviewThread,
+        is_primary: bool,
+        show_wave_badge: bool,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let collapsed = self.work_panel_swarm.group_collapsed.contains(&thread.id);
+        let total = thread.tasks.len();
+        let done = thread
+            .tasks
+            .iter()
+            .filter(|task| task.status == WorkspaceSwarmTaskStatus::Done)
+            .count();
+
+        let (status_word, dot_color) = thread_status_visual(thread.status, done, total, theme);
         let ratio = if total == 0 {
             0.0
         } else {
             (done as f32 / total as f32).clamp(0.0, 1.0)
         };
-        let bar_color = if mission.status == WorkspaceSwarmMissionStatus::Completed
-            || (total > 0 && done == total)
-        {
-            p.status.success_fg
-        } else {
-            p.accent.r#default
-        };
+        let bar_color =
+            if thread.status == WorkspaceSwarmThreadStatus::Done || (total > 0 && done == total) {
+                p.status.success_fg
+            } else if thread.status == WorkspaceSwarmThreadStatus::Failed {
+                p.status.danger_fg
+            } else {
+                p.accent.r#default
+            };
         let progress_bar = div()
             .debug_selector(|| "workspace-swarm-group-progress".to_owned())
             .w(px(PROGRESS_TRACK_WIDTH))
@@ -973,38 +1090,45 @@ impl Shell {
             IconName::ChevronUp
         };
         let shell_toggle = shell.clone();
-        let toggle_mission = mission.id.clone();
-        let group_title = if mission.title.trim().is_empty() {
-            "Swarm group".to_owned()
-        } else {
-            mission.title.clone()
-        };
+        let toggle_thread_id = thread.id.clone();
+        let selector_thread_id = thread.id.clone();
+        let card_selector_thread_id = thread.id.clone();
 
-        let header = div()
-            .id(format!("workspace-swarm-group-toggle-{}", mission.id))
-            .debug_selector(|| "workspace-swarm-group-toggle".to_owned())
+        let title_row = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(SPACE_2))
-            .px(px(SPACE_3))
-            .py(px(10.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.fill.hover_raised))
-            .on_click(move |_, _, cx| {
-                let _ = shell_toggle.update(cx, |shell, cx| {
-                    if !shell
-                        .work_panel_swarm
-                        .group_collapsed
-                        .remove(&toggle_mission)
-                    {
-                        shell
-                            .work_panel_swarm
-                            .group_collapsed
-                            .insert(toggle_mission.clone());
-                    }
-                    cx.notify();
-                });
+            .when(show_wave_badge, |row| {
+                row.child(
+                    Badge::tag(format!("Wave {}", thread.wave_index + 1)).tone(BadgeTone::Neutral),
+                )
             })
+            .child(
+                div()
+                    .truncate()
+                    .text_style(TYPE_BODY_STRONG)
+                    .text_color(p.text.primary)
+                    .child(thread.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(status_word),
+            );
+
+        let header_content = div()
+            .when(is_primary, |row| {
+                row.debug_selector(|| "workspace-swarm-group-toggle".to_owned())
+            })
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(SPACE_2))
             .child(
                 div()
                     .flex_none()
@@ -1012,28 +1136,7 @@ impl Shell {
                     .rounded(px(RADIUS_FULL))
                     .bg(dot_color),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(SPACE_2))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_style(TYPE_BODY_STRONG)
-                            .text_color(p.text.primary)
-                            .child(group_title),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_style(TYPE_BODY_SM)
-                            .text_color(p.text.secondary)
-                            .child(status_word),
-                    ),
-            )
+            .child(title_row)
             .child(progress_bar)
             .child(
                 div()
@@ -1049,8 +1152,34 @@ impl Shell {
                     .color(p.text.tertiary),
             );
 
+        let header = div()
+            .id(format!("workspace-swarm-group-toggle-{}", thread.id))
+            .debug_selector(move || format!("workspace-swarm-thread-toggle-{selector_thread_id}"))
+            .flex()
+            .items_center()
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    if !shell
+                        .work_panel_swarm
+                        .group_collapsed
+                        .remove(&toggle_thread_id)
+                    {
+                        shell
+                            .work_panel_swarm
+                            .group_collapsed
+                            .insert(toggle_thread_id.clone());
+                    }
+                    cx.notify();
+                });
+            })
+            .child(header_content);
+
         let mut card = div()
-            .debug_selector(|| "workspace-swarm-group".to_owned())
+            .debug_selector(move || format!("workspace-swarm-thread-{card_selector_thread_id}"))
             .flex()
             .flex_col()
             .rounded(px(RADIUS_MD))
@@ -1060,73 +1189,39 @@ impl Shell {
             .overflow_hidden()
             .child(header);
 
-        if collapsed {
-            return card.into_any_element();
-        }
-
-        let shell_inspect = shell.clone();
-        for member in tasks {
-            let row_label = member_task_label(member);
-            let pill = worker_pill(
-                format!("workspace-swarm-group-pill-{}", member.id),
-                format!("workspace-swarm-group-pill-{}", member.id),
-                member,
-                &mission.id,
-                &shell_inspect,
-                theme,
-            );
-            let row_id = member.id.clone();
-            let icon_row_id = member.id.clone();
-            let state_key = member_state_icon_key(member.state);
-            let mut row = div()
-                .id(format!("workspace-swarm-group-task-{}", member.id))
-                .debug_selector(move || format!("workspace-swarm-group-task-{row_id}"))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_2))
-                .px(px(SPACE_3))
-                .py(px(7.0))
-                .border_t_1()
-                .border_color(p.border.subtle)
-                .child(
+        if !collapsed {
+            if thread.tasks.is_empty() {
+                card = card.child(
                     div()
-                        .debug_selector(move || {
-                            format!("workspace-swarm-group-row-icon-{icon_row_id}-{state_key}")
-                        })
-                        .flex_none()
-                        .child(member_state_icon(member.state, theme)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
+                        .px(px(SPACE_3))
+                        .py(px(SPACE_2))
+                        .border_t_1()
+                        .border_color(p.border.subtle)
                         .text_style(TYPE_BODY_SM)
-                        .text_color(p.text.secondary)
-                        .child(row_label),
+                        .text_color(p.text.tertiary)
+                        .child("No tasks assigned to this thread yet."),
                 );
-            if let Some(sid) = member.session_id.clone() {
-                let shell = shell_inspect.clone();
-                let mission_id = mission.id.clone();
-                let member_id = member.id.clone();
-                row = row
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.fill.hover_raised))
-                    .on_click(move |_, _, cx| {
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.inspect_swarm_member(
-                                &mission_id,
-                                member_id.clone(),
-                                Some(sid.clone()),
-                                cx,
-                            );
-                        });
-                    });
+            } else {
+                for task in &thread.tasks {
+                    card = card.child(render_overview_task_row(
+                        OverviewTaskRowKind::ThreadChild,
+                        mission,
+                        task,
+                        shell,
+                        theme,
+                    ));
+                }
             }
-            card = card.child(row.child(pill));
         }
 
-        card.into_any_element()
+        if is_primary {
+            div()
+                .debug_selector(|| "workspace-swarm-group".to_owned())
+                .child(card)
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
     fn render_members_tab(
@@ -1716,6 +1811,573 @@ fn ordered_members(snapshot: &WorkspaceSwarmSnapshot) -> Vec<WorkspaceSwarmMembe
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewTaskRowKind {
+    Running,
+    Summary,
+    ThreadChild,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverviewTask {
+    id: String,
+    thread_id: Option<String>,
+    title: String,
+    status: WorkspaceSwarmTaskStatus,
+    member: Option<WorkspaceSwarmMember>,
+    ordinal: i64,
+    created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverviewThread {
+    id: String,
+    title: String,
+    wave_index: i64,
+    status: WorkspaceSwarmThreadStatus,
+    tasks: Vec<OverviewTask>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverviewModel {
+    all_tasks: Vec<OverviewTask>,
+    running_tasks: Vec<OverviewTask>,
+    summary_tasks: Vec<OverviewTask>,
+    threads: Vec<OverviewThread>,
+    done_count: usize,
+    total_count: usize,
+}
+
+fn overview_goal_text(mission: &WorkspaceSwarmMission) -> String {
+    let goal = mission.goal.trim();
+    if !goal.is_empty() {
+        return goal.to_owned();
+    }
+    let title = mission.title.trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    "No initial goal recorded.".to_owned()
+}
+
+fn task_status_from_member_state(state: WorkspaceSwarmMemberState) -> WorkspaceSwarmTaskStatus {
+    match state {
+        WorkspaceSwarmMemberState::Done => WorkspaceSwarmTaskStatus::Done,
+        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake => {
+            WorkspaceSwarmTaskStatus::Running
+        }
+        WorkspaceSwarmMemberState::Waiting => WorkspaceSwarmTaskStatus::Pending,
+        WorkspaceSwarmMemberState::Killed => WorkspaceSwarmTaskStatus::Failed,
+        WorkspaceSwarmMemberState::Stopped
+        | WorkspaceSwarmMemberState::Sleeping
+        | WorkspaceSwarmMemberState::Unknown => WorkspaceSwarmTaskStatus::Cancelled,
+    }
+}
+
+fn is_task_running_now(task: &OverviewTask) -> bool {
+    match task.status {
+        WorkspaceSwarmTaskStatus::Done
+        | WorkspaceSwarmTaskStatus::Failed
+        | WorkspaceSwarmTaskStatus::Cancelled => false,
+        WorkspaceSwarmTaskStatus::Running => match task.member.as_ref() {
+            Some(member) => matches!(
+                member.state,
+                WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake
+            ),
+            None => true,
+        },
+        WorkspaceSwarmTaskStatus::Pending | WorkspaceSwarmTaskStatus::Unknown => {
+            task.member.as_ref().is_some_and(|member| {
+                matches!(
+                    member.state,
+                    WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake
+                )
+            })
+        }
+    }
+}
+
+fn derive_thread_status(
+    tasks: &[OverviewTask],
+    mission_status: WorkspaceSwarmMissionStatus,
+) -> WorkspaceSwarmThreadStatus {
+    if tasks.is_empty() {
+        return match mission_status {
+            WorkspaceSwarmMissionStatus::Active => WorkspaceSwarmThreadStatus::Running,
+            WorkspaceSwarmMissionStatus::Completed => WorkspaceSwarmThreadStatus::Done,
+            WorkspaceSwarmMissionStatus::Closed => WorkspaceSwarmThreadStatus::Cancelled,
+            WorkspaceSwarmMissionStatus::Unknown => WorkspaceSwarmThreadStatus::Pending,
+        };
+    }
+    let has_running = tasks.iter().any(is_task_running_now)
+        || tasks
+            .iter()
+            .any(|t| t.status == WorkspaceSwarmTaskStatus::Running);
+    let has_pending = tasks
+        .iter()
+        .any(|t| t.status == WorkspaceSwarmTaskStatus::Pending);
+    let has_failed = tasks
+        .iter()
+        .any(|t| t.status == WorkspaceSwarmTaskStatus::Failed);
+    let has_done = tasks
+        .iter()
+        .any(|t| t.status == WorkspaceSwarmTaskStatus::Done);
+    let all_cancelled = tasks
+        .iter()
+        .all(|t| t.status == WorkspaceSwarmTaskStatus::Cancelled);
+
+    if has_running {
+        WorkspaceSwarmThreadStatus::Running
+    } else if has_pending {
+        if has_done || has_failed {
+            WorkspaceSwarmThreadStatus::Running
+        } else {
+            WorkspaceSwarmThreadStatus::Pending
+        }
+    } else if has_failed {
+        WorkspaceSwarmThreadStatus::Failed
+    } else if all_cancelled {
+        WorkspaceSwarmThreadStatus::Cancelled
+    } else {
+        WorkspaceSwarmThreadStatus::Done
+    }
+}
+
+fn find_member_by_name<'a>(
+    members: &'a [WorkspaceSwarmMember],
+    member_name: &str,
+) -> Option<&'a WorkspaceSwarmMember> {
+    let needle = member_name.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    members.iter().find(|m| m.name.eq_ignore_ascii_case(needle))
+}
+
+fn build_overview_model(snapshot: &WorkspaceSwarmSnapshot) -> OverviewModel {
+    let workers = worker_tasks(&snapshot.members);
+    let has_structured = !snapshot.tasks.is_empty() || !snapshot.threads.is_empty();
+
+    let (all_tasks, threads) = if has_structured {
+        let mut sorted_tasks: Vec<&WorkspaceSwarmTask> = snapshot.tasks.iter().collect();
+        sorted_tasks.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut represented_members: BTreeSet<String> = BTreeSet::new();
+        let mut tasks: Vec<OverviewTask> = sorted_tasks
+            .into_iter()
+            .map(|task| {
+                let member = task
+                    .member_name
+                    .as_deref()
+                    .and_then(|name| find_member_by_name(&snapshot.members, name))
+                    .cloned();
+                if let Some(ref m) = member {
+                    represented_members.insert(m.name.to_ascii_lowercase());
+                } else if let Some(ref name) = task.member_name {
+                    let normalized = name.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() {
+                        represented_members.insert(normalized);
+                    }
+                }
+                let title = if !task.title.trim().is_empty() {
+                    task.title.trim().to_owned()
+                } else if let Some(ref m) = member {
+                    member_task_label(m)
+                } else {
+                    "Untitled task".to_owned()
+                };
+                OverviewTask {
+                    id: task.id.clone(),
+                    thread_id: task.thread_id.clone(),
+                    title,
+                    status: task.status,
+                    member,
+                    ordinal: task.ordinal,
+                    created_at_ms: task.created_at_ms,
+                }
+            })
+            .collect();
+
+        // Include any unrepresented workers (for partially synced missions) without dropping rows.
+        let base_ordinal = tasks.iter().map(|t| t.ordinal).max().unwrap_or(-1) + 1;
+        for (offset, member) in workers.iter().enumerate() {
+            if !represented_members.contains(&member.name.to_ascii_lowercase()) {
+                tasks.push(OverviewTask {
+                    id: member.id.clone(),
+                    thread_id: None,
+                    title: member_task_label(member),
+                    status: task_status_from_member_state(member.state),
+                    member: Some((*member).clone()),
+                    ordinal: base_ordinal + offset as i64,
+                    created_at_ms: member.created_at_ms,
+                });
+            }
+        }
+
+        let mut sorted_threads: Vec<&WorkspaceSwarmThread> = snapshot.threads.iter().collect();
+        sorted_threads.sort_by(|a, b| {
+            a.wave_index
+                .cmp(&b.wave_index)
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let known_thread_ids: BTreeSet<&str> =
+            sorted_threads.iter().map(|t| t.id.as_str()).collect();
+        let mut tasks_by_thread: BTreeMap<String, Vec<OverviewTask>> = BTreeMap::new();
+        let mut orphan_tasks: Vec<OverviewTask> = Vec::new();
+        for task in &tasks {
+            if let Some(ref tid) = task.thread_id
+                && known_thread_ids.contains(tid.as_str())
+            {
+                tasks_by_thread
+                    .entry(tid.clone())
+                    .or_default()
+                    .push(task.clone());
+            } else {
+                orphan_tasks.push(task.clone());
+            }
+        }
+
+        let mut overview_threads: Vec<OverviewThread> = sorted_threads
+            .into_iter()
+            .map(|thread| {
+                let child_tasks = tasks_by_thread.remove(&thread.id).unwrap_or_default();
+                let status = if thread.status == WorkspaceSwarmThreadStatus::Unknown {
+                    derive_thread_status(&child_tasks, snapshot.mission.status)
+                } else {
+                    thread.status
+                };
+                OverviewThread {
+                    id: thread.id.clone(),
+                    title: if thread.title.trim().is_empty() {
+                        format!("Wave {}", thread.wave_index + 1)
+                    } else {
+                        thread.title.trim().to_owned()
+                    },
+                    wave_index: thread.wave_index,
+                    status,
+                    tasks: child_tasks,
+                }
+            })
+            .collect();
+
+        if !orphan_tasks.is_empty() {
+            let (id, title, wave_index) = if overview_threads.is_empty() {
+                (
+                    format!("{}:wave-0", snapshot.mission.id),
+                    "Wave 1".to_owned(),
+                    0,
+                )
+            } else {
+                (
+                    format!("{}:unassigned", snapshot.mission.id),
+                    "Unassigned".to_owned(),
+                    i64::MAX,
+                )
+            };
+            let status = derive_thread_status(&orphan_tasks, snapshot.mission.status);
+            overview_threads.push(OverviewThread {
+                id,
+                title,
+                wave_index,
+                status,
+                tasks: orphan_tasks,
+            });
+        }
+
+        (tasks, overview_threads)
+    } else {
+        // Deterministic fallback for historical missions that predate migration 0251.
+        let tasks: Vec<OverviewTask> = workers
+            .iter()
+            .enumerate()
+            .map(|(idx, member)| OverviewTask {
+                id: member.id.clone(),
+                thread_id: Some(snapshot.mission.id.clone()),
+                title: member_task_label(member),
+                status: task_status_from_member_state(member.state),
+                member: Some((*member).clone()),
+                ordinal: idx as i64,
+                created_at_ms: member.created_at_ms,
+            })
+            .collect();
+        let threads =
+            if tasks.is_empty() && snapshot.mission.status != WorkspaceSwarmMissionStatus::Active {
+                Vec::new()
+            } else {
+                let status = derive_thread_status(&tasks, snapshot.mission.status);
+                vec![OverviewThread {
+                    id: snapshot.mission.id.clone(),
+                    title: "Wave 1".to_owned(),
+                    wave_index: 0,
+                    status,
+                    tasks: tasks.clone(),
+                }]
+            };
+        (tasks, threads)
+    };
+
+    let done_count = all_tasks
+        .iter()
+        .filter(|task| task.status == WorkspaceSwarmTaskStatus::Done)
+        .count();
+    let total_count = all_tasks.len();
+
+    let mut running_tasks = Vec::new();
+    let mut settled_tasks = Vec::new();
+    let mut pending_tasks = Vec::new();
+
+    for task in &all_tasks {
+        if is_task_running_now(task) {
+            running_tasks.push(task.clone());
+        } else if matches!(
+            task.status,
+            WorkspaceSwarmTaskStatus::Done
+                | WorkspaceSwarmTaskStatus::Failed
+                | WorkspaceSwarmTaskStatus::Cancelled
+        ) {
+            settled_tasks.push(task.clone());
+        } else {
+            pending_tasks.push(task.clone());
+        }
+    }
+
+    let mut summary_tasks = settled_tasks;
+    summary_tasks.extend(pending_tasks);
+
+    OverviewModel {
+        all_tasks,
+        running_tasks,
+        summary_tasks,
+        threads,
+        done_count,
+        total_count,
+    }
+}
+
+fn task_visual(
+    task: &OverviewTask,
+    theme: &Theme,
+) -> (IconName, massorca_ui::tokens::Color, &'static str) {
+    let p = theme.palette;
+    match task.status {
+        WorkspaceSwarmTaskStatus::Done => (IconName::CircleCheck, p.status.success_fg, "done"),
+        WorkspaceSwarmTaskStatus::Failed => (IconName::CircleAlert, p.status.danger_fg, "error"),
+        WorkspaceSwarmTaskStatus::Running => match task.member.as_ref().map(|m| m.state) {
+            Some(WorkspaceSwarmMemberState::Waiting) => {
+                (IconName::Clock, p.status.warning_fg, "waiting")
+            }
+            Some(WorkspaceSwarmMemberState::Killed) => {
+                (IconName::CircleAlert, p.status.danger_fg, "error")
+            }
+            _ => (IconName::CircleDot, p.accent.fg, "working"),
+        },
+        WorkspaceSwarmTaskStatus::Pending => match task.member.as_ref().map(|m| m.state) {
+            Some(WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake) => {
+                (IconName::CircleDot, p.accent.fg, "working")
+            }
+            Some(WorkspaceSwarmMemberState::Waiting) => {
+                (IconName::Clock, p.status.warning_fg, "waiting")
+            }
+            _ => (IconName::CircleDashed, p.text.tertiary, "pending"),
+        },
+        WorkspaceSwarmTaskStatus::Cancelled | WorkspaceSwarmTaskStatus::Unknown => {
+            (IconName::Circle, p.text.tertiary, "stopped")
+        }
+    }
+}
+
+fn task_status_label(status: WorkspaceSwarmTaskStatus) -> &'static str {
+    match status {
+        WorkspaceSwarmTaskStatus::Pending => "Pending",
+        WorkspaceSwarmTaskStatus::Running => "Running",
+        WorkspaceSwarmTaskStatus::Done => "Done",
+        WorkspaceSwarmTaskStatus::Failed => "Failed",
+        WorkspaceSwarmTaskStatus::Cancelled => "Cancelled",
+        WorkspaceSwarmTaskStatus::Unknown => "Pending",
+    }
+}
+
+fn thread_status_visual(
+    status: WorkspaceSwarmThreadStatus,
+    done: usize,
+    total: usize,
+    theme: &Theme,
+) -> (&'static str, massorca_ui::tokens::Color) {
+    let p = theme.palette;
+    match status {
+        WorkspaceSwarmThreadStatus::Running => ("Active", p.accent.r#default),
+        WorkspaceSwarmThreadStatus::Done => ("Done", p.status.success_fg),
+        WorkspaceSwarmThreadStatus::Failed => ("Failed", p.status.danger_fg),
+        WorkspaceSwarmThreadStatus::Cancelled => (
+            "Closed",
+            if total > 0 && done == total {
+                p.status.success_fg
+            } else {
+                p.text.tertiary
+            },
+        ),
+        WorkspaceSwarmThreadStatus::Pending | WorkspaceSwarmThreadStatus::Unknown => {
+            ("Pending", p.text.tertiary)
+        }
+    }
+}
+
+fn render_overview_task_row(
+    kind: OverviewTaskRowKind,
+    mission: &WorkspaceSwarmMission,
+    task: &OverviewTask,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let (icon, icon_color, state_key) = task_visual(task, theme);
+    let task_id = task.id.clone();
+    let icon_task_id = task.id.clone();
+
+    let (row_id, row_selector, icon_selector, pill_prefix, py_pad) = match kind {
+        OverviewTaskRowKind::Running => (
+            format!("workspace-swarm-running-row-{}", task.id),
+            format!("workspace-swarm-running-row-{task_id}"),
+            format!("workspace-swarm-running-row-icon-{icon_task_id}-{state_key}"),
+            "running",
+            8.0,
+        ),
+        OverviewTaskRowKind::Summary => (
+            format!("workspace-swarm-summary-row-{}", task.id),
+            format!("workspace-swarm-summary-row-{task_id}"),
+            format!("workspace-swarm-summary-row-icon-{icon_task_id}-{state_key}"),
+            "summary",
+            8.0,
+        ),
+        OverviewTaskRowKind::ThreadChild => (
+            format!("workspace-swarm-group-task-{}", task.id),
+            format!("workspace-swarm-group-task-{task_id}"),
+            format!("workspace-swarm-group-row-icon-{icon_task_id}-{state_key}"),
+            "group",
+            7.0,
+        ),
+    };
+
+    let trailing = if let Some(ref member) = task.member {
+        worker_pill(
+            format!("workspace-swarm-{pill_prefix}-pill-{}", task.id),
+            format!("workspace-swarm-{pill_prefix}-pill-{}", task.id),
+            member,
+            &mission.id,
+            shell,
+            theme,
+        )
+    } else {
+        let tone = match task.status {
+            WorkspaceSwarmTaskStatus::Done => BadgeTone::Success,
+            WorkspaceSwarmTaskStatus::Running => BadgeTone::Accent,
+            WorkspaceSwarmTaskStatus::Failed => BadgeTone::Danger,
+            WorkspaceSwarmTaskStatus::Pending
+            | WorkspaceSwarmTaskStatus::Cancelled
+            | WorkspaceSwarmTaskStatus::Unknown => BadgeTone::Neutral,
+        };
+        Badge::tag(task_status_label(task.status))
+            .tone(tone)
+            .into_any_element()
+    };
+
+    let text_col = match kind {
+        OverviewTaskRowKind::Running | OverviewTaskRowKind::Summary => {
+            let meta = match task.member.as_ref() {
+                Some(member) => {
+                    let base = format_member_meta(
+                        Some(member_role_label(member.role)),
+                        member.kind.as_deref(),
+                        member.model.as_deref(),
+                        member.effort.as_deref(),
+                    );
+                    if member.state == WorkspaceSwarmMemberState::Waiting {
+                        format!("{base} · Waiting")
+                    } else {
+                        base
+                    }
+                }
+                None => task_status_label(task.status).to_owned(),
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.primary)
+                        .child(task.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(meta),
+                )
+        }
+        OverviewTaskRowKind::ThreadChild => div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.secondary)
+            .child(task.title.clone()),
+    };
+
+    let mut row = div()
+        .id(row_id)
+        .debug_selector(move || row_selector.clone())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(py_pad))
+        .border_t_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .debug_selector(move || icon_selector.clone())
+                .flex_none()
+                .child(Icon::new(icon).size(IconSize::Small).color(icon_color)),
+        )
+        .child(text_col);
+
+    if let Some(member) = task.member.as_ref()
+        && let Some(sid) = member.session_id.clone()
+    {
+        let shell = shell.clone();
+        let mission_id = mission.id.clone();
+        let member_id = member.id.clone();
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.inspect_swarm_member(
+                        &mission_id,
+                        member_id.clone(),
+                        Some(sid.clone()),
+                        cx,
+                    );
+                });
+            });
+    }
+
+    row.child(trailing).into_any_element()
+}
+
 fn worker_tasks(members: &[WorkspaceSwarmMember]) -> Vec<&WorkspaceSwarmMember> {
     let mut tasks: Vec<&WorkspaceSwarmMember> = members
         .iter()
@@ -1755,16 +2417,23 @@ fn member_task_label(member: &WorkspaceSwarmMember) -> String {
 fn summary_header_visual(
     done: usize,
     total: usize,
-    tasks: &[&WorkspaceSwarmMember],
+    tasks: &[OverviewTask],
     theme: &Theme,
 ) -> (IconName, massorca_ui::tokens::Color, &'static str) {
     let p = theme.palette;
-    let has_failed = tasks
-        .iter()
-        .any(|m| m.state == WorkspaceSwarmMemberState::Killed);
-    let has_working = tasks
-        .iter()
-        .any(|m| m.state == WorkspaceSwarmMemberState::Working);
+    let has_failed = tasks.iter().any(|t| {
+        t.status == WorkspaceSwarmTaskStatus::Failed
+            || t.member
+                .as_ref()
+                .is_some_and(|m| m.state == WorkspaceSwarmMemberState::Killed)
+    });
+    let has_working = tasks.iter().any(is_task_running_now);
+    let has_waiting = tasks.iter().any(|t| {
+        t.status == WorkspaceSwarmTaskStatus::Pending
+            || t.member
+                .as_ref()
+                .is_some_and(|m| m.state == WorkspaceSwarmMemberState::Waiting)
+    });
 
     if total > 0 && done == total {
         (IconName::CircleCheck, p.status.success_fg, "done")
@@ -1772,40 +2441,11 @@ fn summary_header_visual(
         (IconName::CircleAlert, p.status.danger_fg, "error")
     } else if has_working {
         (IconName::LoaderCircle, p.accent.fg, "working")
+    } else if has_waiting {
+        (IconName::Clock, p.status.warning_fg, "waiting")
     } else {
         (IconName::CircleDashed, p.text.tertiary, "idle")
     }
-}
-
-fn member_state_icon_key(state: WorkspaceSwarmMemberState) -> &'static str {
-    match state {
-        WorkspaceSwarmMemberState::Done => "done",
-        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake => "working",
-        WorkspaceSwarmMemberState::Waiting => "waiting",
-        WorkspaceSwarmMemberState::Killed => "error",
-        WorkspaceSwarmMemberState::Stopped
-        | WorkspaceSwarmMemberState::Sleeping
-        | WorkspaceSwarmMemberState::Unknown => "stopped",
-    }
-}
-
-fn member_state_icon(state: WorkspaceSwarmMemberState, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    let (icon, color) = match state {
-        WorkspaceSwarmMemberState::Done => (IconName::CircleCheck, p.status.success_fg),
-        WorkspaceSwarmMemberState::Working | WorkspaceSwarmMemberState::Awake => {
-            (IconName::CircleDot, p.accent.fg)
-        }
-        WorkspaceSwarmMemberState::Waiting => (IconName::Clock, p.status.warning_fg),
-        WorkspaceSwarmMemberState::Killed => (IconName::CircleAlert, p.status.danger_fg),
-        WorkspaceSwarmMemberState::Stopped
-        | WorkspaceSwarmMemberState::Sleeping
-        | WorkspaceSwarmMemberState::Unknown => (IconName::Circle, p.text.tertiary),
-    };
-    Icon::new(icon)
-        .size(IconSize::Small)
-        .color(color)
-        .into_any_element()
 }
 
 fn mission_status_badge(status: WorkspaceSwarmMissionStatus) -> (&'static str, BadgeTone) {
@@ -1981,7 +2621,8 @@ mod tests {
     use massorca_protocol::methods::workspace_swarm::{
         WorkspaceSwarmMember, WorkspaceSwarmMemberRole, WorkspaceSwarmMemberState,
         WorkspaceSwarmMessage, WorkspaceSwarmMission, WorkspaceSwarmMissionStatus,
-        WorkspaceSwarmSnapshot,
+        WorkspaceSwarmSnapshot, WorkspaceSwarmTask, WorkspaceSwarmTaskStatus, WorkspaceSwarmThread,
+        WorkspaceSwarmThreadStatus,
     };
 
     fn sample_snapshot(member_count: usize) -> WorkspaceSwarmSnapshot {
@@ -2242,12 +2883,22 @@ mod tests {
         let (_probe, probe_cx) = cx.add_window_view(|_, _| SwarmPanelProbe { shell: shell_weak });
         draw(probe_cx);
 
-        // Default tab is Overview: goal header, summary card, work group, and task rows render.
+        // Default tab is Overview: 4 sections (Goal, Running, Tasks done, Threads) render without duplicating Running in Tasks done.
         assert!(probe_cx.debug_bounds("workspace-swarm-panel").is_some());
         assert!(probe_cx.debug_bounds("workspace-swarm-overview").is_some());
         assert!(
             probe_cx
                 .debug_bounds("workspace-swarm-goal-header")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-overview-running")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-running-row-mem-w2")
                 .is_some()
         );
         assert!(
@@ -2260,6 +2911,12 @@ mod tests {
             probe_cx
                 .debug_bounds("workspace-swarm-summary-row-mem-w1")
                 .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w2")
+                .is_none(),
+            "active Running worker must not be duplicated inside Tasks done"
         );
 
         // Collapse and re-expand the summary card.
@@ -2366,7 +3023,7 @@ mod tests {
         rig.updates
             .send(StoreUpdate::AgentsResync(vec![coord]))
             .expect("agents");
-        let mut snap = sample_snapshot(8);
+        let mut snap = sample_snapshot(10);
         snap.messages.clear();
         snap.head_seq = 0;
         rig.updates
@@ -2402,7 +3059,7 @@ mod tests {
         let (_probe, probe_cx) = cx.add_window_view(|_, _| Probe { shell: shell_weak });
         draw(probe_cx);
 
-        // Overview pagination shows 6 summary rows and "+2 more" toggle.
+        // Overview pagination shows 6 summary rows (4 Done + 2 Waiting) and "+1 more" for the 7th non-running row.
         assert!(
             probe_cx
                 .debug_bounds("workspace-swarm-summary-row-mem-w6")
@@ -2410,21 +3067,27 @@ mod tests {
         );
         assert!(
             probe_cx
-                .debug_bounds("workspace-swarm-summary-row-mem-w7")
+                .debug_bounds("workspace-swarm-summary-row-mem-w9")
                 .is_none()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-mem-w2")
+                .is_none(),
+            "active Running worker must not appear in Tasks done"
         );
         click(probe_cx, "workspace-swarm-show-more");
         draw(probe_cx);
         assert!(
             probe_cx
-                .debug_bounds("workspace-swarm-summary-row-mem-w8")
+                .debug_bounds("workspace-swarm-summary-row-mem-w9")
                 .is_some()
         );
         click(probe_cx, "workspace-swarm-show-more");
         draw(probe_cx);
         assert!(
             probe_cx
-                .debug_bounds("workspace-swarm-summary-row-mem-w7")
+                .debug_bounds("workspace-swarm-summary-row-mem-w9")
                 .is_none()
         );
 
@@ -2869,6 +3532,492 @@ mod tests {
         assert_eq!(
             f32::from(reset_bounds.size.height),
             GOAL_BODY_DEFAULT_HEIGHT
+        );
+    }
+
+    #[test]
+    fn overview_model_consumes_structured_threads_and_tasks_with_historical_fallback() {
+        let mut snap = sample_snapshot(3);
+        snap.threads = vec![
+            WorkspaceSwarmThread {
+                id: "th-w1".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Verify".to_owned(),
+                wave_index: 1,
+                status: WorkspaceSwarmThreadStatus::Pending,
+                created_at_ms: 30,
+                updated_at_ms: 30,
+            },
+            WorkspaceSwarmThread {
+                id: "th-b".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Frontend".to_owned(),
+                wave_index: 0,
+                status: WorkspaceSwarmThreadStatus::Running,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmThread {
+                id: "th-a".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Backend".to_owned(),
+                wave_index: 0,
+                status: WorkspaceSwarmThreadStatus::Done,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+            },
+        ];
+        snap.tasks = vec![
+            WorkspaceSwarmTask {
+                id: "tk-pend".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-w1".to_owned()),
+                member_name: None,
+                title: "Run final integration suite".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Pending,
+                ordinal: 3,
+                created_at_ms: 40,
+                updated_at_ms: 40,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-wait".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-b".to_owned()),
+                member_name: Some("worker-3".to_owned()),
+                title: "Audit API contract".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Running,
+                ordinal: 2,
+                created_at_ms: 30,
+                updated_at_ms: 30,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-run".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-b".to_owned()),
+                member_name: Some("worker-2".to_owned()),
+                title: "Build Overview UI".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Running,
+                ordinal: 1,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-done".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-a".to_owned()),
+                member_name: Some("worker-1".to_owned()),
+                title: "Add 0251 migration".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Done,
+                ordinal: 0,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+            },
+        ];
+
+        let model = build_overview_model(&snap);
+        assert_eq!(model.done_count, 1);
+        assert_eq!(model.total_count, 4);
+
+        // Running contains ONLY actively running task (tk-run), never waiting/pending/done.
+        let running_ids: Vec<&str> = model.running_tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(running_ids, vec!["tk-run"]);
+
+        // Tasks done shows settled + waiting/pending, never duplicating tk-run.
+        let summary_ids: Vec<&str> = model.summary_tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(summary_ids, vec!["tk-done", "tk-wait", "tk-pend"]);
+
+        // Threads are ordered by (wave_index, created_at_ms, id) with child tasks in ordinal order.
+        let thread_ids: Vec<&str> = model.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(thread_ids, vec!["th-a", "th-b", "th-w1"]);
+        assert_eq!(
+            model.threads[1]
+                .tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tk-run", "tk-wait"]
+        );
+
+        // Historical fallback when threads & tasks are empty synthesizes Wave 1 without repeating mission.title.
+        let legacy = sample_snapshot(3);
+        let fallback = build_overview_model(&legacy);
+        assert_eq!(fallback.done_count, 1);
+        assert_eq!(fallback.total_count, 3);
+        assert_eq!(
+            fallback
+                .running_tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mem-w2"]
+        );
+        assert_eq!(
+            fallback
+                .summary_tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mem-w1", "mem-w3"]
+        );
+        assert_eq!(fallback.threads.len(), 1);
+        assert_eq!(fallback.threads[0].title, "Wave 1");
+        assert_ne!(fallback.threads[0].title, legacy.mission.title);
+    }
+
+    #[test]
+    fn summary_header_visual_reflects_waiting_working_error_done_and_idle() {
+        let theme = Theme::new(massorca_ui::Appearance::Dark);
+        let mk_task =
+            |id: &str,
+             status: WorkspaceSwarmTaskStatus,
+             member_state: Option<WorkspaceSwarmMemberState>| OverviewTask {
+                id: id.to_owned(),
+                thread_id: Some("th-1".to_owned()),
+                title: format!("Task {id}"),
+                status,
+                member: member_state.map(|state| WorkspaceSwarmMember {
+                    id: format!("mem-{id}"),
+                    mission_id: "m1".to_owned(),
+                    name: format!("worker-{id}"),
+                    role: WorkspaceSwarmMemberRole::Worker,
+                    session_id: Some(format!("s-{id}")),
+                    kind: Some("codex".to_owned()),
+                    model: None,
+                    effort: None,
+                    task_title: None,
+                    state,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                }),
+                ordinal: 0,
+                created_at_ms: 1,
+            };
+
+        let waiting_tasks = vec![
+            mk_task(
+                "1",
+                WorkspaceSwarmTaskStatus::Done,
+                Some(WorkspaceSwarmMemberState::Done),
+            ),
+            mk_task(
+                "2",
+                WorkspaceSwarmTaskStatus::Running,
+                Some(WorkspaceSwarmMemberState::Waiting),
+            ),
+        ];
+        let (icon, _, key) = summary_header_visual(1, 2, &waiting_tasks, &theme);
+        assert_eq!(icon, IconName::Clock);
+        assert_eq!(key, "waiting");
+
+        let pending_tasks = vec![
+            mk_task(
+                "1",
+                WorkspaceSwarmTaskStatus::Done,
+                Some(WorkspaceSwarmMemberState::Done),
+            ),
+            mk_task("2", WorkspaceSwarmTaskStatus::Pending, None),
+        ];
+        let (icon, _, key) = summary_header_visual(1, 2, &pending_tasks, &theme);
+        assert_eq!(icon, IconName::Clock);
+        assert_eq!(key, "waiting");
+
+        let working_tasks = vec![
+            mk_task(
+                "1",
+                WorkspaceSwarmTaskStatus::Done,
+                Some(WorkspaceSwarmMemberState::Done),
+            ),
+            mk_task(
+                "2",
+                WorkspaceSwarmTaskStatus::Running,
+                Some(WorkspaceSwarmMemberState::Working),
+            ),
+        ];
+        let (icon, _, key) = summary_header_visual(1, 2, &working_tasks, &theme);
+        assert_eq!(icon, IconName::LoaderCircle);
+        assert_eq!(key, "working");
+
+        let failed_tasks = vec![
+            mk_task(
+                "1",
+                WorkspaceSwarmTaskStatus::Done,
+                Some(WorkspaceSwarmMemberState::Done),
+            ),
+            mk_task(
+                "2",
+                WorkspaceSwarmTaskStatus::Failed,
+                Some(WorkspaceSwarmMemberState::Killed),
+            ),
+        ];
+        let (icon, _, key) = summary_header_visual(1, 2, &failed_tasks, &theme);
+        assert_eq!(icon, IconName::CircleAlert);
+        assert_eq!(key, "error");
+
+        let done_tasks = vec![mk_task(
+            "1",
+            WorkspaceSwarmTaskStatus::Done,
+            Some(WorkspaceSwarmMemberState::Done),
+        )];
+        let (icon, _, key) = summary_header_visual(1, 1, &done_tasks, &theme);
+        assert_eq!(icon, IconName::CircleCheck);
+        assert_eq!(key, "done");
+
+        let idle_tasks = vec![mk_task(
+            "1",
+            WorkspaceSwarmTaskStatus::Cancelled,
+            Some(WorkspaceSwarmMemberState::Stopped),
+        )];
+        let (icon, _, key) = summary_header_visual(0, 1, &idle_tasks, &theme);
+        assert_eq!(icon, IconName::CircleDashed);
+        assert_eq!(key, "idle");
+    }
+
+    #[gpui::test]
+    fn overview_renders_four_sections_structured_waves_waiting_state_and_clickable_rows(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord]))
+            .expect("agents");
+
+        let mut snap = sample_snapshot(3);
+        snap.threads = vec![
+            WorkspaceSwarmThread {
+                id: "th-a".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Backend".to_owned(),
+                wave_index: 0,
+                status: WorkspaceSwarmThreadStatus::Done,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmThread {
+                id: "th-b".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Frontend".to_owned(),
+                wave_index: 0,
+                status: WorkspaceSwarmThreadStatus::Running,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmThread {
+                id: "th-c".to_owned(),
+                mission_id: "m1".to_owned(),
+                title: "Verification".to_owned(),
+                wave_index: 1,
+                status: WorkspaceSwarmThreadStatus::Pending,
+                created_at_ms: 30,
+                updated_at_ms: 30,
+            },
+        ];
+        snap.tasks = vec![
+            WorkspaceSwarmTask {
+                id: "tk-done".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-a".to_owned()),
+                member_name: Some("worker-1".to_owned()),
+                title: "Add 0251 schema".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Done,
+                ordinal: 0,
+                created_at_ms: 10,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-run".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-b".to_owned()),
+                member_name: Some("worker-2".to_owned()),
+                title: "Render Overview sections".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Running,
+                ordinal: 1,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-wait".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-b".to_owned()),
+                member_name: Some("worker-3".to_owned()),
+                title: "Verify Overview diff".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Running,
+                ordinal: 2,
+                created_at_ms: 30,
+                updated_at_ms: 30,
+            },
+            WorkspaceSwarmTask {
+                id: "tk-pend".to_owned(),
+                mission_id: "m1".to_owned(),
+                thread_id: Some("th-c".to_owned()),
+                member_name: None,
+                title: "Ship final wave".to_owned(),
+                status: WorkspaceSwarmTaskStatus::Pending,
+                ordinal: 3,
+                created_at_ms: 40,
+                updated_at_ms: 40,
+            },
+        ];
+
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(snap.clone()),
+            })
+            .expect("swarm");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+        });
+        cx.run_until_parked();
+
+        struct Probe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
+                let panel = self
+                    .shell
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", shell_weak, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| Probe { shell: shell_weak });
+        draw(probe_cx);
+
+        // All 4 sections render: Goal, Running, Tasks done, Threads (including parallel wave-0 lane header).
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-goal-header")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-overview-running")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-running-count-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-running-row-tk-run")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-count-1-of-4")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-icon-working")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-tk-done")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-tk-wait")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-tk-pend")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-row-tk-run")
+                .is_none()
+        );
+        assert!(probe_cx.debug_bounds("workspace-swarm-wave-0").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-thread-th-a")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-thread-th-b")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-thread-th-c")
+                .is_some()
+        );
+
+        // Clicking a summary row opens the member inspect drawer directly.
+        click(probe_cx, "workspace-swarm-summary-row-tk-done");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-inspect-drawer")
+                .is_some()
+        );
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert_eq!(shell.work_panel_swarm.inspecting_for("m1"), Some("mem-w1"));
+        });
+
+        // Back -> Overview -> clicking a Running row inspects worker-2.
+        click(probe_cx, "button:workspace-swarm-inspect-back");
+        click(probe_cx, "segment-label-0");
+        draw(probe_cx);
+        click(probe_cx, "workspace-swarm-running-row-tk-run");
+        draw(probe_cx);
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert_eq!(shell.work_panel_swarm.inspecting_for("m1"), Some("mem-w2"));
+        });
+
+        // Back -> Overview -> clicking a Thread child row inspects worker-3.
+        click(probe_cx, "button:workspace-swarm-inspect-back");
+        click(probe_cx, "segment-label-0");
+        draw(probe_cx);
+        click(probe_cx, "workspace-swarm-group-task-tk-wait");
+        draw(probe_cx);
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert_eq!(shell.work_panel_swarm.inspecting_for("m1"), Some("mem-w3"));
+        });
+
+        // Return to Overview and transition worker-2 to Waiting -> summary header shows Waiting icon & Running is empty.
+        click(probe_cx, "button:workspace-swarm-inspect-back");
+        click(probe_cx, "segment-label-0");
+        for member in &mut snap.members {
+            if member.id == "mem-w2" {
+                member.state = WorkspaceSwarmMemberState::Waiting;
+            }
+        }
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(snap),
+            })
+            .expect("waiting swarm");
+        probe_cx.run_until_parked();
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-running-empty")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-summary-icon-waiting")
+                .is_some()
         );
     }
 }
