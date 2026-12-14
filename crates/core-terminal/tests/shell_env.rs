@@ -278,6 +278,36 @@ fn default_shell_fails_when_no_powershell_exists() {
     assert!(default_shell(&env).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn default_shell_skips_windows_apps_pwsh_alias_and_falls_back_to_powershell() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let windows_apps = dir.path().join("Microsoft").join("WindowsApps");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&windows_apps).expect("create WindowsApps dir");
+    std::fs::create_dir_all(&bin).expect("create bin dir");
+    std::fs::write(windows_apps.join("pwsh.exe"), b"").expect("write pwsh alias stub");
+    let powershell = bin.join("powershell.exe");
+    std::fs::write(&powershell, b"").expect("write powershell stub");
+    let env = EnvSnapshot::from_pairs([("PATH", path_value(&[&windows_apps, &bin]))]);
+    assert_eq!(default_shell(&env).expect("shell"), powershell);
+}
+
+#[cfg(windows)]
+#[test]
+fn default_shell_skips_windows_apps_pwsh_alias_for_real_pwsh_later_on_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let windows_apps = dir.path().join("Microsoft").join("WindowsApps");
+    let pwsh7 = dir.path().join("pwsh7");
+    std::fs::create_dir_all(&windows_apps).expect("create WindowsApps dir");
+    std::fs::create_dir_all(&pwsh7).expect("create pwsh7 dir");
+    std::fs::write(windows_apps.join("pwsh.exe"), b"").expect("write pwsh alias stub");
+    let real_pwsh = pwsh7.join("pwsh.exe");
+    std::fs::write(&real_pwsh, b"").expect("write real pwsh stub");
+    let env = EnvSnapshot::from_pairs([("PATH", path_value(&[&windows_apps, &pwsh7]))]);
+    assert_eq!(default_shell(&env).expect("shell"), real_pwsh);
+}
+
 #[cfg(not(windows))]
 #[test]
 fn default_shell_falls_back_when_shell_is_relative() {

@@ -77,13 +77,17 @@ pub enum ShellError {
 }
 
 /// The program a terminal starts when the client names none (0032).
-/// Windows: `pwsh.exe`, then `powershell.exe` on `PATH`, then Windows PowerShell under `SystemRoot`.
+/// Windows: `pwsh.exe`, then `powershell.exe` on `PATH` (skipping Microsoft Store App Execution Aliases under
+/// `Microsoft\WindowsApps`, which fail `CreateProcessW` under ConPTY with `os error 26`), then Windows PowerShell under
+/// `SystemRoot`.
 /// Unix: `$SHELL` when it is an absolute executable, then `/bin/zsh`, `/bin/bash`, `/bin/sh`.
 pub fn default_shell(env: &EnvSnapshot) -> Result<PathBuf, ShellError> {
     #[cfg(windows)]
     {
         for name in ["pwsh.exe", "powershell.exe"] {
-            if let Some(path) = resolve_program(name, env).filter(|path| path.is_absolute()) {
+            if let Some(path) = resolve_program_matching(name, env, |path| {
+                path.is_absolute() && !is_windows_apps_alias(path)
+            }) {
                 return Ok(path);
             }
         }
@@ -118,18 +122,44 @@ pub fn default_shell(env: &EnvSnapshot) -> Result<PathBuf, ShellError> {
 /// Finds the file a program name refers to. A name with a separator is taken as a path;
 /// a bare name is searched in `PATH`, with `PATHEXT` extensions on Windows when it has none.
 pub fn resolve_program(name: &str, env: &EnvSnapshot) -> Option<PathBuf> {
+    resolve_program_matching(name, env, |_| true)
+}
+
+fn resolve_program_matching(
+    name: &str,
+    env: &EnvSnapshot,
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
     if Path::new(name).is_absolute() || has_separator(name) {
         let path = Path::new(name);
-        return is_file(path).then(|| path.to_path_buf());
+        return (is_file(path) && accept(path)).then(|| path.to_path_buf());
     }
     let search_path = env.get("PATH")?;
     let candidates = candidate_names(name, env);
     std::env::split_paths(search_path)
         .flat_map(|dir| candidates.iter().map(move |candidate| dir.join(candidate)))
-        .find(|path| is_file(path))
+        .find(|path| is_file(path) && accept(path))
+}
+
+/// Windows Store App Execution Aliases (`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`) are
+/// `IO_REPARSE_TAG_APPEXECLINK` reparse points that fail `CreateProcessW` under ConPTY with
+/// `ERROR_NOT_DOS_DISK` (`os error 26`).
+#[cfg(windows)]
+fn is_windows_apps_alias(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut parts = parent.components().rev();
+    let Some(std::path::Component::Normal(last)) = parts.next() else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(prev)) = parts.next() else {
+        return false;
+    };
+    last.eq_ignore_ascii_case("WindowsApps") && prev.eq_ignore_ascii_case("Microsoft")
 }
 
 fn has_separator(name: &str) -> bool {
