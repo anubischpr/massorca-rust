@@ -1,9 +1,9 @@
 //! Caret movement, atomic inline mention navigation/deletion, the clipboard and the owner's
 //! history keys of the multi-line text area.
 
-use gpui::{ClipboardItem, Context, Window, point};
+use gpui::{ClipboardEntry, ClipboardItem, Context, Window, point};
 
-use super::{TextArea, TextAreaEvent};
+use super::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::components::text_editing::input::{self, InputHost};
 use crate::components::text_editing::{TextBuffer, normalize_line_breaks};
 
@@ -292,9 +292,36 @@ impl TextArea {
     }
 
     pub(super) fn paste_text(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if !self.editable() {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let has_external_paths = item.entries().iter().any(
+            |entry| matches!(entry, ClipboardEntry::ExternalPaths(paths) if !paths.0.is_empty()),
+        );
+        if has_external_paths {
+            cx.emit(TextAreaEvent::Key(TextAreaKey::PasteExternalPaths));
+            return;
+        }
+        let has_image = item
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, ClipboardEntry::Image(_)));
+        let text: String = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::String(s) => Some(s.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !text.is_empty() {
             let text = normalize_line_breaks(&text);
             self.edit(window, cx, |buffer| buffer.insert(&text));
+        } else if has_image {
+            cx.emit(TextAreaEvent::Key(TextAreaKey::PasteImage));
         }
     }
 }

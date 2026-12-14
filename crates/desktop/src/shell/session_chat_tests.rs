@@ -369,7 +369,7 @@ fn the_chat_composer_hides_attach_and_the_model_chip_until_the_service_offers_th
     let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
 
     assert!(cx.debug_bounds("composer-primary").is_some());
-    assert!(cx.debug_bounds("composer-attach").is_none());
+    assert!(cx.debug_bounds("composer-attach").is_some());
     assert!(cx.debug_bounds("model-picker-trigger").is_none());
 }
 

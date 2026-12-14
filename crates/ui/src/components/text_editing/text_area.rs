@@ -85,6 +85,10 @@ pub enum TextAreaKey {
     Down,
     /// Tab while `intercept_menu_keys` is enabled.
     Tab,
+    /// Paste was invoked when the clipboard contains an image entry.
+    PasteImage,
+    /// Paste was invoked when the clipboard contains external file paths.
+    PasteExternalPaths,
 }
 
 /// What a [`TextArea`] emits; subscribe with `cx.subscribe`.
@@ -958,6 +962,42 @@ mod tests {
         assert_eq!(
             area.read_with(cx, |a, _| a.inline_mentions()[0].range.clone()),
             11..16
+        );
+    }
+
+    #[gpui::test]
+    fn paste_image_and_external_paths_emit_dedicated_events_without_mutating_text(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ClipboardEntry, ExternalPaths, Image, ImageFormat};
+        use std::path::PathBuf;
+
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).with_text("hello"));
+        let events = record_events(&area, cx);
+        focus_and_draw(&area, cx);
+
+        let img = Image {
+            format: ImageFormat::Png,
+            bytes: vec![1, 2, 3, 4],
+            id: 42,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_image(&img));
+        cx.simulate_keystrokes("secondary-v");
+        assert_eq!(text_of(&area, cx), "hello");
+        assert_eq!(
+            *events.borrow(),
+            vec![TextAreaEvent::Key(TextAreaKey::PasteImage)]
+        );
+
+        events.borrow_mut().clear();
+        let paths = ExternalPaths(vec![PathBuf::from("/tmp/example.png")].into());
+        cx.write_to_clipboard(ClipboardItem::from(ClipboardEntry::ExternalPaths(paths)));
+        cx.simulate_keystrokes("secondary-v");
+        assert_eq!(text_of(&area, cx), "hello");
+        assert_eq!(
+            *events.borrow(),
+            vec![TextAreaEvent::Key(TextAreaKey::PasteExternalPaths)]
         );
     }
 }

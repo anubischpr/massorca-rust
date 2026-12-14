@@ -8,13 +8,15 @@ pub mod policy;
 
 mod chrome;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, SharedString,
-    Subscription, Task, Window, actions,
+    AnyElement, App, AppContext, ClipboardEntry, Context, Entity, EventEmitter, FocusHandle, Image,
+    ImageSource, SharedString, Subscription, Task, Window, actions,
 };
 
 use crate::components::agent_icon::AgentKind;
@@ -75,6 +77,71 @@ pub struct Attachment {
     pub name: SharedString,
 }
 
+/// Optional visual thumbnail and metadata shown on a pending attachment chip.
+#[derive(Clone)]
+pub struct AttachmentPreview {
+    image: Option<Arc<Image>>,
+    pub width: u32,
+    pub height: u32,
+    pub detail: Option<SharedString>,
+}
+
+impl AttachmentPreview {
+    /// Creates an image attachment preview from a GPUI image and its pixel dimensions.
+    pub fn image(image: Arc<Image>, width: u32, height: u32, detail: Option<SharedString>) -> Self {
+        Self {
+            image: Some(image),
+            width,
+            height,
+            detail,
+        }
+    }
+
+    /// Creates a non-image file attachment preview carrying optional metadata such as file size.
+    pub fn file(detail: Option<SharedString>) -> Self {
+        Self {
+            image: None,
+            width: 0,
+            height: 0,
+            detail,
+        }
+    }
+
+    /// Returns a cloneable [`ImageSource`] when this attachment has an image thumbnail.
+    pub fn image_source(&self) -> Option<ImageSource> {
+        self.image
+            .as_ref()
+            .map(|image| ImageSource::from(Arc::clone(image)))
+    }
+}
+
+impl std::fmt::Debug for AttachmentPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentPreview")
+            .field("has_image", &self.image.is_some())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("detail", &self.detail)
+            .finish()
+    }
+}
+
+impl PartialEq for AttachmentPreview {
+    fn eq(&self, other: &Self) -> bool {
+        let same_image = match (&self.image, &other.image) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.bytes() == b.bytes(),
+            (None, None) => true,
+            _ => false,
+        };
+        same_image
+            && self.width == other.width
+            && self.height == other.height
+            && self.detail == other.detail
+    }
+}
+
+impl Eq for AttachmentPreview {}
+
 /// What the composer reports to its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerEvent {
@@ -130,6 +197,7 @@ pub struct Composer {
     text: Entity<TextArea>,
     picker: Entity<ModelPicker>,
     attachments: Vec<Attachment>,
+    attachment_previews: HashMap<u64, AttachmentPreview>,
     annotations: Vec<ElementAnnotation>,
     next_annotation_id: u64,
     editing_annotation: Option<(u64, Entity<TextField>, Subscription)>,
@@ -233,6 +301,7 @@ impl Composer {
             text,
             picker,
             attachments: Vec::new(),
+            attachment_previews: HashMap::new(),
             annotations: Vec::new(),
             next_annotation_id: 1,
             editing_annotation: None,
@@ -749,6 +818,7 @@ impl Composer {
                 || self.send_unavailable.is_some()
                 || self.no_agents_installed(cx),
             text_empty: area.text().is_empty()
+                && self.attachments.is_empty()
                 && self.mention_chips.is_empty()
                 && self.annotations.is_empty()
                 && !self.sends_empty,
@@ -791,6 +861,30 @@ impl Composer {
             TextAreaEvent::Key(TextAreaKey::Tab) => {
                 if self.mention_menu_open() && !self.mention_suggestions.is_empty() {
                     self.pick_mention(self.mention_active, cx);
+                }
+            }
+            TextAreaEvent::Key(TextAreaKey::PasteImage) => {
+                if self.attach_offered && self.disabled_reason.is_none() {
+                    cx.emit(ComposerEvent::PasteFromClipboard);
+                }
+            }
+            TextAreaEvent::Key(TextAreaKey::PasteExternalPaths) => {
+                if self.attach_offered
+                    && self.disabled_reason.is_none()
+                    && let Some(item) = cx.read_from_clipboard()
+                {
+                    let paths: Vec<PathBuf> = item
+                        .entries()
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            ClipboardEntry::ExternalPaths(paths) => Some(paths.0.iter().cloned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    if !paths.is_empty() {
+                        cx.emit(ComposerEvent::DroppedFiles(paths));
+                    }
                 }
             }
             TextAreaEvent::HistoryPrevious => {
@@ -930,6 +1024,7 @@ impl Composer {
     fn submit(&mut self, queue: bool, cx: &mut Context<Self>) {
         let raw_text = self.draft(cx);
         if raw_text.trim().is_empty()
+            && self.attachments.is_empty()
             && self.mention_chips.is_empty()
             && self.annotations.is_empty()
             && !self.sends_empty
@@ -2739,6 +2834,83 @@ mod tests {
         assert!(
             cx.debug_bounds("composer-annotation-editor-preview")
                 .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn paste_image_and_external_paths_forward_to_composer_events_and_render_preview_chips(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
+        use std::sync::Arc;
+
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        let img = Image::from_bytes(ImageFormat::Png, TINY_PNG.to_vec());
+        cx.write_to_clipboard(ClipboardItem::new_image(&img));
+        cx.simulate_keystrokes("secondary-v");
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), vec![ComposerEvent::PasteFromClipboard]);
+
+        events.borrow_mut().clear();
+        let pasted_path = PathBuf::from("/tmp/diagram.png");
+        cx.write_to_clipboard(ClipboardItem::from(ClipboardEntry::ExternalPaths(
+            ExternalPaths(vec![pasted_path.clone()].into()),
+        )));
+        cx.simulate_keystrokes("secondary-v");
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![ComposerEvent::DroppedFiles(vec![pasted_path])]
+        );
+        assert_eq!(draft_of(&composer, cx), "");
+
+        // Setting an attachment with an image preview enables Send even with an empty draft
+        // and renders a thumbnail chip with a removable button.
+        let mut previews = HashMap::new();
+        previews.insert(
+            7,
+            AttachmentPreview::image(Arc::new(img), 1, 1, Some(SharedString::from("67 B"))),
+        );
+        composer.update(cx, |c, cx| {
+            c.set_attachments(
+                vec![Attachment {
+                    id: 7,
+                    name: "pasted-image-1.png".into(),
+                }],
+                cx,
+            );
+            c.set_attachment_previews(previews, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("composer-attachment-chip-7").is_some());
+        assert!(cx.debug_bounds("composer-attachment-thumb-7").is_some());
+        assert_eq!(
+            composer.read_with(cx, |c, cx| c.primary_action(cx)),
+            PrimaryAction::Send
+        );
+
+        let remove = cx
+            .debug_bounds("chip-remove-7")
+            .expect("remove button drawn")
+            .center();
+        cx.simulate_click(remove, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .contains(&ComposerEvent::RemoveAttachment(7))
         );
     }
 }

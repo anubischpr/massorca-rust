@@ -816,6 +816,18 @@ impl Shell {
                                 composer.update(cx, |_, cx| cx.notify());
                                 cx.notify();
                             }
+                            ComposerEvent::AttachFiles => {
+                                shell.attach_start_files(&workspace, composer.clone(), cx);
+                            }
+                            ComposerEvent::PasteFromClipboard => {
+                                shell.attach_start_clipboard(&workspace, &composer, cx);
+                            }
+                            ComposerEvent::DroppedFiles(paths) => {
+                                shell.attach_start_paths(&workspace, paths, &composer, cx);
+                            }
+                            ComposerEvent::RemoveAttachment(id) => {
+                                shell.remove_start_attachment(&workspace, *id, &composer, cx);
+                            }
                             ComposerEvent::MentionQuery(query) => {
                                 let target = if workspace == HOME_START {
                                     super::composer_mentions::ComposerMentionTarget::HomeStart
@@ -1057,6 +1069,23 @@ impl Shell {
         };
         let options = self.chosen_options(&composer, cx);
         let grid = self.start_grid(cx);
+        let pending_attachments = self.take_pending_start_attachments(workspace);
+        if !pending_attachments.is_empty() {
+            let root = self.workspace_root_for_id(workspace, cx);
+            if let Err(reason) = super::composer_attachments::stage_attachments_into_or_fallback(
+                &pending_attachments,
+                root.as_deref(),
+            ) {
+                self.restore_pending_start_attachments(
+                    workspace,
+                    pending_attachments,
+                    &composer,
+                    cx,
+                );
+                return refuse_send(prompt, &composer, reason, cx);
+            }
+            composer.update(cx, |composer, cx| composer.set_attachments(Vec::new(), cx));
+        }
         let params = start_params(
             Some(workspace),
             &kind.id,
@@ -1070,11 +1099,20 @@ impl Shell {
             workspace: workspace.to_owned(),
             kind_name: kind.name,
         });
+        let workspace_key = workspace.to_owned();
         let prompt = prompt.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let answer = service.start_session(params, chat).await;
             let _ = shell.update(cx, |shell, cx| {
+                if answer.is_err() && !pending_attachments.is_empty() {
+                    shell.restore_pending_start_attachments(
+                        &workspace_key,
+                        pending_attachments,
+                        &composer,
+                        cx,
+                    );
+                }
                 shell.finish_start(&prompt, composer, answer, cx);
             });
         })
@@ -1478,5 +1516,92 @@ mod tests {
         assert_eq!(home_kind.id, "claude");
         assert_eq!(home_mode.as_deref(), Some("bypassPermissions"));
         assert!(script.next().is_none());
+    }
+
+    #[gpui::test]
+    fn start_page_and_home_create_wire_clipboard_bmp_drop_remove_and_staging(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ClipboardItem, Image, ImageFormat};
+        use std::io::Cursor;
+
+        let (shell, updates, mut script, cx) = setup_shell(cx);
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        let mut ws = workspace("w1", "p1", "fix-login", 1);
+        ws.path = ws_dir.path().to_string_lossy().into_owned();
+        updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha")],
+                workspaces: vec![ws],
+            })
+            .expect("store listens");
+        cx.run_until_parked();
+
+        // Build a 4x4 BMP image (simulating Windows Win+Shift+S / PrintScreen CF_DIB).
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            4,
+            4,
+            image::Rgba([20, 120, 220, 255]),
+        ));
+        let mut bmp = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .expect("encode bmp");
+        let gpui_bmp = Image::from_bytes(ImageFormat::Bmp, bmp);
+
+        // 1. `+ Create` (`HOME_START`) supports paste, drop, preview chips, and remove.
+        let home_composer = shell.update(cx, |shell, cx| shell.start_composer(HOME_START, cx));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&gpui_bmp)));
+        home_composer.update(cx, |_, cx| cx.emit(ComposerEvent::PasteFromClipboard));
+        cx.run_until_parked();
+
+        let (count, first_id, first_name, has_preview) = home_composer.read_with(cx, |c, _| {
+            let atts = c.attachments();
+            let first = atts.first().cloned();
+            let preview = first
+                .as_ref()
+                .and_then(|a| c.attachment_preview(a.id))
+                .and_then(|p| p.image_source())
+                .is_some();
+            (
+                atts.len(),
+                first.as_ref().map(|a| a.id).unwrap_or(0),
+                first.map(|a| a.name.to_string()).unwrap_or_default(),
+                preview,
+            )
+        });
+        assert_eq!(count, 1);
+        assert!(first_name.ends_with(".png"));
+        assert!(has_preview);
+
+        home_composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::RemoveAttachment(first_id))
+        });
+        cx.run_until_parked();
+        assert_eq!(home_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+
+        // 2. Workspace start page stages pending attachments into `<workspace_root>/.massorca/attachments/` on send.
+        let ws_composer = shell.update(cx, |shell, cx| shell.start_composer("w1", cx));
+        let ext_dir = tempfile::tempdir().expect("external tempdir");
+        let ext_file = ext_dir.path().join("brief.md");
+        std::fs::write(&ext_file, b"# Brief").expect("write brief");
+        ws_composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::DroppedFiles(vec![ext_file]));
+            cx.emit(ComposerEvent::PasteFromClipboard);
+        });
+        cx.run_until_parked();
+        assert_eq!(ws_composer.read_with(cx, |c, _| c.attachments().len()), 2);
+
+        ws_composer.update(cx, |_, cx| cx.emit(ComposerEvent::Send("go".to_owned())));
+        cx.run_until_parked();
+        assert_eq!(ws_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+        let staged_dir = ws_dir.path().join(".massorca").join("attachments");
+        let staged_entries: Vec<_> = std::fs::read_dir(&staged_dir)
+            .expect("staged dir exists")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(staged_entries.len(), 2);
+
+        // Consume the started command cleanly.
+        let _ = script.next();
     }
 }

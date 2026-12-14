@@ -2,9 +2,11 @@
 //! access buttons, the status lines, and the layout that holds them (Composer.md, the session
 //! body: placeholder, bottom row, primary button, status lines).
 
+use std::collections::HashMap;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
     Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
     deferred, div, img, point, px, relative,
@@ -14,7 +16,10 @@ use super::policy::{
     ElementAnnotation, MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name,
     visible_attachments,
 };
-use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
+use super::{
+    AccessMode, Attachment, AttachmentPreview, Composer, ComposerEvent, KEY_CONTEXT,
+    OpenModelPicker,
+};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize};
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
@@ -228,6 +233,95 @@ impl Render for ElementAnnotationTooltip {
     }
 }
 
+/// Rich visual hover tooltip for an attached image chip.
+struct AttachmentImageTooltip {
+    name: SharedString,
+    source: ImageSource,
+    width: u32,
+    height: u32,
+    detail: Option<SharedString>,
+}
+
+impl Render for AttachmentImageTooltip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let (draw_w, draw_h) = if self.width > 0 && self.height > 0 {
+            fit_preview_size(
+                self.width,
+                self.height,
+                TOOLTIP_PREVIEW_MAX_W,
+                TOOLTIP_PREVIEW_MAX_H,
+            )
+        } else {
+            (180.0, TOOLTIP_PREVIEW_MAX_H)
+        };
+        let meta = match (self.width > 0 && self.height > 0, self.detail.as_ref()) {
+            (true, Some(detail)) => Some(format!("{}×{} · {detail}", self.width, self.height)),
+            (true, None) => Some(format!("{}×{}", self.width, self.height)),
+            (false, Some(detail)) => Some(detail.to_string()),
+            (false, None) => None,
+        };
+        overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
+            .id("composer-attachment-tooltip")
+            .debug_selector(|| "composer-attachment-tooltip".to_owned())
+            .role(Role::Tooltip)
+            .aria_label(self.name.clone())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .w(px(280.0))
+            .max_w(px(280.0))
+            .p(px(SPACE_2))
+            .child(
+                div()
+                    .debug_selector(|| "composer-attachment-tooltip-preview".to_owned())
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(SPACE_1))
+                    .rounded(px(RADIUS_MD))
+                    .bg(p.surface.canvas)
+                    .border_1()
+                    .border_color(p.border.subtle)
+                    .child(
+                        img(self.source.clone())
+                            .w(px(draw_w))
+                            .h(px(draw_h))
+                            .max_w(px(TOOLTIP_PREVIEW_MAX_W))
+                            .max_h(px(TOOLTIP_PREVIEW_MAX_H))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_LABEL)
+                            .text_color(p.text.primary)
+                            .child(self.name.clone()),
+                    )
+                    .when_some(meta, |row, meta| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(meta),
+                        )
+                    }),
+            )
+    }
+}
+
 struct ChipSpec {
     key: (&'static str, usize),
     group_name: SharedString,
@@ -330,9 +424,31 @@ impl Composer {
         self.voice_unavailable.as_ref()
     }
 
+    /// Returns the pending attachment chips currently shown by the composer.
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
     pub fn set_attachments(&mut self, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         self.attachments = attachments;
+        self.attachment_previews
+            .retain(|id, _| self.attachments.iter().any(|item| item.id == *id));
         cx.notify();
+    }
+
+    /// Updates optional visual thumbnails and metadata keyed by attachment id.
+    pub fn set_attachment_previews(
+        &mut self,
+        previews: HashMap<u64, AttachmentPreview>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_previews = previews;
+        cx.notify();
+    }
+
+    /// Returns the registered preview for attachment `id`, if any.
+    pub fn attachment_preview(&self, id: u64) -> Option<&AttachmentPreview> {
+        self.attachment_previews.get(&id)
     }
 
     /// Replaces the access modes and selects `selected`, or the first mode when it is out of range. An empty list
@@ -581,22 +697,70 @@ impl Composer {
         let p = cx.theme().palette;
         let id = attachment.id;
         let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
-        self.removable_chip(
+        let preview = self.attachment_preview(id).cloned();
+        let leading =
+            if let Some(source) = preview.as_ref().and_then(AttachmentPreview::image_source) {
+                div()
+                    .debug_selector(move || format!("composer-attachment-thumb-{id}"))
+                    .flex_none()
+                    .size(px(18.0))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.border.subtle)
+                    .child(img(source).size(px(18.0)).object_fit(ObjectFit::Cover))
+                    .into_any_element()
+            } else {
+                file_icon::file_glyph(&attachment.name, &p)
+            };
+        let chip = self.removable_chip(
             ChipSpec {
                 key: ("composer-chip-focus", id as usize),
                 group_name: format!("composer-chip-{id}").into(),
                 remove_selector: format!("chip-remove-{id}"),
-                leading: Icon::new(IconName::File)
-                    .size(IconSize::Small)
-                    .color(p.text.secondary)
-                    .into_any_element(),
+                leading,
                 label,
                 remove_label: "Remove attachment",
             },
             move |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)),
             window,
             cx,
-        )
+        );
+        let full_name = attachment.name.clone();
+        let detail = preview.as_ref().and_then(|item| item.detail.clone());
+        let wrapped = div()
+            .id(("composer-attachment-chip", id as usize))
+            .debug_selector(move || format!("composer-attachment-chip-{id}"))
+            .tooltip_show_delay(DURATION_TOOLTIP_DELAY);
+        if let Some(preview) = preview
+            && let Some(source) = preview.image_source()
+        {
+            wrapped
+                .tooltip(move |_, cx| {
+                    let name = full_name.clone();
+                    let source = source.clone();
+                    let detail = detail.clone();
+                    cx.new(|_| AttachmentImageTooltip {
+                        name,
+                        source,
+                        width: preview.width,
+                        height: preview.height,
+                        detail,
+                    })
+                    .into()
+                })
+                .child(chip)
+                .into_any_element()
+        } else {
+            let tip = match detail {
+                Some(detail) => format!("{full_name} ({detail})"),
+                None => full_name.to_string(),
+            };
+            wrapped
+                .tooltip(tooltip_view(Tooltip::new(tip)))
+                .child(chip)
+                .into_any_element()
+        }
     }
 
     fn annotation_chip(

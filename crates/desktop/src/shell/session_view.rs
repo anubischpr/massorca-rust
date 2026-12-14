@@ -16,7 +16,7 @@ use gpui::{
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
-    AgentSession, AgentSetModeParams, QueuedPrompt,
+    AgentSession, AgentSetModeParams, PromptAttachment, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatAnnotationComment,
@@ -115,6 +115,7 @@ pub(super) struct SessionComposer {
     /// Whether the composer was built to queue; it is built again when the service's answer changes.
     queueing: bool,
     chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
+    attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
     _events: Subscription,
     _dock_events: Subscription,
 }
@@ -1085,16 +1086,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
         let queueing = self.store.read(cx).state().agent_queues.is_some();
-        let (draft, annotations, prev_chat_context) = match self.session_composers.get(session) {
-            Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
-            Some(kept) => (
-                Some(kept.entity.read(cx).draft(cx)),
-                kept.entity.read(cx).element_annotations().to_vec(),
-                kept.chat_context.borrow().clone(),
-            ),
-            None => (None, Vec::new(), None),
-        };
-        let built = self.build_session_composer(session, queueing, cx);
+        let (draft, annotations, prev_chat_context, prev_attachments) =
+            match self.session_composers.get(session) {
+                Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
+                Some(kept) => (
+                    Some(kept.entity.read(cx).draft(cx)),
+                    kept.entity.read(cx).element_annotations().to_vec(),
+                    kept.chat_context.borrow().clone(),
+                    kept.attachments.clone(),
+                ),
+                None => (
+                    None,
+                    Vec::new(),
+                    None,
+                    Rc::new(RefCell::new(
+                        super::composer_attachments::PendingComposerAttachments::default(),
+                    )),
+                ),
+            };
+        let built = self.build_session_composer(session, queueing, prev_attachments, cx);
         if let Some(prev) = prev_chat_context {
             *built.chat_context.borrow_mut() = Some(prev);
         }
@@ -1108,6 +1118,12 @@ impl Shell {
                 composer.set_element_annotations(annotations, cx);
             });
         }
+        if !built.attachments.borrow().is_empty() {
+            built
+                .attachments
+                .borrow()
+                .sync_to_composer(&built.entity, cx);
+        }
         let entity = built.entity.clone();
         self.session_composers.insert(session.to_owned(), built);
         entity
@@ -1117,6 +1133,7 @@ impl Shell {
         &mut self,
         session: &str,
         queueing: bool,
+        attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
         cx: &mut Context<Self>,
     ) -> SessionComposer {
         let id = session.to_owned();
@@ -1131,10 +1148,11 @@ impl Shell {
         let entity = cx.new(|cx| {
             Composer::new(picker, Vec::new(), cx)
                 .voice_unavailable(VOICE_LATER)
-                .attach(false)
+                .attach(true)
                 .model_picker(false)
                 .queueing(queueing)
         });
+        let event_attachments = attachments.clone();
         let events = cx.subscribe(
             &entity,
             move |shell, composer, event: &ComposerEvent, cx| match event {
@@ -1154,6 +1172,23 @@ impl Shell {
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),
+                ComposerEvent::AttachFiles => {
+                    shell.attach_bucket_files(event_attachments.clone(), composer.clone(), cx);
+                }
+                ComposerEvent::PasteFromClipboard => {
+                    Shell::attach_bucket_clipboard(&event_attachments, &composer, cx);
+                }
+                ComposerEvent::DroppedFiles(paths) => {
+                    Shell::attach_bucket_paths(&event_attachments, paths, &composer, cx);
+                }
+                ComposerEvent::RemoveAttachment(attachment_id) => {
+                    Shell::remove_bucket_attachment(
+                        &event_attachments,
+                        *attachment_id,
+                        &composer,
+                        cx,
+                    );
+                }
                 ComposerEvent::MentionQuery(query) => {
                     let target =
                         super::composer_mentions::ComposerMentionTarget::Session(id.clone());
@@ -1177,6 +1212,7 @@ impl Shell {
             dock,
             queueing,
             chat_context: Rc::new(RefCell::new(None)),
+            attachments,
             _events: events,
             _dock_events: dock_events,
         }
@@ -1267,6 +1303,30 @@ impl Shell {
         (display_text, Some(wire_prompt), structured)
     }
 
+    fn stage_session_attachments(
+        &self,
+        session: &str,
+        cx: &App,
+    ) -> Result<Vec<PromptAttachment>, String> {
+        let pending = self
+            .session_composers
+            .get(session)
+            .map(|entry| entry.attachments.borrow().items().to_vec())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.workspace_root_for_session(session, cx);
+        let paths = super::composer_attachments::stage_attachments_into_or_fallback(
+            &pending,
+            root.as_deref(),
+        )?;
+        Ok(paths
+            .into_iter()
+            .map(|path| PromptAttachment { path })
+            .collect())
+    }
+
     /// Types the draft into the session. The draft stays, read-only, until the service accepts the prompt.
     pub(super) fn send_prompt(
         &mut self,
@@ -1275,6 +1335,15 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let attachments = match self.stage_session_attachments(session, cx) {
+            Ok(list) => list,
+            Err(reason) => {
+                composer.update(cx, |composer, cx| {
+                    composer.set_error(Some(reason.into()), cx)
+                });
+                return;
+            }
+        };
         let reply_to = self.pending_reply_ref(session, cx);
         let (display_text, wire_prompt, annotations) =
             self.prepare_prompt_payload(text, &composer, cx);
@@ -1285,7 +1354,7 @@ impl Shell {
             session: session.to_owned(),
             text: display_text,
             force: false,
-            attachments: Vec::new(),
+            attachments,
             reply_to,
             wire_prompt,
             annotations,
@@ -1313,12 +1382,19 @@ impl Shell {
         self.session_calls.remove(session);
         if answer.is_ok() {
             self.clear_session_chat_context(session, cx);
+            if let Some(entry) = self.session_composers.get(session) {
+                entry.attachments.borrow_mut().clear();
+            }
         }
+        let clear_attachments = answer.is_ok();
         composer.update(cx, |composer, cx| match answer {
             Ok(_) => {
                 composer.set_disabled_reason(None, cx);
                 composer.set_error(None, cx);
                 composer.set_draft("", cx);
+                if clear_attachments {
+                    composer.set_attachments(Vec::new(), cx);
+                }
             }
             Err(refusal) => composer.set_error(Some(refusal.sentence().into()), cx),
         });
@@ -1333,6 +1409,15 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let attachments = match self.stage_session_attachments(session, cx) {
+            Ok(list) => list,
+            Err(reason) => {
+                composer.update(cx, |composer, cx| {
+                    composer.set_error(Some(reason.into()), cx)
+                });
+                return;
+            }
+        };
         let reply_to = self.pending_reply_ref(session, cx);
         let (display_text, wire_prompt, annotations) =
             self.prepare_prompt_payload(text, &composer, cx);
@@ -1343,7 +1428,7 @@ impl Shell {
             session: session.to_owned(),
             text: display_text,
             request_id: None,
-            attachments: Vec::new(),
+            attachments,
             reply_to,
             wire_prompt,
             annotations,
@@ -2311,5 +2396,99 @@ mod tests {
         let terms = composer_terms(&session, false, Some(SessionCall::Stopping));
         assert!(terms.busy, "the run ends when the service says so");
         assert_eq!(terms.reason, None);
+    }
+
+    #[gpui::test]
+    fn session_composer_attaches_clipboard_bmp_and_dropped_files_and_stages_for_prompt(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::session_view_tests::{chat_s1, draw, kind, session_rig};
+        use crate::service::fixtures::{project, workspace};
+        use crate::service::{Command, StoreUpdate};
+        use gpui::{ClipboardItem, Image, ImageFormat};
+        use massorca_protocol::methods::agents::{PromptReceipt, ReceiptKind};
+        use std::io::Cursor;
+
+        let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        let mut ws = workspace("w1", "p1", "fix-login", 1);
+        ws.path = ws_dir.path().to_string_lossy().into_owned();
+        rig.updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha")],
+                workspaces: vec![ws],
+            })
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+
+        assert!(cx.debug_bounds("composer-attach").is_some());
+
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            4,
+            4,
+            image::Rgba([240, 80, 40, 255]),
+        ));
+        let mut bmp = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+            .expect("encode bmp");
+        let gpui_bmp = Image::from_bytes(ImageFormat::Bmp, bmp);
+
+        let ext_dir = tempfile::tempdir().expect("external tempdir");
+        let ext_file = ext_dir.path().join("notes.txt");
+        std::fs::write(&ext_file, b"session attachment").expect("write external txt");
+
+        let composer = rig
+            .shell
+            .update(cx, |shell, cx| shell.session_composer("s1", cx));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&gpui_bmp)));
+        composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::PasteFromClipboard);
+            cx.emit(ComposerEvent::DroppedFiles(vec![ext_file]));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 2);
+
+        // Drain Watch command emitted during session open.
+        while matches!(
+            rig.script.next(),
+            Some(Command::Chat(crate::service::ChatCommand::Watch { .. }))
+        ) {}
+
+        composer.update(cx, |_, cx| {
+            cx.emit(ComposerEvent::Send("check this".to_owned()))
+        });
+        cx.run_until_parked();
+
+        let (sent_params, reply) = match rig.script.next() {
+            Some(Command::AgentPrompt { params, reply }) => (params, reply),
+            Some(_) => panic!("expected AgentPrompt"),
+            None => panic!("expected AgentPrompt, got None"),
+        };
+        assert_eq!(sent_params.text, "check this");
+        assert_eq!(sent_params.attachments.len(), 2);
+        assert!(
+            sent_params.attachments[0]
+                .path
+                .starts_with(".massorca/attachments/")
+        );
+        assert!(sent_params.attachments[0].path.ends_with(".png"));
+        assert!(
+            sent_params.attachments[1]
+                .path
+                .starts_with(".massorca/attachments/")
+        );
+        assert!(sent_params.attachments[1].path.ends_with("notes.txt"));
+        for att in &sent_params.attachments {
+            assert!(ws_dir.path().join(&att.path).is_file());
+        }
+
+        let _ = reply.send(Ok(PromptReceipt {
+            receipt: ReceiptKind::SentToChat,
+            bytes: 10,
+        }));
+        cx.run_until_parked();
+        assert_eq!(composer.read_with(cx, |c, _| c.attachments().len()), 0);
     }
 }
