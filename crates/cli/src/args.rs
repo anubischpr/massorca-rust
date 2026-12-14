@@ -640,7 +640,7 @@ pub struct WorkspaceCreateArgs {
     /// workspace and is reported; the options below need it (decision 0175).
     #[arg(long, value_name = "KIND")]
     pub agent: Option<String>,
-    /// The first prompt of `--agent`, at most 8 KiB.
+    /// The first prompt of `--agent`, at most 128 KiB.
     #[arg(long, value_name = "TEXT", requires = "agent")]
     pub prompt: Option<String>,
     /// Starts `--agent` as a structured chat (`agent.chat.start`) instead of in a terminal.

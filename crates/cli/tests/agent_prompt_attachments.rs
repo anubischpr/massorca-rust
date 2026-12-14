@@ -10,6 +10,10 @@ use std::path::Path;
 
 use chat_claude_support::{await_input, frame, result, sandbox as chat_sandbox, start_chat};
 use harness::{Sandbox, eventually, single_document, with_json};
+use massorca_client::{Client, ClientError, ConnectOptions};
+use massorca_profile::Profile;
+use massorca_protocol::PeerInfo;
+use massorca_protocol::methods::agents::{AgentPromptParams, MAX_PROMPT_BYTES, PromptAttachment};
 use predicates::str::contains;
 use serde_json::{Value, json};
 
@@ -201,17 +205,46 @@ fn a_chat_prompt_whose_mentions_go_over_the_prompt_limit_is_refused() {
     );
     std::fs::write(sandbox.home().join("notes").join("a.txt"), "a").expect("a text file");
     let session = start_chat(&sandbox, "say hello");
-    // The text fits the 8 KiB limit on its own; the mention of the file takes it over.
-    let text = "x".repeat(8 * 1024 - 4);
-    assert_eq!(
-        error_code(
-            &sandbox,
-            &[
-                "agent", "prompt", &session, &text, "--force", "--attach", "a.txt"
-            ]
-        ),
-        "agent.prompt_invalid"
-    );
+    // The text fits the prompt limit on its own; the mention of the file takes it over.
+    // Send over RPC so Windows `CreateProcessW`'s 32 KiB argv limit does not mask `agent.prompt_invalid`.
+    let text = "x".repeat(MAX_PROMPT_BYTES - 4);
+    let profile = Profile::resolve_with(
+        Some(sandbox.home().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("the profile resolves");
+    let code = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            let client = Client::connect(
+                &profile,
+                ConnectOptions::new(PeerInfo {
+                    name: "agent-prompt-attachments-test".to_owned(),
+                    version: "0.0.0-test".to_owned(),
+                }),
+            )
+            .await
+            .expect("the client connects");
+            match client
+                .agent_prompt(&AgentPromptParams {
+                    session: session.clone(),
+                    text,
+                    force: true,
+                    attachments: vec![PromptAttachment {
+                        path: "a.txt".to_owned(),
+                    }],
+                    ..Default::default()
+                })
+                .await
+            {
+                Err(ClientError::Remote(body)) => body.code,
+                other => panic!("expected remote refusal, got {other:?}"),
+            }
+        });
+    assert_eq!(code, "agent.prompt_invalid");
 }
 
 #[test]

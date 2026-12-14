@@ -100,7 +100,7 @@ pub struct WorkspaceCreateParams {
 pub struct WorkspaceStartupAgent {
     /// The agent kind, for example `claude`.
     pub kind: String,
-    /// The first prompt, at most 8 KiB and without NUL, as `agent.start` takes it.
+    /// The first prompt, at most 128 KiB (`MAX_PROMPT_BYTES`) and without NUL, as `agent.start` takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     /// Starts the run as a structured chat (`agent.chat.start`). A kind that cannot chat is not started; the workspace

@@ -1918,7 +1918,7 @@ fn format_worker_prompt(name: &str, role: &str, mission_id: &str, brief: &str) -
          - Read updates with `massorca swarm read`.\n\n"
     );
     let candidate = format!("{header}{brief}");
-    if candidate.len() <= 8192 {
+    if candidate.len() <= massorca_protocol::methods::agents::MAX_PROMPT_BYTES {
         candidate
     } else {
         brief.to_owned()

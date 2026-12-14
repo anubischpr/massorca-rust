@@ -4,13 +4,15 @@
 mod harness;
 
 use harness::{Sandbox, eventually, single_document, with_json};
+use massorca_client::{Client, ClientError, ConnectOptions};
+use massorca_profile::Profile;
+use massorca_protocol::PeerInfo;
+use massorca_protocol::methods::agents::{AgentPromptParams, MAX_PROMPT_BYTES};
 use predicates::str::contains;
 use serde_json::{Value, json};
 
 /// Generous upper bound for `--until`; the wait ends as soon as the state is observed.
 const UNTIL_SECS: &str = "60";
-/// Most bytes of a prompt (0054).
-const MAX_PROMPT_BYTES: usize = 8 * 1024;
 
 /// The status table every fake kind declares: start is ready, a prompt works, a `done` carries the turn's result.
 fn status() -> Value {
@@ -275,11 +277,41 @@ fn a_prompt_over_the_size_limit_is_refused_before_anything_is_typed() {
     let session = session_of(&started);
     until(&sandbox, &session, "idle");
 
+    // Send directly over RPC to exceed `MAX_PROMPT_BYTES` without hitting Windows `CreateProcessW`'s 32 KiB argv limit.
     let long = "a".repeat(MAX_PROMPT_BYTES + 1);
-    assert_eq!(
-        error_code(&sandbox, &["agent", "prompt", &session, &long]),
-        "agent.prompt_invalid"
-    );
+    let profile = Profile::resolve_with(
+        Some(sandbox.home().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("the profile resolves");
+    let code = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            let client = Client::connect(
+                &profile,
+                ConnectOptions::new(PeerInfo {
+                    name: "agent-prompt-test".to_owned(),
+                    version: "0.0.0-test".to_owned(),
+                }),
+            )
+            .await
+            .expect("the client connects");
+            match client
+                .agent_prompt(&AgentPromptParams {
+                    session: session.clone(),
+                    text: long,
+                    ..Default::default()
+                })
+                .await
+            {
+                Err(ClientError::Remote(body)) => body.code,
+                other => panic!("expected remote refusal, got {other:?}"),
+            }
+        });
+    assert_eq!(code, "agent.prompt_invalid");
     let shown = sandbox.json_ok("default", &["agent", "status", &session]);
     assert_eq!(activity(&shown), ("idle", None, "hook"), "still idle");
 }

@@ -73,7 +73,7 @@ pub enum AgentCommand {
     Fork {
         /// The source session: id, or a unique prefix of at least 8 characters.
         session: String,
-        /// The new session's first prompt, at most 8 KiB.
+        /// The new session's first prompt, at most 128 KiB.
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
         /// The new run's permission mode; the kind's default without it.
@@ -222,7 +222,7 @@ pub struct AgentDelegateArgs {
     /// The parent session. Inside an agent run it defaults to that run's session.
     #[arg(long, value_name = "SESSION")]
     pub from: Option<String>,
-    /// The child's first prompt, at most 8 KiB.
+    /// The child's first prompt, at most 128 KiB.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub prompt: String,
     /// The child's agent kind; the parent's by default.
@@ -358,7 +358,7 @@ pub struct AgentStartArgs {
     /// of its own.
     #[arg(long, value_name = "WORKSPACE")]
     pub workspace: Option<String>,
-    /// The first prompt, at most 8 KiB.
+    /// The first prompt, at most 128 KiB.
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
     /// Declare that the agent does not write; it does not hold the workspace's single writing slot.
@@ -402,7 +402,7 @@ pub struct AgentStartArgs {
 pub struct AgentPromptArgs {
     /// Session id, or a unique prefix of at least 8 characters.
     pub session: String,
-    /// The text to type, at most 8 KiB; the agent's submit key follows it.
+    /// The text to type, at most 128 KiB; the agent's submit key follows it.
     #[arg(allow_hyphen_values = true)]
     pub text: String,
     /// Type the text even while the agent works or waits, for example to answer its question.
@@ -421,7 +421,7 @@ pub enum QueueCommand {
     Add {
         /// Session id, or a unique prefix of at least 8 characters.
         session: String,
-        /// The prompt to queue, at most 8 KiB; the submit key of the agent follows it.
+        /// The prompt to queue, at most 128 KiB; the submit key of the agent follows it.
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
@@ -434,7 +434,7 @@ pub enum QueueCommand {
     Edit {
         /// Queued prompt id.
         id: String,
-        /// The new text, at most 8 KiB.
+        /// The new text, at most 128 KiB.
         #[arg(allow_hyphen_values = true)]
         text: String,
     },

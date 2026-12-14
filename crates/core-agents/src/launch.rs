@@ -67,6 +67,11 @@ pub const ARGV_PROMPT_MAX_BYTES: usize = 4 * 1024;
 /// the instructions. Quoting can double a prompt too, so 2 KiB keeps the prompt under half of that line.
 pub const CMD_SHIM_ARGV_PROMPT_MAX_BYTES: usize = 2 * 1024;
 
+/// Most bytes of a prompt passed directly in `argv` to a non-shim executable when the kind cannot type it after
+/// launch. Keeps the command line well below Windows `CreateProcessW`'s 32,767 UTF-16 code unit limit even with
+/// `MAX_PROMPT_BYTES` raised for chat/PTY delivery.
+pub const DIRECT_ARGV_PROMPT_MAX_BYTES: usize = 8 * 1024;
+
 /// Everything a plan is built from. `Debug` shows variable names, never a value, the token or the prompt.
 #[derive(Clone, Copy)]
 pub struct LaunchInput<'a> {
@@ -181,6 +186,10 @@ pub enum LaunchError {
         "the prompt is longer than {CMD_SHIM_ARGV_PROMPT_MAX_BYTES} bytes for a .cmd or .bat program, and the kind cannot take it after launch"
     )]
     ShimPromptTooLong,
+    #[error(
+        "the prompt is longer than {DIRECT_ARGV_PROMPT_MAX_BYTES} bytes for a launch argument, and the kind cannot take it after launch"
+    )]
+    ArgvPromptTooLong,
     #[error("the prompt contains a NUL character")]
     PromptHasNul,
     #[error(
@@ -292,6 +301,8 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
         } else if shim && text.len() > CMD_SHIM_ARGV_PROMPT_MAX_BYTES {
             // The kind cannot take it after launch, and the shim's line would overflow cmd.exe's limit (decision 0168).
             return Err(LaunchError::ShimPromptTooLong);
+        } else if text.len() > DIRECT_ARGV_PROMPT_MAX_BYTES {
+            return Err(LaunchError::ArgvPromptTooLong);
         } else {
             prompt_args = launch_prompt_args(decl, text, shim);
         }
@@ -1066,6 +1077,27 @@ mod tests {
         let at_limit = "a".repeat(MAX_PROMPT_BYTES);
         assert!(check_prompt(&at_limit).is_ok());
         assert_eq!(check_prompt("a\0b"), Err(LaunchError::PromptHasNul));
+    }
+
+    #[test]
+    fn prompts_over_direct_argv_limit_route_after_ready_or_fail_when_kind_cannot_type() {
+        let medium = "a".repeat(DIRECT_ARGV_PROMPT_MAX_BYTES + 1);
+        assert!(check_prompt(&medium).is_ok());
+
+        let idle_kind = kind(json!({
+            "id": "fake", "name": "Fake", "program": ["fake"], "prompt": { "mode": "argv" },
+            "status": { "mechanism": "env-command", "events": { "start": "idle" } }
+        }));
+        let held = Fixture::new(idle_kind).first(Some(&medium));
+        assert_eq!(held.pending_prompt.as_deref(), Some(medium.as_str()));
+        assert!(!held.args.contains(&medium));
+
+        let non_idle = Fixture::new(fake(json!({ "mode": "argv" })));
+        let refused = non_idle.plan(Run::First {
+            prompt: Some(&medium),
+            new_ref: "r",
+        });
+        assert_eq!(refused, Err(LaunchError::ArgvPromptTooLong));
     }
 
     /// Escape sequences, DEL and the C1 controls never reach an agent in a prompt: a spliced paste marker, a plain ESC and

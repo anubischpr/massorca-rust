@@ -292,6 +292,7 @@ impl From<LaunchError> for AgentError {
         let code = match error {
             LaunchError::PromptTooLong
             | LaunchError::ShimPromptTooLong
+            | LaunchError::ArgvPromptTooLong
             | LaunchError::PromptHasNul
             | LaunchError::PromptHasControl => codes::AGENT_PROMPT_INVALID,
             LaunchError::NotResumable => codes::AGENT_RESUME_UNAVAILABLE,

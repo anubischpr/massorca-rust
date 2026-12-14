@@ -513,4 +513,18 @@ mod tests {
         registry.sleep("boost-1");
         assert!(!registry.has_active());
     }
+
+    #[test]
+    fn long_swarm_prompt_past_legacy_8k_expanded_limit_passes_prompt_check() {
+        let user_brief = "x".repeat(6 * 1024);
+        let raw = format!("/massorca:swarm\n{user_brief}");
+        let intercepted = intercept_prompt(&raw).expect("swarm command intercepted");
+        assert!(
+            intercepted.prompt.len() > 8 * 1024,
+            "expanded wire prompt exceeds legacy 8 KiB cap ({} bytes)",
+            intercepted.prompt.len()
+        );
+        massorca_core_agents::launch::check_prompt(&intercepted.prompt)
+            .expect("expanded swarm prompt passes MAX_PROMPT_BYTES");
+    }
 }

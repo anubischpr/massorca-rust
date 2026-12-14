@@ -226,7 +226,9 @@ pub struct AgentQueueList {
 }
 
 /// Most bytes of a prompt given at launch or through `agent.prompt` (0054).
-pub const MAX_PROMPT_BYTES: usize = 8 * 1024;
+/// Sized for long structured prompts (such as `/massorca:swarm` coordinator briefs with protocol expansion) while
+/// staying well inside the 1 MiB network frame cap; `launch::plan` still caps direct CLI `argv` prompts separately.
+pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
 /// Most characters of a session's `preview` (decision 0168).
 pub const MAX_PREVIEW_CHARS: usize = 200;
 /// Most bytes of a session's result text (0052).

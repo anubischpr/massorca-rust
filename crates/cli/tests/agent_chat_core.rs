@@ -14,6 +14,7 @@ use harness::{Sandbox, eventually, single_document, with_json};
 use massorca_client::{Client, ConnectOptions, Subscription};
 use massorca_profile::Profile;
 use massorca_protocol::PeerInfo;
+use massorca_protocol::methods::agents::{AgentStartParams, MAX_PROMPT_BYTES};
 use massorca_protocol::methods::chat::{
     self, ChatCursor, ChatEvent, ChatHistoryPage, ChatHistoryParams, ChatItem, ChatItemBody,
     ChatSubscribeParams, ChatUpdate, EndReason, MessageState, TurnState,
@@ -483,25 +484,35 @@ fn a_chat_run_that_exits_while_its_child_holds_the_output_is_recorded_exited() {
 #[test]
 fn a_chat_run_that_reads_nothing_blocks_neither_other_starts_nor_its_stop() {
     let (sandbox, _go) = sandbox_with(&[("FAKE_CHAT_DEAF", "1")]);
-    // The largest prompt there is, to a run that never reads it.
-    let prompt = "x".repeat(massorca_protocol::methods::agents::MAX_PROMPT_BYTES);
-    let start_read_only = || {
-        sandbox.json_ok(
-            "default",
-            &[
-                "agent",
-                "start",
-                "fakechat",
-                "--workspace",
-                "main",
-                "--read-only",
-                "--prompt",
-                &prompt,
-            ],
-        )
-    };
-    let first = session_of(&start_read_only());
-    let second = session_of(&start_read_only());
+    // The largest prompt there is, sent over RPC to avoid Windows `CreateProcessW`'s 32 KiB argv limit.
+    let prompt = "x".repeat(MAX_PROMPT_BYTES);
+    let (first, second) = runtime().block_on(async {
+        let client = connect(sandbox.home()).await;
+        let params = AgentStartParams {
+            workspace: Some("main".to_owned()),
+            kind: "fakechat".to_owned(),
+            prompt: Some(prompt),
+            args: Vec::new(),
+            env: Default::default(),
+            read_only: true,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: None,
+            model: None,
+            fast: None,
+            effort: None,
+            account: None,
+            trust_vendor_home: None,
+            unlisted: false,
+            side_question_of: None,
+            wire_prompt: None,
+        };
+        let first = client.agent_start(&params).await.expect("first start").id;
+        let second = client.agent_start(&params).await.expect("second start").id;
+        (first, second)
+    });
     for session in [&first, &second] {
         let stopped = sandbox.json_ok("default", &["agent", "stop", session]);
         let ended = if stopped["execution"]["state"] == "exited" {
