@@ -1742,7 +1742,7 @@ fn step_status(state: StepState) -> (AgentState, &'static str) {
     }
 }
 
-/// A fold's header: "Thinking", a live or failed glyph when relevant, then the step count and the last step's name.
+/// A fold's header: "Thinking", a live glyph when running, then the step count and the last step's name.
 pub(super) fn fold_header(
     id: &SharedString,
     fold: &Fold,
@@ -1760,13 +1760,7 @@ pub(super) fn fold_header(
     } else {
         format!("{} · {}", fold.count_text(), fold.last_name())
     };
-    let status = if fold.running() {
-        Some((AgentState::Running, false))
-    } else if failed > 0 {
-        Some((AgentState::Error, true))
-    } else {
-        None
-    };
+    let status = fold.running().then_some((AgentState::Running, false));
     disclosure(
         id,
         status,

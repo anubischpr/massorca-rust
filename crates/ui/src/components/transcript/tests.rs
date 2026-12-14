@@ -514,7 +514,7 @@ fn failed_and_interrupted_steps_collapse_into_fold_while_approval_stays_outside(
     ];
     let (_view, _asked, cx) = open(cx, rows, None);
     assert!(cx.debug_bounds("transcript-row-read-fold").is_some());
-    assert!(cx.debug_bounds("read-fold-failed-indicator").is_some());
+    assert!(cx.debug_bounds("read-fold-failed-indicator").is_none());
     assert!(cx.debug_bounds("transcript-row-bash").is_none());
     assert!(cx.debug_bounds("transcript-row-lint").is_none());
     assert!(cx.debug_bounds("transcript-row-ask").is_some());
@@ -1719,4 +1719,163 @@ fn code_block_copy_and_markdown_preview_toggle(cx: &mut TestAppContext) {
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(raw_rust.to_owned())
     );
+}
+
+#[test]
+fn plan_list_sync_detects_boundary_fold_merge_and_tail_appends() {
+    let initial = vec![
+        step_row("s40", "Read", StepState::Done),
+        step_row("s41", "Bash", StepState::Done),
+        prose("p42", "Answer 42."),
+    ];
+    let merged = vec![
+        prose("p37", "Older 37."),
+        step_row("s38", "Grep", StepState::Done),
+        step_row("s39", "Glob", StepState::Done),
+        step_row("s40", "Read", StepState::Done),
+        step_row("s41", "Bash", StepState::Done),
+        prose("p42", "Answer 42."),
+    ];
+    let prev_entries = fold::entries(&initial);
+    let merged_entries = fold::entries(&merged);
+    assert_eq!(
+        plan_list_sync(&prev_entries, &merged_entries),
+        ListSync::PrependAbove {
+            above: 1,
+            boundary_merged: true,
+        }
+    );
+
+    let mut appended = initial;
+    appended.push(prose("p43", "Answer 43."));
+    let appended_entries = fold::entries(&appended);
+    assert_eq!(
+        plan_list_sync(&prev_entries, &appended_entries),
+        ListSync::AppendTail { held: 2, delta: 1 }
+    );
+}
+
+#[gpui::test]
+fn older_batch_merging_into_first_fold_preserves_scroll_without_cascading(cx: &mut TestAppContext) {
+    let mut initial = vec![
+        step_row("s40", "Read", StepState::Done),
+        step_row("s41", "Bash", StepState::Done),
+    ];
+    initial.extend(numbered(42..68));
+    let (view, _asked, cx) = open(cx, initial, None);
+    assert_newest_in_view(cx, "transcript-row-p67");
+
+    let list_bounds = cx
+        .debug_bounds("transcript-list")
+        .expect("transcript-list bounds");
+    for _ in 0..30 {
+        cx.simulate_event(ScrollEvent {
+            position: list_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
+            ..Default::default()
+        });
+        draw(cx);
+        if cx.debug_bounds("transcript-row-s40-fold").is_some()
+            && view.read_with(cx, |host, _| host.reached.get() > 0)
+        {
+            break;
+        }
+    }
+    assert!(
+        cx.debug_bounds("transcript-row-s40-fold").is_some(),
+        "scrolled to first fold before loading older page"
+    );
+    let reached_before = view.read_with(cx, |host, _| host.reached.get());
+    assert!(reached_before >= 1);
+
+    let mut older_and_current = numbered(0..38);
+    older_and_current.push(step_row("s38", "Grep", StepState::Done));
+    older_and_current.push(step_row("s39", "Glob", StepState::Done));
+    older_and_current.push(step_row("s40", "Read", StepState::Done));
+    older_and_current.push(step_row("s41", "Bash", StepState::Done));
+    older_and_current.extend(numbered(42..68));
+
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(older_and_current);
+        cx.notify();
+    });
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("transcript-row-s38-fold").is_some(),
+        "merged fold stays anchored in view"
+    );
+    assert!(
+        cx.debug_bounds("transcript-row-p42").is_some(),
+        "row right below merged fold stays in view"
+    );
+    assert!(
+        cx.debug_bounds("transcript-row-p0").is_none(),
+        "older page rows above stay off-screen instead of cascading to top"
+    );
+    assert!(
+        cx.debug_bounds("transcript-row-p67").is_none(),
+        "viewport must not jump to bottom"
+    );
+    assert_eq!(
+        view.read_with(cx, |host, _| host.reached.get()),
+        reached_before,
+        "boundary fold merge must not cascade on_reach_top"
+    );
+}
+
+#[gpui::test]
+fn tail_appends_while_scrolled_up_preserve_scroll_position(cx: &mut TestAppContext) {
+    let rows = numbered(0..50);
+    let (view, _asked, cx) = open(cx, rows.clone(), None);
+    assert_newest_in_view(cx, "transcript-row-p49");
+
+    let list_bounds = cx
+        .debug_bounds("transcript-list")
+        .expect("transcript-list bounds");
+    cx.simulate_event(ScrollEvent {
+        position: list_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
+        ..Default::default()
+    });
+    draw(cx);
+
+    assert!(cx.debug_bounds("transcript-scroll-to-latest").is_some());
+    assert!(cx.debug_bounds("transcript-row-p49").is_none());
+
+    let anchor_id = [
+        "transcript-row-p45",
+        "transcript-row-p40",
+        "transcript-row-p35",
+        "transcript-row-p30",
+        "transcript-row-p25",
+        "transcript-row-p20",
+        "transcript-row-p15",
+        "transcript-row-p10",
+    ]
+    .into_iter()
+    .find_map(|selector| cx.debug_bounds(selector).map(|bounds| (selector, bounds)))
+    .expect("at least one older row visible while scrolled up");
+
+    let mut with_new = rows;
+    with_new.push(prose("p50", "Paragraph 50."));
+    with_new.push(prose("p51", "Paragraph 51."));
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(with_new);
+        cx.notify();
+    });
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("transcript-row-p51").is_none(),
+        "appending tail rows while scrolled up must not jump to bottom"
+    );
+    assert!(
+        cx.debug_bounds("transcript-scroll-to-latest").is_some(),
+        "scroll-to-latest pill remains visible"
+    );
+    let after_bounds = cx
+        .debug_bounds(anchor_id.0)
+        .expect("anchored row remains visible after tail append");
+    assert_eq!(after_bounds.origin.y, anchor_id.1.origin.y);
 }

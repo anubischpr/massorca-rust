@@ -35,6 +35,7 @@ use crate::model::home_start::{
     home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
     no_project_start_params, worktree_location_hint,
 };
+use crate::model::regions::Region;
 use crate::model::service_view::{LOCAL_HOST, is_teams_folder};
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
@@ -496,6 +497,7 @@ impl Shell {
     pub(super) fn open_create_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.close_session();
         self.model.select_workspace(None);
+        self.model.close_region(Region::WorkPanel);
         let composer = self.start_composer(HOME_START, cx);
         composer.update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();
@@ -525,6 +527,7 @@ impl Shell {
         }
         self.model.close_session();
         self.model.select_workspace(None);
+        self.model.close_region(Region::WorkPanel);
         let composer = self.start_composer(HOME_START, cx);
         if self.chat_availability(HOME_START, cx).is_available() {
             self.set_start_mode(HOME_START, StartMode::Chat, cx);

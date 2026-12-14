@@ -60,6 +60,7 @@ pub mod skeleton;
 pub mod splitter;
 pub mod switch;
 pub mod table;
+pub mod task_list;
 pub mod team_character;
 pub mod terminal_surface;
 pub mod text_editing;

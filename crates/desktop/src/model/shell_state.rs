@@ -315,6 +315,9 @@ impl ShellModel {
         if self.navigation.mode == Mode::BotTeams && region != Region::Sidebar {
             return false;
         }
+        if region == Region::SessionSummary && !matches!(self.canvas(), Canvas::Session(_)) {
+            return false;
+        }
         if !self.region_offered(region) {
             return false;
         }
@@ -498,6 +501,7 @@ impl ShellModel {
             if self.session_summary_offered {
                 self.regions.ensure_open(Region::SessionSummary);
             }
+            self.regions.ensure_open(Region::WorkPanel);
         }
     }
 
@@ -581,9 +585,35 @@ impl ShellModel {
         self.regions.show(region, self.window_width);
     }
 
+    /// Collapses `region` if currently open, clearing any active overlay on it.
+    pub fn close_region(&mut self, region: Region) {
+        if !self.regions.is_open(region) {
+            if self.regions.overlay() == Some(region) {
+                self.regions.close_overlay();
+            }
+            return;
+        }
+        let open: Vec<Region> = self
+            .regions
+            .open()
+            .iter()
+            .copied()
+            .filter(|item| *item != region)
+            .collect();
+        let prev_overlay = self.regions.overlay().filter(|item| *item != region);
+        self.regions = RegionState::with_open(open);
+        if let Some(overlay) = prev_overlay {
+            self.regions.show(overlay, self.window_width);
+        }
+    }
+
     /// Opens the regions a previous run left open (SET-02); no overlay is restored.
+    /// When starting on `+ Create`, `WorkPanel` starts collapsed by default (still openable on demand).
     pub fn restore_open_regions(&mut self, open: Vec<Region>) {
         self.regions = RegionState::with_open(open);
+        if matches!(self.canvas(), Canvas::Home(Mode::Workspaces)) {
+            self.close_region(Region::WorkPanel);
+        }
     }
 
     /// Opens the Activity rail mode a previous run left (SET-02); its home shows, as after a mode switch.
@@ -1319,6 +1349,8 @@ mod tests {
         assert!(matches!(model.canvas(), Canvas::Session(_)));
         assert!(model.regions().is_open(Region::SessionSummary));
         assert!(model.region_visible(Region::SessionSummary));
+        assert!(model.regions().is_open(Region::WorkPanel));
+        assert!(model.region_visible(Region::WorkPanel));
         assert_eq!(model.overlay(), None);
     }
 
@@ -2137,5 +2169,42 @@ mod tests {
         assert_eq!(model.overlay(), None);
         assert!(!model.has_overlay());
         assert_eq!(model.regions().overlay(), None);
+    }
+
+    #[test]
+    fn session_summary_is_gated_on_session_canvas_and_work_panel_collapses_on_create() {
+        let mut snapshot = SampleDataSource.snapshot();
+        snapshot.session_title = None;
+        snapshot.active_session = None;
+        let mut model = ShellModel::new(snapshot, 1600.0);
+        assert_eq!(model.canvas(), Canvas::Home(Mode::Workspaces));
+
+        model.restore_open_regions(vec![
+            Region::SessionSummary,
+            Region::WorkPanel,
+            Region::Sidebar,
+        ]);
+        assert!(
+            !model.region_visible(Region::SessionSummary),
+            "SessionSummary stays hidden on + Create even when ui-state had it open"
+        );
+        assert!(
+            !model.region_visible(Region::WorkPanel),
+            "WorkPanel collapses by default when starting on + Create"
+        );
+        assert!(model.region_visible(Region::Sidebar));
+
+        // WorkPanel remains openable on demand in + Create.
+        model.toggle_region(Region::WorkPanel);
+        assert!(model.region_visible(Region::WorkPanel));
+
+        // Workspace start page also gates SessionSummary out.
+        model.open_workspace("w1");
+        assert!(!model.region_visible(Region::SessionSummary));
+
+        // Opening a session makes restored SessionSummary visible again.
+        model.open_session("s1");
+        assert!(matches!(model.canvas(), Canvas::Session(_)));
+        assert!(model.region_visible(Region::SessionSummary));
     }
 }

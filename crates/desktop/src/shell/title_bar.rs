@@ -3,6 +3,7 @@
 use super::tooltip::{tooltip, with_tooltip};
 use super::zones::region_focus_ring;
 use super::{Shell, change};
+use crate::model::canvas::Canvas;
 use crate::model::regions::Region;
 use crate::model::shell_state::ShellModel;
 use crate::model::title_bar::{
@@ -75,9 +76,11 @@ pub(super) fn title_bar(
             )
             .child(history(&bar, shell));
     }
-    row = row
-        .child(title(&bar, theme))
-        .children(right_group(&bar, shell));
+    row = row.child(title(&bar, theme)).children(right_group(
+        &bar,
+        matches!(model.canvas(), Canvas::Session(_)),
+        shell,
+    ));
     if show_controls && !cfg!(target_os = "macos") {
         row = row.child(window_controls(maximized, shell, theme));
     }
@@ -202,7 +205,11 @@ fn region_toggle(toggle: RegionToggle, shell: WeakEntity<Shell>) -> impl IntoEle
 
 /// The right group in the order the artboards draw it: New chat, Terminal, the region toggles, and Open in Work panel
 /// before the Project sidebar toggle (RegionToggle).
-fn right_group(bar: &TitleBarModel, shell: &WeakEntity<Shell>) -> Vec<AnyElement> {
+fn right_group(
+    bar: &TitleBarModel,
+    in_session: bool,
+    shell: &WeakEntity<Shell>,
+) -> Vec<AnyElement> {
     let mut items: Vec<AnyElement> = Vec::new();
     if bar.new_chat {
         items.push(new_chat_button(shell).into_any_element());
@@ -215,6 +222,9 @@ fn right_group(bar: &TitleBarModel, shell: &WeakEntity<Shell>) -> Vec<AnyElement
         .as_ref()
         .map(|session| open_in_work_panel_button(session, shell).into_any_element());
     for toggle in &bar.region_toggles {
+        if toggle.region == Region::SessionSummary && !in_session {
+            continue;
+        }
         if toggle.region == Region::ProjectSidebar {
             items.extend(open_session.take());
         }
@@ -447,5 +457,73 @@ mod tests {
         model.set_window_width(1440.0);
         model.toggle_sidebar();
         assert_eq!(super::super::sidebar::inline_sidebar_width(&model), None);
+    }
+
+    #[gpui::test]
+    fn title_bar_gates_session_summary_toggle_and_create_collapses_work_panel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::data::SampleDataSource;
+        use crate::model::teams::SampleTeamsSource;
+        use gpui::{Modifiers, px, size};
+        use massorca_ui::{Appearance, Theme as UiTheme};
+
+        cx.update(|cx| {
+            UiTheme::set(Appearance::Dark, cx);
+            crate::shell::bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // On an open session, SessionSummary toggle is drawn.
+        assert!(
+            cx.debug_bounds("icon-button:toggle-session-summary")
+                .is_some()
+        );
+
+        // Open WorkPanel while in session, then click "+ Create".
+        shell.update(cx, |shell, cx| {
+            shell.model.show_region(Region::WorkPanel);
+            shell.model.show_region(Region::SessionSummary);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.model().region_visible(Region::WorkPanel));
+            assert!(shell.model().region_visible(Region::SessionSummary));
+        });
+
+        let create_bounds = cx
+            .debug_bounds("button:sidebar-create")
+            .expect("sidebar Create button drawn");
+        cx.simulate_click(create_bounds.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.model().canvas(),
+                Canvas::Home(crate::model::navigation::Mode::Workspaces)
+            );
+            assert!(!shell.model().region_visible(Region::WorkPanel));
+            assert!(!shell.model().region_visible(Region::SessionSummary));
+        });
+        assert!(
+            cx.debug_bounds("icon-button:toggle-session-summary")
+                .is_none(),
+            "SessionSummary toggle hidden outside Canvas::Session"
+        );
+
+        // User can still open WorkPanel on demand via its toggle button in + Create.
+        let wp_toggle = cx
+            .debug_bounds("icon-button:toggle-work-panel")
+            .expect("WorkPanel toggle drawn in + Create");
+        cx.simulate_click(wp_toggle.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.model().region_visible(Region::WorkPanel));
+        });
     }
 }

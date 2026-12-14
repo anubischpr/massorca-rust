@@ -910,22 +910,38 @@ impl RenderOnce for TranscriptView {
         let list_state = ui.read(cx).list.clone();
         let entries = Rc::new(fold::entries(&self.rows));
         let first = entries.first().map(|entry| entry.id().clone());
-        let previous_first = ui.read(cx).first.clone();
-        let held = list_state.item_count();
-        // Rows that arrived are measured by the list; rows that changed in place are measured again, and the scroll holds.
-        // Rows added above the first one (an older page) are spliced in so the rows in view stay where they are.
-        let added_above = previous_first
-            .as_ref()
-            .filter(|_| held > 0 && entries.len() > held)
-            .and_then(|previous| entries.iter().position(|entry| entry.id() == previous))
-            .filter(|above| *above > 0 && above + held == entries.len());
-        if held == entries.len() {
-            list_state.remeasure();
-        } else if let Some(above) = added_above {
-            list_state.splice(0..0, above);
-            list_state.remeasure();
-        } else {
-            list_state.reset(entries.len());
+        let previous_entries = ui.read(cx).entries.clone();
+        let sync = plan_list_sync(&previous_entries, &entries);
+        let mut boundary_rename: Option<(SharedString, SharedString)> = None;
+        match sync {
+            ListSync::RemeasureAll => {
+                list_state.remeasure();
+            }
+            ListSync::PrependAbove {
+                above,
+                boundary_merged,
+            } => {
+                // Insert prepended rows at `0..0` so GPUI shifts `scroll_anchor.item_ix` by
+                // `above` instead of resetting it to 0, then remeasure only the boundary entry.
+                list_state.splice(0..0, above);
+                list_state.remeasure_items(above..above + 1);
+                if boundary_merged
+                    && let (Some(prev), Some(next)) = (previous_entries.first(), entries.get(above))
+                {
+                    boundary_rename = Some((prev.id().clone(), next.id().clone()));
+                }
+            }
+            ListSync::AppendTail { held, delta } => {
+                // Splice new tail entries at `held..held` so a scrolled-up `scroll_anchor` stays
+                // untouched, while remeasuring `held - 1..held` for settled or streaming tail rows.
+                list_state.splice(held..held, delta);
+                if held > 0 {
+                    list_state.remeasure_items(held - 1..held);
+                }
+            }
+            ListSync::Reset => {
+                list_state.reset(entries.len());
+            }
         }
         let host = self.host_unreachable;
         let assistant_name = self.assistant_name;
@@ -937,6 +953,11 @@ impl RenderOnce for TranscriptView {
             ui.view_key = view_key;
             ui.first = first;
             ui.entries = entries;
+            if let Some((old_id, new_id)) = boundary_rename
+                && ui.expanded.remove(&old_id)
+            {
+                ui.expanded.insert(new_id);
+            }
             ui.host_unreachable = host;
             ui.assistant_name = assistant_name;
             ui.agent_descriptions = agent_descriptions;
@@ -954,6 +975,67 @@ impl RenderOnce for TranscriptView {
             .size_full()
             .child(ui)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListSync {
+    Reset,
+    RemeasureAll,
+    PrependAbove { above: usize, boundary_merged: bool },
+    AppendTail { held: usize, delta: usize },
+}
+
+fn entry_continues_first(entry: &Entry, prev_first: &Entry) -> bool {
+    if entry.id() == prev_first.id() {
+        return true;
+    }
+    let (Entry::Fold(next_fold), Entry::Fold(prev_fold)) = (entry, prev_first) else {
+        return false;
+    };
+    let Some(first_prev_step) = prev_fold.steps.first() else {
+        return false;
+    };
+    next_fold.steps.len() > prev_fold.steps.len()
+        && next_fold
+            .steps
+            .iter()
+            .any(|step| step.id() == first_prev_step.id())
+}
+
+fn plan_list_sync(previous: &[Entry], next: &[Entry]) -> ListSync {
+    let held = previous.len();
+    if held == 0 || next.is_empty() {
+        return ListSync::Reset;
+    }
+    if held == next.len() {
+        return ListSync::RemeasureAll;
+    }
+    if next.len() > held
+        && let Some(prev_first) = previous.first()
+    {
+        if let Some(above) = next
+            .iter()
+            .position(|entry| entry_continues_first(entry, prev_first))
+            .filter(|above| {
+                *above > 0
+                    && above + held == next.len()
+                    && (held == 1 || next[above + 1].id() == previous[1].id())
+            })
+        {
+            let boundary_merged = next[above].id() != prev_first.id();
+            return ListSync::PrependAbove {
+                above,
+                boundary_merged,
+            };
+        }
+        if next[0].id() == prev_first.id() {
+            return ListSync::AppendTail {
+                held,
+                delta: next.len() - held,
+            };
+        }
+    }
+    ListSync::Reset
 }
 
 /// A fold's header, and under it its steps once it is open.
