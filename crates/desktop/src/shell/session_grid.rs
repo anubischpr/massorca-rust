@@ -5,7 +5,7 @@
 use gpui::App;
 use massorca_ui::components::terminal_surface::geometry::{self, CellSize};
 use massorca_ui::components::terminal_surface::grid_paint;
-use massorca_ui::tokens::SPACE_2;
+use massorca_ui::tokens::{BORDER_SPLITTER_HIT, SPACE_2};
 
 use super::Shell;
 use super::session_view::SESSION_HEADER_HEIGHT;
@@ -32,34 +32,58 @@ impl Shell {
         self.session_grid
     }
 
-    /// Whether starting a session from the current start page will auto-open `Session summary`
-    /// inline beside the Conversation (narrowing it by `Region::SessionSummary.default_width()`).
-    fn session_summary_will_auto_open_inline(&self) -> bool {
-        matches!(
+    /// Logical width taken from the start page Conversation when `open_pending_session` opens
+    /// `Session summary` and/or `Work panel` inline beside the new session (`canvas.rs`).
+    fn auto_opened_inline_width(&self) -> f32 {
+        let on_start_page = matches!(
             self.model.canvas(),
             Canvas::Home(Mode::Workspaces) | Canvas::Workspace(_)
-        ) && self.model.region_offered(Region::SessionSummary)
-            && !self.model.regions().is_open(Region::SessionSummary)
-            && self.model.window_width() >= Region::SessionSummary.threshold()
+        );
+        if !on_start_page {
+            return 0.0;
+        }
+        let width = self.model.window_width();
+        let summary_auto = self.model.region_offered(Region::SessionSummary)
+            && !self.model.region_visible(Region::SessionSummary)
+            && width >= Region::SessionSummary.threshold();
+        let summary_width = if summary_auto {
+            Region::SessionSummary.default_width()
+        } else {
+            0.0
+        };
+        let work_panel_auto =
+            !self.model.region_visible(Region::WorkPanel) && width >= Region::WorkPanel.threshold();
+        let work_panel_width = if work_panel_auto {
+            let mut limits = self.model.work_panel_limits();
+            if summary_width > 0.0 {
+                limits.room = (limits.room - summary_width).max(0.0);
+                limits.max = limits.room.max(limits.min);
+            }
+            self.model
+                .work_panel_width()
+                .clamp(limits.min, limits.ceiling())
+                + BORDER_SPLITTER_HIT
+        } else {
+            0.0
+        };
+        summary_width + work_panel_width
     }
 
     /// The grid a session started now opens its terminal at (`model::start_page::start_grid`): the session view's grid,
     /// else the Conversation fitted to the cells below the session header. A new run opens with no ended bar, notice
     /// or queue dock, so those bands are not subtracted. When starting from a start page that will auto-open
-    /// `Session summary` inline, its width is subtracted up front so the terminal starts at the exact size its view
-    /// will draw. The Work panel's size is the last fallback.
+    /// `Session summary` and/or `Work panel` inline, their width is subtracted up front so the terminal starts at the
+    /// exact size its view will draw. The Work panel's size is the last fallback.
     pub(crate) fn start_grid(&self, cx: &App) -> (u16, u16) {
-        let auto_open_summary = self.session_summary_will_auto_open_inline();
+        let auto_open_width = self.auto_opened_inline_width();
         let fitted = self.conversation_size.get().and_then(|(width, height)| {
             let cell = grid_paint::cell_metrics(cx)?;
-            let effective_width = if auto_open_summary {
-                (width - Region::SessionSummary.default_width()).max(0.0)
-            } else {
-                width
-            };
+            let effective_width = (width - auto_open_width).max(0.0);
             Some(session_pane_grid(effective_width, height, cell))
         });
-        let shown = (!auto_open_summary).then(|| self.session_grid()).flatten();
+        let shown = (auto_open_width == 0.0)
+            .then(|| self.session_grid())
+            .flatten();
         crate::model::start_page::start_grid(shown, fitted)
     }
 
