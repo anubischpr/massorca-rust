@@ -14,13 +14,15 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewLookup, HostedReviewProviderStatus, HostedReviewProviderStatusList,
     HostedReviewRateLimit, HostedReviewStale, HostedReviewStaleReason,
 };
-use massorca_protocol::methods::hosted_services::GhAccountsStatus;
+use massorca_protocol::methods::hosted_services::{GhAccountsStatus, GhRepoList, GhReposParams};
 
+use crate::account::{self, GhAccountToken};
 use crate::cache::{LookupCache, Slot};
 use crate::error::ReviewError;
 use crate::github::GitHub;
 use crate::pacing::{KeptBudget, LastKnown, Pause, unix_now};
 use crate::provider::{CreateRequest, ReviewProvider, Target};
+use crate::repos;
 use crate::sign_in::{self, Tool};
 
 /// How long a branch's answer is reused: long enough that a panel asking on every repaint asks `gh` once.
@@ -188,6 +190,25 @@ impl HostedReviews {
         Ok(self.gh_accounts(true))
     }
 
+    /// The token of the host `gh` account `login` on `host`, asked of `gh` now and kept nowhere (decision 0262). The
+    /// caller passes it to one child process's environment and drops it.
+    ///
+    /// # Errors
+    /// An invalid host or login, a missing `gh`, or no usable sign-in for that account on this host.
+    pub fn account_token(&self, host: &str, login: &str) -> Result<GhAccountToken, ReviewError> {
+        account::account_token(&self.gh, host, login)
+    }
+
+    /// The repositories the account in `params` can reach, asked as that account without switching the host's active
+    /// `gh` account (decision 0262).
+    ///
+    /// # Errors
+    /// The same as [`Self::account_token`], or the provider refusing or failing to answer.
+    pub fn gh_repos(&self, params: &GhReposParams) -> Result<GhRepoList, ReviewError> {
+        let account = self.account_token(&params.host, &params.login)?;
+        repos::list(&self.gh, &account, params)
+    }
+
     fn cached_status(
         &self,
         refresh: bool,
@@ -249,8 +270,21 @@ impl HostedReviews {
     /// # Errors
     /// The provider's command is missing, not logged in, or could not answer; or git could not read the repository.
     pub fn for_branch(&self, git: &Git, dir: &Path) -> Result<HostedReviewForBranch, ReviewError> {
+        self.for_branch_as(git, dir, None)
+    }
+
+    /// [`Self::for_branch`] asked as `account` (decision 0262); `None` asks as the host's active `gh` account.
+    ///
+    /// # Errors
+    /// The same as [`Self::for_branch`].
+    pub fn for_branch_as(
+        &self,
+        git: &Git,
+        dir: &Path,
+        account: Option<&GhAccountToken>,
+    ) -> Result<HostedReviewForBranch, ReviewError> {
         let remote = Remote::resolve(git, dir)?;
-        match self.route(&remote) {
+        match self.route(&remote, account) {
             Route::Unsupported(provider) => Ok(HostedReviewForBranch::Unsupported { provider }),
             Route::Supported { provider, repo } => {
                 let kind = provider.provider();
@@ -283,10 +317,23 @@ impl HostedReviews {
     /// # Errors
     /// The same as [`Self::for_branch`].
     pub fn refresh(&self, git: &Git, dir: &Path) -> Result<HostedReviewForBranch, ReviewError> {
+        self.refresh_as(git, dir, None)
+    }
+
+    /// [`Self::refresh`] asked as `account` (decision 0262).
+    ///
+    /// # Errors
+    /// The same as [`Self::for_branch`].
+    pub fn refresh_as(
+        &self,
+        git: &Git,
+        dir: &Path,
+        account: Option<&GhAccountToken>,
+    ) -> Result<HostedReviewForBranch, ReviewError> {
         if self.pause().active(Instant::now()).is_none() {
             self.cache().forget(dir);
         }
-        self.for_branch(git, dir)
+        self.for_branch_as(git, dir, account)
     }
 
     /// Whether a review can be created from the branch checked out in `dir`, into the repository's default base.
@@ -298,7 +345,20 @@ impl HostedReviews {
         git: &Git,
         dir: &Path,
     ) -> Result<HostedReviewCreationEligibility, ReviewError> {
-        Ok(self.eligibility(git, dir, None)?.eligibility)
+        self.creation_eligibility_as(git, dir, None)
+    }
+
+    /// [`Self::creation_eligibility`] asked as `account` (decision 0262).
+    ///
+    /// # Errors
+    /// The same as [`Self::creation_eligibility`].
+    pub fn creation_eligibility_as(
+        &self,
+        git: &Git,
+        dir: &Path,
+        account: Option<&GhAccountToken>,
+    ) -> Result<HostedReviewCreationEligibility, ReviewError> {
+        Ok(self.eligibility(git, dir, None, account)?.eligibility)
     }
 
     /// Creates a review of the branch checked out in `dir` into `params.base`, after the same checks
@@ -312,7 +372,21 @@ impl HostedReviews {
         dir: &Path,
         params: &HostedReviewCreateParams,
     ) -> Result<HostedReviewCreated, ReviewError> {
-        let checked = self.eligibility(git, dir, Some(params.base.trim()))?;
+        self.create_as(git, dir, params, None)
+    }
+
+    /// [`Self::create`] as `account` (decision 0262): the review is opened by that account.
+    ///
+    /// # Errors
+    /// The same as [`Self::create`].
+    pub fn create_as(
+        &self,
+        git: &Git,
+        dir: &Path,
+        params: &HostedReviewCreateParams,
+        account: Option<&GhAccountToken>,
+    ) -> Result<HostedReviewCreated, ReviewError> {
+        let checked = self.eligibility(git, dir, Some(params.base.trim()), account)?;
         let eligibility = checked.eligibility;
         let Some(supported) = checked.supported.filter(|_| eligibility.can_create) else {
             return match eligibility.blocked_reason {
@@ -354,10 +428,10 @@ impl HostedReviews {
         }
     }
 
-    fn route(&self, remote: &Remote) -> Route {
+    fn route(&self, remote: &Remote, account: Option<&GhAccountToken>) -> Route {
         match (remote.provider, &remote.repo) {
             (Provider::Github, Some(repo)) => Route::Supported {
-                provider: Box::new(GitHub::new(self.gh.clone())),
+                provider: Box::new(GitHub::new(self.gh.clone()).with_account(account.cloned())),
                 repo: repo.clone(),
             },
             (provider, _) => Route::Unsupported(provider),
@@ -447,6 +521,7 @@ impl HostedReviews {
         git: &Git,
         dir: &Path,
         submitted_base: Option<&str>,
+        account: Option<&GhAccountToken>,
     ) -> Result<Checked, ReviewError> {
         let remote = Remote::resolve(git, dir)?;
         let current = git.branches(dir)?.into_iter().find(|branch| branch.current);
@@ -464,7 +539,7 @@ impl HostedReviews {
             eligibility.blocked_reason = Some(HostedReviewBlockedReason::DetachedHead);
             return Ok(Checked::without_provider(eligibility));
         };
-        let (provider, repo) = match self.route(&remote) {
+        let (provider, repo) = match self.route(&remote, account) {
             Route::Supported { provider, repo } => (provider, repo),
             Route::Unsupported(_) => {
                 eligibility.blocked_reason = Some(HostedReviewBlockedReason::UnsupportedProvider);
@@ -492,7 +567,9 @@ impl HostedReviews {
                 eligibility.lookup = HostedReviewLookup::Unavailable;
                 login_block = match error {
                     ReviewError::CliMissing => Some(HostedReviewBlockedReason::ProviderCliMissing),
-                    ReviewError::NotAuthenticated => Some(HostedReviewBlockedReason::AuthRequired),
+                    ReviewError::NotAuthenticated | ReviewError::AccountUnavailable { .. } => {
+                        Some(HostedReviewBlockedReason::AuthRequired)
+                    }
                     _ => None,
                 };
             }

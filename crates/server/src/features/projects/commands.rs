@@ -34,11 +34,53 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "path": { "type": "string", "description": "The absolute folder to clone into: missing or empty" },
                     "name": { "type": "string" },
                     "workspaces_root": { "type": "string" },
-                    "icon": { "type": "object", "description": "A Lucide icon, an emoji or an image; unset takes the icon the repository's files hold" }
+                    "icon": { "type": "object", "description": "A Lucide icon, an emoji or an image; unset takes the icon the repository's files hold" },
+                    "account": github_account_schema()
                 }
             }),
         ),
         command("project.list", "List projects", "project.list", no_args()),
+        command(
+            "project.github-account.show",
+            "Show the GitHub CLI account a project uses",
+            "project.github_account.get",
+            selector("project"),
+        ),
+        command(
+            "project.github-account.set",
+            "Set the GitHub CLI account a project uses",
+            "project.github_account.set",
+            json!({
+                "type": "object",
+                "required": ["project", "account"],
+                "properties": {
+                    "project": { "type": "string" },
+                    "account": github_account_schema()
+                }
+            }),
+        ),
+        command(
+            "project.github-account.clear",
+            "Clear the GitHub CLI account a project uses",
+            "project.github_account.set",
+            selector("project"),
+        ),
+        command(
+            "project.github-repos",
+            "List the repositories one GitHub CLI account can reach",
+            "marketplace.service.gh_repos",
+            json!({
+                "type": "object",
+                "required": ["host", "login"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "login": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "page": { "type": "integer", "minimum": 1 }
+                }
+            }),
+        ),
         command(
             "project.show",
             "Show a project",
@@ -161,4 +203,16 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             }),
         ),
     ]
+}
+
+/// A host `gh` account by host and login (decision 0262); never a token.
+fn github_account_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": ["host", "login"],
+        "properties": {
+            "host": { "type": "string", "description": "Such as github.com" },
+            "login": { "type": "string" }
+        }
+    })
 }

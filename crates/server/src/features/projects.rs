@@ -1,4 +1,4 @@
-//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) `project.init_git` (capability `project-init-git/1`) and `project.clone` (capability `project-clone/1`), over the workspace domain.
+//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) `project.init_git` (capability `project-init-git/1`) and `project.clone` (capability `project-clone/1`), over the workspace domain. `project.github_account.get` and `.set` and `account` on `project.clone` (capability `project-github-account/1`, decision 0262) keep the host `gh` account a project uses.
 
 pub(super) mod commands;
 
@@ -12,9 +12,10 @@ use massorca_protocol::methods::events::{
     TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectCloneParams, ProjectComponentOverride,
-    ProjectComponentOverrideList, ProjectComponentSetParams, ProjectFolder, ProjectFolderAddParams,
-    ProjectFolderList, ProjectFolderRemoveParams, ProjectInspectParams, ProjectInspection,
+    self, GithubAccountRef, Project, ProjectAddParams, ProjectCloneParams,
+    ProjectComponentOverride, ProjectComponentOverrideList, ProjectComponentSetParams,
+    ProjectFolder, ProjectFolderAddParams, ProjectFolderList, ProjectFolderRemoveParams,
+    ProjectGithubAccount, ProjectGithubAccountSetParams, ProjectInspectParams, ProjectInspection,
     ProjectKind, ProjectList, ProjectRef, ProjectRemoveParams, ProjectSetBaseParams,
     ProjectUpdateParams,
 };
@@ -27,6 +28,7 @@ use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::features::config::{PROJECTS_FETCH_OWNER_AVATAR, workspace_layout};
 use crate::features::git::{git_runner, remote_error};
+use crate::features::hosted_review::{account_token, checked_account};
 use crate::features::workspace_domain::{
     blocking, core_setting, for_mutation, publish, publish_in, shared,
 };
@@ -117,6 +119,24 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::PROJECT_CLONE,
             Permission::Workspace,
             clone,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::PROJECT_GITHUB_ACCOUNT, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            projects::GITHUB_ACCOUNT_GET,
+            capabilities::PROJECT_GITHUB_ACCOUNT,
+            Permission::Read,
+            github_account_get,
+        )?,
+        // Choosing which of the host's `gh` sign-ins a project acts as picks a credential, as `gh_switch` does.
+        registries.methods.register(
+            Owner::Core,
+            projects::GITHUB_ACCOUNT_SET,
+            capabilities::PROJECT_GITHUB_ACCOUNT,
+            Permission::HostAdmin,
+            github_account_set,
         )?,
         registries.methods.register(
             Owner::Core,
@@ -381,6 +401,14 @@ async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, E
             ),
         ));
     }
+    // The account's token is asked for before anything is written; it lives until the clone ends (decision 0262).
+    let account = match &params.account {
+        Some(account) => {
+            let (host, login) = checked_account(&account.host, &account.login)?;
+            Some(account_token(host, login).await?)
+        }
+        None => None,
+    };
     let layout = workspace_layout(&ctx).await?;
     let domain = Arc::new(for_mutation(&ctx).await?.with_layout(layout));
     // A clone can take minutes, so what `project.add` would refuse is refused first.
@@ -393,12 +421,17 @@ async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, E
     let git = git_runner(&ctx);
     let url = params.url.clone();
     let target = dest.clone();
-    tokio::task::spawn_blocking(move || git.clone_repository(&url, &target, CLONE_TIMEOUT))
-        .await
-        .map_err(|error| {
-            ErrorBody::new(codes::INTERNAL, format!("the clone task failed: {error}"))
-        })?
-        .map_err(remote_error)?;
+    let chosen = account.as_ref().map(|token| GithubAccountRef {
+        host: token.host().to_owned(),
+        login: token.login().to_owned(),
+    });
+    tokio::task::spawn_blocking(move || {
+        let credential = account.as_ref().map(|token| (token.host(), token.secret()));
+        git.clone_repository_as(&url, &target, CLONE_TIMEOUT, credential)
+    })
+    .await
+    .map_err(|error| ErrorBody::new(codes::INTERNAL, format!("the clone task failed: {error}")))?
+    .map_err(remote_error)?;
     let add = ProjectAddParams {
         path: params.path,
         name: params.name,
@@ -409,6 +442,11 @@ async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, E
     let project = blocking(move || domain.add_project(add))
         .await
         .map_err(|error| kept_clone(error, &dest))?;
+    if let Some(chosen) = chosen {
+        store_account(&ctx, project.id.clone(), Some(chosen))
+            .await
+            .map_err(|error| kept_clone(error, &dest))?;
+    }
     publish(&ctx, TOPIC_PROJECT_ADDED, &project.id);
     fill_avatar_in_background(Arc::clone(&ctx.state), project.id.clone());
     Ok(project)
@@ -429,4 +467,81 @@ fn kept_clone(error: ErrorBody, dest: &Path) -> ErrorBody {
         dest.display()
     );
     ErrorBody { message, ..error }
+}
+
+/// `project.github_account.get`: the host `gh` account the project uses, when it chose one (decision 0262).
+async fn github_account_get(
+    ctx: RequestCtx,
+    params: ProjectRef,
+) -> Result<ProjectGithubAccount, ErrorBody> {
+    let domain = shared(&ctx);
+    let project = blocking(move || domain.show_project(&params.project)).await?;
+    let store = ctx.state.store.clone();
+    let id = project.id.clone();
+    let chosen = tokio::task::spawn_blocking(move || store.get_project_github_account(&id))
+        .await
+        .map_err(|error| task_failed(&error))?
+        .map_err(|error| account_store_error(&error))?;
+    Ok(ProjectGithubAccount {
+        project: project.id,
+        account: chosen.map(|(host, login)| GithubAccountRef { host, login }),
+    })
+}
+
+/// `project.github_account.set`: sets the project's host `gh` account, or clears it with no account (decision 0262).
+/// The account is checked for plain names only; whether `gh` holds its sign-in is checked when it is used.
+async fn github_account_set(
+    ctx: RequestCtx,
+    params: ProjectGithubAccountSetParams,
+) -> Result<ProjectGithubAccount, ErrorBody> {
+    let account = params
+        .account
+        .map(|account| {
+            checked_account(&account.host, &account.login)
+                .map(|(host, login)| GithubAccountRef { host, login })
+        })
+        .transpose()?;
+    let domain = shared(&ctx);
+    let project = blocking(move || domain.show_project(&params.project)).await?;
+    store_account(&ctx, project.id.clone(), account.clone()).await?;
+    publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
+    Ok(ProjectGithubAccount {
+        project: project.id,
+        account,
+    })
+}
+
+/// Writes or clears a project's account on the blocking pool.
+async fn store_account(
+    ctx: &RequestCtx,
+    project: String,
+    account: Option<GithubAccountRef>,
+) -> Result<(), ErrorBody> {
+    let store = ctx.state.store.clone();
+    tokio::task::spawn_blocking(move || match account {
+        Some(account) => store.set_project_github_account(
+            &project,
+            &account.host,
+            &account.login,
+            massorca_core_store::now_ms(),
+        ),
+        None => store.clear_project_github_account(&project).map(|_| ()),
+    })
+    .await
+    .map_err(|error| task_failed(&error))?
+    .map_err(|error| account_store_error(&error))
+}
+
+fn task_failed(error: &tokio::task::JoinError) -> ErrorBody {
+    ErrorBody::new(
+        codes::INTERNAL,
+        format!("the project account task failed: {error}"),
+    )
+}
+
+fn account_store_error(error: &massorca_core_store::StoreError) -> ErrorBody {
+    ErrorBody::new(
+        codes::INTERNAL,
+        format!("the project's GitHub account could not be kept: {error}"),
+    )
 }

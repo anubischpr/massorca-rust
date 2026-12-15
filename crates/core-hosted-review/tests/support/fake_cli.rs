@@ -2,7 +2,8 @@
 //! sees and the body file of a create, then answers from scenario files (see [`run`] for where they are):
 //! `<kind>.out` (stdout), `<kind>.stderr` (also printed to stderr), `<kind>.fail` with `<kind>.err` (exit 1 and
 //! stderr), or `<kind>.auth` (exit 4, not logged in). `kind` is `list`, `create`, `auth` (`auth status`), `rate`
-//! (`api rate_limit`), `version` (`--version`) or `other`.
+//! (`api rate_limit`), `token` (`auth token`), `repos` (`api user/repos...`), `version` (`--version`) or `other`. A
+//! `<kind>.expect-token` file makes the call fail as GitHub does unless the token variable holds its contents.
 
 use std::fs;
 use std::io::Write;
@@ -34,6 +35,8 @@ pub fn run(folder: &str) {
         (Some("pr"), Some("create")) => "create",
         (Some("auth"), Some("status")) => "auth",
         (Some("auth"), Some("switch")) => "switch",
+        (Some("auth"), Some("token")) => "token",
+        (Some("api"), Some(path)) if path.starts_with("user/repos") => "repos",
         (Some("api"), Some("rate_limit")) => "rate",
         (Some("--version"), _) => "version",
         _ => "other",
@@ -48,6 +51,13 @@ pub fn run(folder: &str) {
     }
     if kind == "create" {
         copy_body_file(&dir, &args);
+    }
+    if !has_expected_token(&dir, kind) {
+        eprint_text(
+            "HTTP 401: Bad credentials (https://api.github.com/user/repos)
+",
+        );
+        std::process::exit(1);
     }
     if dir.join(format!("{kind}.auth")).exists() {
         eprint_text("To get started with GitHub CLI, please run:  gh auth login\n");
@@ -77,6 +87,17 @@ fn append(path: &Path, line: &str) {
 
 fn eprint_text(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
+/// With a `<kind>.expect-token` file, whether `GH_TOKEN` or `GH_ENTERPRISE_TOKEN` holds exactly its contents, as a
+/// per-account call must (decision 0262). The value is compared, never written. Without the file, every call passes.
+fn has_expected_token(dir: &Path, kind: &str) -> bool {
+    let Ok(expected) = fs::read_to_string(dir.join(format!("{kind}.expect-token"))) else {
+        return true;
+    };
+    ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value == expected.trim()))
 }
 
 /// Writes the variable names this process sees, sorted, one per line. Values are never written.

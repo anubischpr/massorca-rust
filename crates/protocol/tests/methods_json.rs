@@ -1173,6 +1173,7 @@ fn project_clone_params_carry_the_url_and_destination_and_omit_unset_options() {
             name: None,
             workspaces_root: None,
             icon: None,
+            account: None,
         },
         &json!({ "url": "https://git.example.invalid/acme/app.git", "path": "/repos/app" }),
     );
@@ -1202,4 +1203,113 @@ fn orchestration_run_origin_is_optional_on_the_wire() {
     run.origin_session_id = Some("s1".to_owned());
     wire["origin_session_id"] = json!("s1");
     assert_wire(&run, &wire);
+}
+
+// SW-04 (decision 0262): the GitHub CLI account of a project and the repositories of an account.
+
+#[test]
+fn project_github_account_methods_and_capabilities_follow_the_contract() {
+    assert_eq!(projects::GITHUB_ACCOUNT_GET, "project.github_account.get");
+    assert_eq!(projects::GITHUB_ACCOUNT_SET, "project.github_account.set");
+    assert_eq!(
+        massorca_protocol::methods::hosted_services::GH_REPOS,
+        "marketplace.service.gh_repos"
+    );
+    assert_eq!(
+        capabilities::PROJECT_GITHUB_ACCOUNT,
+        "project-github-account/1"
+    );
+    assert_eq!(capabilities::GH_REPOS, "gh-repos/1");
+}
+
+#[test]
+fn project_clone_params_carry_an_optional_account_by_host_and_login() {
+    let account = projects::GithubAccountRef {
+        host: "github.com".to_owned(),
+        login: "work-user".to_owned(),
+    };
+    assert_wire(
+        &projects::ProjectCloneParams {
+            url: "https://github.com/acme/app.git".to_owned(),
+            path: "/repos/app".to_owned(),
+            name: None,
+            workspaces_root: None,
+            icon: None,
+            account: Some(account.clone()),
+        },
+        &json!({
+            "url": "https://github.com/acme/app.git",
+            "path": "/repos/app",
+            "account": { "host": "github.com", "login": "work-user" }
+        }),
+    );
+    assert_wire(
+        &projects::ProjectGithubAccount {
+            project: "p-1".to_owned(),
+            account: Some(account.clone()),
+        },
+        &json!({ "project": "p-1", "account": { "host": "github.com", "login": "work-user" } }),
+    );
+    assert_wire(
+        &projects::ProjectGithubAccount {
+            project: "p-1".to_owned(),
+            account: None,
+        },
+        &json!({ "project": "p-1" }),
+    );
+    let cleared: projects::ProjectGithubAccountSetParams =
+        serde_json::from_value(json!({ "project": "app", "account": null })).expect("decodes");
+    assert_eq!(cleared.account, None);
+    let omitted: projects::ProjectGithubAccountSetParams =
+        serde_json::from_value(json!({ "project": "app" })).expect("decodes");
+    assert_eq!(omitted.account, None);
+}
+
+#[test]
+fn gh_repos_params_and_list_omit_unset_fields_and_carry_no_token() {
+    use massorca_protocol::methods::hosted_services::{GhRepo, GhRepoList, GhReposParams};
+    assert_wire(
+        &GhReposParams {
+            host: "github.com".to_owned(),
+            login: "work-user".to_owned(),
+            query: None,
+            limit: None,
+            page: None,
+        },
+        &json!({ "host": "github.com", "login": "work-user" }),
+    );
+    let list = GhRepoList {
+        repos: vec![GhRepo {
+            full_name: "acme/app".to_owned(),
+            owner: "acme".to_owned(),
+            name: "app".to_owned(),
+            private: true,
+            fork: false,
+            archived: false,
+            description: None,
+            default_branch: Some("main".to_owned()),
+            clone_url: "https://github.com/acme/app.git".to_owned(),
+            ssh_url: Some("git@github.com:acme/app.git".to_owned()),
+            pushed_at: None,
+        }],
+        next_page: Some(2),
+    };
+    assert_wire(
+        &list,
+        &json!({
+            "repos": [{
+                "full_name": "acme/app",
+                "owner": "acme",
+                "name": "app",
+                "private": true,
+                "fork": false,
+                "archived": false,
+                "default_branch": "main",
+                "clone_url": "https://github.com/acme/app.git",
+                "ssh_url": "git@github.com:acme/app.git"
+            }],
+            "next_page": 2
+        }),
+    );
+    assert!(!serde_json::to_string(&list).unwrap().contains("token"));
 }

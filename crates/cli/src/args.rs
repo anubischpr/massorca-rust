@@ -357,6 +357,27 @@ pub enum ProjectCommand {
     Add(ProjectAddArgs),
     /// Clones a git URL into a new folder on the service's host, then registers it as a git project.
     Clone(ProjectCloneArgs),
+    /// Shows, sets or clears the GitHub CLI account a project's clone, git and `gh` calls use (decision 0262).
+    GithubAccount {
+        #[command(subcommand)]
+        command: ProjectGithubAccountCommand,
+    },
+    /// Lists the repositories one of the host's GitHub CLI accounts can reach, newest push first, without switching
+    /// the active account.
+    GithubRepos {
+        /// The account, as `host/login` or a bare login on github.com.
+        #[arg(long, value_name = "HOST/LOGIN")]
+        account: String,
+        /// Keeps only repositories whose `owner/name` or description holds this text.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+        /// Repositories per page, 1 to 100. Defaults to 30.
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+        /// The page to show, from 1.
+        #[arg(long, value_name = "N")]
+        page: Option<u32>,
+    },
     /// Lists every project, ordered by name.
     List,
     /// Shows one project, selected by id, name or path.
@@ -472,6 +493,33 @@ pub struct ProjectCloneArgs {
     /// The icon the project shows, as for `project add`.
     #[arg(long, value_name = "ICON")]
     pub icon: Option<String>,
+    /// Clones as one of the host's GitHub CLI accounts, `host/login` or a bare login on github.com, and keeps it as
+    /// the project's account. The host's active `gh` account is not switched.
+    #[arg(long, value_name = "HOST/LOGIN")]
+    pub account: Option<String>,
+}
+
+/// `massorca project github-account show|set|clear`.
+#[derive(Debug, Subcommand)]
+pub enum ProjectGithubAccountCommand {
+    /// Shows the GitHub CLI account a project uses, if any.
+    Show {
+        /// Project id, name or path.
+        project: String,
+    },
+    /// Makes one of the host's GitHub CLI accounts the one a project uses.
+    Set {
+        /// Project id, name or path.
+        project: String,
+        /// The account, as `host/login` or a bare login on github.com.
+        #[arg(value_name = "HOST/LOGIN")]
+        account: String,
+    },
+    /// Clears a project's GitHub CLI account, so it uses the host's active `gh` account again.
+    Clear {
+        /// Project id, name or path.
+        project: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

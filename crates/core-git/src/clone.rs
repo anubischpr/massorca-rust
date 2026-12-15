@@ -1,8 +1,10 @@
 //! `git clone` of a new project (decision 0201). The URL and the destination are checked before any process runs,
-//! and the clone runs on the network runner: no prompt, SSH in batch mode, credentials redacted from errors.
+//! and the clone runs on the network runner: no prompt, SSH in batch mode, credentials redacted from errors. A clone may
+//! run as one GitHub account (decision 0262): its token reaches git through an ephemeral credential helper that reads
+//! an environment variable, never the command line or any stored configuration.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -21,6 +23,12 @@ pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 /// The URL schemes a clone accepts; any other `scheme://` is refused.
 const SCHEMES: [&str; 5] = ["https", "http", "ssh", "git", "file"];
 
+/// The variable the ephemeral credential helper reads the account's token from (decision 0262).
+const ACCOUNT_TOKEN_ENV: &str = "MASSORCA_GIT_ACCOUNT_TOKEN";
+/// The ephemeral credential helper: it answers only `get`, from [`ACCOUNT_TOKEN_ENV`], and ignores `store` and
+/// `erase`, so nothing keeps the token.
+const ACCOUNT_HELPER: &str = "!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=$MASSORCA_GIT_ACCOUNT_TOKEN\"; }; f";
+
 /// The destinations a clone in this process is writing, so a second clone into one is refused, not interleaved.
 static CLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
@@ -33,21 +41,43 @@ impl Git {
         dest: &Path,
         timeout: Duration,
     ) -> Result<(), RemoteError> {
+        self.clone_repository_as(url, dest, timeout, None)
+    }
+
+    /// [`Self::clone_repository`] as one account (decision 0262): `account` is its `(host, token)`. Every credential
+    /// helper git would use is set aside for this run and an ephemeral one answers for `https://<host>` alone, from an
+    /// environment variable; another host gets no credential. The token is never on the command line or stored.
+    pub fn clone_repository_as(
+        &self,
+        url: &str,
+        dest: &Path,
+        timeout: Duration,
+        account: Option<(&str, &str)>,
+    ) -> Result<(), RemoteError> {
         check_url(url)?;
+        if let Some((host, _)) = account {
+            check_account_host(host)?;
+        }
         let claim = claim_destination(dest)?;
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
             || self.configured_ssh_command(&std::env::temp_dir());
-        let args = [
-            OsStr::new("-c"),
-            OsStr::new("protocol.ext.allow=never"),
-            OsStr::new("clone"),
-            OsStr::new("--no-recurse-submodules"),
-            OsStr::new("--"),
-            OsStr::new(url),
-            dest.as_os_str(),
-        ];
-        let (outcome, timed_out) = match self.run_network(None, args, timeout, ssh_env(user_ssh)) {
+        let mut args: Vec<OsString> = vec!["-c".into(), "protocol.ext.allow=never".into()];
+        if let Some((host, _)) = account {
+            args.extend(credential_args(host));
+        }
+        args.extend([
+            OsString::from("clone"),
+            OsString::from("--no-recurse-submodules"),
+            OsString::from("--"),
+            OsString::from(url),
+            dest.as_os_str().to_owned(),
+        ]);
+        let mut env: Vec<(&str, &str)> = ssh_env(user_ssh).to_vec();
+        if let Some((_, token)) = account {
+            env.push((ACCOUNT_TOKEN_ENV, token));
+        }
+        let (outcome, timed_out) = match self.run_network(None, &args, timeout, &env) {
             Ok(captured) => (captured.require_success().map_err(Into::into), false),
             Err(GitError::Timeout { .. }) => (
                 refuse(
@@ -202,6 +232,35 @@ fn check_url(url: &str) -> Result<(), RemoteError> {
     refuse(codes::REQUEST_INVALID_PARAMS, reason)
 }
 
+/// The `-c` pairs that set aside every configured credential helper and answer for `https://<host>` from
+/// [`ACCOUNT_TOKEN_ENV`]. An empty `credential.helper` clears the helpers read so far, the URL-scoped ones included.
+fn credential_args(host: &str) -> [OsString; 4] {
+    [
+        "-c".into(),
+        "credential.helper=".into(),
+        "-c".into(),
+        format!("credential.https://{host}.helper={ACCOUNT_HELPER}").into(),
+    ]
+}
+
+/// A plain host such as `github.com` or `git.example.com:8443`, so it cannot change the configuration key it names.
+fn check_account_host(host: &str) -> Result<(), RemoteError> {
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-', ':'])
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if plain {
+        Ok(())
+    } else {
+        refuse(
+            codes::REQUEST_INVALID_PARAMS,
+            "the account's host is not a plain host name",
+        )
+    }
+}
+
 /// Removes the folder a failed clone created. Git writes some object files read-only, which Windows will not delete.
 fn discard_folder(dest: &Path) {
     clear_read_only(dest);
@@ -235,7 +294,9 @@ mod tests {
 
     use massorca_protocol::codes;
 
-    use super::{check_url, claim_destination};
+    use super::{
+        ACCOUNT_TOKEN_ENV, check_account_host, check_url, claim_destination, credential_args,
+    };
     use crate::git::Git;
     use crate::remote::RemoteError;
 
@@ -342,5 +403,107 @@ mod tests {
         .expect("config succeeds");
 
         assert!(git.configured_ssh_command(&repo));
+    }
+
+    /// Runs `git credential fill` for `host` with the account's helper for `github.com`, from a neutral folder, and
+    /// returns what git answers. The user's own helpers stay configured; the account's must win over them.
+    fn credential_fill(host: &str) -> String {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let neutral = tempfile::tempdir().expect("temp dir");
+        let mut child = Command::new("git")
+            .args(credential_args("github.com"))
+            .args(["credential", "fill"])
+            .current_dir(neutral.path())
+            .env(ACCOUNT_TOKEN_ENV, "placeholder-token")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("git runs");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(format!("protocol=https\nhost={host}\n\n").as_bytes())
+            .expect("write the request");
+        let output = child.wait_with_output().expect("git answers");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn the_account_helper_answers_for_its_host_over_any_configured_helper() {
+        let answer = credential_fill("github.com");
+        assert!(answer.contains("username=x-access-token"), "{answer}");
+        assert!(answer.contains("password=placeholder-token"), "{answer}");
+    }
+
+    #[test]
+    fn the_account_helper_gives_another_host_nothing() {
+        let answer = credential_fill("git.example.invalid");
+        assert!(!answer.contains("placeholder-token"), "{answer}");
+    }
+
+    #[test]
+    fn the_token_is_never_on_the_command_line() {
+        let args: Vec<String> = credential_args("github.com")
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[1], "credential.helper=");
+        assert!(args[3].starts_with("credential.https://github.com.helper=!"));
+        assert!(args.iter().all(|arg| !arg.contains("placeholder")));
+    }
+
+    #[test]
+    fn a_host_that_could_change_the_configuration_key_is_refused() {
+        assert!(check_account_host("github.com").is_ok());
+        assert!(check_account_host("git.example.com:8443").is_ok());
+        for host in ["", "-x", "a b", "github.com.helper=x", "h/p", "h\nx"] {
+            assert!(check_account_host(host).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_clone_as_an_account_succeeds_and_keeps_no_token() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let source = root.path().join("source");
+        std::fs::create_dir_all(&source).expect("source");
+        let git = Git::discover().expect("git on PATH");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            git.run_mutation(Some(&source), args)
+                .expect("run")
+                .require_success()
+                .expect("succeeds");
+        }
+        let dest = root.path().join("clone");
+
+        git.clone_repository_as(
+            source.to_str().expect("utf-8 path"),
+            &dest,
+            Duration::from_secs(60),
+            Some(("github.com", "placeholder-token")),
+        )
+        .expect("the clone succeeds");
+
+        let config = std::fs::read_to_string(dest.join(".git").join("config")).expect("config");
+        assert!(!config.contains("placeholder-token"), "{config}");
+        assert!(!config.contains("credential"), "{config}");
     }
 }
