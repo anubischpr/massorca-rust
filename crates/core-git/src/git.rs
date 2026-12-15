@@ -264,21 +264,6 @@ impl Git {
     }
 
     /// Runs a command that talks to a remote, bounded by `timeout`, with `env` added (decision 0013).
-    pub(crate) fn run_network<I, S>(
-        &self,
-        cwd: Option<&Path>,
-        args: I,
-        timeout: Duration,
-        env: &[(&str, &str)],
-    ) -> Result<Captured, GitError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.run_network_as(cwd, args, timeout, env, None)
-    }
-
-    /// Runs a command that talks to a remote, bounded by `timeout`, with `env` added (decision 0013).
     /// When `account` (`(host, token)`) is given (decision 0262), configured credential helpers are
     /// cleared, an ephemeral helper answers for `https://<host>` from [`ACCOUNT_TOKEN_ENV`],
     /// [`ACCOUNT_REMOVED_ENV`] variables are removed from the child environment, and `token` is
