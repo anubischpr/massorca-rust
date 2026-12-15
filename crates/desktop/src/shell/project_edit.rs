@@ -941,6 +941,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn project_context_new_session_preselects_the_project(cx: &mut TestAppContext) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_context_menu("p1".to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+        rig.shell.update_in(cx, |shell, window, cx| {
+            let open = shell.dialogs.menu.take().expect("project context menu");
+            shell.menu_chosen_for_test(open.target, 0, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(
+            rig.shell
+                .read_with(cx, |shell, _| shell.home_project.clone()),
+            Some(super::super::ProjectChoice::Project("p1".to_owned()))
+        );
+        assert!(
+            cx.debug_bounds("home-start-column").is_some(),
+            "the same create screen as + Create opens"
+        );
+    }
+
+    #[gpui::test]
     fn project_context_menu_copies_name_opens_edit_and_opens_delete(cx: &mut TestAppContext) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         rig.shell.update_in(cx, |shell, window, cx| {
@@ -961,6 +986,7 @@ mod tests {
                     assert_eq!(
                         rows,
                         &vec![
+                            Some(ProjectContextAction::NewSession),
                             Some(ProjectContextAction::CopyName),
                             Some(ProjectContextAction::Edit),
                             Some(ProjectContextAction::ShowInExplorer),
@@ -977,7 +1003,7 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("stale".to_owned()));
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 0, window, cx);
+                shell.menu_chosen_for_test(open.target, 1, window, cx);
             }
         });
         assert_eq!(
@@ -994,7 +1020,7 @@ mod tests {
         cx.run_until_parked();
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 1, window, cx);
+                shell.menu_chosen_for_test(open.target, 2, window, cx);
             }
         });
         cx.run_until_parked();
@@ -1090,7 +1116,7 @@ mod tests {
         cx.run_until_parked();
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 4, window, cx);
+                shell.menu_chosen_for_test(open.target, 5, window, cx);
             }
         });
         rig.shell.read_with(cx, |shell, _| {

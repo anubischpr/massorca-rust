@@ -140,6 +140,7 @@ pub(super) enum MenuTarget {
 /// Actions in a project row's right-click menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProjectContextAction {
+    NewSession,
     CopyName,
     Edit,
     ShowInExplorer,
@@ -888,6 +889,9 @@ impl Shell {
             return;
         };
         let entries = vec![
+            MenuItem::new("New session")
+                .icon(IconName::MessageSquare)
+                .into(),
             MenuItem::new("Copy name").icon(IconName::Copy).into(),
             MenuItem::new("Edit").icon(IconName::Pencil).into(),
             MenuItem::new("Show in file explorer")
@@ -900,6 +904,7 @@ impl Shell {
                 .into(),
         ];
         let rows = vec![
+            Some(ProjectContextAction::NewSession),
             Some(ProjectContextAction::CopyName),
             Some(ProjectContextAction::Edit),
             Some(ProjectContextAction::ShowInExplorer),
@@ -1042,6 +1047,9 @@ impl Shell {
             } => {
                 if let Some(action) = rows.get(row).copied().flatten() {
                     match action {
+                        ProjectContextAction::NewSession => {
+                            self.open_create_start_for_project(id, window, cx);
+                        }
                         ProjectContextAction::CopyName => {
                             cx.write_to_clipboard(ClipboardItem::new_string(name));
                         }
