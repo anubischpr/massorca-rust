@@ -295,16 +295,23 @@ fn valid_bare_agent_tail(tail: &str) -> bool {
     false
 }
 
-fn md_fence_open_line(line: &str) -> Option<char> {
+fn md_fence_open_line(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let run = trimmed.chars().take_while(|c| *c == marker).count();
-    (run >= 3).then_some(marker)
+    if run < 3 {
+        return None;
+    }
+    let info = trimmed[run..].trim();
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, run))
 }
 
-fn md_fence_close_line(line: &str, marker: char) -> bool {
+fn md_fence_close_line(line: &str, marker: char, open_len: usize) -> bool {
     let trimmed = line.trim();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+    trimmed.len() >= open_len && trimmed.chars().all(|c| c == marker)
 }
 
 fn prose_closing_ticks(body: &str, ticks: usize) -> Option<usize> {
@@ -656,13 +663,13 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
         if pos == 0 || text.as_bytes().get(pos - 1) == Some(&b'\n') {
             let line_end = text[pos..].find('\n').map_or(text.len(), |rel| pos + rel);
             let line = &text[pos..line_end];
-            if let Some(marker) = md_fence_open_line(line) {
+            if let Some((marker, open_len)) = md_fence_open_line(line) {
                 pos = (line_end + 1).min(text.len());
                 while pos < text.len() {
                     let next_end = text[pos..].find('\n').map_or(text.len(), |rel| pos + rel);
                     let fence_line = &text[pos..next_end];
                     pos = (next_end + 1).min(text.len());
-                    if md_fence_close_line(fence_line, marker) {
+                    if md_fence_close_line(fence_line, marker, open_len) {
                         break;
                     }
                 }

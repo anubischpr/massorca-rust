@@ -10,10 +10,10 @@ use gpui::{
 use super::element::TextAreaElement;
 use super::{
     Backspace, Cancel, CopySelection, CutSelection, Delete, InsertNewline, KEY_CONTEXT,
-    MoveDocumentEnd, MoveDocumentStart, MoveDown, MoveLeft, MoveRight, MoveRowEnd, MoveRowStart,
-    MoveUp, PasteText, SelectAll, SelectDocumentEnd, SelectDocumentStart, SelectDown, SelectLeft,
-    SelectRight, SelectRowEnd, SelectRowStart, SelectUp, Submit, SubmitWithModifier, TextArea,
-    TextAreaEvent, TextAreaKey,
+    MoveDocumentEnd, MoveDocumentStart, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight,
+    MoveRowEnd, MoveRowStart, MoveUp, PasteText, SelectAll, SelectDocumentEnd, SelectDocumentStart,
+    SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectRowEnd,
+    SelectRowStart, SelectUp, Submit, SubmitWithModifier, TextArea, TextAreaEvent, TextAreaKey,
 };
 use crate::components::text_editing::{
     DeleteWordBackward, DeleteWordForward, MoveWordLeft, MoveWordRight, Redo, SelectWordLeft,
@@ -106,6 +106,18 @@ impl Render for TextArea {
             }))
             .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
                 this.move_vertical(true, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MovePageUp, window, cx| {
+                this.move_vertical_page(false, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MovePageDown, window, cx| {
+                this.move_vertical_page(true, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageUp, window, cx| {
+                this.move_vertical_page(false, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectPageDown, window, cx| {
+                this.move_vertical_page(true, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &MoveRowStart, window, cx| {
                 this.move_row_edge(false, false, window, cx);

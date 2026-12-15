@@ -249,6 +249,56 @@ impl TextArea {
         );
     }
 
+    /// PageUp and PageDown move or extend selection by one visual page (`PAGE_LINES` rows).
+    pub(super) fn move_vertical_page(
+        &mut self,
+        down: bool,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        const PAGE_LINES: f32 = 16.0;
+        if self.buffer.is_empty() {
+            return;
+        }
+        let target = if let Some(shaped) = self.shaped.clone()
+            && let Some(at) = shaped.point_for_offset(self.buffer.cursor())
+        {
+            let line = shaped.line_height;
+            if down {
+                let target_y = at.y + line * (PAGE_LINES + 0.5);
+                if target_y >= shaped.content_height {
+                    self.buffer.text().len()
+                } else {
+                    shaped.offset_for_point(point(at.x, target_y))
+                }
+            } else {
+                let target_y = at.y - line * (PAGE_LINES - 0.5);
+                if target_y < line {
+                    0
+                } else {
+                    shaped.offset_for_point(point(at.x, target_y))
+                }
+            }
+        } else if down {
+            self.buffer.text().len()
+        } else {
+            0
+        };
+        self.move_caret(
+            move |buffer| {
+                if extend {
+                    buffer.select_to(target)
+                } else {
+                    buffer.move_to(target)
+                }
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
     /// Home and End go to the visual row the caret is on.
     pub(super) fn move_row_edge(
         &mut self,

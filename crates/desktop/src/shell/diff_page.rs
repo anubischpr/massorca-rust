@@ -54,14 +54,20 @@ pub(super) fn diff_page(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> 
         ),
         Some(DiffLoad::Loading) | None => (Rc::new(empty_model(&open)), DiffStatus::Loading),
     };
-    let retry = {
+    let on_action = {
         let handle = handle.clone();
         let file = open.clone();
         move |action: DiffAction, _: &mut gpui::Window, cx: &mut App| {
-            if action == DiffAction::Retry {
-                let file = file.clone();
-                let _ = handle.update(cx, |shell, cx| shell.open_file(file, cx));
-            }
+            let file = file.clone();
+            let _ = handle.update(cx, |shell, cx| match action {
+                DiffAction::Retry => shell.open_file(file, cx),
+                DiffAction::Edit | DiffAction::OpenAsSource | DiffAction::ShowFile => {
+                    shell.edit_diff_file(&file.path, cx);
+                }
+                DiffAction::Reveal { gap } => shell.reveal_diff_gap(gap, cx),
+                DiffAction::ShowAnyway => shell.show_large_diff_anyway(cx),
+                DiffAction::Comment { .. } | DiffAction::SendToAgent | DiffAction::More => {}
+            });
         }
     };
     // A binary change's note gives way to its image previews, which say what the file holds (GIT-06).
@@ -69,7 +75,7 @@ pub(super) fn diff_page(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> 
     let view = DiffView::new("source-control-diff", model)
         .status(status)
         .disconnected(!connected)
-        .on_action(retry);
+        .on_action(on_action);
     let mut page = div()
         .flex()
         .flex_col()

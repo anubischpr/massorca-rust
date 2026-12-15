@@ -359,3 +359,28 @@ fn each_row_keeps_its_own_blocks() {
     cache.blocks(&other, "same");
     assert_eq!(parses_on_this_thread() - before, 2);
 }
+
+#[test]
+fn nested_three_backtick_fence_does_not_close_outer_four_backtick_container() {
+    let md = concat!(
+        "````markdown\n",
+        "Keep updating the native block:\n\n",
+        "```massorca-checklist\n",
+        "- [ ] Recover base\n",
+        "```\n\n",
+        "Update it during execution.\n",
+        "## 9. TESTS\n",
+        "````\n\n",
+        "Outside prose."
+    );
+    let parsed = blocks(md);
+    assert_eq!(parsed.len(), 2);
+    let Block::Code { language, text } = &parsed[0] else {
+        panic!("expected outer code block, got {parsed:?}");
+    };
+    assert_eq!(language.as_deref(), Some("markdown"));
+    assert!(text.contains("```massorca-checklist"));
+    assert!(text.contains("Update it during execution."));
+    assert!(text.contains("## 9. TESTS"));
+    assert!(matches!(parsed[1], Block::Paragraph(_)));
+}

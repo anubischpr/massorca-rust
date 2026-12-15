@@ -1052,6 +1052,45 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the diff file currently shown on Canvas directly in the Work Panel code editor.
+    pub(super) fn edit_diff_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if let Some(workspace) = self
+            .source_control
+            .workspace
+            .clone()
+            .or_else(|| self.project_sidebar_workspace(cx))
+        {
+            self.open_file_in_work_panel(&workspace, rel_path, cx);
+            return;
+        }
+        match self.project_files_target(cx) {
+            Some(FilesTarget::Workspace(workspace)) => {
+                self.open_file_in_work_panel(&workspace, rel_path, cx);
+            }
+            Some(FilesTarget::Project(project)) => {
+                self.open_project_file_in_work_panel(&project, rel_path, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Reveals more unchanged context lines around `gap` in the open diff, if present.
+    pub(super) fn reveal_diff_gap(&mut self, gap: usize, cx: &mut Context<Self>) {
+        if let Some(DiffLoad::Ready { model, .. }) = self.source_control.diff.as_mut()
+            && Rc::make_mut(model).reveal(gap)
+        {
+            cx.notify();
+        }
+    }
+
+    /// Switches an oversized diff placeholder into ready view when the user asks to show it anyway.
+    pub(super) fn show_large_diff_anyway(&mut self, cx: &mut Context<Self>) {
+        if let Some(DiffLoad::Ready { status, .. }) = self.source_control.diff.as_mut() {
+            *status = DiffStatus::Ready;
+            cx.notify();
+        }
+    }
+
     /// Closes the file's diff and drops an answer that is still on its way.
     pub(super) fn close_file(&mut self, cx: &mut Context<Self>) {
         self.source_control.open = None;

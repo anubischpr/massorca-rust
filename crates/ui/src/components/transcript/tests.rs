@@ -1938,3 +1938,30 @@ fn task_list_rows_draw_unfolded_with_inline_first_occurrence_diff_and_unchanged_
     // Identical update renders "Tasks unchanged".
     assert!(cx.debug_bounds("tl-3-task-list-unchanged").is_some());
 }
+
+#[test]
+fn selectable_markdown_and_prose_mentions_respect_outer_fence_length() {
+    let md = concat!(
+        "````markdown\n",
+        "Keep updating:\n\n",
+        "```massorca-checklist\n",
+        "- [ ] Item\n",
+        "```\n\n",
+        "Keep running after checklist `src/inside.rs`.\n",
+        "````\n\n",
+        "Outside `src/outside.rs`."
+    );
+    let parsed = parse_markdown(md, &NoPills);
+    assert_eq!(parsed.blocks.len(), 2);
+    assert!(matches!(
+        &parsed.blocks[0],
+        MdBlock::Code { language: Some(lang), text, .. }
+            if lang == "markdown" && text.contains("Keep running after checklist")
+    ));
+    let mentions = crate::components::transcript::cards::parse_prose_inline_mentions(md);
+    assert!(
+        mentions.iter().all(|m| !m.display.contains("inside.rs")),
+        "inner file mention must stay skipped inside 4-backtick container: {mentions:?}"
+    );
+    assert!(mentions.iter().any(|m| m.display == "src/outside.rs"));
+}

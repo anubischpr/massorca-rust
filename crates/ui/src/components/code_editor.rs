@@ -1210,6 +1210,236 @@ impl CodeEditorBuffer {
         let range = self.line_range(line);
         self.move_to(range.end, extend);
     }
+
+    /// Moves or extends the selection one word left.
+    pub fn move_word_left(&mut self, extend: bool) {
+        if !extend && let Some(range) = self.selection() {
+            self.move_to(range.start, false);
+            return;
+        }
+        let target = prev_word_boundary(&self.text, self.cursor);
+        self.move_to(target, extend);
+    }
+
+    /// Moves or extends the selection one word right.
+    pub fn move_word_right(&mut self, extend: bool) {
+        if !extend && let Some(range) = self.selection() {
+            self.move_to(range.end, false);
+            return;
+        }
+        let target = next_word_boundary(&self.text, self.cursor);
+        self.move_to(target, extend);
+    }
+
+    /// Moves or extends the selection to the start of the document.
+    pub fn move_doc_start(&mut self, extend: bool) {
+        self.move_to(0, extend);
+    }
+
+    /// Moves or extends the selection to the end of the document.
+    pub fn move_doc_end(&mut self, extend: bool) {
+        self.move_to(self.text.len(), extend);
+    }
+
+    /// Deletes the active selection or the word immediately before the cursor.
+    pub fn delete_word_backward(&mut self) -> bool {
+        if let Some(range) = self.selection() {
+            self.push_undo();
+            self.text.replace_range(range.clone(), "");
+            self.cursor = range.start;
+            self.anchor = None;
+            self.finish_edit();
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let start = prev_word_boundary(&self.text, self.cursor);
+        if start == self.cursor {
+            return false;
+        }
+        self.push_undo();
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+        self.finish_edit();
+        true
+    }
+
+    /// Deletes the active selection or the word immediately after the cursor.
+    pub fn delete_word_forward(&mut self) -> bool {
+        if let Some(range) = self.selection() {
+            self.push_undo();
+            self.text.replace_range(range.clone(), "");
+            self.cursor = range.start;
+            self.anchor = None;
+            self.finish_edit();
+            return true;
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let end = next_word_boundary(&self.text, self.cursor);
+        if end == self.cursor {
+            return false;
+        }
+        self.push_undo();
+        self.text.replace_range(self.cursor..end, "");
+        self.finish_edit();
+        true
+    }
+
+    /// Selects the word (or contiguous whitespace/punctuation run) around byte `offset`.
+    pub fn select_word_at(&mut self, offset: usize) {
+        let range = word_range_at(&self.text, clamp_char_boundary(&self.text, offset));
+        self.anchor = Some(range.start);
+        self.cursor = range.end;
+        self.preferred_col = None;
+        self.ghost_text = None;
+    }
+
+    /// Selects the entire 0-based `line_index`.
+    pub fn select_line_at(&mut self, line_index: usize) {
+        let range = self.line_range(line_index);
+        self.anchor = Some(range.start);
+        self.cursor = range.end;
+        self.preferred_col = None;
+        self.ghost_text = None;
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn prev_word_boundary(text: &str, offset: usize) -> usize {
+    let mut pos = clamp_char_boundary(text, offset);
+    while pos > 0 {
+        let prev = prev_char_boundary(text, pos);
+        let ch = text[prev..pos].chars().next().unwrap_or(' ');
+        if ch == '\n' {
+            if pos == clamp_char_boundary(text, offset) {
+                return prev;
+            }
+            break;
+        }
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos = prev;
+    }
+    if pos == 0 {
+        return 0;
+    }
+    let last_prev = prev_char_boundary(text, pos);
+    let target_is_word = text[last_prev..pos]
+        .chars()
+        .next()
+        .is_some_and(is_word_char);
+    while pos > 0 {
+        let prev = prev_char_boundary(text, pos);
+        let ch = text[prev..pos].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() || is_word_char(ch) != target_is_word {
+            break;
+        }
+        pos = prev;
+    }
+    pos
+}
+
+fn next_word_boundary(text: &str, offset: usize) -> usize {
+    let mut pos = clamp_char_boundary(text, offset);
+    let len = text.len();
+    if pos >= len {
+        return len;
+    }
+    let ch0 = text[pos..].chars().next().unwrap_or(' ');
+    if ch0 == '\n' {
+        return next_char_boundary(text, pos);
+    }
+    if !ch0.is_whitespace() {
+        let target_is_word = is_word_char(ch0);
+        while pos < len {
+            let ch = text[pos..].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() || is_word_char(ch) != target_is_word {
+                break;
+            }
+            pos = next_char_boundary(text, pos);
+        }
+    }
+    while pos < len {
+        let ch = text[pos..].chars().next().unwrap_or(' ');
+        if ch == '\n' || !ch.is_whitespace() {
+            break;
+        }
+        pos = next_char_boundary(text, pos);
+    }
+    pos
+}
+
+fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    let len = text.len();
+    if len == 0 {
+        return 0..0;
+    }
+    let mut pos = clamp_char_boundary(text, offset);
+    if pos == len {
+        pos = prev_char_boundary(text, pos);
+    }
+    let Some(ch) = text[pos..].chars().next() else {
+        return pos..pos;
+    };
+    if ch == '\n' {
+        return pos..pos;
+    }
+    if is_word_char(ch) {
+        let mut start = pos;
+        while start > 0 {
+            let prev = prev_char_boundary(text, start);
+            if text[prev..start].chars().next().is_some_and(is_word_char) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = next_char_boundary(text, pos);
+        while end < len {
+            if text[end..].chars().next().is_some_and(is_word_char) {
+                end = next_char_boundary(text, end);
+            } else {
+                break;
+            }
+        }
+        start..end
+    } else if ch.is_whitespace() {
+        let mut start = pos;
+        while start > 0 {
+            let prev = prev_char_boundary(text, start);
+            if text[prev..start]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() && c != '\n')
+            {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = next_char_boundary(text, pos);
+        while end < len {
+            if text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() && c != '\n')
+            {
+                end = next_char_boundary(text, end);
+            } else {
+                break;
+            }
+        }
+        start..end
+    } else {
+        pos..next_char_boundary(text, pos)
+    }
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {
@@ -1301,6 +1531,7 @@ pub struct CodeEditor {
     viewport_width: Rc<Cell<f32>>,
     scroll_x: f32,
     h_scroll_drag: Option<HorizontalScrollDrag>,
+    mouse_selecting: bool,
     buffer: CodeEditorBuffer,
     language: CodeLanguage,
     read_only: bool,
@@ -1331,6 +1562,7 @@ impl CodeEditor {
             viewport_width: Rc::new(Cell::new(0.0)),
             scroll_x: 0.0,
             h_scroll_drag: None,
+            mouse_selecting: false,
             buffer: CodeEditorBuffer::default(),
             language,
             read_only: false,
@@ -1685,6 +1917,76 @@ impl CodeEditor {
             return;
         }
 
+        // Word & document shortcuts (`Ctrl+[Shift]+Left/Right/Home/End/Backspace/Delete`)
+        if primary && !mods.alt {
+            match key {
+                "left" => {
+                    cx.stop_propagation();
+                    self.buffer.move_word_left(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    cx.stop_propagation();
+                    self.buffer.move_word_right(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    cx.stop_propagation();
+                    self.buffer.move_doc_start(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    cx.stop_propagation();
+                    self.buffer.move_doc_end(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    cx.stop_propagation();
+                    if !self.read_only && self.buffer.delete_word_backward() {
+                        self.emit_changed(false, cx);
+                    }
+                    return;
+                }
+                "delete" => {
+                    cx.stop_propagation();
+                    if !self.read_only && self.buffer.delete_word_forward() {
+                        self.emit_changed(false, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Option/Alt+Left/Right word navigation & selection (macOS convention)
+        if mods.alt && !primary {
+            match key {
+                "left" => {
+                    cx.stop_propagation();
+                    self.buffer.move_word_left(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    cx.stop_propagation();
+                    self.buffer.move_word_right(shift);
+                    self.scroll_cursor_into_view();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Navigation & editing keys without primary modifier
         if !primary && !mods.alt {
             match key {
@@ -1771,14 +2073,24 @@ impl CodeEditor {
                 }
                 "pageup" => {
                     cx.stop_propagation();
-                    self.buffer.move_vertical(-(PAGE_LINES as isize), shift);
+                    let (line, _) = self.buffer.offset_to_line_col(self.buffer.cursor());
+                    if line < PAGE_LINES {
+                        self.buffer.move_doc_start(shift);
+                    } else {
+                        self.buffer.move_vertical(-(PAGE_LINES as isize), shift);
+                    }
                     self.scroll_cursor_into_view();
                     cx.notify();
                     return;
                 }
                 "pagedown" => {
                     cx.stop_propagation();
-                    self.buffer.move_vertical(PAGE_LINES as isize, shift);
+                    let (line, _) = self.buffer.offset_to_line_col(self.buffer.cursor());
+                    if line + PAGE_LINES >= self.buffer.line_count() {
+                        self.buffer.move_doc_end(shift);
+                    } else {
+                        self.buffer.move_vertical(PAGE_LINES as isize, shift);
+                    }
                     self.scroll_cursor_into_view();
                     cx.notify();
                     return;
@@ -1800,19 +2112,12 @@ impl CodeEditor {
         }
     }
 
-    fn click_line(
-        &mut self,
-        line_index: usize,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus_handle, cx);
+    fn offset_at_line_x(&mut self, line_index: usize, position_x: gpui::Pixels, cx: &App) -> usize {
         self.ensure_markdown_fences();
         let line_range = self.buffer.line_range(line_index);
         let line_text = self.buffer.line_text(line_index);
         let line_len = line_text.chars().count();
-        let local_x = f32::from(event.position.x) - self.origin_x.get();
+        let local_x = f32::from(position_x) - self.origin_x.get();
         let display_col = if local_x > GUTTER_WIDTH {
             ((local_x - GUTTER_WIDTH + self.scroll_x) / APPROX_CHAR_WIDTH)
                 .floor()
@@ -1840,12 +2145,57 @@ impl CodeEditor {
         } else {
             display_col.min(line_len)
         };
-        let offset = self.buffer.line_col_to_offset(line_index, col);
-        self.buffer.move_to(offset, event.modifiers.shift);
+        self.buffer.line_col_to_offset(line_index, col)
+    }
+
+    fn click_line(
+        &mut self,
+        line_index: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        let offset = self.offset_at_line_x(line_index, event.position.x, cx);
+        match (event.click_count, event.modifiers.shift) {
+            (2, _) => {
+                self.mouse_selecting = false;
+                self.buffer.select_word_at(offset);
+            }
+            (n, _) if n >= 3 => {
+                self.mouse_selecting = false;
+                self.buffer.select_line_at(line_index);
+            }
+            _ => {
+                self.mouse_selecting = true;
+                self.buffer.move_to(offset, event.modifiers.shift);
+            }
+        }
         self.scroll_cursor_into_view();
         cx.emit(CodeEditorEvent::Interacted);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn drag_select_line(
+        &mut self,
+        line_index: usize,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.mouse_selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.mouse_selecting = false;
+            return;
+        }
+        let offset = self.offset_at_line_x(line_index, event.position.x, cx);
+        if self.buffer.cursor() != offset {
+            self.buffer.move_to(offset, true);
+            self.scroll_cursor_into_view();
+            cx.notify();
+        }
     }
 
     fn toggle_autocomplete(&mut self, cx: &mut Context<Self>) {
@@ -2746,7 +3096,7 @@ fn build_line_display_and_highlights(
             layers.push((
                 (start - line_range.start)..(end - line_range.start),
                 HighlightStyle {
-                    background_color: Some(p.accent.subtle_canvas.into()),
+                    background_color: Some(p.selection.bg.into()),
                     ..Default::default()
                 },
             ));
@@ -2963,6 +3313,11 @@ impl Render for CodeEditor {
                                 editor.click_line(line_idx, event, window, cx);
                             }),
                         )
+                        .on_mouse_move(cx.listener(
+                            move |editor, event: &gpui::MouseMoveEvent, _, cx| {
+                                editor.drag_select_line(line_idx, event, cx);
+                            },
+                        ))
                         .into_any_element()
                     })
                     .collect()
@@ -3178,6 +3533,7 @@ impl Render for CodeEditor {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.mouse_selecting = false;
                     if this.h_scroll_drag.take().is_some() {
                         cx.notify();
                     }
@@ -3186,6 +3542,7 @@ impl Render for CodeEditor {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.mouse_selecting = false;
                     if this.h_scroll_drag.take().is_some() {
                         cx.notify();
                     }
@@ -3407,7 +3764,7 @@ mod tests {
         assert_eq!(highlights[1].1.color, Some(palette.accent.fg.into()));
         assert_eq!(
             highlights[1].1.background_color,
-            Some(palette.accent.subtle_canvas.into())
+            Some(palette.selection.bg.into())
         );
     }
 
@@ -3851,5 +4208,92 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, CodeEditorEvent::Interacted))
         );
+    }
+
+    #[test]
+    fn buffer_word_doc_and_multi_click_selection_helpers() {
+        let mut buf = CodeEditorBuffer::new("alpha beta_two\ngamma delta");
+        buf.move_word_right(true);
+        assert_eq!(buf.selected_text(), Some("alpha "));
+        buf.move_word_right(true);
+        assert_eq!(buf.selected_text(), Some("alpha beta_two"));
+        buf.move_word_left(true);
+        assert_eq!(buf.selected_text(), Some("alpha "));
+        buf.move_doc_end(true);
+        assert_eq!(buf.selected_text(), Some("alpha beta_two\ngamma delta"));
+        buf.move_doc_start(false);
+        assert_eq!(buf.cursor(), 0);
+        assert_eq!(buf.selection(), None);
+
+        buf.select_word_at(8);
+        assert_eq!(buf.selected_text(), Some("beta_two"));
+        buf.select_line_at(1);
+        assert_eq!(buf.selected_text(), Some("gamma delta"));
+    }
+
+    #[gpui::test]
+    fn keyboard_and_mouse_drag_selection_copy_to_clipboard(cx: &mut TestAppContext) {
+        let doc = "hello world\nsecond line\nthird line";
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            CodeEditor::new("sel-editor", CodeLanguage::Markdown, cx).with_text(doc)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let focus = view.read_with(cx, |ed, cx| ed.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&focus, cx));
+
+        // Shift+Right & Ctrl+Shift+Right
+        cx.simulate_keystrokes("ctrl-shift-right");
+        cx.run_until_parked();
+        view.read_with(cx, |ed, _| {
+            assert_eq!(ed.buffer().selected_text(), Some("hello "));
+        });
+
+        // Ctrl+Shift+End & Ctrl+C
+        cx.simulate_keystrokes("ctrl-shift-end ctrl-c");
+        cx.run_until_parked();
+        view.read_with(cx, |ed, _| {
+            assert_eq!(ed.buffer().selected_text(), Some(doc));
+        });
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .inspect(|copied| assert_eq!(copied, doc))
+            .expect("clipboard text after Ctrl+C");
+
+        // Ctrl+Shift+Home clears back to 0 when starting from 0 -> select from end back to start
+        cx.simulate_keystrokes("ctrl-end ctrl-shift-home");
+        cx.run_until_parked();
+        view.read_with(cx, |ed, _| {
+            assert_eq!(ed.buffer().selected_text(), Some(doc));
+        });
+
+        // Shift+PageDown from start selects whole 3-line doc
+        cx.simulate_keystrokes("ctrl-home shift-pagedown");
+        cx.run_until_parked();
+        view.read_with(cx, |ed, _| {
+            assert_eq!(ed.buffer().selected_text(), Some(doc));
+        });
+
+        // Mouse drag selection across line 0
+        let line0 = cx
+            .debug_bounds("code-editor-line-0")
+            .expect("line 0 renders");
+        let start = gpui::point(
+            line0.origin.x + px(GUTTER_WIDTH + APPROX_CHAR_WIDTH * 0.2),
+            line0.center().y,
+        );
+        let end = gpui::point(
+            line0.origin.x + px(GUTTER_WIDTH + APPROX_CHAR_WIDTH * 5.2),
+            line0.center().y,
+        );
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        view.read_with(cx, |ed, _| {
+            assert_eq!(ed.buffer().selected_text(), Some("hello"));
+        });
     }
 }

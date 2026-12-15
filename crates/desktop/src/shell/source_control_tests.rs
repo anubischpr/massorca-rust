@@ -1209,3 +1209,82 @@ fn files_tab_single_click_previews_double_click_pins_and_edit_button_pins_modifi
         assert!(!dirty_tab.ephemeral);
     });
 }
+
+#[gpui::test]
+fn diff_page_edit_and_show_anyway_actions_work(cx: &mut TestAppContext) {
+    use super::source_control::{DiffLoad, OpenFile};
+    use massorca_protocol::methods::git::diff::DiffTarget;
+    use massorca_ui::components::diff_view::DiffStatus;
+
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    rig.updates
+        .send(StoreUpdate::FilesOffered(true))
+        .expect("store listens");
+    let mut changed = entry("dirty.rs");
+    changed.unstaged = Some(ChangeKind::Modified);
+    rig.updates
+        .send(StoreUpdate::Git(GitUpdate::Status {
+            workspace: "w1".into(),
+            result: Ok(status(vec![changed])),
+        }))
+        .expect("store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.open_workspace("w1");
+        shell.open_file(
+            OpenFile {
+                path: "dirty.rs".into(),
+                target: DiffTarget::Worktree,
+                original_path: None,
+                kind: ChangeKind::Modified,
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let Some(Command::GitDiffFile { reply, .. }) = rig.script.next() else {
+        panic!("expected git.diff_file");
+    };
+    let _ = reply.send(Ok(GitDiffFile {
+        path: "dirty.rs".into(),
+        patch: Some("@@ -1,2 +1,2 @@\n-old\n+new\n".into()),
+        binary: false,
+        truncated: false,
+        old_size: None,
+        new_size: None,
+        submodule: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "icon-button:diff-edit");
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "dirty.rs");
+        assert!(!tabs[0].ephemeral);
+    });
+
+    rig.shell.update(cx, |shell, cx| {
+        if let Some(DiffLoad::Ready { status, .. }) = shell.source_control.diff.as_mut() {
+            *status = DiffStatus::Large { lines: 12_000 };
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell
+        .update(cx, |shell, cx| shell.show_large_diff_anyway(cx));
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(matches!(
+            shell.source_control.diff,
+            Some(DiffLoad::Ready {
+                status: DiffStatus::Ready,
+                ..
+            })
+        ));
+    });
+}

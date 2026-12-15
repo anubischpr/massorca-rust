@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, ElementId, Entity, FocusHandle, Focusable, Render, ScrollHandle, WeakEntity,
-    Window, div, point, px,
+    App, Context, ElementId, Entity, FocusHandle, Focusable, MouseButton, Render, ScrollHandle,
+    WeakEntity, Window, div, point, px,
 };
 
 use crate::components::scroll_area::{ScrollArea, ScrollAxis};
@@ -129,6 +129,7 @@ impl MarkdownPreview {
 impl Render for MarkdownPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.theme().palette;
+        let msg_focus = self.message.read(cx).focus_handle(cx);
         div()
             .id(self.id.clone())
             .debug_selector(|| "markdown-preview".to_owned())
@@ -139,6 +140,9 @@ impl Render for MarkdownPreview {
             .min_w_0()
             .size_full()
             .bg(p.surface.canvas)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&msg_focus, cx);
+            })
             .child(
                 ScrollArea::new((self.id.clone(), "scroll"))
                     .axis(ScrollAxis::Vertical)
@@ -289,5 +293,55 @@ mod tests {
             host.preview.read(cx).scroll_handle().offset()
         });
         assert_eq!(reset_offset, point(px(0.0), px(0.0)));
+    }
+
+    #[gpui::test]
+    fn markdown_preview_supports_full_keyboard_selection_and_copy(cx: &mut TestAppContext) {
+        let doc = "alpha beta gamma\nsecond line\nthird line";
+        let (view, cx) = cx
+            .add_window_view(|_, cx| MarkdownPreview::new("kb-md-preview", cx).with_text(doc, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let focus = view.read_with(cx, |preview, cx| preview.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&focus, cx));
+
+        // Jump to start then extend word/line/document selections.
+        cx.simulate_keystrokes("ctrl-home shift-right ctrl-shift-right");
+        cx.run_until_parked();
+        view.read_with(cx, |preview, cx| {
+            let sel = preview
+                .message()
+                .read(cx)
+                .selected_text()
+                .unwrap_or_default();
+            assert_eq!(sel, "alpha");
+        });
+
+        cx.simulate_keystrokes("shift-down ctrl-shift-end ctrl-c");
+        cx.run_until_parked();
+        view.read_with(cx, |preview, cx| {
+            let sel = preview
+                .message()
+                .read(cx)
+                .selected_text()
+                .unwrap_or_default();
+            assert_eq!(sel, doc);
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(doc.to_owned())
+        );
+
+        cx.simulate_keystrokes("ctrl-home shift-pagedown");
+        cx.run_until_parked();
+        view.read_with(cx, |preview, cx| {
+            let sel = preview
+                .message()
+                .read(cx)
+                .selected_text()
+                .unwrap_or_default();
+            assert_eq!(sel, doc);
+        });
     }
 }

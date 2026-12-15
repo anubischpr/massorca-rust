@@ -33,10 +33,14 @@ actions!(
         MoveRight,
         MoveUp,
         MoveDown,
+        MovePageUp,
+        MovePageDown,
         SelectLeft,
         SelectRight,
         SelectUp,
         SelectDown,
+        SelectPageUp,
+        SelectPageDown,
         MoveRowStart,
         MoveRowEnd,
         SelectRowStart,
@@ -999,5 +1003,35 @@ mod tests {
             *events.borrow(),
             vec![TextAreaEvent::Key(TextAreaKey::PasteExternalPaths)]
         );
+    }
+
+    #[gpui::test]
+    fn page_navigation_and_shift_page_selection_work(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let text = (0..40)
+            .map(|i| format!("line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_len = "line 00\n".len();
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).with_text(text));
+        focus_and_draw(&area, cx);
+
+        cx.simulate_keystrokes(platform_keys("cmd-up", "ctrl-home"));
+        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 0);
+
+        cx.simulate_keystrokes("pagedown");
+        let after_down = area.read_with(cx, |area, _| area.cursor());
+        assert_eq!(after_down, 16 * line_len);
+
+        cx.simulate_keystrokes("shift-pagedown");
+        let selected_down = area.read_with(cx, |area, _| area.buffer.selected());
+        assert_eq!(selected_down, (16 * line_len)..(32 * line_len));
+
+        cx.simulate_keystrokes("pageup");
+        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 16 * line_len);
+
+        cx.simulate_keystrokes("shift-pageup");
+        let selected_up = area.read_with(cx, |area, _| area.buffer.selected());
+        assert_eq!(selected_up, 0..(16 * line_len));
     }
 }

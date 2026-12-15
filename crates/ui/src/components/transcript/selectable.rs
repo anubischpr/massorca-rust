@@ -683,10 +683,10 @@ fn parse_md_blocks<P: PillParser>(
         ctx.push_block_sep(has_prev || inside_item && !blocks.is_empty());
         has_prev = true;
 
-        if let Some((marker, language)) = md_fence_open(line) {
+        if let Some((marker, open_len, language)) = md_fence_open(line) {
             let start = i + 1;
             i = start;
-            while i < lines.len() && !md_fence_close(lines[i], marker) {
+            while i < lines.len() && !md_fence_close(lines[i], marker, open_len) {
                 i += 1;
             }
             let body = lines[start..i].join("\n");
@@ -905,7 +905,7 @@ fn md_table_at<P: PillParser>(
     ))
 }
 
-fn md_fence_open(line: &str) -> Option<(char, Option<String>)> {
+fn md_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
     let trimmed = line.trim_start();
     let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let run = trimmed.chars().take_while(|c| *c == marker).count();
@@ -913,12 +913,15 @@ fn md_fence_open(line: &str) -> Option<(char, Option<String>)> {
         return None;
     }
     let info = trimmed[run..].trim();
-    Some((marker, (!info.is_empty()).then(|| info.to_owned())))
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, run, (!info.is_empty()).then(|| info.to_owned())))
 }
 
-fn md_fence_close(line: &str, marker: char) -> bool {
+fn md_fence_close(line: &str, marker: char, open_len: usize) -> bool {
     let trimmed = line.trim();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+    trimmed.len() >= open_len && trimmed.chars().all(|c| c == marker)
 }
 
 fn md_heading(line: &str) -> Option<(u8, &str)> {
@@ -3025,6 +3028,7 @@ pub struct SelectableMessage {
     copied_code_block: Option<usize>,
     copied_code_gen: u64,
     buffer: TextBuffer,
+    preferred_col: Option<usize>,
     shaped: Option<Rc<DocShaped>>,
     shaped_cache: RefCell<Vec<CachedDocShaped>>,
     bounds: Option<Bounds<Pixels>>,
@@ -3094,6 +3098,7 @@ impl SelectableMessage {
             copied_code_block: None,
             copied_code_gen: 0,
             buffer,
+            preferred_col: None,
             shaped: None,
             shaped_cache: RefCell::new(Vec::new()),
             bounds: None,
@@ -3456,6 +3461,7 @@ impl SelectableMessage {
         }
         window.focus(&self.focus_handle, cx);
         self.claim_active_selection(cx);
+        self.preferred_col = None;
         self.selecting = true;
         self.mouse_down_pos = Some(event.position);
         let prev = self.buffer.selected();
@@ -3599,34 +3605,252 @@ impl SelectableMessage {
         }
     }
 
+    fn move_or_select_to(
+        &mut self,
+        target: usize,
+        extend: bool,
+        clear_preferred_col: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_preferred_col {
+            self.preferred_col = None;
+        }
+        let prev = self.buffer.selected();
+        if extend {
+            self.buffer.select_to(target);
+        } else {
+            self.buffer.move_to(target);
+        }
+        if !self.buffer.selected().is_empty() {
+            self.claim_active_selection(cx);
+        }
+        if self.buffer.selected() != prev {
+            self.notify_owner(cx);
+        }
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        const PAGE_LINES: isize = 16;
         let mods = event.keystroke.modifiers;
-        if mods.secondary(cx) && !mods.alt && !mods.shift {
-            match event.keystroke.key.as_str() {
-                "c" => {
+        let key = event.keystroke.key.as_str();
+        let primary = mods.secondary(cx);
+        let shift = mods.shift;
+
+        if primary && !mods.alt {
+            match key {
+                "c" if !shift => {
                     if self.copy_selection(cx) {
                         cx.stop_propagation();
                     }
+                    return;
                 }
-                "a" => {
+                "a" if !shift => {
+                    self.preferred_col = None;
                     self.claim_active_selection(cx);
                     self.buffer.select_all();
                     self.notify_owner(cx);
                     cx.notify();
                     cx.stop_propagation();
+                    return;
+                }
+                "left" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().start
+                    } else {
+                        self.buffer.prev_word_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().end
+                    } else {
+                        self.buffer.next_word_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    self.move_or_select_to(0, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    let end = self.buffer.text().len();
+                    self.move_or_select_to(end, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
                 }
                 _ => {}
             }
-        } else if event.keystroke.key == "escape"
-            && !mods.control
-            && !mods.alt
-            && !mods.platform
-            && !self.buffer.selected().is_empty()
-        {
-            self.clear_selection(cx);
-            cx.stop_propagation();
+        }
+
+        if mods.alt && !primary {
+            match key {
+                "left" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().start
+                    } else {
+                        self.buffer.prev_word_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().end
+                    } else {
+                        self.buffer.next_word_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !primary && !mods.alt {
+            match key {
+                "escape" if !shift && !self.buffer.selected().is_empty() => {
+                    self.preferred_col = None;
+                    self.clear_selection(cx);
+                    cx.stop_propagation();
+                }
+                "left" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().start
+                    } else {
+                        self.buffer.prev_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    let target = if !shift && !self.buffer.selected().is_empty() {
+                        self.buffer.selected().end
+                    } else {
+                        self.buffer.next_boundary(self.buffer.cursor())
+                    };
+                    self.move_or_select_to(target, shift, true, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    let target = vertical_line_offset(
+                        self.buffer.text(),
+                        self.buffer.cursor(),
+                        -1,
+                        &mut self.preferred_col,
+                    );
+                    self.move_or_select_to(target, shift, false, cx);
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    let target = vertical_line_offset(
+                        self.buffer.text(),
+                        self.buffer.cursor(),
+                        1,
+                        &mut self.preferred_col,
+                    );
+                    self.move_or_select_to(target, shift, false, cx);
+                    cx.stop_propagation();
+                }
+                "pageup" => {
+                    let target = vertical_line_offset(
+                        self.buffer.text(),
+                        self.buffer.cursor(),
+                        -PAGE_LINES,
+                        &mut self.preferred_col,
+                    );
+                    self.move_or_select_to(target, shift, false, cx);
+                    cx.stop_propagation();
+                }
+                "pagedown" => {
+                    let target = vertical_line_offset(
+                        self.buffer.text(),
+                        self.buffer.cursor(),
+                        PAGE_LINES,
+                        &mut self.preferred_col,
+                    );
+                    self.move_or_select_to(target, shift, false, cx);
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    let (start, _) = line_bounds_at(self.buffer.text(), self.buffer.cursor());
+                    self.move_or_select_to(start, shift, true, cx);
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    let (_, end) = line_bounds_at(self.buffer.text(), self.buffer.cursor());
+                    self.move_or_select_to(end, shift, true, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
         }
     }
+}
+
+fn line_bounds_at(text: &str, offset: usize) -> (usize, usize) {
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let start = text[..clamped].rfind('\n').map_or(0, |idx| idx + 1);
+    let end = text[clamped..]
+        .find('\n')
+        .map_or(text.len(), |rel| clamped + rel);
+    (start, end)
+}
+
+fn vertical_line_offset(
+    text: &str,
+    cursor: usize,
+    delta_lines: isize,
+    preferred_col: &mut Option<usize>,
+) -> usize {
+    let mut starts = vec![0usize];
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    let mut clamped = cursor.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let line_idx = starts
+        .partition_point(|&start| start <= clamped)
+        .saturating_sub(1);
+    let line_start = starts[line_idx];
+    let col_chars = text[line_start..clamped].chars().count();
+    let desired_col = *preferred_col.get_or_insert(col_chars);
+    if delta_lines < -1 && line_idx < delta_lines.unsigned_abs() {
+        *preferred_col = None;
+        return 0;
+    }
+    if delta_lines > 1 && line_idx + (delta_lines as usize) >= starts.len() {
+        *preferred_col = None;
+        return text.len();
+    }
+    let target_line = if delta_lines < 0 {
+        line_idx.saturating_sub(delta_lines.unsigned_abs())
+    } else {
+        (line_idx + delta_lines as usize).min(starts.len().saturating_sub(1))
+    };
+    let target_start = starts[target_line];
+    let target_end = starts
+        .get(target_line + 1)
+        .map_or(text.len(), |&next| next.saturating_sub(1).max(target_start));
+    text[target_start..target_end]
+        .char_indices()
+        .nth(desired_col)
+        .map_or(target_end, |(rel, _)| target_start + rel)
 }
 
 fn parse_for_mode<P: PillParser>(text: &str, mode: ParseMode, parser: &P) -> ParsedMarkdown {

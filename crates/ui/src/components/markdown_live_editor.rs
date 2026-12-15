@@ -72,16 +72,23 @@ fn scan_lines(source: &str) -> Vec<LineSlice<'_>> {
     out
 }
 
-fn fence_open(line: &str) -> Option<char> {
+fn fence_open(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start();
     let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let run = trimmed.chars().take_while(|c| *c == marker).count();
-    (run >= 3).then_some(marker)
+    if run < 3 {
+        return None;
+    }
+    let info = trimmed[run..].trim();
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, run))
 }
 
-fn is_fence_close(line: &str, marker: char) -> bool {
+fn is_fence_close(line: &str, marker: char, open_len: usize) -> bool {
     let trimmed = line.trim();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+    trimmed.len() >= open_len && trimmed.chars().all(|c| c == marker)
 }
 
 fn is_heading(line: &str) -> bool {
@@ -173,9 +180,9 @@ pub fn split_markdown_blocks(source: &str) -> Vec<LiveBlock> {
             continue;
         }
         let start = lines[i].start;
-        let end = if let Some(marker) = fence_open(line) {
+        let end = if let Some((marker, open_len)) = fence_open(line) {
             let mut k = i + 1;
-            while k < lines.len() && !is_fence_close(lines[k].text, marker) {
+            while k < lines.len() && !is_fence_close(lines[k].text, marker, open_len) {
                 k += 1;
             }
             let last = if k < lines.len() { k } else { k - 1 };
@@ -935,5 +942,26 @@ mod tests {
             assert_eq!(area.text(), "First block.");
             assert_eq!(area.cursor(), "First block.".len());
         });
+    }
+
+    #[test]
+    fn nested_three_backtick_fence_stays_inside_four_backtick_live_block() {
+        let md = concat!(
+            "````markdown\n",
+            "```massorca-checklist\n",
+            "- [ ] Task A\n",
+            "```\n",
+            "Trailing instructions inside container.\n",
+            "````\n\n",
+            "After container."
+        );
+        let blocks = split_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            blocks[0]
+                .raw
+                .contains("Trailing instructions inside container.")
+        );
+        assert_eq!(blocks[1].raw, "After container.");
     }
 }

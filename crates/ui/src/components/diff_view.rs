@@ -21,11 +21,13 @@ use crate::tokens::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Div, ElementId, Entity, FocusHandle, HighlightStyle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, RenderOnce, Role, ScrollStrategy, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledText, UniformListScrollHandle, Window, div,
+    AnyElement, App, ClipboardItem, Div, ElementId, Entity, FocusHandle, HighlightStyle,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, RenderOnce, Role, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledText, UniformListScrollHandle, Window, canvas, div,
     px, relative, uniform_list,
 };
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -588,17 +590,30 @@ const ROW_HEIGHT: f32 = 20.0;
 const PAGE_ROWS: usize = 20;
 /// Width of the change ruler on the right edge.
 const RULER_WIDTH: f32 = 8.0;
+/// Approximate monospace advance width for `TYPE_MONO`, matching `CodeEditor`.
+const APPROX_CHAR_WIDTH: f32 = 7.8;
 
-/// The view's own state, kept by its element id: the cursor, the current change and the layout.
+/// Position inside the diff's inline row model (`row` in `model.rows()`, `col` in UTF-8 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct DiffPos {
+    row: usize,
+    col: usize,
+}
+
+/// The view's own state, kept by its element id: the cursor, selection, current change and layout.
 struct ViewState {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     cursor: usize,
+    caret: DiffPos,
+    selection_anchor: Option<DiffPos>,
+    mouse_selecting: bool,
+    preferred_col: Option<usize>,
     change: Option<usize>,
     mode: ViewMode,
 }
 
-/// What a body row needs from the view: colours, the cursor, the current change and the handler.
+/// What a body row needs from the view: colours, the cursor, selection, current change and handler.
 #[derive(Clone)]
 struct Look {
     p: Palette,
@@ -607,6 +622,8 @@ struct Look {
     focused: bool,
     handler: Option<DiffActionHandler>,
     theme: Theme,
+    selection: Option<(DiffPos, DiffPos)>,
+    state: Entity<ViewState>,
 }
 
 /// The changes of one file: toolbar, review bar, body and change ruler (DiffView.md).
@@ -621,22 +638,304 @@ fn emit(
     }
 }
 
+fn row_text(model: &DiffModel, row: usize) -> Option<&str> {
+    model
+        .rows()
+        .get(row)
+        .copied()
+        .and_then(|r| model.row_line(r))
+        .map(|line| line.text.as_ref())
+}
+
+fn row_len(model: &DiffModel, row: usize) -> usize {
+    row_text(model, row).map_or(0, str::len)
+}
+
+fn clamp_char_boundary(text: &str, col: usize) -> usize {
+    let mut i = col.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn prev_char_boundary(text: &str, col: usize) -> usize {
+    let mut i = clamp_char_boundary(text, col);
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(text: &str, col: usize) -> usize {
+    let i = clamp_char_boundary(text, col);
+    if i >= text.len() {
+        return text.len();
+    }
+    let mut next = i + 1;
+    while next < text.len() && !text.is_char_boundary(next) {
+        next += 1;
+    }
+    next
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn prev_word_boundary(text: &str, col: usize) -> usize {
+    let mut i = clamp_char_boundary(text, col);
+    while i > 0 {
+        let p = prev_char_boundary(text, i);
+        let ch = text[p..i].chars().next().unwrap_or('\0');
+        if is_word_char(ch) {
+            break;
+        }
+        i = p;
+    }
+    while i > 0 {
+        let p = prev_char_boundary(text, i);
+        let ch = text[p..i].chars().next().unwrap_or('\0');
+        if !is_word_char(ch) {
+            break;
+        }
+        i = p;
+    }
+    i
+}
+
+fn next_word_boundary(text: &str, col: usize) -> usize {
+    let mut i = clamp_char_boundary(text, col);
+    while i < text.len() {
+        let n = next_char_boundary(text, i);
+        let ch = text[i..n].chars().next().unwrap_or('\0');
+        if is_word_char(ch) {
+            break;
+        }
+        i = n;
+    }
+    while i < text.len() {
+        let n = next_char_boundary(text, i);
+        let ch = text[i..n].chars().next().unwrap_or('\0');
+        if !is_word_char(ch) {
+            break;
+        }
+        i = n;
+    }
+    i
+}
+
+fn word_range_at(text: &str, col: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let mut i = clamp_char_boundary(text, col);
+    if i == text.len() {
+        i = prev_char_boundary(text, i);
+    }
+    let n = next_char_boundary(text, i);
+    let target_word = text[i..n].chars().next().is_some_and(is_word_char);
+    let mut start = i;
+    while start > 0 {
+        let p = prev_char_boundary(text, start);
+        let ch = text[p..start].chars().next().unwrap_or('\0');
+        if is_word_char(ch) != target_word {
+            break;
+        }
+        start = p;
+    }
+    let mut end = n;
+    while end < text.len() {
+        let next = next_char_boundary(text, end);
+        let ch = text[end..next].chars().next().unwrap_or('\0');
+        if is_word_char(ch) != target_word {
+            break;
+        }
+        end = next;
+    }
+    start..end
+}
+
+fn col_for_x(text: &str, local_x: f32) -> usize {
+    if local_x <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    let char_idx = (local_x / APPROX_CHAR_WIDTH).round().max(0.0) as usize;
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(idx, _)| idx)
+}
+
+fn selection_bounds(anchor: Option<DiffPos>, caret: DiffPos) -> Option<(DiffPos, DiffPos)> {
+    let anchor = anchor?;
+    if anchor == caret {
+        None
+    } else if anchor < caret {
+        Some((anchor, caret))
+    } else {
+        Some((caret, anchor))
+    }
+}
+
+fn selection_range_for_row(
+    sel: Option<(DiffPos, DiffPos)>,
+    row: usize,
+    line_len: usize,
+) -> Option<Range<usize>> {
+    let (start, end) = sel?;
+    if row < start.row || row > end.row {
+        return None;
+    }
+    let s = if row == start.row {
+        start.col.min(line_len)
+    } else {
+        0
+    };
+    let e = if row == end.row {
+        end.col.min(line_len)
+    } else {
+        line_len
+    };
+    (s < e).then_some(s..e)
+}
+
+fn selected_text(model: &DiffModel, sel: (DiffPos, DiffPos)) -> String {
+    let last = model.rows().len().saturating_sub(1);
+    let start_row = sel.0.row.min(last);
+    let end_row = sel.1.row.min(last);
+    let mut lines = Vec::new();
+    for r in start_row..=end_row {
+        let Some(text) = row_text(model, r) else {
+            continue;
+        };
+        let s = if r == sel.0.row {
+            clamp_char_boundary(text, sel.0.col)
+        } else {
+            0
+        };
+        let e = if r == sel.1.row {
+            clamp_char_boundary(text, sel.1.col)
+        } else {
+            text.len()
+        };
+        let (s, e) = if s <= e { (s, e) } else { (e, s) };
+        lines.push(&text[s..e]);
+    }
+    lines.join("\n")
+}
+
+/// Merges word-level diff highlights and active selection into strictly sorted, non-overlapping spans.
+fn merge_diff_highlights(
+    len: usize,
+    changed: &[Range<usize>],
+    word_bg: Color,
+    selection: Option<Range<usize>>,
+    sel_bg: Color,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let sel = selection
+        .map(|r| r.start.min(len)..r.end.min(len))
+        .filter(|r| r.start < r.end);
+    let mut bounds = Vec::with_capacity(changed.len() * 2 + 4);
+    bounds.push(0);
+    bounds.push(len);
+    for r in changed {
+        let a = r.start.min(len);
+        let b = r.end.min(len);
+        if a < b {
+            bounds.push(a);
+            bounds.push(b);
+        }
+    }
+    if let Some(ref s) = sel {
+        bounds.push(s.start);
+        bounds.push(s.end);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let mut out: Vec<(Range<usize>, Color)> = Vec::new();
+    for pair in bounds.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let color = if sel.as_ref().is_some_and(|s| s.start <= a && b <= s.end) {
+            Some(sel_bg)
+        } else if changed.iter().any(|r| r.start <= a && b <= r.end) {
+            Some(word_bg)
+        } else {
+            None
+        };
+        if let Some(bg) = color {
+            if let Some(last) = out.last_mut()
+                && last.0.end == a
+                && last.1 == bg
+            {
+                last.0.end = b;
+                continue;
+            }
+            out.push((a..b, bg));
+        }
+    }
+    out.into_iter()
+        .map(|(r, bg)| {
+            (
+                r,
+                HighlightStyle {
+                    background_color: Some(bg.into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+fn move_caret_to(state: &mut ViewState, pos: DiffPos, extend: bool) {
+    if extend {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.caret);
+        }
+    } else {
+        state.selection_anchor = None;
+    }
+    state.caret = pos;
+    state.cursor = pos.row;
+    state
+        .scroll
+        .scroll_to_item(state.cursor, ScrollStrategy::Center);
+}
+
 /// Moves the cursor to the first row of a change and centres it.
 fn select_change(model: &DiffModel, state: &mut ViewState, index: usize) {
     if let Some(block) = model.changes().get(index) {
         state.change = Some(index);
         state.cursor = block.first;
+        state.caret = DiffPos {
+            row: block.first,
+            col: 0,
+        };
+        state.selection_anchor = None;
+        state.preferred_col = None;
         state
             .scroll
             .scroll_to_item(block.first, ScrollStrategy::Center);
     }
 }
 
-fn move_cursor(model: &DiffModel, state: &mut ViewState, to: usize) {
-    state.cursor = to.min(model.rows().len().saturating_sub(1));
-    state
-        .scroll
-        .scroll_to_item(state.cursor, ScrollStrategy::Center);
+fn move_vertical(model: &DiffModel, state: &mut ViewState, target_row: usize, extend: bool) {
+    let last = model.rows().len().saturating_sub(1);
+    let row = target_row.min(last);
+    let desired = state.preferred_col.unwrap_or(state.caret.col);
+    state.preferred_col = Some(desired);
+    let col = row_text(model, row).map_or(0, |t| clamp_char_boundary(t, desired));
+    move_caret_to(state, DiffPos { row, col }, extend);
 }
 
 /// Applies a key to the view state. Returns whether the key was used, and the action it asks for.
@@ -644,18 +943,149 @@ fn handle_key(
     model: &DiffModel,
     state: &mut ViewState,
     key: &str,
-    shift: bool,
+    modifiers: Modifiers,
+    secondary: bool,
     comment: bool,
 ) -> (bool, Option<DiffAction>) {
-    let cursor = state.cursor;
     let last = model.rows().len().saturating_sub(1);
+    let shift = modifiers.shift;
+    let word_mod = if cfg!(target_os = "macos") {
+        modifiers.alt
+    } else {
+        modifiers.control
+    };
+
+    if secondary && key == "a" {
+        let end_col = row_len(model, last);
+        state.selection_anchor = Some(DiffPos { row: 0, col: 0 });
+        state.caret = DiffPos {
+            row: last,
+            col: end_col,
+        };
+        state.cursor = last;
+        state.preferred_col = None;
+        return (true, None);
+    }
+
     match key {
-        "down" => move_cursor(model, state, cursor + 1),
-        "up" => move_cursor(model, state, cursor.saturating_sub(1)),
-        "pagedown" => move_cursor(model, state, cursor + PAGE_ROWS),
-        "pageup" => move_cursor(model, state, cursor.saturating_sub(PAGE_ROWS)),
-        "home" => move_cursor(model, state, 0),
-        "end" => move_cursor(model, state, last),
+        "left" => {
+            state.preferred_col = None;
+            if !shift
+                && let Some((start, _)) = selection_bounds(state.selection_anchor, state.caret)
+            {
+                move_caret_to(state, start, false);
+                return (true, None);
+            }
+            let pos = if state.caret.col > 0 {
+                let text = row_text(model, state.caret.row).unwrap_or("");
+                let col = if word_mod {
+                    prev_word_boundary(text, state.caret.col)
+                } else {
+                    prev_char_boundary(text, state.caret.col)
+                };
+                DiffPos {
+                    row: state.caret.row,
+                    col,
+                }
+            } else if state.caret.row > 0 {
+                let r = state.caret.row - 1;
+                DiffPos {
+                    row: r,
+                    col: row_len(model, r),
+                }
+            } else {
+                state.caret
+            };
+            move_caret_to(state, pos, shift);
+        }
+        "right" => {
+            state.preferred_col = None;
+            if !shift && let Some((_, end)) = selection_bounds(state.selection_anchor, state.caret)
+            {
+                move_caret_to(state, end, false);
+                return (true, None);
+            }
+            let len = row_len(model, state.caret.row);
+            let pos = if state.caret.col < len {
+                let text = row_text(model, state.caret.row).unwrap_or("");
+                let col = if word_mod {
+                    next_word_boundary(text, state.caret.col)
+                } else {
+                    next_char_boundary(text, state.caret.col)
+                };
+                DiffPos {
+                    row: state.caret.row,
+                    col,
+                }
+            } else if state.caret.row < last {
+                DiffPos {
+                    row: state.caret.row + 1,
+                    col: 0,
+                }
+            } else {
+                state.caret
+            };
+            move_caret_to(state, pos, shift);
+        }
+        "down" => move_vertical(model, state, state.cursor + 1, shift),
+        "up" => move_vertical(model, state, state.cursor.saturating_sub(1), shift),
+        "pagedown" => {
+            if state.cursor + PAGE_ROWS >= model.rows().len() {
+                state.preferred_col = None;
+                move_caret_to(
+                    state,
+                    DiffPos {
+                        row: last,
+                        col: row_len(model, last),
+                    },
+                    shift,
+                );
+            } else {
+                move_vertical(model, state, state.cursor + PAGE_ROWS, shift);
+            }
+        }
+        "pageup" => {
+            if state.cursor < PAGE_ROWS {
+                state.preferred_col = None;
+                move_caret_to(state, DiffPos { row: 0, col: 0 }, shift);
+            } else {
+                move_vertical(model, state, state.cursor - PAGE_ROWS, shift);
+            }
+        }
+        "home" => {
+            state.preferred_col = None;
+            let pos = if secondary || modifiers.control {
+                DiffPos { row: 0, col: 0 }
+            } else {
+                DiffPos {
+                    row: state.caret.row,
+                    col: 0,
+                }
+            };
+            move_caret_to(state, pos, shift);
+        }
+        "end" => {
+            state.preferred_col = None;
+            let pos = if secondary || modifiers.control {
+                DiffPos {
+                    row: last,
+                    col: row_len(model, last),
+                }
+            } else {
+                DiffPos {
+                    row: state.caret.row,
+                    col: row_len(model, state.caret.row),
+                }
+            };
+            move_caret_to(state, pos, shift);
+        }
+        "escape" => {
+            if state.selection_anchor.take().is_some() {
+                state.preferred_col = None;
+                return (true, None);
+            }
+            return (false, None);
+        }
         "f7" => {
             let target = if shift {
                 model.previous_change(state.change)
@@ -667,14 +1097,14 @@ fn handle_key(
             }
         }
         "enter" => {
-            let action = match model.rows().get(cursor) {
+            let action = match model.rows().get(state.cursor) {
                 Some(Row::Collapsed { gap, .. }) => Some(DiffAction::Reveal { gap: *gap }),
                 _ => None,
             };
             return (action.is_some(), action);
         }
         "m" if comment => {
-            let action = match model.rows().get(cursor) {
+            let action = match model.rows().get(state.cursor) {
                 Some(Row::Line { hunk, line }) => model
                     .line(*hunk, *line)
                     .filter(|line| line.kind.is_change())
@@ -725,23 +1155,36 @@ fn marker_cell(kind: LineKind, p: &Palette) -> Div {
         .child(kind.marker())
 }
 
-/// The code of a line, with its changed ranges behind the text (word-level diff).
-fn code_cell(line: &DiffLine, p: &Palette) -> Div {
+/// The code of a line, with its changed ranges and active selection behind the text.
+fn code_cell(row_index: Option<usize>, line: &DiffLine, look: &Look) -> Div {
+    let p = &look.p;
     let word = match line.kind {
         LineKind::Added => p.diff.add_word,
         LineKind::Removed => p.diff.remove_word,
         LineKind::Context => p.surface.sunken,
     };
-    let highlights = line.changed.iter().map(|range| {
-        (
-            range.clone(),
-            HighlightStyle {
-                background_color: Some(word.into()),
-                ..Default::default()
-            },
-        )
-    });
-    div()
+    let sel_range =
+        row_index.and_then(|r| selection_range_for_row(look.selection, r, line.text.len()));
+    let highlights = merge_diff_highlights(
+        line.text.len(),
+        &line.changed,
+        word,
+        sel_range,
+        p.selection.bg,
+    );
+    let cell_left = Rc::new(Cell::new(0.0_f32));
+    let probe_left = cell_left.clone();
+    let bounds_probe = canvas(
+        |_, _, _| (),
+        move |bounds, (), _, _| {
+            probe_left.set(f32::from(bounds.origin.x));
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let mut cell = div()
+        .relative()
         .flex_1()
         .min_w_0()
         .overflow_hidden()
@@ -749,7 +1192,89 @@ fn code_cell(line: &DiffLine, p: &Palette) -> Div {
         .px(px(SPACE_1))
         .text_style(TYPE_MONO)
         .text_color(p.text.primary)
-        .child(StyledText::new(line.text.clone()).with_highlights(highlights))
+        .cursor_text()
+        .child(bounds_probe)
+        .child(StyledText::new(line.text.clone()).with_highlights(highlights));
+
+    if let Some(row) = row_index {
+        let down_left = cell_left.clone();
+        let down_state = look.state.clone();
+        let down_text = line.text.clone();
+        cell = cell.on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                let local_x = (f32::from(event.position.x) - down_left.get() - SPACE_1).max(0.0);
+                let col = col_for_x(down_text.as_ref(), local_x);
+                let focus = down_state.update(cx, |s, _| {
+                    s.preferred_col = None;
+                    match event.click_count {
+                        2 => {
+                            let range = word_range_at(down_text.as_ref(), col);
+                            s.selection_anchor = Some(DiffPos {
+                                row,
+                                col: range.start,
+                            });
+                            s.caret = DiffPos {
+                                row,
+                                col: range.end,
+                            };
+                            s.cursor = row;
+                            s.mouse_selecting = false;
+                        }
+                        count if count >= 3 => {
+                            s.selection_anchor = Some(DiffPos { row, col: 0 });
+                            s.caret = DiffPos {
+                                row,
+                                col: down_text.len(),
+                            };
+                            s.cursor = row;
+                            s.mouse_selecting = false;
+                        }
+                        _ => {
+                            let target = DiffPos { row, col };
+                            if event.modifiers.shift {
+                                if s.selection_anchor.is_none() {
+                                    s.selection_anchor = Some(s.caret);
+                                }
+                                s.caret = target;
+                                s.cursor = row;
+                                s.mouse_selecting = true;
+                            } else {
+                                s.caret = target;
+                                s.cursor = row;
+                                s.selection_anchor = Some(target);
+                                s.mouse_selecting = true;
+                            }
+                        }
+                    }
+                    s.focus.clone()
+                });
+                window.focus(&focus, cx);
+                window.refresh();
+                cx.stop_propagation();
+            },
+        );
+
+        let move_left = cell_left;
+        let move_state = look.state.clone();
+        let move_text = line.text.clone();
+        cell = cell.on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left)
+                || !move_state.read(cx).mouse_selecting
+            {
+                return;
+            }
+            let local_x = (f32::from(event.position.x) - move_left.get() - SPACE_1).max(0.0);
+            let col = col_for_x(move_text.as_ref(), local_x);
+            move_state.update(cx, |s, _| {
+                s.caret = DiffPos { row, col };
+                s.cursor = row;
+                s.preferred_col = None;
+            });
+            window.refresh();
+        });
+    }
+    cell
 }
 
 /// The row fill and the gutter fill of a line kind.
@@ -778,7 +1303,7 @@ fn line_row(index: usize, line: &DiffLine, look: &Look, current: bool) -> Statef
         .child(gutter_cell(line.old_no, gutter, p))
         .child(gutter_cell(line.new_no, gutter, p))
         .child(marker_cell(line.kind, p))
-        .child(code_cell(line, p));
+        .child(code_cell(Some(index), line, look));
     if current {
         row = row.child(
             div()
@@ -898,7 +1423,7 @@ fn split_side(model: &DiffModel, row: Option<usize>, old: bool, look: &Look) -> 
         .bg(bg)
         .child(gutter_cell(number, gutter, &look.p))
         .child(marker_cell(line.kind, &look.p))
-        .child(code_cell(line, &look.p))
+        .child(code_cell(row, line, look))
         .into_any_element()
 }
 
@@ -985,6 +1510,9 @@ fn ready_body(
     .track_scroll(&scroll)
     .size_full();
     let key_model = model.clone();
+    let focus_down = focus.clone();
+    let up_state = state.clone();
+    let out_state = state.clone();
     div()
         .id((id.clone(), "body"))
         .relative()
@@ -996,12 +1524,46 @@ fn ready_body(
         .focus_ring(&theme)
         .role(Role::Document)
         .aria_label(model.file().path.clone())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.focus(&focus_down, cx);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            up_state.update(cx, |s, _| {
+                s.mouse_selecting = false;
+                if s.selection_anchor == Some(s.caret) {
+                    s.selection_anchor = None;
+                }
+            });
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            out_state.update(cx, |s, _| {
+                s.mouse_selecting = false;
+                if s.selection_anchor == Some(s.caret) {
+                    s.selection_anchor = None;
+                }
+            });
+        })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             let modifiers = event.keystroke.modifiers;
-            let comment = modifiers.alt && modifiers.secondary(cx);
+            let secondary = modifiers.secondary(cx);
+            let comment = modifiers.alt && secondary;
             let key = event.keystroke.key.as_str();
+            if secondary && key == "c" {
+                let sel = {
+                    let s = state.read(cx);
+                    selection_bounds(s.selection_anchor, s.caret)
+                };
+                if let Some(sel) = sel {
+                    let text = selected_text(&key_model, sel);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             let (used, action) = state.update(cx, |s, _| {
-                handle_key(&key_model, s, key, modifiers.shift, comment)
+                handle_key(&key_model, s, key, modifiers, secondary, comment)
             });
             if used {
                 cx.stop_propagation();
@@ -1207,10 +1769,14 @@ impl RenderOnce for DiffView {
             focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
+            caret: DiffPos::default(),
+            selection_anchor: None,
+            mouse_selecting: false,
+            preferred_col: None,
             change: None,
             mode: ViewMode::Inline,
         });
-        let (focus, scroll, cursor, change, stored) = {
+        let (focus, scroll, cursor, change, stored, selection) = {
             let s = state.read(cx);
             (
                 s.focus.clone(),
@@ -1218,6 +1784,7 @@ impl RenderOnce for DiffView {
                 s.cursor,
                 s.change,
                 s.mode,
+                selection_bounds(s.selection_anchor, s.caret),
             )
         };
         let mode = if self.split_available {
@@ -1238,6 +1805,8 @@ impl RenderOnce for DiffView {
             focused: focus.is_focused(window),
             handler: handler.clone(),
             theme,
+            selection,
+            state: state.clone(),
         };
 
         let split_toggle = IconButton::new("diff-split", IconName::Columns2, "Split view")
@@ -1858,5 +2427,186 @@ mod view_tests {
             .center();
         cx.simulate_click(send, Modifiers::none());
         assert!(actions.borrow().is_empty());
+    }
+
+    #[test]
+    fn merge_diff_highlights_keeps_word_and_selection_spans_non_overlapping() {
+        let p = Palette::DARK;
+        let merged = merge_diff_highlights(
+            12,
+            &[2..6, 8..11],
+            p.diff.add_word,
+            Some(4..10),
+            p.selection.bg,
+        );
+        let ranges: Vec<Range<usize>> = merged.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, vec![2..4, 4..10, 10..11]);
+        for pair in ranges.windows(2) {
+            assert!(pair[0].end <= pair[1].start);
+        }
+        assert_eq!(merged[0].1.background_color, Some(p.diff.add_word.into()));
+        assert_eq!(merged[1].1.background_color, Some(p.selection.bg.into()));
+        assert_eq!(merged[2].1.background_color, Some(p.diff.add_word.into()));
+    }
+
+    fn selection_model() -> DiffModel {
+        let mut lines = vec![DiffLine::context(1, 1, "alpha beta gamma")];
+        for n in 2..=25u32 {
+            lines.push(DiffLine::added(n, format!("line {n:02} delta")));
+        }
+        DiffModel::new(FileDiff {
+            path: "src/sel.rs".into(),
+            status: FileStatus::Modified,
+            hunks: vec![Hunk {
+                heading: None,
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 25,
+                hidden_before: Vec::new(),
+                lines,
+            }],
+            hidden_after: Vec::new(),
+        })
+    }
+
+    #[gpui::test]
+    fn diff_view_supports_keyboard_selection_and_copy(cx: &mut TestAppContext) {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Harness {
+            model: selection_model(),
+            disconnected: false,
+            actions: actions.clone(),
+        });
+        cx.run_until_parked();
+
+        // Focus the diff body (row 1 = "alpha beta gamma").
+        let body = gpui::point(px(320.), px(200.));
+        cx.simulate_click(body, Modifiers::none());
+        cx.run_until_parked();
+
+        let word_sel = if cfg!(target_os = "macos") {
+            "alt-shift-right"
+        } else {
+            "ctrl-shift-right"
+        };
+        let doc_start = if cfg!(target_os = "macos") {
+            "cmd-home"
+        } else {
+            "ctrl-home"
+        };
+        let doc_end_sel = if cfg!(target_os = "macos") {
+            "cmd-shift-end"
+        } else {
+            "ctrl-shift-end"
+        };
+        let copy = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+
+        cx.simulate_keystrokes(doc_start);
+        cx.simulate_keystrokes("down home");
+        cx.simulate_keystrokes(word_sel);
+        cx.simulate_keystrokes(copy);
+        let clip_word = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip_word, "alpha");
+
+        cx.simulate_keystrokes("down home shift-pagedown");
+        cx.simulate_keystrokes(copy);
+        let clip_page = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(clip_page.contains("line 02 delta"));
+        assert!(clip_page.lines().count() >= 15);
+
+        cx.simulate_keystrokes(doc_start);
+        cx.simulate_keystrokes(doc_end_sel);
+        cx.simulate_keystrokes(copy);
+        let clip_all_via_end = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(clip_all_via_end.starts_with("alpha beta gamma\n"));
+        assert!(clip_all_via_end.ends_with("line 25 delta"));
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_keystrokes(copy);
+        let clip_all = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip_all, clip_all_via_end);
+    }
+
+    #[gpui::test]
+    fn diff_view_supports_mouse_double_click_word_selection_and_drag_copy(cx: &mut TestAppContext) {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Harness {
+            model: selection_model(),
+            disconnected: false,
+            actions: actions.clone(),
+        });
+        cx.run_until_parked();
+
+        // In Harness, DiffView fills 640x400: toolbar (SIZE_TOOLBAR) + hunk row 0 (ROW_HEIGHT), then row 1.
+        let text_left = px(SIZE_DIFF_GUTTER * 2.0 + SIZE_DIFF_MARKER + SPACE_1);
+        let row1_y = px(SIZE_TOOLBAR + ROW_HEIGHT * 1.5);
+        let beta_spot = gpui::point(text_left + px(APPROX_CHAR_WIDTH * 7.0), row1_y);
+
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: beta_spot,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: beta_spot,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.run_until_parked();
+
+        let copy = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        cx.simulate_keystrokes(copy);
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert_eq!(clip, "beta");
+
+        let start = gpui::point(text_left + px(2.0), row1_y);
+        let end = gpui::point(
+            text_left + px(APPROX_CHAR_WIDTH * 10.0),
+            row1_y + px(ROW_HEIGHT),
+        );
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes(copy);
+        let dragged = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(dragged.starts_with("alpha beta gamma\nline 02"));
     }
 }

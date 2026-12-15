@@ -48,10 +48,10 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
         let line = lines[i];
         if line.trim().is_empty() {
             i += 1;
-        } else if let Some((marker, language)) = fence_open(line) {
+        } else if let Some((marker, open_len, language)) = fence_open(line) {
             let start = i + 1;
             i = start;
-            while i < lines.len() && !is_fence_close(lines[i], marker) {
+            while i < lines.len() && !is_fence_close(lines[i], marker, open_len) {
                 i += 1;
             }
             let text = lines[start..i].join("\n");
@@ -106,8 +106,8 @@ fn starts_block(lines: &[&str], i: usize) -> bool {
         || list_line(line).is_some()
 }
 
-/// The fence character and info string of an opening code fence (``` or ~~~).
-fn fence_open(line: &str) -> Option<(char, Option<String>)> {
+/// The fence character, run length, and info string of an opening code fence (``` or ~~~).
+fn fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
     let trimmed = line.trim_start();
     let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let run = trimmed.chars().take_while(|c| *c == marker).count();
@@ -115,12 +115,15 @@ fn fence_open(line: &str) -> Option<(char, Option<String>)> {
         return None;
     }
     let info = trimmed[run..].trim();
-    Some((marker, (!info.is_empty()).then(|| info.to_owned())))
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, run, (!info.is_empty()).then(|| info.to_owned())))
 }
 
-fn is_fence_close(line: &str, marker: char) -> bool {
+fn is_fence_close(line: &str, marker: char, open_len: usize) -> bool {
     let trimmed = line.trim();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+    trimmed.len() >= open_len && trimmed.chars().all(|c| c == marker)
 }
 
 /// The level and text of an ATX heading (`## Title`).
