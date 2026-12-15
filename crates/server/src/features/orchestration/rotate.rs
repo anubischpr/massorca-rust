@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use massorca_core_store::{
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::context::RequestCtx;
 use crate::features::agent_routing;
 use crate::features::teams::{blocking, invalid, optional_text, store_error};
+use crate::features::usage;
 use crate::permission::require_run_scope;
 
 use super::{
@@ -28,6 +29,8 @@ struct PreparedRotation {
     kind: String,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
+    _reservation: Option<agent_routing::KindReservation>,
     old_dispatch_id: Option<String>,
     old_session_id: Option<String>,
     old_terminal_id: Option<String>,
@@ -113,6 +116,12 @@ pub(super) async fn rotate(
     }
 
     let principal = ctx.principal.clone();
+    let is_auto_kind = explicit_kind
+        .as_deref()
+        .is_none_or(|k| k.eq_ignore_ascii_case("auto"));
+    if is_auto_kind {
+        usage::refresh_missing_or_stale(&ctx.state, Duration::from_secs(3)).await;
+    }
     let snapshots = ctx.state.usage.cached_snapshots(now_ms());
     let prepared = blocking(&ctx, move |store, agents| {
         let run = selected_run_row(store, &selector)?;
@@ -180,7 +189,7 @@ pub(super) async fn rotate(
         let fallback_kind = old_dispatch_kind.or(old_session_kind);
 
         let brief = summary.as_deref().unwrap_or(&run.title);
-        let (kind, model, effort) = match explicit_kind {
+        let (kind, model, effort, reservation) = match explicit_kind {
             Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
                 let _ = agents.kinds();
                 agents.declared_kind(&kind_name).map_err(ErrorBody::from)?;
@@ -194,10 +203,13 @@ pub(super) async fn rotate(
                     explicit_model.as_deref(),
                     explicit_effort.as_deref(),
                 );
-                (kind_name, model, effort)
+                (kind_name, model, effort, None)
             }
             _ => {
-                let batch_loads = super::unlinked_dispatch_loads(&live_dispatches);
+                let already_counted: HashSet<String> =
+                    agents.active_working_session_kinds().into_keys().collect();
+                let batch_loads =
+                    super::effective_dispatch_loads(&already_counted, &live_dispatches);
                 let routed = agent_routing::route_teamwork_worker(
                     agents,
                     store,
@@ -212,10 +224,19 @@ pub(super) async fn rotate(
                     now_ms(),
                     &batch_loads,
                     &[],
+                    true,
                 )?;
-                (routed.kind, routed.model, routed.effort)
+                (
+                    routed.kind,
+                    routed.model,
+                    routed.effort,
+                    routed._reservation,
+                )
             }
         };
+        let permission_mode = old_session_id
+            .as_deref()
+            .and_then(|sid| agents.inherit_permission_mode_for(sid, &kind, false));
 
         let existing_handoffs = store
             .orchestration_artifacts(&run.id, Some(ArtifactKind::Handoff.as_str()), None)
@@ -272,6 +293,8 @@ pub(super) async fn rotate(
             kind,
             model,
             effort,
+            permission_mode,
+            _reservation: reservation,
             old_dispatch_id,
             old_session_id,
             old_terminal_id,
@@ -283,6 +306,7 @@ pub(super) async fn rotate(
     })
     .await?;
 
+    let _rotation_reservation = prepared._reservation;
     let prompt_path = preamble::prompt_path(
         ctx.state.profile.dir(),
         &prepared.run.id,
@@ -318,12 +342,12 @@ pub(super) async fn rotate(
         read_only: false,
         cols: None,
         rows: None,
-        permission_mode: None,
+        permission_mode: prepared.permission_mode.clone(),
         model: prepared.model.clone(),
         effort: prepared.effort.clone(),
         fast: None,
         trust_vendor_home: None,
-        unlisted: false,
+        unlisted: true,
         side_question_of: None,
         wire_prompt: None,
         title: Some(format!("[orchestrator] {}", prepared.run.title)),

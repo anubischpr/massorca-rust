@@ -228,7 +228,7 @@ const SERVICE_METHODS: [(&str, Permission); 3] = [
 ];
 
 /// The orchestration methods (`orchestration/1`, `orchestration/2`, `teamwork/1`, decisions 0190 & 0259): every mutation needs `workspace`.
-const ORCHESTRATION_METHODS: [(&str, &str, Permission); 28] = [
+const ORCHESTRATION_METHODS: [(&str, &str, Permission); 29] = [
     (
         orchestration::RUN_CREATE,
         capabilities::ORCHESTRATION,
@@ -256,6 +256,11 @@ const ORCHESTRATION_METHODS: [(&str, &str, Permission); 28] = [
     ),
     (
         orchestration::RUN_PHASE,
+        capabilities::TEAMWORK,
+        Permission::Workspace,
+    ),
+    (
+        orchestration::RUN_CONFIG,
         capabilities::TEAMWORK,
         Permission::Workspace,
     ),
@@ -451,6 +456,7 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "teamwork.approve",
     "teamwork.board",
     "teamwork.rotate",
+    "teamwork.config",
 ];
 
 #[tokio::test]

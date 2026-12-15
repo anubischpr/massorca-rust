@@ -3,8 +3,11 @@ use std::sync::Arc;
 
 use massorca_core_git::MergeOutcome;
 use massorca_core_store::{
-    OrchestrationChange, OrchestrationGateRow, OrchestrationTaskRow, ProjectKind, new_id, now_ms,
+    OrchestrationChange, OrchestrationGateRow, OrchestrationTaskRow, ProjectKind,
+    WorkspaceParentOrigin, new_id, now_ms,
 };
+use massorca_core_terminal::shell::EnvSnapshot;
+use massorca_core_terminal::terminal_path;
 use massorca_core_workspace::RemovalWaivers;
 use massorca_protocol::methods::events::{
     TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
@@ -43,6 +46,7 @@ enum IntegrationPlan {
     Existing(String, String),
     NeedsCreate {
         project_id: String,
+        base_ws_id: String,
         branch_name: String,
         branch_exists: bool,
         base_branch: Option<String>,
@@ -104,6 +108,7 @@ pub(super) async fn ensure_integration_branch(
             .and_then(|ws| ws.branch);
         Ok(IntegrationPlan::NeedsCreate {
             project_id,
+            base_ws_id,
             branch_name,
             branch_exists,
             base_branch,
@@ -111,22 +116,30 @@ pub(super) async fn ensure_integration_branch(
     })
     .await?;
 
-    let (project_id, branch_name, branch_exists, base_branch) = match plan {
+    let (project_id, base_ws_id, branch_name, branch_exists, base_branch) = match plan {
         IntegrationPlan::NotApplicable => return Ok(None),
         IntegrationPlan::Existing(branch, ws_id) => return Ok(Some((branch, ws_id))),
         IntegrationPlan::NeedsCreate {
             project_id,
+            base_ws_id,
             branch_name,
             branch_exists,
             base_branch,
-        } => (project_id, branch_name, branch_exists, base_branch),
+        } => (
+            project_id,
+            base_ws_id,
+            branch_name,
+            branch_exists,
+            base_branch,
+        ),
     };
 
     let domain = for_mutation_in(state).await?;
     let run_id_owned = run_id.to_owned();
     let branch_for_ws = branch_name.clone();
+    let base_for_parent = base_ws_id.clone();
     let created = ws_blocking(move || {
-        domain.create_workspace_once(WorkspaceCreateParams {
+        let mut created = domain.create_workspace_once(WorkspaceCreateParams {
             project: project_id,
             name: format!("tw-int-{}", super::dispatch::run_slug(&run_id_owned)),
             branch: Some(branch_for_ws),
@@ -140,7 +153,15 @@ pub(super) async fn ensure_integration_branch(
             name_generated: false,
             in_place: false,
             startup_agent: None,
-        })
+        })?;
+        if let Ok(linked) = domain.set_workspace_parent_with_origin(
+            &created.workspace.id,
+            Some(&base_for_parent),
+            WorkspaceParentOrigin::Orchestration,
+        ) {
+            created.workspace = linked;
+        }
+        Ok(created)
     })
     .await?;
 
@@ -730,6 +751,16 @@ fn run_verification_command(dir: &Path, command_str: &str) -> Option<String> {
         c
     };
 
+    // Merge and expand machine + user registry PATH on Windows (TERM-17), including any remaining
+    // `%VAR%` references (e.g. `%NVM_SYMLINK%` from REG_SZ or inherited PATH), so tools like
+    // nvm4w/node/pnpm installed in the user environment resolve reliably from the service.
+    let base_env = EnvSnapshot::current();
+    let (resolved_env, _) = terminal_path::start_environment(&base_env);
+    if let Some(path) = resolved_env.get("PATH") {
+        let expanded = terminal_path::expand_path_references(path, &base_env);
+        cmd.env("PATH", expanded);
+    }
+
     cmd.current_dir(dir);
     match cmd.output() {
         Ok(output) if output.status.success() => None,
@@ -871,4 +902,49 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     text.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_verification_command_succeeds_with_resolved_path_and_reports_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let ok_cmd = "echo verification-ok";
+        #[cfg(not(windows))]
+        let ok_cmd = "echo verification-ok";
+        assert_eq!(run_verification_command(dir.path(), ok_cmd), None);
+
+        #[cfg(windows)]
+        let fail_cmd = "echo boom 1>&2 & exit /B 7";
+        #[cfg(not(windows))]
+        let fail_cmd = "echo boom >&2; exit 7";
+        let err =
+            run_verification_command(dir.path(), fail_cmd).expect("failing command returns error");
+        assert!(err.contains("7"), "expected exit code in error: {err}");
+        assert!(
+            err.contains("boom"),
+            "expected stderr detail in error: {err}"
+        );
+
+        // Verify %VAR% expansion resolves unexpanded PATH entries (e.g. %NVM_SYMLINK% on Windows).
+        let synthetic = EnvSnapshot::from_pairs([("NVM_SYMLINK", r"C:\nvm4w\nodejs")]);
+        assert_eq!(
+            terminal_path::expand_path_references(r"%NVM_SYMLINK%;C:\Windows", &synthetic),
+            r"C:\nvm4w\nodejs;C:\Windows"
+        );
+
+        // On Windows hosts with nvm4w installed, `node --version` must resolve even if process PATH
+        // still contains unexpanded `%NVM_SYMLINK%`.
+        #[cfg(windows)]
+        if std::path::Path::new(r"C:\nvm4w\nodejs\node.exe").exists() {
+            assert_eq!(
+                run_verification_command(dir.path(), "node --version"),
+                None,
+                "verification_command must resolve node.exe via expanded Windows registry PATH"
+            );
+        }
+    }
 }

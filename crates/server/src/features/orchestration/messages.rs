@@ -21,8 +21,8 @@ use crate::permission::require_run_scope;
 use super::{
     apply, capped, check_selector_place_scope, dispatch_not_found, dispatch_view, earlier,
     gate_view, message_view, params_hash, publish_run_changed, request_id_of,
-    require_receipt_scope, run_view, selected_run_row, stored_run_row, task_view,
-    wake_orchestrator,
+    require_receipt_scope, run_view, selected_run_row, stop_dispatch_session, stored_run_row,
+    task_view, wake_dispatch_targets, wake_orchestrator,
 };
 
 fn settable_message_kind(kind: MessageKind) -> Result<MessageKind, ErrorBody> {
@@ -295,15 +295,31 @@ pub(super) async fn message_send(
 
     if !result.repeated {
         publish_run_changed(&ctx.state, &run_id);
+        let wake_text = format!(
+            "[Teamwork {kind} for run {run_id} from {role}]: {body_for_wake}",
+            kind = kind.as_str(),
+            role = sender_role.as_str(),
+        );
         if should_wake {
-            let wake_text = format!(
-                "[Teamwork {kind} for run {run_id} from {role}]: {body_for_wake}",
-                kind = kind.as_str(),
-                role = sender_role.as_str(),
-            );
             result.woke_orchestrator = wake_orchestrator(
                 &ctx.state,
                 &run_id,
+                &wake_text,
+                &format!("orch-msg:{}", result.request_id),
+            )
+            .await;
+        }
+        let worker_targets: Vec<String> = result
+            .recipients
+            .iter()
+            .filter(|r| r.as_str() != "orchestrator" && r.as_str() != "user")
+            .cloned()
+            .collect();
+        if !worker_targets.is_empty() {
+            let _ = wake_dispatch_targets(
+                &ctx.state,
+                &run_id,
+                &worker_targets,
                 &wake_text,
                 &format!("orch-msg:{}", result.request_id),
             )
@@ -618,6 +634,13 @@ pub(super) async fn worker_done(
             &format!("orch-wd:{}", result.request_id),
         )
         .await;
+        if let Some(ref settled_dispatch) = result.dispatch
+            && settled_dispatch.role != OrchestrationRole::Orchestrator
+            && let Some(ref sid) = settled_dispatch.session_id
+        {
+            let caller_sid = ctx.principal.run().map(|r| r.session.as_str());
+            stop_dispatch_session(&ctx.state, sid.clone(), caller_sid).await;
+        }
     }
     Ok(result)
 }

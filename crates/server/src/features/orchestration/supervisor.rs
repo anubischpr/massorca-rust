@@ -42,7 +42,8 @@ use crate::shutdown::ShutdownSignal;
 
 use super::integrate::MergeResolution;
 use super::{
-    dispatch, integrate, parse_config, parse_json_vec, publish_run_changed, wake_orchestrator,
+    dispatch, integrate, parse_config, parse_json_vec, publish_run_changed, stop_dispatch_session,
+    wake_orchestrator,
 };
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(20);
@@ -96,8 +97,8 @@ pub(crate) async fn follow_teamwork(
             changed = agent_changes.recv() => {
                 match changed {
                     Ok(Change::Updated(session)) => {
+                        let sid = session.id.clone();
                         if session.execution.state == TerminalState::Exited {
-                            let sid = session.id.clone();
                             let is_dispatch = blocking_state(&state, move |store, _agents| {
                                 Ok(store
                                     .orchestration_dispatch_by_session(&sid)
@@ -109,6 +110,36 @@ pub(crate) async fn follow_teamwork(
                             if is_dispatch {
                                 run_pass(&state, &mut swept, false).await;
                             }
+                        } else if let Some(act_ms) = session.activity.as_ref().map(|a| a.at_ms) {
+                            let _ = blocking_state(&state, move |store, _agents| {
+                                if let Some(d) = store
+                                    .orchestration_dispatch_by_session(&sid)
+                                    .map_err(store_error)?
+                                    && matches!(d.status.as_str(), "starting" | "running")
+                                    && act_ms > d.last_activity_at.unwrap_or(d.started_at) + 5_000
+                                {
+                                    let _ = store.apply_orchestration_change(
+                                        &format!("supervisor:act:{}:{act_ms}", d.id),
+                                        orchestration::DISPATCH,
+                                        "",
+                                        OrchestrationChange::UpdateDispatch {
+                                            dispatch_id: d.id,
+                                            status: None,
+                                            session_id: None,
+                                            workspace_id: None,
+                                            branch: None,
+                                            prompt_path: None,
+                                            summary: None,
+                                            error: None,
+                                            last_activity_at: Some(act_ms),
+                                            finished_at: None,
+                                        },
+                                        act_ms,
+                                    );
+                                }
+                                Ok(())
+                            })
+                            .await;
                         }
                     }
                     Ok(Change::Forgotten(session_id)) => {
@@ -124,6 +155,44 @@ pub(crate) async fn follow_teamwork(
                         if is_dispatch {
                             run_pass(&state, &mut swept, false).await;
                         }
+                    }
+                    Ok(Change::Chat(changed)) if !changed.batch.updates.is_empty() => {
+                        let sid = changed.session;
+                        let act_ms = changed
+                            .batch
+                            .activity
+                            .as_ref()
+                            .map(|a| a.at_ms)
+                            .unwrap_or_else(now_ms);
+                        let _ = blocking_state(&state, move |store, _agents| {
+                            if let Some(d) = store
+                                .orchestration_dispatch_by_session(&sid)
+                                .map_err(store_error)?
+                                && matches!(d.status.as_str(), "starting" | "running")
+                                && act_ms > d.last_activity_at.unwrap_or(d.started_at) + 5_000
+                            {
+                                let _ = store.apply_orchestration_change(
+                                    &format!("supervisor:chat-act:{}:{act_ms}", d.id),
+                                    orchestration::DISPATCH,
+                                    "",
+                                    OrchestrationChange::UpdateDispatch {
+                                        dispatch_id: d.id,
+                                        status: None,
+                                        session_id: None,
+                                        workspace_id: None,
+                                        branch: None,
+                                        prompt_path: None,
+                                        summary: None,
+                                        error: None,
+                                        last_activity_at: Some(act_ms),
+                                        finished_at: None,
+                                    },
+                                    act_ms,
+                                );
+                            }
+                            Ok(())
+                        })
+                        .await;
                     }
                     Ok(_) => {}
                     Err(RecvError::Lagged(_)) => {
@@ -705,10 +774,13 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                 if matches!(task.status.as_str(), "completed" | "blocked") {
                     continue;
                 }
-                let is_skip = gate
-                    .decision
-                    .as_deref()
-                    .is_some_and(|d| d.trim().eq_ignore_ascii_case("skip"));
+                let is_skip = gate.decision.as_deref().is_some_and(|d| {
+                    let trimmed = d.trim();
+                    trimmed.eq_ignore_ascii_case("skip")
+                        || trimmed
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("skip:"))
+                });
                 if gate.status == GateStatus::Rejected.as_str() || is_skip {
                     out.push(LiveItem::ConflictGateBlockTask {
                         run_id: run.id.clone(),
@@ -1014,6 +1086,11 @@ async fn settle_succeeded_dispatch(
     })
     .await;
     settled?;
+    if dispatch.role != "orchestrator"
+        && let Some(ref sid) = dispatch.session_id
+    {
+        stop_dispatch_session(state, sid.clone(), None).await;
+    }
     publish_run_changed(state, &run.id);
     let _ = wake_orchestrator(
         state,
@@ -1440,6 +1517,11 @@ async fn settle_failed_dispatch(
     })
     .await?;
 
+    if dispatch.role != "orchestrator"
+        && let Some(ref sid) = dispatch.session_id
+    {
+        stop_dispatch_session(state, sid.clone(), None).await;
+    }
     publish_run_changed(state, &run.id);
     let attempt_suffix = attempt_count.map_or_else(String::new, |n| format!(" (attempt {n})"));
     let escalation_note = if tripped { " [CIRCUIT BREAKER]" } else { "" };
@@ -2246,7 +2328,17 @@ async fn check_stall_watchdogs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                     .session_id
                     .as_deref()
                     .and_then(|sid| agents.show(sid).ok());
-                items.push((run.id.clone(), config.stall_threshold_ms, d, session));
+                let chat_last_ms = d
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| agents.chat_last_output_at_ms(sid));
+                items.push((
+                    run.id.clone(),
+                    config.stall_threshold_ms,
+                    d,
+                    session,
+                    chat_last_ms,
+                ));
             }
         }
         Ok((items, active_dispatch_ids))
@@ -2256,7 +2348,7 @@ async fn check_stall_watchdogs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
     let (items, active_dispatch_ids) = snapshots;
     lock_std(&STALL_ALERT_COOLDOWN).retain(|id, _| active_dispatch_ids.contains(id));
 
-    for (run_id, stall_threshold_ms, d, session) in items {
+    for (run_id, stall_threshold_ms, d, session, chat_last_ms) in items {
         let threshold_ms = stall_threshold_ms.max(1);
         let pty_last_ms = match session.as_ref().and_then(|s| s.terminal_id.as_deref()) {
             Some(tid) => state
@@ -2268,12 +2360,41 @@ async fn check_stall_watchdogs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
             None => None,
         };
         let last_activity_ms = pty_last_ms
-            .or_else(|| {
+            .into_iter()
+            .chain(chat_last_ms)
+            .chain(
                 session
                     .as_ref()
-                    .and_then(|s| s.activity.as_ref().map(|a| a.at_ms))
-            })
+                    .and_then(|s| s.activity.as_ref().map(|a| a.at_ms)),
+            )
+            .chain(d.last_activity_at)
+            .max()
             .unwrap_or(d.started_at);
+        if last_activity_ms > d.last_activity_at.unwrap_or(d.started_at) {
+            let disp_id_act = d.id.clone();
+            let _ = blocking_state(state, move |store, _agents| {
+                let _ = store.apply_orchestration_change(
+                    &format!("supervisor:watchdog-act:{disp_id_act}:{last_activity_ms}"),
+                    orchestration::DISPATCH,
+                    "",
+                    OrchestrationChange::UpdateDispatch {
+                        dispatch_id: disp_id_act,
+                        status: None,
+                        session_id: None,
+                        workspace_id: None,
+                        branch: None,
+                        prompt_path: None,
+                        summary: None,
+                        error: None,
+                        last_activity_at: Some(last_activity_ms),
+                        finished_at: None,
+                    },
+                    last_activity_ms,
+                );
+                Ok(())
+            })
+            .await;
+        }
         let now = now_ms();
         let silent_ms = now.saturating_sub(last_activity_ms);
         if silent_ms < threshold_ms {

@@ -7,8 +7,8 @@ use massorca_core_store::{
 use massorca_protocol::methods::orchestration::{
     self, IntegrityMode, MAX_TITLE_LEN, OrchestrationMode, OrchestrationRun, PauseReason,
     RequestReceipt, RequestShowParams, RequestState, ResetCounts, ResetParams, ResetResult,
-    ResetScope, RunCreateParams, RunCurrentParams, RunDetails, RunList, RunMutation, RunPhase,
-    RunPhaseParams, RunRef, RunSelector, RunUseParams, TeamworkConfig,
+    ResetScope, RunConfigParams, RunCreateParams, RunCurrentParams, RunDetails, RunList,
+    RunMutation, RunPhase, RunPhaseParams, RunRef, RunSelector, RunUseParams, TeamworkConfig,
 };
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::{Value, json};
@@ -554,6 +554,210 @@ pub(super) async fn run_phase(
             clear_pause_reason,
             integration_branch: None,
             integration_workspace_id: None,
+        };
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        run_answer(store, request, &receipt, repeated, None, None)
+    })
+    .await?;
+
+    if !mutation.repeated
+        && let Some(ref run) = mutation.run
+    {
+        if params.phase == RunPhase::Cancelled {
+            let run_id_cancel = run.id.clone();
+            let live_worker_sessions: Vec<String> = blocking(&ctx, move |store, _agents| {
+                let live = store
+                    .orchestration_live_dispatches(&run_id_cancel)
+                    .map_err(store_error)?;
+                let now = now_ms();
+                let mut sessions = Vec::new();
+                for dispatch in live {
+                    if dispatch.role == "orchestrator" {
+                        continue;
+                    }
+                    let _ = store.apply_orchestration_change(
+                        &format!("teamwork:cancel-disp:{}:{}", dispatch.id, new_id()),
+                        orchestration::DISPATCH,
+                        "",
+                        OrchestrationChange::UpdateDispatch {
+                            dispatch_id: dispatch.id.clone(),
+                            status: Some("cancelled".to_owned()),
+                            session_id: None,
+                            workspace_id: None,
+                            branch: None,
+                            prompt_path: None,
+                            summary: None,
+                            error: Some("run cancelled".to_owned()),
+                            last_activity_at: Some(now),
+                            finished_at: Some(now),
+                        },
+                        now,
+                    );
+                    if let Some(sid) = dispatch.session_id {
+                        sessions.push(sid);
+                    }
+                }
+                Ok(sessions)
+            })
+            .await
+            .unwrap_or_default();
+            let caller_sid = ctx.principal.run().map(|r| r.session.as_str());
+            for sid in live_worker_sessions {
+                super::stop_dispatch_session(&ctx.state, sid, caller_sid).await;
+            }
+        }
+        publish_run_changed(&ctx.state, &run.id);
+    }
+    Ok(mutation)
+}
+
+fn validate_teamwork_config(
+    cfg: &massorca_protocol::methods::orchestration::TeamworkConfig,
+) -> Result<(), ErrorBody> {
+    if cfg.max_parallel == 0 {
+        return Err(invalid("max_parallel must be at least 1"));
+    }
+    if cfg.stall_threshold_ms <= 0 {
+        return Err(invalid("stall_threshold_ms must be positive"));
+    }
+    if cfg.ask_timeout_ms <= 0 {
+        return Err(invalid("ask_timeout_ms must be positive"));
+    }
+    if !cfg.quota_pause_pct.is_finite() || !(1.0..=100.0).contains(&cfg.quota_pause_pct) {
+        return Err(invalid("quota_pause_pct must be between 1 and 100"));
+    }
+    if !cfg.quota_resume_pct.is_finite() || !(0.0..=100.0).contains(&cfg.quota_resume_pct) {
+        return Err(invalid("quota_resume_pct must be between 0 and 100"));
+    }
+    if cfg.quota_resume_pct > cfg.quota_pause_pct {
+        return Err(invalid("quota_resume_pct must not exceed quota_pause_pct"));
+    }
+    Ok(())
+}
+
+pub(super) async fn run_config(
+    ctx: RequestCtx,
+    params: RunConfigParams,
+) -> Result<RunMutation, ErrorBody> {
+    let request = request_id_of(params.request_id)?;
+    if let Some(max_parallel) = params.max_parallel
+        && max_parallel == 0
+    {
+        return Err(invalid("max_parallel must be at least 1"));
+    }
+    if let Some(stall) = params.stall_threshold_ms
+        && stall <= 0
+    {
+        return Err(invalid("stall_threshold_ms must be positive"));
+    }
+    if let Some(ask) = params.ask_timeout_ms
+        && ask <= 0
+    {
+        return Err(invalid("ask_timeout_ms must be positive"));
+    }
+    if let Some(pct) = params.quota_pause_pct
+        && (!pct.is_finite() || !(1.0..=100.0).contains(&pct))
+    {
+        return Err(invalid("quota_pause_pct must be between 1 and 100"));
+    }
+    if let Some(pct) = params.quota_resume_pct
+        && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+    {
+        return Err(invalid("quota_resume_pct must be between 0 and 100"));
+    }
+    if let Some(ref full_cfg) = params.config {
+        validate_teamwork_config(full_cfg)?;
+    }
+    let has_any_change = params.config.is_some()
+        || params.max_parallel.is_some()
+        || params.stall_threshold_ms.is_some()
+        || params.ask_timeout_ms.is_some()
+        || params.quota_pause_pct.is_some()
+        || params.quota_resume_pct.is_some()
+        || params.verification_command.is_some()
+        || params.clear_verification_command
+        || params.auto_dispatch.is_some();
+    if !has_any_change {
+        return Err(invalid(
+            "pass at least one config field (e.g. verification_command, max_parallel, auto_dispatch, or config)",
+        ));
+    }
+
+    let hash = params_hash(&json!({
+        "run": params.selector.run,
+        "terminal": params.selector.terminal,
+        "session_id": params.selector.session_id,
+        "config": params.config,
+        "max_parallel": params.max_parallel,
+        "stall_threshold_ms": params.stall_threshold_ms,
+        "ask_timeout_ms": params.ask_timeout_ms,
+        "quota_pause_pct": params.quota_pause_pct,
+        "quota_resume_pct": params.quota_resume_pct,
+        "verification_command": params.verification_command,
+        "clear_verification_command": params.clear_verification_command,
+        "auto_dispatch": params.auto_dispatch,
+    }));
+    let method = orchestration::RUN_CONFIG;
+    let principal = ctx.principal.clone();
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        require_receipt_scope(store, &principal, method, &receipt)?;
+        run_answer(store, looked, &receipt, true, None, None).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+
+    super::check_selector_place_scope(&ctx, &params.selector, method).await?;
+    let principal = ctx.principal.clone();
+    let mutation = blocking(&ctx, move |store, _agents| {
+        let row = selected_run_row(store, &params.selector)?;
+        require_run_scope(
+            &principal,
+            method,
+            row.base_workspace_id.as_deref(),
+            row.project_id.as_deref(),
+        )?;
+        let mut cfg = params
+            .config
+            .unwrap_or_else(|| super::parse_config(&row.config_json).unwrap_or_default());
+        if let Some(max_parallel) = params.max_parallel {
+            if max_parallel == 0 {
+                return Err(invalid("max_parallel must be at least 1"));
+            }
+            cfg.max_parallel = max_parallel;
+        }
+        if let Some(stall) = params.stall_threshold_ms {
+            cfg.stall_threshold_ms = stall;
+        }
+        if let Some(ask) = params.ask_timeout_ms {
+            cfg.ask_timeout_ms = ask;
+        }
+        if let Some(pause_pct) = params.quota_pause_pct {
+            cfg.quota_pause_pct = pause_pct;
+        }
+        if let Some(resume_pct) = params.quota_resume_pct {
+            cfg.quota_resume_pct = resume_pct;
+        }
+        if params.clear_verification_command {
+            cfg.verification_command = None;
+        } else if let Some(cmd) = params.verification_command {
+            let trimmed = cmd.trim();
+            cfg.verification_command = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(auto_dispatch) = params.auto_dispatch {
+            cfg.auto_dispatch = auto_dispatch;
+        }
+        validate_teamwork_config(&cfg)?;
+        cfg.max_parallel = cfg.clamped_max_parallel();
+        let config_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_owned());
+        let change = OrchestrationChange::UpdateRunConfig {
+            run_id: row.id,
+            config_json,
         };
         let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
         run_answer(store, request, &receipt, repeated, None, None)

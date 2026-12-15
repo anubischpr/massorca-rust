@@ -421,7 +421,7 @@ static ACTIVE_DELEGATE_RESERVATIONS: LazyLock<Mutex<HashMap<String, usize>>> =
 
 /// RAII reservation guard that releases a per-kind routing slot once the delegated spawn finishes or fails.
 #[derive(Debug)]
-pub(super) struct KindReservation {
+pub(crate) struct KindReservation {
     kind: Option<String>,
 }
 
@@ -474,11 +474,12 @@ pub(super) struct SwarmWorkerSelection {
 }
 
 /// Complete smart-routing result for a Teamwork dispatch (`teamwork/1`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct TeamworkWorkerSelection {
     pub(crate) kind: String,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) _reservation: Option<KindReservation>,
 }
 
 /// An eligible startable kind and the resolved account id `start_session` uses for it (`None` when host/no-account).
@@ -868,9 +869,190 @@ pub(super) fn route_swarm_worker(
     })
 }
 
+/// Calibrated Teamwork task-profile classifier: prevents structured multi-line task briefs
+/// (`title\nbody` with acceptance criteria or common backend words) from blanket-escalating
+/// routine fixes/lints/contracts into `Heavy` + `xhigh` (aligning with Swarm's semantic calibration).
+pub(super) fn assess_teamwork_task_profile(
+    brief: &str,
+    role: &str,
+    read_only: bool,
+) -> TaskProfile {
+    let role_trimmed = role.trim();
+    let lower = brief.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_any = |needles: &[&str]| tokens.iter().any(|t| needles.contains(t));
+    let contains_any = |phrases: &[&str]| phrases.iter().any(|p| lower.contains(p));
+
+    let is_orchestrator = role_trimmed.eq_ignore_ascii_case("orchestrator")
+        || role_trimmed.eq_ignore_ascii_case("coordinator");
+    let is_success_auditor = role_trimmed.eq_ignore_ascii_case("success_auditor")
+        || role_trimmed.eq_ignore_ascii_case("success-auditor");
+    let is_audit_review = role_trimmed.eq_ignore_ascii_case("auditor")
+        || role_trimmed.eq_ignore_ascii_case("critic")
+        || role_trimmed.eq_ignore_ascii_case("challenger");
+    let is_explorer = role_trimmed.eq_ignore_ascii_case("explorer");
+
+    if is_orchestrator || is_success_auditor {
+        return TaskProfile {
+            complexity: TaskLevel::High,
+            error_impact: TaskLevel::Medium,
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
+        };
+    }
+
+    let deep_heavy_tokens = [
+        "architecture",
+        "arquitectura",
+        "redesign",
+        "rediseñar",
+        "redisenar",
+        "deadlock",
+        "concurrency",
+        "concurrencia",
+        "mutex",
+        "security",
+        "seguridad",
+        "vulnerability",
+        "vulnerabilidad",
+        "oauth",
+        "encrypt",
+        "encryption",
+        "migration",
+        "migracion",
+        "migración",
+        "protocol",
+        "protocolo",
+        "distributed",
+        "distribuido",
+        "corruption",
+        "corrupt",
+    ];
+    let deep_heavy_phrases = [
+        "race condition",
+        "state machine",
+        "root cause",
+        "root-cause",
+        "causa raiz",
+        "causa raíz",
+        "memory leak",
+        "async ordering",
+        "cross-crate",
+        "multi-crate",
+        "deep architecture",
+    ];
+    let is_deep_heavy = has_any(&deep_heavy_tokens) || contains_any(&deep_heavy_phrases);
+
+    if is_audit_review {
+        return if is_deep_heavy {
+            TaskProfile {
+                complexity: TaskLevel::High,
+                error_impact: TaskLevel::Medium,
+                verifiability: TaskLevel::High,
+                ambiguity: TaskLevel::Low,
+            }
+        } else {
+            TaskProfile {
+                complexity: TaskLevel::Medium,
+                error_impact: TaskLevel::Medium,
+                verifiability: TaskLevel::High,
+                ambiguity: TaskLevel::Low,
+            }
+        };
+    }
+
+    if is_explorer {
+        return if is_deep_heavy {
+            TaskProfile {
+                complexity: TaskLevel::Medium,
+                error_impact: TaskLevel::Low,
+                verifiability: TaskLevel::Medium,
+                ambiguity: TaskLevel::Medium,
+            }
+        } else {
+            TaskProfile {
+                complexity: TaskLevel::Low,
+                error_impact: TaskLevel::Low,
+                verifiability: TaskLevel::High,
+                ambiguity: TaskLevel::Low,
+            }
+        };
+    }
+
+    let routine_light_tokens = [
+        "typo",
+        "typos",
+        "readme",
+        "changelog",
+        "docs",
+        "comment",
+        "comments",
+        "fmt",
+        "format",
+        "formatting",
+    ];
+    let code_logic_tokens = [
+        "implement",
+        "implementa",
+        "implementar",
+        "fix",
+        "corrige",
+        "refactor",
+        "migration",
+        "schema",
+        "endpoint",
+        "service",
+        "handler",
+        "query",
+        "ledger",
+        "auth",
+        "billing",
+        "webhook",
+        "test",
+        "tests",
+    ];
+
+    if read_only || (has_any(&routine_light_tokens) && !has_any(&code_logic_tokens)) {
+        return TaskProfile {
+            complexity: TaskLevel::Low,
+            error_impact: TaskLevel::Low,
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
+        };
+    }
+
+    if is_deep_heavy {
+        let critical_xhigh =
+            has_any(&["security", "seguridad", "deadlock", "corruption", "encrypt"])
+                && (lower.contains('?')
+                    || contains_any(&["root cause", "race condition", "systemic", "production"]));
+        return TaskProfile {
+            complexity: TaskLevel::High,
+            error_impact: if critical_xhigh {
+                TaskLevel::High
+            } else {
+                TaskLevel::Medium
+            },
+            verifiability: TaskLevel::High,
+            ambiguity: TaskLevel::Low,
+        };
+    }
+
+    // Standard coding / bugfix / lint / contract / test worker tasks stay Balanced (`medium`).
+    TaskProfile {
+        complexity: TaskLevel::Medium,
+        error_impact: TaskLevel::Medium,
+        verifiability: TaskLevel::High,
+        ambiguity: TaskLevel::Low,
+    }
+}
+
 /// Selects the best installed agent kind, model, and effort for a Teamwork worker (`teamwork/1`, decision 0259),
-/// reusing `decide_for_kinds_with_profile`, `TaskProfile::assess`, active working counts, and `UsageBook` snapshots
-/// (excluding kinds at `>= 90%` utilization and preferring Frontier-tier agents for heavy or writing work).
+/// reusing `decide_for_kinds_with_profile`, `assess_teamwork_task_profile`, active working counts, and `UsageBook`
+/// snapshots (excluding kinds at `>= 90%` utilization and preferring Frontier-tier agents for heavy or writing work).
 #[expect(
     clippy::too_many_arguments,
     reason = "shared teamwork selector across agents, store, task context, usage snapshots, batch loads, and exclusions"
@@ -889,8 +1071,9 @@ pub(crate) fn route_teamwork_worker(
     now_ms: i64,
     batch_loads: &HashMap<String, usize>,
     exclude_kinds: &[&str],
+    reserve: bool,
 ) -> Result<TeamworkWorkerSelection, ErrorBody> {
-    let profile = TaskProfile::assess(brief, Some(role), read_only);
+    let profile = assess_teamwork_task_profile(brief, role, read_only);
     let pool = agents.routable_kinds(project_id).map_err(ErrorBody::from)?;
     let candidates: Vec<KindCandidate> = pool
         .into_iter()
@@ -913,6 +1096,14 @@ pub(crate) fn route_teamwork_worker(
     let default = default_kind(store)?;
     let fallback = fallback_kind.unwrap_or(&default);
     let mut combined_loads = agents.active_working_kind_counts();
+    {
+        let reserved = ACTIVE_DELEGATE_RESERVATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (kind, count) in reserved.iter() {
+            *combined_loads.entry(kind.clone()).or_insert(0) += *count;
+        }
+    }
     for (kind, count) in batch_loads {
         *combined_loads.entry(kind.clone()).or_insert(0) += *count;
     }
@@ -925,6 +1116,7 @@ pub(crate) fn route_teamwork_worker(
         &combined_loads,
         Some((profile.tier(), read_only)),
     )?;
+    let reservation = reserve.then(|| KindReservation::acquire(&winner.kind));
     let winner_account = candidates
         .iter()
         .find(|c| c.kind == winner.kind)
@@ -941,6 +1133,7 @@ pub(crate) fn route_teamwork_worker(
         kind: winner.kind,
         model,
         effort,
+        _reservation: reservation,
     })
 }
 
@@ -984,7 +1177,7 @@ pub(crate) fn select_teamwork_model_and_effort(
     explicit_model: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    let profile = TaskProfile::assess(brief, Some(role), read_only);
+    let profile = assess_teamwork_task_profile(brief, role, read_only);
     select_model_and_effort_for_kind_profile(
         agents,
         kind,

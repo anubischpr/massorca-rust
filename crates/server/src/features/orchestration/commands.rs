@@ -598,5 +598,24 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 }),
             ),
         ),
+        command(
+            "teamwork.config",
+            "Update Teamwork configuration on an existing Run",
+            "orchestration.run_config",
+            object(
+                &["run"],
+                json!({
+                    "run": text,
+                    "max_parallel": integer,
+                    "verification_command": text,
+                    "clear_verification_command": boolean,
+                    "auto_dispatch": boolean,
+                    "stall_threshold_ms": integer,
+                    "quota_pause_pct": { "type": "number" },
+                    "quota_resume_pct": { "type": "number" },
+                    "request_id": text
+                }),
+            ),
+        ),
     ]
 }

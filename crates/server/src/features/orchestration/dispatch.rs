@@ -4,10 +4,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{
-    OrchestrationChange, OrchestrationDispatchRow, ProjectKind as StoreProjectKind, Store, new_id,
-    now_ms,
+    OrchestrationChange, OrchestrationDispatchRow, ProjectKind as StoreProjectKind, Store,
+    WorkspaceParentOrigin, new_id, now_ms,
 };
 use massorca_core_workspace::RemovalWaivers;
 use massorca_protocol::methods::agents::AgentStartParams;
@@ -26,6 +28,7 @@ use serde_json::{Value, json};
 use crate::context::{AppState, RequestCtx};
 use crate::features::agent_routing;
 use crate::features::teams::{blocking, invalid, optional_text, store_error};
+use crate::features::usage;
 use crate::features::workspace_domain::{blocking as ws_blocking, for_mutation_in, publish_in};
 use crate::permission::{Permission, Principal, authorize, require_run_scope};
 
@@ -373,8 +376,9 @@ async fn ensure_integration_workspace(
     let project_id_owned = project_id.to_owned();
     let run_id_owned = run_id.to_owned();
     let branch_for_ws = branch_name.clone();
+    let base_for_parent = base_ws_id.to_owned();
     let created = ws_blocking(move || {
-        domain.create_workspace_once(WorkspaceCreateParams {
+        let mut created = domain.create_workspace_once(WorkspaceCreateParams {
             project: project_id_owned,
             name: format!("tw-int-{}", run_slug(&run_id_owned)),
             branch: Some(branch_for_ws),
@@ -388,7 +392,15 @@ async fn ensure_integration_workspace(
             name_generated: false,
             in_place: false,
             startup_agent: None,
-        })
+        })?;
+        if let Ok(linked) = domain.set_workspace_parent_with_origin(
+            &created.workspace.id,
+            Some(&base_for_parent),
+            WorkspaceParentOrigin::Orchestration,
+        ) {
+            created.workspace = linked;
+        }
+        Ok(created)
     })
     .await?;
 
@@ -433,6 +445,8 @@ struct PreparedDispatch {
     kind: String,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
+    _reservation: Option<agent_routing::KindReservation>,
     effective_paths: Vec<String>,
     project_kind: Option<StoreProjectKind>,
     project_id: Option<String>,
@@ -597,6 +611,12 @@ pub(super) async fn dispatch_with_state(
 
     let principal_prep = principal.clone();
     let profile_dir = state.profile.dir().to_path_buf();
+    let is_auto_kind = explicit_kind
+        .as_deref()
+        .is_none_or(|k| k.eq_ignore_ascii_case("auto"));
+    if is_auto_kind {
+        usage::refresh_missing_or_stale(state, Duration::from_secs(3)).await;
+    }
     let snapshots = state.usage.cached_snapshots(now_ms());
     let prepared = blocking_with_principal(state, principal, move |store, agents| {
         let run = selected_run_row(store, &selector)?;
@@ -694,12 +714,28 @@ pub(super) async fn dispatch_with_state(
             &effective_paths,
         )?;
 
+        let live = store
+            .orchestration_live_dispatches(&run.id)
+            .map_err(store_error)?;
+        let reference_session_id = live
+            .iter()
+            .rev()
+            .find(|d| d.role == "orchestrator")
+            .and_then(|d| d.session_id.clone())
+            .or_else(|| {
+                store
+                    .orchestration_run_bindings(&run.id)
+                    .ok()
+                    .and_then(|bindings| bindings.into_iter().find_map(|b| b.session_id))
+            })
+            .or_else(|| principal_prep.run().map(|r| r.session.clone()));
+
         let brief = if task.body.is_empty() {
             task.title.clone()
         } else {
             format!("{}\n{}", task.title, task.body)
         };
-        let (kind, model, effort) = match explicit_kind {
+        let (kind, model, effort, reservation) = match explicit_kind {
             Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
                 // Validate kind exists before creating worktrees or dispatches.
                 let _ = agents.kinds();
@@ -714,19 +750,15 @@ pub(super) async fn dispatch_with_state(
                     explicit_model.as_deref(),
                     explicit_effort.as_deref(),
                 );
-                (kind_name, model, effort)
+                (kind_name, model, effort, None)
             }
             _ => {
-                let live = store
-                    .orchestration_live_dispatches(&run.id)
-                    .map_err(store_error)?;
-                let batch_loads = super::unlinked_dispatch_loads(&live);
-                let fallback_kind = store
-                    .orchestration_run_bindings(&run.id)
-                    .map_err(store_error)?
-                    .into_iter()
-                    .find_map(|b| b.session_id)
-                    .and_then(|sid| agents.show(&sid).ok())
+                let already_counted: HashSet<String> =
+                    agents.active_working_session_kinds().into_keys().collect();
+                let batch_loads = super::effective_dispatch_loads(&already_counted, &live);
+                let fallback_kind = reference_session_id
+                    .as_deref()
+                    .and_then(|sid| agents.show(sid).ok())
                     .map(|s| s.kind);
                 let routed = agent_routing::route_teamwork_worker(
                     agents,
@@ -742,10 +774,19 @@ pub(super) async fn dispatch_with_state(
                     now_ms(),
                     &batch_loads,
                     &[],
+                    !dry_run,
                 )?;
-                (routed.kind, routed.model, routed.effort)
+                (
+                    routed.kind,
+                    routed.model,
+                    routed.effort,
+                    routed._reservation,
+                )
             }
         };
+        let permission_mode = reference_session_id
+            .as_deref()
+            .and_then(|sid| agents.inherit_permission_mode_for(sid, &kind, role.is_read_only()));
 
         let milestone = match &task.milestone_id {
             Some(mid) => store.orchestration_milestone(mid).map_err(store_error)?,
@@ -760,6 +801,8 @@ pub(super) async fn dispatch_with_state(
             kind,
             model,
             effort,
+            permission_mode,
+            _reservation: reservation,
             effective_paths,
             project_kind,
             project_id,
@@ -814,6 +857,7 @@ pub(super) async fn dispatch_with_state(
         });
     }
 
+    let _dispatch_reservation = prepared._reservation;
     let dispatch_id = preview_dispatch_id;
     let base_ws_id = prepared
         .run
@@ -848,8 +892,9 @@ pub(super) async fn dispatch_with_state(
             let dshort = short_id(&dispatch_id);
             let rslug = run_slug(&prepared.run.id);
             let req_ws = format!("teamwork:dispatch:{dispatch_id}");
+            let base_for_parent = base_ws_id.clone();
             let created = ws_blocking(move || {
-                domain.create_workspace_once(WorkspaceCreateParams {
+                let mut created = domain.create_workspace_once(WorkspaceCreateParams {
                     project: project_id,
                     name: format!("tw-{dshort}"),
                     branch: Some(format!("teamwork/{rslug}-{dshort}")),
@@ -863,7 +908,15 @@ pub(super) async fn dispatch_with_state(
                     name_generated: false,
                     in_place: false,
                     startup_agent: None,
-                })
+                })?;
+                if let Ok(linked) = domain.set_workspace_parent_with_origin(
+                    &created.workspace.id,
+                    Some(&base_for_parent),
+                    WorkspaceParentOrigin::Orchestration,
+                ) {
+                    created.workspace = linked;
+                }
+                Ok(created)
             })
             .await?;
             let created_ws = (!created.repeated).then(|| created.workspace.id.clone());
@@ -979,12 +1032,12 @@ pub(super) async fn dispatch_with_state(
         read_only: prepared.role.is_read_only(),
         cols: None,
         rows: None,
-        permission_mode: None,
+        permission_mode: prepared.permission_mode,
         model: prepared.model,
         effort: prepared.effort,
         fast: None,
         trust_vendor_home: None,
-        unlisted: false,
+        unlisted: true,
         side_question_of: None,
         wire_prompt: None,
         title: Some(format!(
