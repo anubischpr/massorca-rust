@@ -6,7 +6,7 @@ use gpui::{App, Div, FocusHandle, Role, Stateful, Window, div, px};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::style::{FocusRing, StateFill, Surface};
 use massorca_ui::tokens::{
-    Color, RADIUS_LG, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, TYPE_LABEL,
+    Color, RADIUS_2XL, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, TYPE_LABEL,
 };
 use massorca_ui::{Icon, IconName, IconSize, TextStyled, Theme};
 
@@ -209,7 +209,7 @@ pub(super) fn placement_card(
         .mx(px(SPACE_3))
         .px(px(SPACE_1))
         .py(px(SPACE_1))
-        .rounded_t(px(RADIUS_LG))
+        .rounded_t(px(RADIUS_2XL))
         .border_1()
         .border_b_0()
         .border_color(theme.palette.border.default)

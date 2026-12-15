@@ -12,10 +12,12 @@ use crate::model::start_page::StartMode;
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
 use crate::service::fixtures::{agent, agent_kind, project, workspace};
 use crate::service::{ChatCommand, Command, KindChat, Refusal, Script, StoreUpdate};
-use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext, point, px};
+use gpui::{
+    Focusable, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 use massorca_protocol::methods::agents::{AgentSession, AgentStartParams, PackageState};
 use massorca_protocol::methods::git::branch::GitBranch;
-use massorca_protocol::methods::projects::{Project, ProjectKind};
+use massorca_protocol::methods::projects::{Project, ProjectIcon, ProjectKind};
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::menu::MenuEntry;
@@ -425,6 +427,31 @@ fn the_placement_card_has_the_host_project_and_branch_pills_and_the_host_opens_n
     });
 }
 
+#[gpui::test]
+fn a_project_with_an_emoji_icon_draws_its_mark_inside_the_project_pill(cx: &mut TestAppContext) {
+    let (rig, cx) = home_rig(cx);
+    let mut alpha = project("p1", "alpha");
+    alpha.icon = Some(ProjectIcon::Emoji {
+        emoji: "🦀".to_owned(),
+    });
+    rig.updates
+        .send(StoreUpdate::ProjectChanged(alpha))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    let pill = cx
+        .debug_bounds("home-start-project")
+        .expect("the project pill is drawn");
+    let mark = cx
+        .debug_bounds("home-start-project-mark")
+        .expect("the chosen project's emoji mark is drawn");
+    assert!(
+        pill.contains(&mark.origin) && pill.contains(&mark.bottom_right()),
+        "the project mark is inside home-start-project"
+    );
+}
+
 fn branch(name: &str, current: bool, checked_out_elsewhere: bool) -> GitBranch {
     GitBranch {
         name: name.to_owned(),
@@ -519,6 +546,55 @@ fn the_branch_popover_lists_the_projects_branches_and_the_search_filters_them(
     assert!(
         cx.debug_bounds("home-start-branch-row-1").is_none(),
         "and drops the rest"
+    );
+}
+
+#[gpui::test]
+fn scrolling_many_branches_leaves_the_new_worktree_switch_in_place(cx: &mut TestAppContext) {
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    click(cx, "home-start-branch");
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok((0..40)
+            .map(|index| branch(&format!("feature/{index:02}"), false, false))
+            .collect()))
+        .expect("the shell waits for the branches");
+    cx.run_until_parked();
+    draw(cx);
+
+    let switch_before = cx
+        .debug_bounds("home-start-new-worktree")
+        .expect("the switch is pinned above the branch list");
+    let first_row_before = cx
+        .debug_bounds("home-start-branch-row-0")
+        .expect("the first branch row is drawn");
+    cx.simulate_event(ScrollEvent {
+        position: first_row_before.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let first_row_after = cx
+        .debug_bounds("home-start-branch-row-0")
+        .expect("the first branch row remains in the scrolling list");
+    assert!(
+        first_row_after.origin.y < first_row_before.origin.y,
+        "the 40-branch list scrolls"
+    );
+    assert_eq!(
+        cx.debug_bounds("home-start-new-worktree")
+            .expect("the switch remains drawn")
+            .origin
+            .y,
+        switch_before.origin.y,
+        "scrolling the list does not move the switch"
     );
 }
 
@@ -808,6 +884,26 @@ fn an_empty_start_page_menu_says_so_and_still_offers_add_a_project() {
     assert_eq!(entries.len(), 4);
     assert_eq!(choices.first(), Some(&None), "the caption is not a choice");
     assert_eq!(choices.last(), Some(&Some(ProjectMenuChoice::AddProject)));
+}
+
+#[gpui::test]
+fn opening_create_for_a_project_preselects_that_project(cx: &mut TestAppContext) {
+    let (rig, cx) = home_rig(cx);
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_create_start_for_project("p2".to_owned(), window, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert_eq!(
+        rig.shell
+            .read_with(cx, |shell, _| shell.home_project.clone()),
+        Some(ProjectChoice::Project("p2".to_owned()))
+    );
+    assert!(
+        cx.debug_bounds("home-start-column").is_some(),
+        "the create composer is open"
+    );
 }
 
 #[gpui::test]

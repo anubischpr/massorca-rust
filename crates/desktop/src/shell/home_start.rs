@@ -28,7 +28,7 @@ use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 use super::Shell;
 use super::start_page::{profile_banner, project_title_link, refuse_send, starting_line};
-use super::start_placement::{host_pill, off_pill, pill, pill_focus, placement_card};
+use super::start_placement::{host_pill, off_pill, pill, pill_focus, pill_with, placement_card};
 use super::workspace_dialogs::{MenuTarget, ProjectMenuChoice, project_menu};
 use crate::model::home_start::{
     BranchPill, CHOOSE_A_PROJECT, FOLDER_NO_GIT_REASON, HOME_START, IN_PLACE_NOTE,
@@ -37,6 +37,7 @@ use crate::model::home_start::{
     home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
     no_project_start_params, worktree_location_hint,
 };
+use crate::model::project_icon::ProjectGlyph;
 use crate::model::regions::Region;
 use crate::model::service_view::{LOCAL_HOST, is_teams_folder};
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
@@ -57,6 +58,8 @@ pub(super) struct HomeFrame {
     pub shell: WeakEntity<Shell>,
     /// The project's name, "No project" when the person chose it, or `None` while there is none to create in.
     pub project: Option<String>,
+    /// The chosen project's own mark; `None` draws the folder or no-project fallback.
+    pub project_icon: Option<ProjectGlyph>,
     /// Whether "No project" is chosen: the title names no project, and the branch pill names no worktree.
     pub no_project: bool,
     /// The project's base branch, which a new worktree starts from when the branch menu names none.
@@ -101,7 +104,7 @@ pub(super) struct HomeDetails {
 impl HomeDetails {
     /// The popover starts closed, with no base picked and an empty search.
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
-        let search = cx.new(|cx| TextField::new(cx).placeholder("Search branches"));
+        let search = cx.new(|cx| TextField::new(cx).placeholder("Search branches").pill());
         let events = cx.subscribe(&search, |_, _, event: &TextFieldEvent, cx| {
             if matches!(event, TextFieldEvent::Changed) {
                 cx.notify();
@@ -215,9 +218,27 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
     );
     let project = {
         let shell = frame.shell.clone();
-        pill(
+        let leading = match frame.project_icon.as_ref() {
+            Some(icon) => div()
+                .debug_selector(|| "home-start-project-mark".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .child(super::project_mark::project_mark(icon))
+                .into_any_element(),
+            None => Icon::new(if frame.no_project {
+                IconName::FolderX
+            } else {
+                IconName::Folder
+            })
+            .size(IconSize::Small)
+            .color(p.text.secondary)
+            .into_any_element(),
+        };
+        pill_with(
             "home-start-project",
-            IconName::Folder,
+            leading,
             frame
                 .project
                 .clone()
@@ -267,7 +288,7 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
             })
             .into_any_element()
         };
-        let body = branch_popover(&frame, &theme, cx);
+        let (pinned, body) = branch_popover(&frame, &theme, cx);
         let dismiss = frame.shell.clone();
         Popover::new("home-start-branch-menu", trigger)
             .open(frame.details.branch_menu && !off)
@@ -275,6 +296,7 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
             .width(PopoverWidth::Medium)
             .placement(PopoverPlacement::Below)
             .layer(OverlayLayer::Dialog)
+            .pinned(pinned)
             .child(body)
             .on_dismiss(move |_, cx| {
                 let _ = dismiss.update(cx, |shell, cx| shell.close_branch_menu(cx));
@@ -321,9 +343,8 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
         .into_any_element()
 }
 
-/// The branch popover (D-AG-01): the "New worktree" switch, the "Use existing branch" switch, and the branch row, a
-/// search over the project's local branches.
-fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElement {
+/// The branch popover (D-AG-01): its switches, captions and search stay pinned while only the branch list scrolls.
+fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> (AnyElement, AnyElement) {
     let (details, branches) = (&frame.details, frame.branches.as_slice());
     let project_base = frame.project_base.as_deref();
     let (shell, in_place_offered) = (frame.shell.clone(), frame.in_place_offered);
@@ -434,7 +455,7 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
         }
     });
     let empty_existing = existing_mode && filtered.is_empty();
-    div()
+    let pinned = div()
         .debug_selector(|| "home-start-branch-popover".to_owned())
         .w_full()
         .flex()
@@ -475,23 +496,28 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
                     )
                 })
                 .child(details.search.clone())
-                .child(
-                    div()
-                        .debug_selector(|| "home-start-branch-list".to_owned())
-                        .flex()
-                        .flex_col()
-                        .when(empty_existing, |list| {
-                            list.child(
-                                div()
-                                    .px(px(SPACE_2))
-                                    .text_style(TYPE_CAPTION)
-                                    .text_color(p.text.tertiary)
-                                    .child("No local branches found."),
-                            )
-                        })
-                        .children(rows),
-                )
         })
+        .into_any_element();
+    let body = if in_place {
+        div().into_any_element()
+    } else {
+        div()
+            .debug_selector(|| "home-start-branch-list".to_owned())
+            .flex()
+            .flex_col()
+            .when(empty_existing, |list| {
+                list.child(
+                    div()
+                        .px(px(SPACE_2))
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child("No local branches found."),
+                )
+            })
+            .children(rows)
+            .into_any_element()
+    };
+    (pinned, body)
 }
 
 impl Shell {
@@ -503,6 +529,19 @@ impl Shell {
         let composer = self.start_composer(HOME_START, cx);
         composer.update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();
+    }
+
+    /// Opens the `+ Create` composer with `project_id` preselected, for project actions and "New chat".
+    pub(super) fn open_create_start_for_project(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_project = Some(ProjectChoice::Project(project_id));
+        self.home_details.reset_for_project();
+        self.home_details.branch_menu = false;
+        self.open_create_start(window, cx);
     }
 
     /// "New chat" (title bar): opens the `+ Create` (`HOME_START`) composer with the current workspace's project
@@ -520,22 +559,13 @@ impl Shell {
                 .then(|| workspace.project_id.clone())
         });
         if let Some(project_id) = project_id {
-            let next = ProjectChoice::Project(project_id);
-            if self.home_project.as_ref() != Some(&next) {
-                self.home_project = Some(next);
-                self.home_details.reset_for_project();
-            }
-            self.home_details.branch_menu = false;
+            self.open_create_start_for_project(project_id, window, cx);
+        } else {
+            self.open_create_start(window, cx);
         }
-        self.model.close_session();
-        self.model.select_workspace(None);
-        self.model.close_region(Region::WorkPanel);
-        let composer = self.start_composer(HOME_START, cx);
         if self.chat_availability(HOME_START, cx).is_available() {
             self.set_start_mode(HOME_START, StartMode::Chat, cx);
         }
-        composer.update(cx, |composer, cx| composer.focus(window, cx));
-        cx.notify();
     }
 
     /// Opens or closes the branch pill's menu. It starts closed.
@@ -672,23 +702,29 @@ impl Shell {
     pub(super) fn home_frame(&mut self, cx: &mut Context<Self>) -> Option<HomeFrame> {
         self.service.as_ref()?;
         let composer = self.start_composer(HOME_START, cx);
-        let (project, project_base, workspaces_root, no_project, folder) = {
+        let (project, project_icon, project_base, workspaces_root, no_project, folder) = {
             let projects = &self.store.read(cx).state().projects;
             match home_choice(projects, self.home_project.as_ref()) {
-                Some(ProjectChoice::NoProject) => {
-                    (Some(NO_PROJECT_LABEL.to_owned()), None, None, true, false)
-                }
+                Some(ProjectChoice::NoProject) => (
+                    Some(NO_PROJECT_LABEL.to_owned()),
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                ),
                 Some(ProjectChoice::Project(id)) => match projects.iter().find(|p| p.id == id) {
                     Some(project) => (
                         Some(project.name.clone()),
+                        Some(ProjectGlyph::of(project.icon.as_ref())),
                         project.base_ref.clone(),
                         Some(project.workspaces_root.clone()),
                         false,
                         matches!(project.kind, ProjectKind::Folder),
                     ),
-                    None => (None, None, None, false, false),
+                    None => (None, None, None, None, false, false),
                 },
-                None => (None, None, None, false, false),
+                None => (None, None, None, None, false, false),
             }
         };
         let branches = self.home_branch_list(project_base.as_deref(), cx);
@@ -700,6 +736,7 @@ impl Shell {
         Some(HomeFrame {
             shell: cx.entity().downgrade(),
             project,
+            project_icon,
             no_project,
             project_base,
             workspaces_root,
