@@ -33,8 +33,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, RADIUS_MD,
-    RADIUS_XL, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_2XL, RADIUS_FULL, RADIUS_LG,
+    RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
     SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
@@ -1380,7 +1380,7 @@ impl Render for Composer {
             .flex_col()
             .gap(px(SPACE_2))
             .p(px(SPACE_3))
-            .rounded(px(RADIUS_XL))
+            .rounded(px(RADIUS_2XL))
             .bg(p.surface.raised)
             .border_1()
             .border_color(p.border.default)
