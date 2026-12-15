@@ -233,6 +233,75 @@ impl WorkPanelTeamworkState {
     }
 }
 
+fn section_key_goal(run_id: &str) -> String {
+    format!("goal-{run_id}")
+}
+
+fn section_key_running(run_id: &str) -> String {
+    format!("running-{run_id}")
+}
+
+fn section_key_overview_unassigned(run_id: &str) -> String {
+    format!("overview-unassigned-{run_id}")
+}
+
+fn section_key_gate(run_id: &str, gate_id: &str) -> String {
+    format!("gate-{run_id}-{gate_id}")
+}
+
+fn section_key_milestone_tab(run_id: &str, milestone_id: &str) -> String {
+    format!("milestones-ms-{run_id}-{milestone_id}")
+}
+
+fn section_key_milestones_unassigned(run_id: &str) -> String {
+    format!("milestones-unassigned-{run_id}")
+}
+
+fn section_key_agent_origin(run_id: &str) -> String {
+    format!("agent-origin-{run_id}")
+}
+
+fn section_key_agent_dispatch(run_id: &str, dispatch_id: &str) -> String {
+    format!("agent-dispatch-{run_id}-{dispatch_id}")
+}
+
+fn section_key_inbox_message(run_id: &str, message_id: &str) -> String {
+    format!("inbox-msg-{run_id}-{message_id}")
+}
+
+fn section_key_artifacts_list(run_id: &str) -> String {
+    format!("artifacts-list-{run_id}")
+}
+
+fn section_key_artifact_viewer(run_id: &str, artifact_id: &str) -> String {
+    format!("artifact-viewer-{run_id}-{artifact_id}")
+}
+
+fn collapse_chevron(collapsed: bool, theme: &Theme) -> AnyElement {
+    let icon = if collapsed {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronUp
+    };
+    Icon::new(icon)
+        .size(IconSize::Small)
+        .color(theme.palette.text.tertiary)
+        .into_any_element()
+}
+
+fn toggle_section_callback(
+    shell: &WeakEntity<Shell>,
+    key: String,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let shell = shell.clone();
+    move |_, cx| {
+        let _ = shell.update(cx, |shell, cx| {
+            shell.work_panel_teamwork.toggle_section(key.clone());
+            cx.notify();
+        });
+    }
+}
+
 impl Shell {
     /// Returns the Work panel Teamwork tabs for `workspace`.
     pub(super) fn workspace_teamwork_tabs(
@@ -623,7 +692,9 @@ impl Shell {
                 TeamworkPanelTab::Agents => {
                     self.render_agents_tab(snapshot, busy, &shell, &theme, cx)
                 }
-                TeamworkPanelTab::Milestones => render_milestones_tab(snapshot, &shell, &theme),
+                TeamworkPanelTab::Milestones => {
+                    self.render_milestones_tab(snapshot, &shell, &theme)
+                }
                 TeamworkPanelTab::Inbox => self.render_inbox_tab(snapshot, busy, &shell, &theme),
                 TeamworkPanelTab::Artifacts => self.render_artifacts_tab(snapshot, &shell, &theme),
             });
@@ -835,7 +906,17 @@ impl Shell {
         col = col.child(self.render_teamwork_goal_card(snapshot, shell, theme));
 
         // 3. Dedicated Running card (exclusively active dispatches)
-        col = col.child(render_teamwork_running_card(snapshot, shell, theme));
+        let running_key = section_key_running(&snapshot.run.id);
+        let running_collapsed = self
+            .work_panel_teamwork
+            .is_section_collapsed(&running_key, false);
+        col = col.child(render_teamwork_running_card(
+            snapshot,
+            running_collapsed,
+            toggle_section_callback(shell, running_key),
+            shell,
+            theme,
+        ));
 
         // 4. Collapsible Tasks done card (zero duplication with Running + state-aware header visual)
         col = col.child(self.render_teamwork_tasks_done_card(snapshot, shell, theme));
@@ -854,6 +935,11 @@ impl Shell {
     ) -> AnyElement {
         let p = theme.palette;
         let run = &snapshot.run;
+        let goal_key = section_key_goal(&run.id);
+        let collapsed = self
+            .work_panel_teamwork
+            .is_section_collapsed(&goal_key, false);
+        let on_toggle = toggle_section_callback(shell, goal_key);
         let integrity = run.integrity_mode.unwrap_or_default();
         let run_title = if run.title.trim().is_empty() {
             "Teamwork Run".to_owned()
@@ -862,14 +948,18 @@ impl Shell {
         };
 
         let mut header_row = div()
+            .id(format!("tw-goal-toggle-{}", run.id))
+            .debug_selector(|| "teamwork-goal-header".to_owned())
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(SPACE_2))
             .px(px(SPACE_3))
             .py(px(SPACE_2))
-            .border_b_1()
-            .border_color(p.border.subtle)
+            .when(!collapsed, |d| d.border_b_1().border_color(p.border.subtle))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, window, cx| on_toggle(window, cx))
             .child(
                 Icon::new(IconName::CircleDot)
                     .size(IconSize::Small)
@@ -898,24 +988,29 @@ impl Shell {
             let rid = run.id.clone();
             let aid = plan_id.to_owned();
             header_row = header_row.child(
-                IconButton::new(
-                    format!("tw-goal-plan-{}", run.id),
-                    IconName::FileText,
-                    "Open plan.md",
-                )
-                .size(ButtonSize::Compact)
-                .variant(IconButtonVariant::Ghost)
-                .on_click(move |_, cx| {
-                    let _ = sh.update(cx, |s, cx| {
-                        s.work_panel_teamwork
-                            .set_selected_artifact(&rid, aid.clone());
-                        s.work_panel_teamwork
-                            .set_tab(&rid, TeamworkPanelTab::Artifacts);
-                        cx.notify();
-                    });
-                }),
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        IconButton::new(
+                            format!("tw-goal-plan-{}", run.id),
+                            IconName::FileText,
+                            "Open plan.md",
+                        )
+                        .size(ButtonSize::Compact)
+                        .variant(IconButtonVariant::Ghost)
+                        .on_click(move |_, cx| {
+                            let _ = sh.update(cx, |s, cx| {
+                                s.work_panel_teamwork
+                                    .set_selected_artifact(&rid, aid.clone());
+                                s.work_panel_teamwork
+                                    .set_tab(&rid, TeamworkPanelTab::Artifacts);
+                                cx.notify();
+                            });
+                        }),
+                    ),
             );
         }
+        header_row = header_row.child(collapse_chevron(collapsed, theme));
 
         let mut card = div()
             .debug_selector(|| "teamwork-goal-card".to_owned())
@@ -927,6 +1022,10 @@ impl Shell {
             .bg(p.surface.sunken)
             .overflow_hidden()
             .child(header_row);
+
+        if collapsed {
+            return card.into_any_element();
+        }
 
         if let Some(goal_text) = overview_goal_text(snapshot) {
             let body_height = self
@@ -1415,7 +1514,13 @@ impl Shell {
             })
             .collect();
         if !unassigned.is_empty() {
+            let unassigned_key = section_key_overview_unassigned(&snapshot.run.id);
+            let unassigned_collapsed = self
+                .work_panel_teamwork
+                .is_section_collapsed(&unassigned_key, false);
+            let on_toggle = toggle_section_callback(shell, unassigned_key);
             let mut card = div()
+                .debug_selector(|| "teamwork-overview-unassigned".to_owned())
                 .flex()
                 .flex_col()
                 .rounded(px(RADIUS_2XL))
@@ -1425,24 +1530,56 @@ impl Shell {
                 .overflow_hidden()
                 .child(
                     div()
+                        .id(format!("tw-overview-unassigned-toggle-{}", snapshot.run.id))
+                        .debug_selector(|| "teamwork-overview-unassigned-header".to_owned())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
                         .px(px(SPACE_3))
-                        .py(px(SPACE_2))
-                        .text_style(TYPE_BODY_STRONG)
-                        .text_color(p.text.primary)
-                        .child("Unassigned Tasks"),
+                        .py(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.fill.hover_raised))
+                        .on_click(move |_, window, cx| on_toggle(window, cx))
+                        .child(
+                            div()
+                                .text_style(TYPE_BODY_STRONG)
+                                .text_color(p.text.primary)
+                                .child("Unassigned Tasks"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_2))
+                                .child(
+                                    div()
+                                        .text_style(TYPE_CAPTION)
+                                        .text_color(p.text.secondary)
+                                        .child(format!("{}", unassigned.len())),
+                                )
+                                .child(collapse_chevron(unassigned_collapsed, theme)),
+                        ),
                 );
-            for (wave_label, wave_tasks) in group_tasks_into_waves(&unassigned) {
-                card = card.child(subgroup_header(&wave_label, theme));
-                for task in wave_tasks {
-                    card = card.child(compact_task_row(
-                        "unassigned",
-                        &snapshot.run.id,
-                        task,
-                        &snapshot.dispatches,
-                        shell,
-                        theme,
-                    ));
+            if !unassigned_collapsed {
+                let mut body = div()
+                    .debug_selector(|| "teamwork-overview-unassigned-body".to_owned())
+                    .flex()
+                    .flex_col();
+                for (wave_label, wave_tasks) in group_tasks_into_waves(&unassigned) {
+                    body = body.child(subgroup_header(&wave_label, theme));
+                    for task in wave_tasks {
+                        body = body.child(compact_task_row(
+                            "unassigned",
+                            &snapshot.run.id,
+                            task,
+                            &snapshot.dispatches,
+                            shell,
+                            theme,
+                        ));
+                    }
                 }
+                card = card.child(body);
             }
             section = section.child(card);
         }
@@ -1500,21 +1637,33 @@ impl Shell {
             );
 
         if orchestrators.is_empty() {
+            let origin_key = section_key_agent_origin(&snapshot.run.id);
+            let origin_collapsed = self
+                .work_panel_teamwork
+                .is_section_collapsed(&origin_key, false);
+            let on_toggle = toggle_section_callback(shell, origin_key);
             let mut sentinel_card = div()
+                .debug_selector(|| "teamwork-agent-origin-card".to_owned())
                 .flex()
                 .flex_col()
-                .gap(px(SPACE_1))
-                .p(px(SPACE_2))
                 .rounded(px(RADIUS_2XL))
                 .border_1()
                 .border_color(p.border.subtle)
                 .bg(p.surface.sunken)
+                .overflow_hidden()
                 .child(
                     div()
+                        .id(format!("tw-agent-origin-toggle-{}", snapshot.run.id))
+                        .debug_selector(|| "teamwork-agent-origin-header".to_owned())
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(SPACE_2))
+                        .px(px(SPACE_2))
+                        .py(px(SPACE_2))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.fill.hover_raised))
+                        .on_click(move |_, window, cx| on_toggle(window, cx))
                         .child(
                             div()
                                 .flex()
@@ -1529,37 +1678,65 @@ impl Shell {
                                 .child(Badge::tag("orchestrator").tone(BadgeTone::Neutral))
                                 .child(Badge::tag("Bound").tone(BadgeTone::Accent)),
                         )
-                        .when(can_rotate_phase, |row| {
-                            let sh = shell.clone();
-                            let rid = snapshot.run.id.clone();
-                            row.child(
-                                IconButton::new(
-                                    format!("tw-rotate-origin-{}", snapshot.run.id),
-                                    IconName::RotateCw,
-                                    "Rotate orchestrator",
-                                )
-                                .size(ButtonSize::Compact)
-                                .variant(IconButtonVariant::Ghost)
-                                .disabled(busy)
-                                .on_click(move |_, cx| {
-                                    let _ = sh.update(cx, |s, cx| s.teamwork_rotate_run(&rid, cx));
-                                }),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.tertiary)
-                        .child("Main workspace chat session driving this Teamwork Run."),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .when(can_rotate_phase, |row| {
+                                    let sh = shell.clone();
+                                    let rid = snapshot.run.id.clone();
+                                    row.child(
+                                        div()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .child(
+                                                IconButton::new(
+                                                    format!("tw-rotate-origin-{}", snapshot.run.id),
+                                                    IconName::RotateCw,
+                                                    "Rotate orchestrator",
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .variant(IconButtonVariant::Ghost)
+                                                .disabled(busy)
+                                                .on_click(move |_, cx| {
+                                                    let _ = sh.update(cx, |s, cx| {
+                                                        s.teamwork_rotate_run(&rid, cx)
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .child(collapse_chevron(origin_collapsed, theme)),
+                        ),
                 );
-            if let Some(branch) = &snapshot.run.integration_branch {
-                sentinel_card = sentinel_card.child(
-                    div()
-                        .text_style(TYPE_MONO_SM)
-                        .text_color(p.text.tertiary)
-                        .child(branch.clone()),
-                );
+            if !origin_collapsed {
+                let mut body = div()
+                    .debug_selector(|| "teamwork-agent-origin-body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_1))
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_2))
+                    .pt(px(SPACE_1))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child("Main workspace chat session driving this Teamwork Run."),
+                    );
+                if let Some(branch) = &snapshot.run.integration_branch {
+                    body = body.child(
+                        div()
+                            .text_style(TYPE_MONO_SM)
+                            .text_color(p.text.tertiary)
+                            .child(branch.clone()),
+                    );
+                }
+                sentinel_card = sentinel_card.child(body);
             }
             orch_section = orch_section.child(sentinel_card);
         } else {
@@ -1568,12 +1745,16 @@ impl Shell {
                     dispatch.status,
                     DispatchStatus::Running | DispatchStatus::Starting
                 );
+                let key = section_key_agent_dispatch(&snapshot.run.id, &dispatch.id);
+                let collapsed = self.work_panel_teamwork.is_section_collapsed(&key, false);
                 orch_section = orch_section.child(render_agent_dispatch_card(
                     snapshot,
                     dispatch,
                     format!("Orchestrator #{generation}"),
                     is_active && can_rotate_phase,
                     busy,
+                    collapsed,
+                    toggle_section_callback(shell, key),
                     shell,
                     theme,
                 ));
@@ -1607,8 +1788,18 @@ impl Shell {
         } else {
             for dispatch in subagents {
                 let name = dispatch_display_name(snapshot, dispatch);
+                let key = section_key_agent_dispatch(&snapshot.run.id, &dispatch.id);
+                let collapsed = self.work_panel_teamwork.is_section_collapsed(&key, false);
                 sub_section = sub_section.child(render_agent_dispatch_card(
-                    snapshot, dispatch, name, false, busy, shell, theme,
+                    snapshot,
+                    dispatch,
+                    name,
+                    false,
+                    busy,
+                    collapsed,
+                    toggle_section_callback(shell, key),
+                    shell,
+                    theme,
                 ));
             }
         }
@@ -1822,7 +2013,15 @@ impl Shell {
             );
         } else {
             for msg in snapshot.messages.iter().rev() {
-                col = col.child(message_row(msg, theme));
+                let key = section_key_inbox_message(run_id, &msg.id);
+                let collapsed = self.work_panel_teamwork.is_section_collapsed(&key, false);
+                col = col.child(message_row(
+                    run_id,
+                    msg,
+                    collapsed,
+                    toggle_section_callback(shell, key),
+                    theme,
+                ));
             }
         }
 
@@ -1903,16 +2102,19 @@ impl Shell {
         let p = theme.palette;
         let run_id = &snapshot.run.id;
         let is_pending = gate.status == GateStatus::Pending;
+        let gate_key = section_key_gate(run_id, &gate.id);
+        let collapsed = self
+            .work_panel_teamwork
+            .is_section_collapsed(&gate_key, !is_pending);
+        let on_toggle = toggle_section_callback(shell, gate_key);
 
-        let mut card = div()
+        let card = div()
             .debug_selector({
                 let gid = gate.id.clone();
                 move || format!("teamwork-gate-card-{gid}")
             })
             .flex()
             .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
             .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(if is_pending {
@@ -1925,13 +2127,24 @@ impl Shell {
             } else {
                 p.surface.sunken
             })
+            .overflow_hidden()
             .child(
                 div()
+                    .id(format!("tw-gate-toggle-{run_id}-{}", gate.id))
+                    .debug_selector({
+                        let gid = gate.id.clone();
+                        move || format!("teamwork-gate-header-{gid}")
+                    })
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, window, cx| on_toggle(window, cx))
                     .child(
                         div()
                             .flex()
@@ -1961,14 +2174,43 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .text_style(TYPE_MONO_SM)
-                            .text_color(p.text.tertiary)
-                            .child(short_gate_id(&gate.id)),
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .text_style(TYPE_MONO_SM)
+                                    .text_color(p.text.tertiary)
+                                    .child(short_gate_id(&gate.id)),
+                            )
+                            .child(collapse_chevron(collapsed, theme)),
                     ),
             );
 
+        if collapsed {
+            return card.into_any_element();
+        }
+
+        let mut body = div()
+            .debug_selector({
+                let gid = gate.id.clone();
+                move || format!("teamwork-gate-body-{gid}")
+            })
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .px(px(SPACE_3))
+            .pb(px(SPACE_3))
+            .pt(px(SPACE_2))
+            .border_t_1()
+            .border_color(if is_pending {
+                p.status.warning_border
+            } else {
+                p.border.subtle
+            });
+
         if !gate.body.trim().is_empty() {
-            card = card.child(
+            body = body.child(
                 div()
                     .text_style(TYPE_BODY_SM)
                     .text_color(p.text.secondary)
@@ -2108,9 +2350,9 @@ impl Shell {
                         }),
                 );
             }
-            card = card.child(action_row);
+            body = body.child(action_row);
         } else if let Some(decision) = &gate.decision {
-            card = card.child(
+            body = body.child(
                 div()
                     .text_style(TYPE_CAPTION)
                     .text_color(p.text.tertiary)
@@ -2118,7 +2360,7 @@ impl Shell {
             );
         }
 
-        card.into_any_element()
+        card.child(body).into_any_element()
     }
 
     /// Artifacts tab matching `"Teamwork Panel Preview"`: vertical list card + Markdown preview / raw toggle viewer.
@@ -2154,6 +2396,12 @@ impl Shell {
             })
             .unwrap_or_else(|| snapshot.artifacts[0].id.as_str());
 
+        let list_key = section_key_artifacts_list(run_id);
+        let list_collapsed = self
+            .work_panel_teamwork
+            .is_section_collapsed(&list_key, false);
+        let on_list_toggle = toggle_section_callback(shell, list_key);
+
         let mut list_card = div()
             .debug_selector(|| "teamwork-artifacts-list".to_owned())
             .flex()
@@ -2162,60 +2410,97 @@ impl Shell {
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(format!("tw-artifacts-list-toggle-{run_id}"))
+                    .debug_selector(|| "teamwork-artifacts-list-header".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, window, cx| on_list_toggle(window, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_2))
+                            .child(
+                                div()
+                                    .text_style(TYPE_BODY_STRONG)
+                                    .text_color(p.text.primary)
+                                    .child("Artifacts"),
+                            )
+                            .child(
+                                Badge::tag(format!("{}", snapshot.artifacts.len()))
+                                    .tone(BadgeTone::Neutral),
+                            ),
+                    )
+                    .child(collapse_chevron(list_collapsed, theme)),
+            );
 
-        for (idx, artifact) in snapshot.artifacts.iter().enumerate() {
-            let is_selected = artifact.id == selected_id;
-            let sh = shell.clone();
-            let rid = run_id.clone();
-            let aid = artifact.id.clone();
-            let mut item = div()
-                .id(format!("tw-art-{}", artifact.id))
-                .w_full()
-                .px(px(SPACE_3))
-                .py(px(SPACE_2))
+        if !list_collapsed {
+            let mut list_body = div()
+                .debug_selector(|| "teamwork-artifacts-list-body".to_owned())
                 .flex()
-                .items_center()
-                .gap(px(SPACE_2))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.fill.hover_raised))
-                .on_click(move |_, _, cx| {
-                    let _ = sh.update(cx, |s, cx| {
-                        s.work_panel_teamwork
-                            .set_selected_artifact(&rid, aid.clone());
-                        cx.notify();
+                .flex_col();
+            for artifact in &snapshot.artifacts {
+                let is_selected = artifact.id == selected_id;
+                let sh = shell.clone();
+                let rid = run_id.clone();
+                let aid = artifact.id.clone();
+                let mut item = div()
+                    .id(format!("tw-art-{}", artifact.id))
+                    .w_full()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_raised))
+                    .on_click(move |_, _, cx| {
+                        let _ = sh.update(cx, |s, cx| {
+                            s.work_panel_teamwork
+                                .set_selected_artifact(&rid, aid.clone());
+                            cx.notify();
+                        });
                     });
-                });
-            if idx > 0 {
-                item = item.border_t_1().border_color(p.border.subtle);
+                if is_selected {
+                    item = item.bg(p.fill.selected_raised);
+                }
+                item = item
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(RADIUS_FULL))
+                            .flex_none()
+                            .when(is_selected, |dot| dot.bg(p.accent.fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_MONO_SM)
+                            .text_color(if is_selected {
+                                p.text.primary
+                            } else {
+                                p.text.secondary
+                            })
+                            .child(artifact.name.clone()),
+                    )
+                    .child(Badge::tag(artifact_kind_label(artifact.kind)).tone(BadgeTone::Neutral));
+                list_body = list_body.child(item);
             }
-            if is_selected {
-                item = item.bg(p.fill.selected_raised);
-            }
-            item = item
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(RADIUS_FULL))
-                        .flex_none()
-                        .when(is_selected, |dot| dot.bg(p.accent.fg)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_style(TYPE_MONO_SM)
-                        .text_color(if is_selected {
-                            p.text.primary
-                        } else {
-                            p.text.secondary
-                        })
-                        .child(artifact.name.clone()),
-                )
-                .child(Badge::tag(artifact_kind_label(artifact.kind)).tone(BadgeTone::Neutral));
-            list_card = list_card.child(item);
+            list_card = list_card.child(list_body);
         }
 
         let selected: Option<&RunArtifact> = snapshot
@@ -2227,6 +2512,11 @@ impl Shell {
         let viewer = selected.map_or_else(
             || div().into_any_element(),
             |artifact| {
+                let viewer_key = section_key_artifact_viewer(run_id, &artifact.id);
+                let viewer_collapsed = self
+                    .work_panel_teamwork
+                    .is_section_collapsed(&viewer_key, false);
+                let on_viewer_toggle = toggle_section_callback(shell, viewer_key);
                 let sh = shell.clone();
                 let rid = run_id.clone();
                 let toggle_icon = if raw_mode {
@@ -2240,18 +2530,7 @@ impl Shell {
                     "View raw Markdown"
                 };
 
-                let body: AnyElement = if raw_mode {
-                    div()
-                        .p(px(SPACE_3))
-                        .text_style(TYPE_MONO_SM)
-                        .text_color(p.text.secondary)
-                        .child(artifact.content.clone())
-                        .into_any_element()
-                } else {
-                    render_artifact_markdown(&artifact.content, theme)
-                };
-
-                div()
+                let mut viewer_card = div()
                     .debug_selector(|| "teamwork-artifact-viewer".to_owned())
                     .flex()
                     .flex_col()
@@ -2262,14 +2541,23 @@ impl Shell {
                     .overflow_hidden()
                     .child(
                         div()
+                            .id(format!(
+                                "tw-artifact-viewer-toggle-{run_id}-{}",
+                                artifact.id
+                            ))
+                            .debug_selector(|| "teamwork-artifact-viewer-header".to_owned())
                             .px(px(SPACE_3))
                             .py(px(6.0))
-                            .border_b_1()
-                            .border_color(p.border.subtle)
+                            .when(!viewer_collapsed, |d| {
+                                d.border_b_1().border_color(p.border.subtle)
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(SPACE_2))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.fill.hover_raised))
+                            .on_click(move |_, window, cx| on_viewer_toggle(window, cx))
                             .child(
                                 div()
                                     .flex_1()
@@ -2280,24 +2568,56 @@ impl Shell {
                                     .child(artifact.name.clone()),
                             )
                             .child(
-                                IconButton::new(
-                                    format!("tw-art-mode-{run_id}"),
-                                    toggle_icon,
-                                    toggle_label,
-                                )
-                                .size(ButtonSize::Compact)
-                                .variant(IconButtonVariant::Ghost)
-                                .toggle(raw_mode)
-                                .on_click(move |_, cx| {
-                                    let _ = sh.update(cx, |s, cx| {
-                                        s.work_panel_teamwork.toggle_artifact_raw(&rid);
-                                        cx.notify();
-                                    });
-                                }),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_1))
+                                    .child(
+                                        div()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .child(
+                                                IconButton::new(
+                                                    format!("tw-art-mode-{run_id}"),
+                                                    toggle_icon,
+                                                    toggle_label,
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .variant(IconButtonVariant::Ghost)
+                                                .toggle(raw_mode)
+                                                .on_click(move |_, cx| {
+                                                    let _ = sh.update(cx, |s, cx| {
+                                                        s.work_panel_teamwork
+                                                            .toggle_artifact_raw(&rid);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
+                                    )
+                                    .child(collapse_chevron(viewer_collapsed, theme)),
                             ),
-                    )
-                    .child(body)
-                    .into_any_element()
+                    );
+
+                if !viewer_collapsed {
+                    let body: AnyElement = if raw_mode {
+                        div()
+                            .p(px(SPACE_3))
+                            .text_style(TYPE_MONO_SM)
+                            .text_color(p.text.secondary)
+                            .child(artifact.content.clone())
+                            .into_any_element()
+                    } else {
+                        render_artifact_markdown(&artifact.content, theme)
+                    };
+                    viewer_card = viewer_card.child(
+                        div()
+                            .debug_selector(|| "teamwork-artifact-viewer-body".to_owned())
+                            .child(body),
+                    );
+                }
+
+                viewer_card.into_any_element()
             },
         );
 
@@ -2308,6 +2628,128 @@ impl Shell {
             .child(list_card)
             .child(viewer)
             .into_any_element()
+    }
+
+    fn render_milestones_tab(
+        &self,
+        snapshot: &TeamworkSnapshot,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let mut milestones = snapshot.milestones.clone();
+        milestones.sort_by_key(|m| m.seq);
+        let mut col = div()
+            .debug_selector(|| "teamwork-milestones-tab".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_3));
+
+        if milestones.is_empty() && snapshot.tasks.is_empty() {
+            return div()
+                .p(px(SPACE_3))
+                .rounded(px(RADIUS_2XL))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child("No milestones or tasks yet.")
+                .into_any_element();
+        }
+
+        for milestone in &milestones {
+            let tasks: Vec<&RunTask> = snapshot
+                .tasks
+                .iter()
+                .filter(|task| task.milestone_id.as_deref() == Some(milestone.id.as_str()))
+                .collect();
+            let key = section_key_milestone_tab(&snapshot.run.id, &milestone.id);
+            let default_collapsed = milestone.status == MilestoneStatus::Completed;
+            let collapsed = self
+                .work_panel_teamwork
+                .is_section_collapsed(&key, default_collapsed);
+            col = col.child(milestone_card(
+                &snapshot.run.id,
+                milestone,
+                &tasks,
+                &snapshot.dispatches,
+                collapsed,
+                toggle_section_callback(shell, key),
+                shell,
+                theme,
+            ));
+        }
+
+        let unassigned: Vec<&RunTask> = snapshot
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.milestone_id
+                    .as_deref()
+                    .is_none_or(|mid| !milestones.iter().any(|m| m.id == mid))
+            })
+            .collect();
+        if !unassigned.is_empty() {
+            let unassigned_key = section_key_milestones_unassigned(&snapshot.run.id);
+            let unassigned_collapsed = self
+                .work_panel_teamwork
+                .is_section_collapsed(&unassigned_key, false);
+            let on_toggle = toggle_section_callback(shell, unassigned_key);
+            let mut box_div = div()
+                .debug_selector(|| "teamwork-milestones-unassigned".to_owned())
+                .flex()
+                .flex_col()
+                .rounded(px(RADIUS_2XL))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(format!(
+                            "tw-milestones-unassigned-toggle-{}",
+                            snapshot.run.id
+                        ))
+                        .debug_selector(|| "teamwork-milestones-unassigned-header".to_owned())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .px(px(SPACE_3))
+                        .py(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.fill.hover_raised))
+                        .on_click(move |_, window, cx| on_toggle(window, cx))
+                        .child(section_heading("Unassigned Tasks", theme))
+                        .child(collapse_chevron(unassigned_collapsed, theme)),
+                );
+            if !unassigned_collapsed {
+                let mut body = div()
+                    .debug_selector(|| "teamwork-milestones-unassigned-body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_2))
+                    .px(px(SPACE_3))
+                    .pb(px(SPACE_3))
+                    .pt(px(SPACE_2))
+                    .border_t_1()
+                    .border_color(p.border.subtle);
+                for task in unassigned {
+                    body = body.child(task_row(
+                        &snapshot.run.id,
+                        task,
+                        &snapshot.dispatches,
+                        shell,
+                        theme,
+                    ));
+                }
+                box_div = box_div.child(body);
+            }
+            col = col.child(box_div);
+        }
+
+        col.into_any_element()
     }
 }
 
@@ -2376,12 +2818,18 @@ fn render_cancel_confirm_banner(
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatch card needs explicit collapsed flag and toggle callback without shell state"
+)]
 fn render_agent_dispatch_card(
     snapshot: &TeamworkSnapshot,
     dispatch: &RunDispatch,
     display_name: String,
     show_rotate: bool,
     busy: bool,
+    collapsed: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> AnyElement {
@@ -2409,6 +2857,73 @@ fn render_agent_dispatch_card(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+
+    let card = div()
+        .debug_selector({
+            let did = dispatch.id.clone();
+            move || format!("teamwork-agent-card-{did}")
+        })
+        .flex()
+        .flex_col()
+        .rounded(px(RADIUS_2XL))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(format!(
+                    "tw-agent-dispatch-toggle-{}-{}",
+                    snapshot.run.id, dispatch.id
+                ))
+                .debug_selector({
+                    let did = dispatch.id.clone();
+                    move || format!("teamwork-agent-card-header-{did}")
+                })
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .px(px(SPACE_2))
+                .py(px(SPACE_2))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, window, cx| on_toggle(window, cx))
+                .child(dispatch_avatar(&dispatch.kind, AgentIconSize::Medium))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    div()
+                                        .text_style(TYPE_BODY_STRONG)
+                                        .text_color(p.text.primary)
+                                        .child(display_name),
+                                )
+                                .child(Badge::tag(dispatch.role.as_str()).tone(BadgeTone::Neutral))
+                                .child(Badge::tag(status_label).tone(status_tone)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(meta),
+                        ),
+                )
+                .child(collapse_chevron(collapsed, theme)),
+        );
+
+    if collapsed {
+        return card.into_any_element();
+    }
 
     let sh_inspect = shell.clone();
     let rid_inspect = snapshot.run.id.clone();
@@ -2449,65 +2964,31 @@ fn render_agent_dispatch_card(
             }),
     );
 
-    div()
-        .debug_selector({
-            let did = dispatch.id.clone();
-            move || format!("teamwork-agent-card-{did}")
-        })
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_1))
-        .p(px(SPACE_2))
-        .rounded(px(RADIUS_2XL))
-        .border_1()
-        .border_color(p.border.subtle)
-        .bg(p.surface.sunken)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_2))
-                .child(dispatch_avatar(&dispatch.kind, AgentIconSize::Medium))
-                .child(
+    card.child(
+        div()
+            .debug_selector({
+                let did = dispatch.id.clone();
+                move || format!("teamwork-agent-card-body-{did}")
+            })
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .px(px(SPACE_2))
+            .pb(px(SPACE_2))
+            .pt(px(SPACE_1))
+            .border_t_1()
+            .border_color(p.border.subtle)
+            .when_some(task_desc, |body, desc| {
+                body.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(SPACE_1))
-                                .child(
-                                    div()
-                                        .text_style(TYPE_BODY_STRONG)
-                                        .text_color(p.text.primary)
-                                        .child(display_name),
-                                )
-                                .child(Badge::tag(dispatch.role.as_str()).tone(BadgeTone::Neutral))
-                                .child(Badge::tag(status_label).tone(status_tone)),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_style(TYPE_CAPTION)
-                                .text_color(p.text.tertiary)
-                                .child(meta),
-                        ),
-                ),
-        )
-        .when_some(task_desc, |card, desc| {
-            card.child(
-                div()
-                    .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.secondary)
-                    .child(desc),
-            )
-        })
-        .child(action_row)
-        .into_any_element()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.secondary)
+                        .child(desc),
+                )
+            })
+            .child(action_row),
+    )
+    .into_any_element()
 }
 
 fn empty_inspect_body(
@@ -2581,119 +3062,86 @@ fn empty_inspect_body(
     col.into_any_element()
 }
 
-fn render_milestones_tab(
-    snapshot: &TeamworkSnapshot,
-    shell: &WeakEntity<Shell>,
-    theme: &Theme,
-) -> AnyElement {
-    let p = theme.palette;
-    let mut milestones = snapshot.milestones.clone();
-    milestones.sort_by_key(|m| m.seq);
-    let mut col = div()
-        .debug_selector(|| "teamwork-milestones-tab".to_owned())
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_3));
-
-    if milestones.is_empty() && snapshot.tasks.is_empty() {
-        return div()
-            .p(px(SPACE_3))
-            .rounded(px(RADIUS_2XL))
-            .border_1()
-            .border_color(p.border.subtle)
-            .bg(p.surface.sunken)
-            .text_style(TYPE_BODY_SM)
-            .text_color(p.text.tertiary)
-            .child("No milestones or tasks yet.")
-            .into_any_element();
-    }
-
-    for milestone in &milestones {
-        let tasks: Vec<&RunTask> = snapshot
-            .tasks
-            .iter()
-            .filter(|task| task.milestone_id.as_deref() == Some(milestone.id.as_str()))
-            .collect();
-        col = col.child(milestone_card(
-            &snapshot.run.id,
-            milestone,
-            &tasks,
-            &snapshot.dispatches,
-            shell,
-            theme,
-        ));
-    }
-
-    let unassigned: Vec<&RunTask> = snapshot
-        .tasks
-        .iter()
-        .filter(|task| {
-            task.milestone_id
-                .as_deref()
-                .is_none_or(|mid| !milestones.iter().any(|m| m.id == mid))
-        })
-        .collect();
-    if !unassigned.is_empty() {
-        let mut box_div = div()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
-            .rounded(px(RADIUS_2XL))
-            .border_1()
-            .border_color(p.border.subtle)
-            .bg(p.surface.sunken)
-            .child(section_heading("Unassigned Tasks", theme));
-        for task in unassigned {
-            box_div = box_div.child(task_row(
-                &snapshot.run.id,
-                task,
-                &snapshot.dispatches,
-                shell,
-                theme,
-            ));
-        }
-        col = col.child(box_div);
-    }
-
-    col.into_any_element()
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "milestone card needs explicit collapsed flag and toggle callback without shell state"
+)]
 fn milestone_card(
     run_id: &str,
     milestone: &RunMilestone,
     tasks: &[&RunTask],
     dispatches: &[RunDispatch],
+    collapsed: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> AnyElement {
     let p = theme.palette;
     let (status_label, status_tone) = milestone_status_badge(milestone.status);
-    let mut card = div()
+    let card = div()
+        .debug_selector({
+            let mid = milestone.id.clone();
+            move || format!("teamwork-milestone-card-{mid}")
+        })
         .flex()
         .flex_col()
-        .gap(px(SPACE_2))
-        .p(px(SPACE_3))
         .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
+        .overflow_hidden()
         .child(
             div()
+                .id(format!("tw-milestones-ms-toggle-{run_id}-{}", milestone.id))
+                .debug_selector({
+                    let mid = milestone.id.clone();
+                    move || format!("teamwork-milestone-card-header-{mid}")
+                })
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_2))
+                .px(px(SPACE_3))
+                .py(px(10.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, window, cx| on_toggle(window, cx))
                 .child(
                     div()
                         .text_style(TYPE_BODY_STRONG)
                         .text_color(p.text.primary)
                         .child(format!("M{} · {}", milestone.seq, milestone.title)),
                 )
-                .child(Badge::tag(status_label).tone(status_tone)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .child(Badge::tag(status_label).tone(status_tone))
+                        .child(collapse_chevron(collapsed, theme)),
+                ),
         );
+
+    if collapsed {
+        return card.into_any_element();
+    }
+
+    let mut body = div()
+        .debug_selector({
+            let mid = milestone.id.clone();
+            move || format!("teamwork-milestone-card-body-{mid}")
+        })
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .pb(px(SPACE_3))
+        .pt(px(SPACE_2))
+        .border_t_1()
+        .border_color(p.border.subtle);
+
     if !milestone.goal.trim().is_empty() {
-        card = card.child(
+        body = body.child(
             div()
                 .text_style(TYPE_BODY_SM)
                 .text_color(p.text.secondary)
@@ -2701,7 +3149,7 @@ fn milestone_card(
         );
     }
     if let Some(checkpoint) = &milestone.checkpoint_ref {
-        card = card.child(
+        body = body.child(
             div()
                 .text_style(TYPE_MONO_SM)
                 .text_color(p.text.tertiary)
@@ -2709,9 +3157,9 @@ fn milestone_card(
         );
     }
     for task in tasks {
-        card = card.child(task_row(run_id, task, dispatches, shell, theme));
+        body = body.child(task_row(run_id, task, dispatches, shell, theme));
     }
-    card.into_any_element()
+    card.child(body).into_any_element()
 }
 
 fn task_row(
@@ -2796,7 +3244,13 @@ fn task_row(
     row.into_any_element()
 }
 
-fn message_row(msg: &RunMessage, theme: &Theme) -> AnyElement {
+fn message_row(
+    run_id: &str,
+    msg: &RunMessage,
+    collapsed: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    theme: &Theme,
+) -> AnyElement {
     let p = theme.palette;
     let sender_tone = if msg.sender_role == "orchestrator" {
         BadgeTone::Accent
@@ -2809,32 +3263,34 @@ fn message_row(msg: &RunMessage, theme: &Theme) -> AnyElement {
         _ => BadgeTone::Info,
     };
 
-    let highlight_style = HighlightStyle {
-        color: Some(p.accent.fg.into()),
-        background_color: Some(p.accent.subtle_raised.into()),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        ..HighlightStyle::default()
-    };
-    let runs: Vec<(Range<usize>, HighlightStyle)> = mention_ranges(&msg.body)
-        .into_iter()
-        .map(|range| (range, highlight_style))
-        .collect();
-
-    div()
+    let card = div()
+        .debug_selector({
+            let mid = msg.id.clone();
+            move || format!("teamwork-inbox-msg-card-{mid}")
+        })
         .flex()
         .flex_col()
-        .gap(px(SPACE_1))
-        .p(px(SPACE_2))
         .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
+        .overflow_hidden()
         .child(
             div()
+                .id(format!("tw-inbox-msg-toggle-{run_id}-{}", msg.id))
+                .debug_selector({
+                    let mid = msg.id.clone();
+                    move || format!("teamwork-inbox-msg-header-{mid}")
+                })
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(SPACE_1))
+                .px(px(SPACE_2))
+                .py(px(SPACE_2))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, window, cx| on_toggle(window, cx))
                 .child(
                     div()
                         .text_style(TYPE_MONO_SM)
@@ -2849,15 +3305,41 @@ fn message_row(msg: &RunMessage, theme: &Theme) -> AnyElement {
                         .text_style(TYPE_CAPTION)
                         .text_color(p.text.tertiary)
                         .child(format!("-> {}", msg.recipient)),
-                ),
-        )
-        .child(
-            div()
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.text.secondary)
-                .child(StyledText::new(msg.body.clone()).with_highlights(runs)),
-        )
-        .into_any_element()
+                )
+                .child(collapse_chevron(collapsed, theme)),
+        );
+
+    if collapsed {
+        return card.into_any_element();
+    }
+
+    let highlight_style = HighlightStyle {
+        color: Some(p.accent.fg.into()),
+        background_color: Some(p.accent.subtle_raised.into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..HighlightStyle::default()
+    };
+    let runs: Vec<(Range<usize>, HighlightStyle)> = mention_ranges(&msg.body)
+        .into_iter()
+        .map(|range| (range, highlight_style))
+        .collect();
+
+    card.child(
+        div()
+            .debug_selector({
+                let mid = msg.id.clone();
+                move || format!("teamwork-inbox-msg-body-{mid}")
+            })
+            .px(px(SPACE_2))
+            .pb(px(SPACE_2))
+            .pt(px(SPACE_1))
+            .border_t_1()
+            .border_color(p.border.subtle)
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.secondary)
+            .child(StyledText::new(msg.body.clone()).with_highlights(runs)),
+    )
+    .into_any_element()
 }
 
 fn mention_ranges(text: &str) -> Vec<Range<usize>> {
@@ -3466,6 +3948,8 @@ fn inspect_pill(
 
 fn render_teamwork_running_card(
     snapshot: &TeamworkSnapshot,
+    collapsed: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> AnyElement {
@@ -3579,11 +4063,16 @@ fn render_teamwork_running_card(
         .overflow_hidden()
         .child(
             div()
+                .id(format!("tw-running-toggle-{}", snapshot.run.id))
+                .debug_selector(|| "teamwork-overview-running-header".to_owned())
                 .flex()
                 .items_center()
                 .gap(px(SPACE_2))
                 .px(px(SPACE_3))
                 .py(px(SPACE_2))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, window, cx| on_toggle(window, cx))
                 .child(
                     div()
                         .w(px(8.0))
@@ -3599,13 +4088,19 @@ fn render_teamwork_running_card(
                         .text_color(p.text.primary)
                         .child("Running"),
                 )
-                .child(Badge::tag(badge_label).tone(badge_tone)),
+                .child(Badge::tag(badge_label).tone(badge_tone))
+                .child(collapse_chevron(collapsed, theme)),
         );
+
+    if collapsed {
+        return card.into_any_element();
+    }
 
     if rows.is_empty() {
         return card
             .child(
                 div()
+                    .debug_selector(|| "teamwork-overview-running-empty".to_owned())
                     .px(px(SPACE_3))
                     .py(px(SPACE_2))
                     .border_t_1()
@@ -3625,6 +4120,10 @@ fn render_teamwork_running_card(
     for (pill_id, title, dispatch, detail, pill_label) in rows {
         let mut row = div()
             .id(format!("{pill_id}-row"))
+            .debug_selector({
+                let pid = pill_id.clone();
+                move || format!("teamwork-overview-running-row-{pid}")
+            })
             .flex()
             .items_center()
             .gap(px(SPACE_2))
@@ -4363,5 +4862,426 @@ mod tests {
             Some("Use SQLite".to_owned())
         );
         assert_eq!(combine_gate_decision(None, None), None);
+    }
+
+    #[test]
+    fn section_collapse_defaults_and_toggling_are_scoped_per_run_and_item() {
+        let mut ui = WorkPanelTeamworkState::default();
+
+        // Single-per-run keys (default open: false).
+        let run_scoped_keys = [
+            (section_key_goal("run-1"), section_key_goal("run-2")),
+            (section_key_running("run-1"), section_key_running("run-2")),
+            (
+                section_key_overview_unassigned("run-1"),
+                section_key_overview_unassigned("run-2"),
+            ),
+            (
+                section_key_milestones_unassigned("run-1"),
+                section_key_milestones_unassigned("run-2"),
+            ),
+            (
+                section_key_agent_origin("run-1"),
+                section_key_agent_origin("run-2"),
+            ),
+            (
+                section_key_artifacts_list("run-1"),
+                section_key_artifacts_list("run-2"),
+            ),
+        ];
+        for (k1, k2) in run_scoped_keys {
+            assert!(!ui.is_section_collapsed(&k1, false), "{k1} default open");
+            assert!(!ui.is_section_collapsed(&k2, false), "{k2} default open");
+            ui.toggle_section(k1.clone());
+            assert!(ui.is_section_collapsed(&k1, false), "{k1} collapsed");
+            assert!(!ui.is_section_collapsed(&k2, false), "{k2} unaffected");
+            ui.toggle_section(k1.clone());
+            assert!(!ui.is_section_collapsed(&k1, false), "{k1} reopened");
+        }
+
+        // Per-run + per-item keys (default open: false).
+        let item_scoped_keys = [
+            (
+                section_key_agent_dispatch("run-1", "disp-1"),
+                section_key_agent_dispatch("run-1", "disp-2"),
+                section_key_agent_dispatch("run-2", "disp-1"),
+            ),
+            (
+                section_key_inbox_message("run-1", "msg-1"),
+                section_key_inbox_message("run-1", "msg-2"),
+                section_key_inbox_message("run-2", "msg-1"),
+            ),
+            (
+                section_key_artifact_viewer("run-1", "art-1"),
+                section_key_artifact_viewer("run-1", "art-2"),
+                section_key_artifact_viewer("run-2", "art-1"),
+            ),
+        ];
+        for (k1, k_other_item, k_other_run) in item_scoped_keys {
+            assert!(!ui.is_section_collapsed(&k1, false));
+            ui.toggle_section(k1.clone());
+            assert!(ui.is_section_collapsed(&k1, false));
+            assert!(!ui.is_section_collapsed(&k_other_item, false));
+            assert!(!ui.is_section_collapsed(&k_other_run, false));
+            ui.toggle_section(k1.clone());
+            assert!(!ui.is_section_collapsed(&k1, false));
+        }
+
+        // Gates: default open while pending (!is_pending == false), default collapsed once resolved.
+        let gate_key = section_key_gate("run-1", "gate-1");
+        let other_gate = section_key_gate("run-1", "gate-2");
+        let other_run_gate = section_key_gate("run-2", "gate-1");
+        assert!(!ui.is_section_collapsed(&gate_key, false));
+        assert!(ui.is_section_collapsed(&gate_key, true));
+        ui.toggle_section(gate_key.clone());
+        assert!(ui.is_section_collapsed(&gate_key, false));
+        assert!(!ui.is_section_collapsed(&gate_key, true));
+        assert!(!ui.is_section_collapsed(&other_gate, false));
+        assert!(!ui.is_section_collapsed(&other_run_gate, false));
+        ui.toggle_section(gate_key.clone());
+        assert!(!ui.is_section_collapsed(&gate_key, false));
+
+        // Milestones tab: default open when active, default collapsed when completed.
+        let ms_key = section_key_milestone_tab("run-1", "ms-1");
+        let other_ms = section_key_milestone_tab("run-1", "ms-2");
+        let other_run_ms = section_key_milestone_tab("run-2", "ms-1");
+        assert!(!ui.is_section_collapsed(&ms_key, false));
+        assert!(ui.is_section_collapsed(&ms_key, true));
+        ui.toggle_section(ms_key.clone());
+        assert!(ui.is_section_collapsed(&ms_key, false));
+        assert!(!ui.is_section_collapsed(&ms_key, true));
+        assert!(!ui.is_section_collapsed(&other_ms, false));
+        assert!(!ui.is_section_collapsed(&other_run_ms, false));
+        ui.toggle_section(ms_key);
+    }
+
+    #[gpui::test]
+    fn teamwork_panel_cards_collapse_and_reopen_on_header_click(cx: &mut gpui::TestAppContext) {
+        use crate::shell::service_tests::{click, draw, rig};
+        use massorca_protocol::methods::orchestration::{
+            ArtifactKind, MessageKind, MilestoneStatus, RunArtifact, RunDispatch, RunMessage,
+            RunMilestone,
+        };
+
+        let (rig, cx) = rig(cx, &[("p1", "Identia")]);
+        let mut snap = sample_snapshot();
+        snap.run.base_workspace_id = Some("w1".to_owned());
+        snap.milestones.push(RunMilestone {
+            id: "ms-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            seq: 1,
+            title: "M1 Core".to_owned(),
+            goal: "Ship core fixes".to_owned(),
+            status: MilestoneStatus::Active,
+            checkpoint_ref: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        });
+        snap.tasks.push(RunTask {
+            id: "t-run".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: Some("ms-1".to_owned()),
+            role: Some(OrchestrationRole::Worker),
+            title: "Active task".to_owned(),
+            body: String::new(),
+            status: RunTaskStatus::Dispatched,
+            depends_on: Vec::new(),
+            owned_paths: Vec::new(),
+            attempt_count: 1,
+            max_attempts: 3,
+            circuit_broken: false,
+            priority: 0,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        });
+        snap.tasks.push(RunTask {
+            id: "t-unassigned".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: None,
+            role: Some(OrchestrationRole::Worker),
+            title: "Unassigned task".to_owned(),
+            body: String::new(),
+            status: RunTaskStatus::Pending,
+            depends_on: Vec::new(),
+            owned_paths: Vec::new(),
+            attempt_count: 0,
+            max_attempts: 3,
+            circuit_broken: false,
+            priority: 0,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        });
+        snap.dispatches.push(RunDispatch {
+            id: "disp-w1".to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: Some("t-run".to_owned()),
+            role: OrchestrationRole::Worker,
+            session_id: None,
+            workspace_id: None,
+            kind: "antigravity".to_owned(),
+            model: Some("gemini-4-neon".to_owned()),
+            effort: None,
+            branch: None,
+            status: DispatchStatus::Running,
+            attempt: 1,
+            prompt_path: "PROMPT.md".to_owned(),
+            summary: Some("Working on active task".to_owned()),
+            error: None,
+            last_activity_at_ms: Some(10),
+            started_at_ms: 10,
+            finished_at_ms: None,
+        });
+        snap.gates.push(RunGate {
+            id: "gate-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: Some("ms-1".to_owned()),
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Approve plan".to_owned(),
+            body: "Review plan before execution.".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        });
+        snap.artifacts.push(RunArtifact {
+            id: "art-plan".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            dispatch_id: None,
+            kind: ArtifactKind::Plan,
+            name: "plan.md".to_owned(),
+            content: "# Plan\n- Ship M1".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        snap.messages.push(RunMessage {
+            id: "msg-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            seq: 1,
+            sender_dispatch_id: None,
+            sender_role: "orchestrator".to_owned(),
+            recipient: "@role:worker".to_owned(),
+            kind: MessageKind::Chat,
+            task_id: None,
+            dispatch_id: None,
+            reply_to_id: None,
+            body: "@role:worker start M1".to_owned(),
+            delivered_at_ms: None,
+            read_at_ms: None,
+            created_at_ms: 1_700_000_000_000,
+        });
+
+        struct CollapseProbe {
+            shell: gpui::WeakEntity<Shell>,
+            snapshot: TeamworkSnapshot,
+        }
+        impl gpui::Render for CollapseProbe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
+                let panel = self
+                    .shell
+                    .read_with(cx, |shell, cx| {
+                        shell.render_teamwork_run_view(&self.snapshot, shell_weak, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().flex().flex_col().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| CollapseProbe {
+            shell: shell_weak,
+            snapshot: snap,
+        });
+        draw(probe_cx);
+
+        // Overview: pending gate defaults open, collapses & reopens on header click.
+        assert!(probe_cx.debug_bounds("teamwork-gate-body-gate-1").is_some());
+        click(probe_cx, "teamwork-gate-header-gate-1");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("teamwork-gate-body-gate-1").is_none());
+
+        // Overview: Goal card collapses body + resize handle and restores both on reopen.
+        assert!(probe_cx.debug_bounds("teamwork-goal-body").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-goal-resize-handle")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-goal-header");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("teamwork-goal-body").is_none());
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-goal-resize-handle")
+                .is_none()
+        );
+        click(probe_cx, "teamwork-goal-header");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("teamwork-goal-body").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-goal-resize-handle")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-goal-header");
+        draw(probe_cx);
+
+        // Overview: Running card collapses rows and reopens.
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-overview-running-row-tw-run-disp-disp-w1")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-overview-running-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-overview-running-row-tw-run-disp-disp-w1")
+                .is_none()
+        );
+
+        // Overview: collapse Tasks done + M1 so Unassigned card is comfortably in viewport, then toggle it.
+        click(probe_cx, "teamwork-overview-summary");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-overview-unassigned-body")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-overview-unassigned-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-overview-unassigned-body")
+                .is_none()
+        );
+
+        // Agents tab: sentinel Origin Orchestrator card and dispatch card.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_teamwork
+                .set_tab("run-1", TeamworkPanelTab::Agents);
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-agent-origin-body")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-agent-origin-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-agent-origin-body")
+                .is_none()
+        );
+
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-agent-card-body-disp-w1")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-agent-card-header-disp-w1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-agent-card-body-disp-w1")
+                .is_none()
+        );
+
+        // Milestones tab: milestone card and unassigned box.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_teamwork
+                .set_tab("run-1", TeamworkPanelTab::Milestones);
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-milestone-card-body-ms-1")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-milestone-card-header-ms-1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-milestone-card-body-ms-1")
+                .is_none()
+        );
+
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-milestones-unassigned-body")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-milestones-unassigned-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-milestones-unassigned-body")
+                .is_none()
+        );
+
+        // Inbox tab: message card.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_teamwork
+                .set_tab("run-1", TeamworkPanelTab::Inbox);
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-inbox-msg-body-msg-1")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-inbox-msg-header-msg-1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-inbox-msg-body-msg-1")
+                .is_none()
+        );
+
+        // Artifacts tab: list card and viewer card.
+        rig.shell.update(probe_cx, |shell, cx| {
+            shell
+                .work_panel_teamwork
+                .set_tab("run-1", TeamworkPanelTab::Artifacts);
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-artifacts-list-body")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-artifacts-list-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-artifacts-list-body")
+                .is_none()
+        );
+
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-artifact-viewer-body")
+                .is_some()
+        );
+        click(probe_cx, "teamwork-artifact-viewer-header");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("teamwork-artifact-viewer-body")
+                .is_none()
+        );
     }
 }
