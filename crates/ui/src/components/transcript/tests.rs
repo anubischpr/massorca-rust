@@ -916,6 +916,51 @@ fn prose_mention_parser_parses_prefixed_and_bare_agents_and_skips_code_and_paths
 }
 
 #[gpui::test]
+fn adjacent_explicit_at_file_mentions_render_pills_in_user_and_prose_while_ignoring_emails_and_urls(
+    cx: &mut TestAppContext,
+) {
+    let sample = "implementa el plan descrito en el archivo@file:docs/plans/2026-12-15-observaciones-ui-teamwork-swarm.md , ignore foo@bar.com and https://user@file:8080/a.";
+    let user_tokens = cards::parse_user_inline_tokens(sample);
+    assert_eq!(user_tokens.len(), 1);
+    assert_eq!(user_tokens[0].kind, cards::UserInlineTokenKind::File);
+    assert_eq!(
+        user_tokens[0].display,
+        "docs/plans/2026-12-15-observaciones-ui-teamwork-swarm.md"
+    );
+    assert_eq!(
+        &sample[user_tokens[0].range.clone()],
+        "@file:docs/plans/2026-12-15-observaciones-ui-teamwork-swarm.md"
+    );
+
+    let prose_sample =
+        "Lee el archivo@file:docs/plan.md y revisa foo@claude.com y https://user@file:8080/a.";
+    let prose_tokens = cards::parse_prose_inline_mentions(prose_sample);
+    assert_eq!(prose_tokens.len(), 1);
+    assert_eq!(prose_tokens[0].kind, cards::UserInlineTokenKind::File);
+    assert_eq!(prose_tokens[0].display, "docs/plan.md");
+    assert_eq!(
+        &prose_sample[prose_tokens[0].range.clone()],
+        "@file:docs/plan.md"
+    );
+
+    let rows = vec![TranscriptRow::UserMessage {
+        id: "glued".into(),
+        text: sample.into(),
+        reply_to: None,
+        annotations: Vec::new(),
+    }];
+    let (_view, _asked, cx) = open(cx, rows, None);
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-glued-0").is_some(),
+        "adjacent @file pill must render in user bubble"
+    );
+    assert!(
+        cx.debug_bounds("transcript-inline-pill-glued-1").is_none(),
+        "email/url must not render extra pills"
+    );
+}
+
+#[gpui::test]
 fn prose_renders_agent_pills_with_icons_and_descriptions_while_preserving_inline_code(
     cx: &mut TestAppContext,
 ) {

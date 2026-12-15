@@ -77,7 +77,12 @@ pub fn parse_user_inline_tokens(text: &str) -> Vec<ParsedUserToken> {
             break;
         };
 
-        if ch == '@' && valid_mention_lead(text, pos) {
+        if let Some(url_len) = url_span_at(text, pos) {
+            pos += url_len;
+            continue;
+        }
+
+        if ch == '@' {
             let after = &text[pos + 1..];
             let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
             let trimmed = strip_trailing_token_punct(&after[..raw_len]);
@@ -555,6 +560,17 @@ fn parse_file_token(raw: &str, require_slash: bool) -> Option<(String, Option<u3
         return None;
     }
     let (path, line) = split_file_ref_line(raw);
+    let drive_colon = !require_slash
+        && path.as_bytes().get(1) == Some(&b':')
+        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    let has_disallowed_colon = if drive_colon {
+        path[2..].contains(':')
+    } else {
+        path.contains(':')
+    };
+    if has_disallowed_colon {
+        return None;
+    }
     if path.is_empty()
         || path.ends_with(['/', '\\', '.'])
         || path
@@ -651,6 +667,24 @@ fn bare_url_span_len(rest: &str) -> usize {
     candidate.len()
 }
 
+fn url_span_at(text: &str, pos: usize) -> Option<usize> {
+    let rest = &text[pos..];
+    let min_len = if rest.starts_with("file:///") {
+        "file:///".len()
+    } else if rest.starts_with("https://") {
+        "https://".len()
+    } else if rest.starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    if !valid_relative_path_lead(text, pos) {
+        return None;
+    }
+    let url_len = bare_url_span_len(rest);
+    (url_len > min_len).then_some(url_len)
+}
+
 /// Parses `@agent:`, `@file:`, `@session:`, `@bot:`, `@project:`, bare known `@<agent>` handles,
 /// backticked file/path tokens (`src/foo.rs`, `foo.rs:42`), local Markdown file links
 /// (`[label](relative/path.rs#L42)`), and safe relative paths containing `/` + file extension
@@ -729,24 +763,12 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
             continue;
         }
 
-        if (rest.starts_with("https://")
-            || rest.starts_with("http://")
-            || rest.starts_with("file:///"))
-            && valid_relative_path_lead(text, pos)
-        {
-            let url_len = bare_url_span_len(rest);
-            let min_len = if rest.starts_with("file:///") {
-                "file:///".len()
-            } else {
-                "https://".len()
-            };
-            if url_len > min_len {
-                pos += url_len;
-                continue;
-            }
+        if let Some(url_len) = url_span_at(text, pos) {
+            pos += url_len;
+            continue;
         }
 
-        if ch == '@' && valid_mention_lead(text, pos) {
+        if ch == '@' {
             let after = &text[pos + 1..];
             let raw_len = after.find(char::is_whitespace).unwrap_or(after.len());
             let trimmed = strip_trailing_token_punct(&after[..raw_len]);
@@ -763,26 +785,28 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
                 continue;
             }
 
-            let handle_len = after
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                .count();
-            if handle_len > 0 {
-                let handle = &after[..handle_len];
-                let tail = &after[handle_len..];
-                if let Some(agent_kind) = bare_agent_kind(handle)
-                    && valid_bare_agent_tail(tail)
-                {
-                    let end = pos + 1 + handle_len;
-                    out.push(ParsedProseMention {
-                        range: pos..end,
-                        display: agent_kind.label().to_owned(),
-                        kind: UserInlineTokenKind::Agent(agent_kind),
-                        raw_id: Some(handle.to_owned()),
-                        click_target: None,
-                    });
-                    pos = end;
-                    continue;
+            if valid_mention_lead(text, pos) {
+                let handle_len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    .count();
+                if handle_len > 0 {
+                    let handle = &after[..handle_len];
+                    let tail = &after[handle_len..];
+                    if let Some(agent_kind) = bare_agent_kind(handle)
+                        && valid_bare_agent_tail(tail)
+                    {
+                        let end = pos + 1 + handle_len;
+                        out.push(ParsedProseMention {
+                            range: pos..end,
+                            display: agent_kind.label().to_owned(),
+                            kind: UserInlineTokenKind::Agent(agent_kind),
+                            raw_id: Some(handle.to_owned()),
+                            click_target: None,
+                        });
+                        pos = end;
+                        continue;
+                    }
                 }
             }
         }

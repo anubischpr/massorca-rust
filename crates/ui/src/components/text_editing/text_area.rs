@@ -293,16 +293,26 @@ impl TextArea {
         let text = self.buffer.text();
         let start = range.start.min(text.len());
         let end = range.end.min(text.len()).max(start);
+        let needs_leading_space = start > 0
+            && text[..start].chars().next_back().is_some_and(|ch| {
+                !ch.is_whitespace() && !matches!(ch, '(' | '[' | '{' | '"' | '\'')
+            });
         let followed_by_space = text
             .get(end..)
             .is_some_and(|rest| rest.starts_with(char::is_whitespace));
         let token = chip.insert.as_ref();
-        let replacement = if followed_by_space {
-            token.to_owned()
-        } else {
-            format!("{token} ")
-        };
-        let token_range = start..start + token.len();
+        let mut replacement = String::with_capacity(
+            usize::from(needs_leading_space) + token.len() + usize::from(!followed_by_space),
+        );
+        if needs_leading_space {
+            replacement.push(' ');
+        }
+        replacement.push_str(token);
+        if !followed_by_space {
+            replacement.push(' ');
+        }
+        let token_start = start + usize::from(needs_leading_space);
+        let token_range = token_start..token_start + token.len();
 
         let old_text = text.to_owned();
         self.input_will_edit();
@@ -1033,5 +1043,44 @@ mod tests {
         cx.simulate_keystrokes("shift-pageup");
         let selected_up = area.read_with(cx, |area, _| area.buffer.selected());
         assert_eq!(selected_up, 0..(16 * line_len));
+    }
+
+    #[gpui::test]
+    fn insert_mention_at_range_adds_leading_space_only_when_adjacent_to_word(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::composer::{MentionChip, MentionKind};
+
+        let make_chip = |id| MentionChip {
+            id,
+            kind: MentionKind::File,
+            agent: None,
+            key: "docs/plan.md".into(),
+            label: "docs/plan.md".into(),
+            detail: None,
+            insert: "@file:docs/plan.md".into(),
+        };
+
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).with_text("archivo"));
+        focus_and_draw(&area, cx);
+        area.update(cx, |area, cx| {
+            area.insert_mention_at_range(7..7, make_chip(1), cx);
+        });
+        assert_eq!(text_of(&area, cx), "archivo @file:docs/plan.md ");
+        assert_eq!(
+            area.read_with(cx, |area, _| area.mentions[0].range.clone()),
+            8..26
+        );
+
+        let (area2, cx2) = cx.add_window_view(|_, cx| TextArea::new(cx).with_text("review "));
+        focus_and_draw(&area2, cx2);
+        area2.update(cx2, |area, cx| {
+            area.insert_mention_at_range(7..7, make_chip(2), cx);
+        });
+        assert_eq!(text_of(&area2, cx2), "review @file:docs/plan.md ");
+        assert_eq!(
+            area2.read_with(cx2, |area, _| area.mentions[0].range.clone()),
+            7..25
+        );
     }
 }
