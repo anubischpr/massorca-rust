@@ -87,7 +87,8 @@ use crate::model::work_panel::{
     is_allowed_webview_navigation, navigation_url, new_terminal_grid,
     next_selection_after_browser_close, popup_target_url, reorder_browser_tabs,
     resolve_webview_visibility, scale_rect_to_physical, site_security, status_banner,
-    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_teamwork,
+    terminal_strip_with_pinned, terminal_unavailable, work_strip_with_files,
+    work_strip_with_teamwork,
 };
 use crate::service::{
     AttachRole, BrowserBridgeHandle, ConnectionState, ForgetSessionParams, Refusal, ServiceHandle,
