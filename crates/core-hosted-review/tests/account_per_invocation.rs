@@ -205,6 +205,46 @@ fn a_full_page_offers_the_next_and_a_query_keeps_only_matches() {
 }
 
 #[test]
+fn page_at_u32_max_never_overflows_with_or_without_a_query() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer("repos.out", REPOS);
+
+    let full_page = host
+        .service()
+        .gh_repos(&GhReposParams {
+            limit: Some(2),
+            page: Some(u32::MAX),
+            ..params("personal-user")
+        })
+        .expect("full page at u32::MAX does not overflow");
+    assert_eq!(full_page.repos.len(), 2);
+    assert_eq!(full_page.next_page, None);
+
+    let hundred: Vec<String> = (0..100)
+        .map(|i| {
+            format!(
+                r#"{{"full_name":"acme/widget-{i}","name":"widget-{i}","owner":{{"login":"acme"}},"clone_url":"https://github.com/acme/widget-{i}.git"}}"#
+            )
+        })
+        .collect();
+    host.answer("repos.out", &format!("[{}]", hundred.join(",")));
+
+    let searched = host
+        .service()
+        .gh_repos(&GhReposParams {
+            query: Some("widget-99".to_owned()),
+            limit: Some(10),
+            page: Some(u32::MAX),
+            ..params("personal-user")
+        })
+        .expect("queried full page at u32::MAX does not overflow");
+    assert_eq!(searched.repos.len(), 1);
+    assert_eq!(searched.repos[0].full_name, "acme/widget-99");
+    assert_eq!(searched.next_page, None);
+}
+
+#[test]
 fn a_refused_token_is_the_account_being_unavailable() {
     let host = Host::new();
     host.answer("token.out", "gho_STALE\n");
