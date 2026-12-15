@@ -27,7 +27,7 @@ use massorca_ui::components::segmented_control::{
 };
 use massorca_ui::components::transcript::TranscriptView;
 use massorca_ui::tokens::{
-    RADIUS_FULL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
+    RADIUS_2XL, RADIUS_FULL, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
     TYPE_CAPTION, TYPE_MONO_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
@@ -626,7 +626,7 @@ impl Shell {
         let card = div()
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -803,7 +803,7 @@ impl Shell {
             .debug_selector(|| "workspace-swarm-overview-running".to_owned())
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -938,7 +938,7 @@ impl Shell {
             .debug_selector(|| "workspace-swarm-overview-summary".to_owned())
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -1053,7 +1053,7 @@ impl Shell {
                 .debug_selector(|| "workspace-swarm-threads-empty".to_owned())
                 .px(px(SPACE_3))
                 .py(px(SPACE_2))
-                .rounded(px(RADIUS_MD))
+                .rounded(px(RADIUS_2XL))
                 .border_1()
                 .border_color(p.border.subtle)
                 .bg(p.surface.sunken)
@@ -1254,7 +1254,7 @@ impl Shell {
             .debug_selector(move || format!("workspace-swarm-thread-{card_selector_thread_id}"))
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -1495,7 +1495,7 @@ fn render_board_tab(snapshot: &WorkspaceSwarmSnapshot, theme: &Theme) -> AnyElem
             .flex_col()
             .gap(px(SPACE_1))
             .p(px(SPACE_3))
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -1591,7 +1591,7 @@ fn render_board_message_card(
         .flex_col()
         .gap(px(SPACE_1))
         .p(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
@@ -1652,7 +1652,7 @@ fn render_member_card(
         .flex_col()
         .gap(px(SPACE_1))
         .p(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
