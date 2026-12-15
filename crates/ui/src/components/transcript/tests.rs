@@ -1965,3 +1965,168 @@ fn selectable_markdown_and_prose_mentions_respect_outer_fence_length() {
     );
     assert!(mentions.iter().any(|m| m.display == "src/outside.rs"));
 }
+
+#[test]
+fn plan_list_sync_returns_unchanged_and_remeasure_range_for_same_length_diffs() {
+    let initial = vec![
+        prose("p1", "Paragraph 1."),
+        step_row("s1", "Read", StepState::Done),
+        prose("p2", "Paragraph 2."),
+        prose("p3", "Paragraph 3."),
+    ];
+    let prev = fold::entries(&initial);
+    assert_eq!(plan_list_sync(&prev, &prev), ListSync::Unchanged);
+
+    let mut one_changed = initial.clone();
+    one_changed[2] = prose("p2", "Paragraph 2 updated.");
+    let next_one = fold::entries(&one_changed);
+    assert_eq!(
+        plan_list_sync(&prev, &next_one),
+        ListSync::RemeasureRange(2..3)
+    );
+
+    let mut span_changed = initial;
+    span_changed[1] = step_row("s1", "Read", StepState::Failed);
+    span_changed[3] = prose("p3", "Paragraph 3 updated.");
+    let next_span = fold::entries(&span_changed);
+    assert_eq!(
+        plan_list_sync(&prev, &next_span),
+        ListSync::RemeasureRange(1..4)
+    );
+
+    let plan_a = TranscriptRow::Plan {
+        id: "plan".into(),
+        plan: Rc::new(Plan {
+            steps: vec![PlanStep::new("Step", StepStatus::Pending)],
+            document: None,
+        }),
+    };
+    let plan_b = TranscriptRow::Plan {
+        id: "plan".into(),
+        plan: Rc::new(Plan {
+            steps: vec![PlanStep::new("Step", StepStatus::Done)],
+            document: None,
+        }),
+    };
+    let plan_prev = fold::entries(&[plan_a]);
+    let plan_next = fold::entries(&[plan_b]);
+    assert_eq!(
+        plan_list_sync(&plan_prev, &plan_next),
+        ListSync::RemeasureRange(0..1)
+    );
+}
+
+#[gpui::test]
+fn prepending_older_rows_keeps_selectable_message_keys_and_skips_reparse(cx: &mut TestAppContext) {
+    let before = super::markdown::parses_on_this_thread();
+    let tail_rows = vec![
+        TranscriptRow::UserMessage {
+            id: "u2".into(),
+            text: "Follow-up question".into(),
+            reply_to: None,
+            annotations: Vec::new(),
+        },
+        prose("p2", "## Later\n\nExisting **answer**."),
+    ];
+    let (view, _asked, cx) = open(cx, tail_rows.clone(), None);
+    assert_eq!(super::markdown::parses_on_this_thread() - before, 1);
+
+    let mut prepended = vec![
+        TranscriptRow::UserMessage {
+            id: "u1".into(),
+            text: "First question".into(),
+            reply_to: None,
+            annotations: Vec::new(),
+        },
+        prose("p1", "## Earlier\n\nOlder **answer**."),
+    ];
+    prepended.extend(tail_rows);
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(prepended);
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(
+        super::markdown::parses_on_this_thread() - before,
+        2,
+        "only newly prepended prose row should parse Markdown when existing rows shift indices"
+    );
+}
+
+#[gpui::test]
+fn scroll_handler_notifies_only_on_scrolled_up_edge_transitions(cx: &mut TestAppContext) {
+    let rows = numbered(0..50);
+    let (_view, _asked, cx) = open(cx, rows, None);
+    let list_bounds = cx
+        .debug_bounds("transcript-list")
+        .expect("transcript-list bounds");
+
+    let base_notifies = scroll_edge_notifies_on_this_thread();
+    // Scroll up > 80px from tail: transitions scrolled_up false -> true once.
+    cx.simulate_event(ScrollEvent {
+        position: list_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("transcript-scroll-to-latest").is_some());
+    let after_first_scroll = scroll_edge_notifies_on_this_thread();
+    assert_eq!(after_first_scroll - base_notifies, 1);
+
+    // Additional scroll events while already scrolled up must not trigger cx.notify().
+    for _ in 0..3 {
+        cx.simulate_event(ScrollEvent {
+            position: list_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            ..Default::default()
+        });
+        draw(cx);
+    }
+    assert_eq!(scroll_edge_notifies_on_this_thread(), after_first_scroll);
+
+    // Return to latest, then scroll up again -> fires one more edge transition.
+    click(cx, "transcript-scroll-to-latest");
+    assert!(cx.debug_bounds("transcript-scroll-to-latest").is_none());
+    cx.simulate_event(ScrollEvent {
+        position: list_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert_eq!(
+        scroll_edge_notifies_on_this_thread() - after_first_scroll,
+        1
+    );
+}
+
+#[gpui::test]
+fn underfilled_viewport_auto_backfills_once_per_batch_and_stops_when_full_or_exhausted(
+    cx: &mut TestAppContext,
+) {
+    let (view, _asked, cx) = open(cx, numbered(10..12), None);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(view.read_with(cx, |host, _| host.reached.get()), 1);
+
+    // Drawing the same batch again (simulating !has_older) does not loop on_reach_top.
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(view.read_with(cx, |host, _| host.reached.get()), 1);
+
+    // Prepending another still-underfilled batch triggers on_reach_top once more.
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(numbered(8..12));
+        cx.notify();
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(view.read_with(cx, |host, _| host.reached.get()), 2);
+
+    // Filling the viewport stops auto-backfill.
+    view.update(cx, |host, cx| {
+        host.rows = Rc::new(numbered(0..40));
+        cx.notify();
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(view.read_with(cx, |host, _| host.reached.get()), 2);
+}

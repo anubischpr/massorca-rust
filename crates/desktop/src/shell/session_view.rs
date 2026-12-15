@@ -5,6 +5,8 @@
 //! composer draws the session's queue from the store.
 
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -23,7 +25,9 @@ use massorca_protocol::methods::chat::{
     ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::terminals::TerminalState;
-use massorca_protocol::methods::workspace_swarm::WorkspaceSwarmMissionStatus;
+use massorca_protocol::methods::workspace_swarm::{
+    WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+};
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
@@ -37,6 +41,7 @@ use massorca_ui::components::model_picker::frame_interval::{
 };
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
+use massorca_ui::components::secret_request_card::SecretState;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::task_list::{TaskList, TaskListData, TaskListPresentation};
 use massorca_ui::components::terminal_surface::TerminalSurface;
@@ -74,6 +79,7 @@ use crate::model::session_ended::{
 };
 use crate::model::shell::AgentState;
 use crate::model::start_page::{VOICE_LATER, start_again_params};
+use crate::model::transcript_secret_cards::SecretCard;
 use crate::service::{Refusal, ServiceHandle, StoreUpdate};
 
 /// What the composer of a session waits for. A session has at most one call in flight.
@@ -106,6 +112,25 @@ pub(super) struct SessionChatContext {
     jump_gen: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TranscriptCacheKey {
+    chat_revision: Option<u64>,
+    session_working: bool,
+    secrets_fingerprint: u64,
+    question_state_fingerprint: u64,
+    swarm_revision: u64,
+    workspace_path: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTranscriptFrame {
+    key: TranscriptCacheKey,
+    rows: Option<Rc<Vec<TranscriptRow>>>,
+    task_list: Option<TaskListData>,
+    #[cfg(test)]
+    builds: u64,
+}
+
 /// A session's composer and queue dock as the Shell keeps them, with the subscriptions that turn their events into
 /// calls.
 #[derive(Debug)]
@@ -116,6 +141,7 @@ pub(super) struct SessionComposer {
     queueing: bool,
     chat_context: Rc<RefCell<Option<WeakEntity<SessionChatContext>>>>,
     attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
+    transcript_cache: Option<CachedTranscriptFrame>,
     _events: Subscription,
     _dock_events: Subscription,
 }
@@ -239,7 +265,7 @@ pub(super) struct SessionFrame {
     /// The host that runs the session, by name: the paired host that lists it, else "this PC".
     pub host_label: String,
     /// A chat session's transcript rows; a session with rows shows them in place of the terminal.
-    pub transcript: Option<Vec<TranscriptRow>>,
+    pub transcript: Option<Rc<Vec<TranscriptRow>>>,
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
     /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
@@ -254,7 +280,7 @@ pub(super) struct SessionFrame {
 pub(super) const SESSION_HEADER_HEIGHT: f32 = SIZE_TOOLBAR;
 
 struct TranscriptBodyProps<'a> {
-    rows: Vec<TranscriptRow>,
+    rows: Rc<Vec<TranscriptRow>>,
     shell: &'a WeakEntity<Shell>,
     session: &'a str,
     assistant_name: &'a str,
@@ -721,7 +747,7 @@ impl Shell {
         let params = ChatHistoryParams {
             session: session.to_owned(),
             before: Some(before),
-            limit: None,
+            limit: Some(160),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -802,45 +828,87 @@ impl Shell {
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
         let session_working = session_state(&session) == AgentState::Running;
-        let (held, task_list) = {
+        let chat_revision = {
             let state = self.store.read(cx).state();
-            let tracking = QuestionTracking {
-                session_id: &id,
-                sending: &self.question_sending,
-                answered: &self.question_answered,
-            };
-            let source_transcript = self
-                .chat_transcripts
+            self.chat_transcripts
                 .get(&id)
-                .or_else(|| state.chat.get(&id));
-            let chat_items = source_transcript.map(ChatTranscript::items).unwrap_or(&[]);
-            let task_list = resolve_session_checklist(swarm_snapshot.as_ref(), chat_items)
-                .filter(|list| !list.tasks.is_empty());
-            let held = source_transcript.map(|transcript| {
-                transcript_rows_for_session(
-                    transcript,
-                    &secrets,
-                    session_working,
-                    tracking,
-                    workspace_path.as_deref(),
-                )
-            });
-            (held, task_list)
+                .or_else(|| state.chat.get(&id))
+                .map(ChatTranscript::revision)
         };
-        let transcript = match held {
-            Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => Some(transcript_rows_for_session(
-                &ChatTranscript::default(),
-                &secrets,
-                session_working,
-                QuestionTracking {
-                    session_id: &id,
-                    sending: &self.question_sending,
-                    answered: &self.question_answered,
-                },
-                workspace_path.as_deref(),
-            )),
-            None => None,
+        let cache_key = TranscriptCacheKey {
+            chat_revision,
+            session_working,
+            secrets_fingerprint: secrets_fingerprint(&secrets),
+            question_state_fingerprint: question_state_fingerprint(
+                &id,
+                &self.question_sending,
+                &self.question_answered,
+            ),
+            swarm_revision: swarm_revision(swarm_snapshot.as_ref()),
+            workspace_path: workspace_path.clone(),
+        };
+        let composer = self.session_composer(&id, cx);
+        let cached = self
+            .session_composers
+            .get(&id)
+            .and_then(|entry| entry.transcript_cache.as_ref())
+            .filter(|cached| cached.key == cache_key)
+            .map(|cached| (cached.rows.clone(), cached.task_list.clone()));
+        let (transcript, task_list) = match cached {
+            Some(pair) => pair,
+            None => {
+                let (rows, task_list) = {
+                    let state = self.store.read(cx).state();
+                    let tracking = QuestionTracking {
+                        session_id: &id,
+                        sending: &self.question_sending,
+                        answered: &self.question_answered,
+                    };
+                    let source_transcript = self
+                        .chat_transcripts
+                        .get(&id)
+                        .or_else(|| state.chat.get(&id));
+                    let chat_items = source_transcript.map(ChatTranscript::items).unwrap_or(&[]);
+                    let task_list = resolve_session_checklist(swarm_snapshot.as_ref(), chat_items)
+                        .filter(|list| !list.tasks.is_empty());
+                    let rows = match source_transcript {
+                        Some(transcript) => Some(Rc::new(transcript_rows_for_session(
+                            transcript,
+                            &secrets,
+                            session_working,
+                            tracking,
+                            workspace_path.as_deref(),
+                        ))),
+                        None if !is_terminal_arm(&session) => {
+                            Some(Rc::new(transcript_rows_for_session(
+                                &ChatTranscript::default(),
+                                &secrets,
+                                session_working,
+                                tracking,
+                                workspace_path.as_deref(),
+                            )))
+                        }
+                        None => None,
+                    };
+                    (rows, task_list)
+                };
+                if let Some(entry) = self.session_composers.get_mut(&id) {
+                    #[cfg(test)]
+                    let builds = entry
+                        .transcript_cache
+                        .as_ref()
+                        .map_or(0, |prev| prev.builds)
+                        + 1;
+                    entry.transcript_cache = Some(CachedTranscriptFrame {
+                        key: cache_key,
+                        rows: rows.clone(),
+                        task_list: task_list.clone(),
+                        #[cfg(test)]
+                        builds,
+                    });
+                }
+                (rows, task_list)
+            }
         };
         if let Some(terminal) = session.terminal_id.as_deref()
             && !self.terminal_views.contains_key(terminal)
@@ -868,7 +936,6 @@ impl Shell {
             .iter()
             .find(|kind| kind.id == session.kind)
             .and_then(|kind| session_modes(kind, &session));
-        let composer = self.session_composer(&id, cx);
         let chat_context = self
             .session_composers
             .get(&id)
@@ -1094,7 +1161,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
         let queueing = self.store.read(cx).state().agent_queues.is_some();
-        let (draft, annotations, prev_chat_context, prev_attachments) =
+        let (draft, annotations, prev_chat_context, prev_attachments, prev_transcript_cache) =
             match self.session_composers.get(session) {
                 Some(kept) if kept.queueing == queueing => return kept.entity.clone(),
                 Some(kept) => (
@@ -1102,6 +1169,7 @@ impl Shell {
                     kept.entity.read(cx).element_annotations().to_vec(),
                     kept.chat_context.borrow().clone(),
                     kept.attachments.clone(),
+                    kept.transcript_cache.clone(),
                 ),
                 None => (
                     None,
@@ -1110,9 +1178,11 @@ impl Shell {
                     Rc::new(RefCell::new(
                         super::composer_attachments::PendingComposerAttachments::default(),
                     )),
+                    None,
                 ),
             };
-        let built = self.build_session_composer(session, queueing, prev_attachments, cx);
+        let mut built = self.build_session_composer(session, queueing, prev_attachments, cx);
+        built.transcript_cache = prev_transcript_cache;
         if let Some(prev) = prev_chat_context {
             *built.chat_context.borrow_mut() = Some(prev);
         }
@@ -1221,6 +1291,7 @@ impl Shell {
             queueing,
             chat_context: Rc::new(RefCell::new(None)),
             attachments,
+            transcript_cache: None,
             _events: events,
             _dock_events: dock_events,
         }
@@ -2274,6 +2345,99 @@ pub(super) fn resolve_workspace_file(
         );
     }
     Ok(join_forward_slashes(&comps).unwrap_or_else(|| stripped.to_owned()))
+}
+
+fn secrets_fingerprint(secrets: &[SecretCard]) -> u64 {
+    if secrets.is_empty() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    secrets.len().hash(&mut hasher);
+    for card in secrets {
+        card.at_ms.hash(&mut hasher);
+        if let TranscriptRow::Secret { id, secret } = &card.row {
+            id.as_ref().hash(&mut hasher);
+            secret.request_id.as_ref().hash(&mut hasher);
+            secret.name.as_ref().hash(&mut hasher);
+            secret.title.as_ref().hash(&mut hasher);
+            secret.reason.as_deref().hash(&mut hasher);
+            secret.scope.as_ref().hash(&mut hasher);
+            match &secret.state {
+                SecretState::Pending => 0u8.hash(&mut hasher),
+                SecretState::Entering => 1u8.hash(&mut hasher),
+                SecretState::Stored => 2u8.hash(&mut hasher),
+                SecretState::Linked => 3u8.hash(&mut hasher),
+                SecretState::Declined => 4u8.hash(&mut hasher),
+                SecretState::Failed { reason } => {
+                    5u8.hash(&mut hasher);
+                    reason.as_ref().hash(&mut hasher);
+                }
+            }
+            secret.storable.hash(&mut hasher);
+            secret.host.as_ref().hash(&mut hasher);
+            secret.focus.is_some().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn question_state_fingerprint(
+    session_id: &str,
+    sending: &std::collections::BTreeSet<(String, String)>,
+    answered: &std::collections::HashMap<(String, String), String>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let mut sending_count = 0usize;
+    for (sess, q_id) in sending {
+        if sess == session_id {
+            sending_count += 1;
+            q_id.hash(&mut hasher);
+        }
+    }
+    sending_count.hash(&mut hasher);
+    let mut answered_entries: Vec<(&str, &str)> = answered
+        .iter()
+        .filter_map(|((sess, q_id), summary)| {
+            (sess == session_id).then_some((q_id.as_str(), summary.as_str()))
+        })
+        .collect();
+    answered_entries.sort_unstable_by_key(|(q_id, _)| *q_id);
+    answered_entries.len().hash(&mut hasher);
+    for (q_id, summary) in answered_entries {
+        q_id.hash(&mut hasher);
+        summary.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn swarm_revision(swarm: Option<&WorkspaceSwarmSnapshot>) -> u64 {
+    let Some(swarm) = swarm else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    swarm.mission.id.hash(&mut hasher);
+    std::mem::discriminant(&swarm.mission.status).hash(&mut hasher);
+    swarm.mission.updated_at_ms.hash(&mut hasher);
+    swarm.head_seq.hash(&mut hasher);
+    swarm.tasks.len().hash(&mut hasher);
+    for task in &swarm.tasks {
+        task.id.hash(&mut hasher);
+        task.title.hash(&mut hasher);
+        std::mem::discriminant(&task.status).hash(&mut hasher);
+        task.ordinal.hash(&mut hasher);
+        task.updated_at_ms.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+impl Shell {
+    pub(super) fn transcript_cache_builds(&self, session: &str) -> u64 {
+        self.session_composers
+            .get(session)
+            .and_then(|entry| entry.transcript_cache.as_ref())
+            .map_or(0, |cached| cached.builds)
+    }
 }
 
 /// An agent kind's name: the service's name for it, or the desktop's own when the service does not declare it.

@@ -33,6 +33,7 @@ pub struct ChatTranscript {
     activity: Option<Activity>,
     awaiting_snapshot: bool,
     ended: Option<EndReason>,
+    revision: u64,
 }
 
 impl ChatTranscript {
@@ -83,6 +84,15 @@ impl ChatTranscript {
         self.ended
     }
 
+    /// Monotonic counter bumped whenever the transcript mutates.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
     /// Applies one stream event. A gap in an append asks for a resubscribe; the cursor keeps the last applied batch.
     pub fn apply(&mut self, event: ChatEvent) -> Next {
         if self.ended.is_some() {
@@ -95,14 +105,17 @@ impl ChatTranscript {
             }
             ChatEvent::Batch(batch) => self.apply_batch(batch),
             ChatEvent::Reset { .. } => {
+                let next_revision = self.revision.saturating_add(1);
                 *self = Self {
                     awaiting_snapshot: true,
+                    revision: next_revision,
                     ..Self::default()
                 };
                 Next::Keep
             }
             ChatEvent::End { reason } => {
                 self.ended = Some(reason);
+                self.bump_revision();
                 Next::Keep
             }
             ChatEvent::Unknown => Next::Keep,
@@ -119,6 +132,7 @@ impl ChatTranscript {
             self.put(item);
         }
         self.has_older = page.has_older;
+        self.bump_revision();
     }
 
     fn replace(&mut self, snapshot: ChatSnapshot) {
@@ -134,6 +148,7 @@ impl ChatTranscript {
         self.cursor = Some(snapshot.cursor);
         self.activity = snapshot.activity;
         self.awaiting_snapshot = false;
+        self.bump_revision();
     }
 
     fn apply_batch(&mut self, batch: ChatBatch) -> Next {
@@ -141,25 +156,53 @@ impl ChatTranscript {
         if self.awaiting_snapshot {
             return Next::Keep;
         }
+        let mut mutated = false;
         for update in batch.updates {
             match update {
-                ChatUpdate::Item { item } => self.put(item),
+                ChatUpdate::Item { item } => {
+                    if !matches!(item.body, ChatItemBody::Unknown) {
+                        self.put(item);
+                        mutated = true;
+                    }
+                }
                 ChatUpdate::Append {
                     id,
                     seq,
                     offset,
                     text,
                 } => match self.append(&id, seq, offset, &text) {
-                    Appended::Applied | Appended::Repeated => {}
-                    Appended::Gap => return Next::Resubscribe,
+                    Appended::Applied => mutated = true,
+                    Appended::Repeated => {}
+                    Appended::Gap => {
+                        if mutated {
+                            self.bump_revision();
+                        }
+                        return Next::Resubscribe;
+                    }
                 },
                 // An update from a newer peer names no item, so only a resubscribe can bring its state back.
-                ChatUpdate::Unknown => return Next::Resubscribe,
+                ChatUpdate::Unknown => {
+                    if mutated {
+                        self.bump_revision();
+                    }
+                    return Next::Resubscribe;
+                }
             }
+        }
+        if self.cursor.as_ref() != Some(&batch.cursor)
+            || batch
+                .activity
+                .as_ref()
+                .is_some_and(|activity| self.activity.as_ref() != Some(activity))
+        {
+            mutated = true;
         }
         self.cursor = Some(batch.cursor);
         if let Some(activity) = batch.activity {
             self.activity = Some(activity);
+        }
+        if mutated {
+            self.bump_revision();
         }
         Next::Keep
     }
@@ -689,5 +732,71 @@ mod tests {
         transcript.prepend(older_page("epoch-2", vec![user("a", 2, "one")], false));
 
         assert_eq!(transcript.items().len(), 1);
+    }
+
+    #[test]
+    fn revision_is_monotonic_across_mutations_and_stable_on_noops() {
+        let mut transcript = ChatTranscript::default();
+        assert_eq!(transcript.revision(), 0);
+
+        transcript.apply(snapshot(
+            10,
+            vec![prose("a", 5, "Hel", MessageState::Running)],
+        ));
+        let rev1 = transcript.revision();
+        assert!(rev1 > 0);
+
+        // Unknown event changes nothing.
+        transcript.apply(ChatEvent::Unknown);
+        assert_eq!(transcript.revision(), rev1);
+
+        // Batch item update bumps revision.
+        transcript.apply(batch(
+            11,
+            vec![ChatUpdate::Item {
+                item: user("u", 6, "hi"),
+            }],
+        ));
+        let rev2 = transcript.revision();
+        assert!(rev2 > rev1);
+
+        // Append applied bumps revision; repeated append with same cursor does not.
+        transcript.apply(batch(12, vec![append("a", 12, 3, "lo")]));
+        let rev3 = transcript.revision();
+        assert!(rev3 > rev2);
+        transcript.apply(batch(12, vec![append("a", 12, 3, "lo")]));
+        assert_eq!(transcript.revision(), rev3);
+
+        // Wrong-epoch prepend does not bump; matching-epoch prepend bumps.
+        transcript.prepend(older_page("wrong-epoch", vec![user("old", 1, "x")], true));
+        assert_eq!(transcript.revision(), rev3);
+        transcript.prepend(older_page("epoch-1", vec![user("old", 1, "x")], false));
+        let rev4 = transcript.revision();
+        assert!(rev4 > rev3);
+
+        // Reset preserves monotonicity (never resets back to 0).
+        transcript.apply(ChatEvent::Reset {
+            reason: ResetReason::TooOld,
+        });
+        let rev5 = transcript.revision();
+        assert!(rev5 > rev4);
+
+        transcript.apply(snapshot(15, vec![user("fresh", 1, "new")]));
+        let rev6 = transcript.revision();
+        assert!(rev6 > rev5);
+
+        transcript.apply(ChatEvent::End {
+            reason: EndReason::Forgotten,
+        });
+        let rev7 = transcript.revision();
+        assert!(rev7 > rev6);
+
+        transcript.apply(batch(
+            16,
+            vec![ChatUpdate::Item {
+                item: user("late", 2, "x"),
+            }],
+        ));
+        assert_eq!(transcript.revision(), rev7);
     }
 }

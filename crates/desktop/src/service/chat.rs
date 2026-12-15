@@ -287,6 +287,17 @@ pub(super) fn note_unwatch(
     let _ = updates.send(StoreUpdate::ChatClosed(session.to_owned()));
 }
 
+/// Initial page size requested for chat snapshots and older history pages (`<= MAX_PAGE_ITEMS`).
+pub(crate) const CHAT_PAGE_LIMIT: u32 = 160;
+
+fn subscribe_params(session: String, after: Option<chat::ChatCursor>) -> ChatSubscribeParams {
+    ChatSubscribeParams {
+        session,
+        after,
+        limit: Some(CHAT_PAGE_LIMIT),
+    }
+}
+
 /// Follows one session until its stream ends for good: the session was forgotten, the service refused the stream, or the
 /// restart budget of a lost stream is spent. A lost link ends the task with its connection; the next connection starts
 /// it again from the mirror's cursor.
@@ -298,11 +309,7 @@ async fn follow(
 ) {
     let mut restarts = WatchRestarts::new();
     loop {
-        let params = ChatSubscribeParams {
-            session: session.clone(),
-            after: mirrors.cursor(&session),
-            limit: None,
-        };
+        let params = subscribe_params(session.clone(), mirrors.cursor(&session));
         let ending = match client.subscribe(chat::SUBSCRIBE, &params).await {
             Ok(mut events) => serve(&mut events, &session, &mirrors, &updates).await,
             Err(ClientError::Remote(body)) => {
@@ -457,5 +464,16 @@ pub(super) fn refuse_while_down(command: ChatCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ChatCommand::Watch { .. } | ChatCommand::Unwatch { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_params_requests_160_items() {
+        let params = subscribe_params("s1".to_owned(), None);
+        assert_eq!(params.limit, Some(160));
     }
 }

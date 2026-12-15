@@ -40,6 +40,21 @@ pub mod selectable;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    static SCROLL_EDGE_NOTIFIES: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn scroll_edge_notifies_on_this_thread() -> u32 {
+    SCROLL_EDGE_NOTIFIES.with(Cell::get)
+}
+
+#[cfg(test)]
+fn note_scroll_edge_notify() {
+    SCROLL_EDGE_NOTIFIES.with(|count| count.set(count.get() + 1));
+}
+
 pub use question::{QuestionOption, QuestionRow, QuestionState, format_question_answer};
 
 pub use selectable::{
@@ -135,6 +150,160 @@ pub enum TranscriptRow {
         /// The token counts the CLI reported, worded by the owner; a quiet line under the state.
         usage: Option<SharedString>,
     },
+}
+
+impl PartialEq for TranscriptRow {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::UserMessage {
+                    id: id_a,
+                    text: text_a,
+                    reply_to: reply_a,
+                    annotations: ann_a,
+                },
+                Self::UserMessage {
+                    id: id_b,
+                    text: text_b,
+                    reply_to: reply_b,
+                    annotations: ann_b,
+                },
+            ) => id_a == id_b && text_a == text_b && reply_a == reply_b && ann_a == ann_b,
+            (
+                Self::Prose {
+                    id: id_a,
+                    text: t_a,
+                },
+                Self::Prose {
+                    id: id_b,
+                    text: t_b,
+                },
+            ) => id_a == id_b && t_a == t_b,
+            (
+                Self::Thinking {
+                    id: id_a,
+                    text: t_a,
+                    streaming: s_a,
+                },
+                Self::Thinking {
+                    id: id_b,
+                    text: t_b,
+                    streaming: s_b,
+                },
+            ) => id_a == id_b && t_a == t_b && s_a == s_b,
+            (
+                Self::Step {
+                    id: id_a,
+                    step: step_a,
+                },
+                Self::Step {
+                    id: id_b,
+                    step: step_b,
+                },
+            ) => id_a == id_b && step_a == step_b,
+            (
+                Self::Plan {
+                    id: id_a,
+                    plan: plan_a,
+                },
+                Self::Plan {
+                    id: id_b,
+                    plan: plan_b,
+                },
+            ) => id_a == id_b && rc_eq(plan_a, plan_b),
+            (
+                Self::TaskList {
+                    id: id_a,
+                    list: list_a,
+                    previous: prev_a,
+                },
+                Self::TaskList {
+                    id: id_b,
+                    list: list_b,
+                    previous: prev_b,
+                },
+            ) => id_a == id_b && rc_eq(list_a, list_b) && opt_rc_eq(prev_a, prev_b),
+            (
+                Self::Diff {
+                    id: id_a,
+                    diff: diff_a,
+                    truncated: trunc_a,
+                },
+                Self::Diff {
+                    id: id_b,
+                    diff: diff_b,
+                    truncated: trunc_b,
+                },
+            ) => id_a == id_b && trunc_a == trunc_b && rc_eq(diff_a, diff_b),
+            (
+                Self::Approval {
+                    id: id_a,
+                    approval: app_a,
+                },
+                Self::Approval {
+                    id: id_b,
+                    approval: app_b,
+                },
+            ) => id_a == id_b && app_a == app_b,
+            (
+                Self::Secret {
+                    id: id_a,
+                    secret: sec_a,
+                },
+                Self::Secret {
+                    id: id_b,
+                    secret: sec_b,
+                },
+            ) => id_a == id_b && sec_a == sec_b,
+            (
+                Self::Question {
+                    id: id_a,
+                    question: q_a,
+                },
+                Self::Question {
+                    id: id_b,
+                    question: q_b,
+                },
+            ) => id_a == id_b && q_a == q_b,
+            (
+                Self::Notice {
+                    id: id_a,
+                    level: lvl_a,
+                    text: t_a,
+                },
+                Self::Notice {
+                    id: id_b,
+                    level: lvl_b,
+                    text: t_b,
+                },
+            ) => id_a == id_b && lvl_a == lvl_b && t_a == t_b,
+            (
+                Self::Turn {
+                    id: id_a,
+                    state: st_a,
+                    usage: u_a,
+                },
+                Self::Turn {
+                    id: id_b,
+                    state: st_b,
+                    usage: u_b,
+                },
+            ) => id_a == id_b && st_a == st_b && u_a == u_b,
+            _ => false,
+        }
+    }
+}
+
+fn rc_eq<T: PartialEq>(a: &Rc<T>, b: &Rc<T>) -> bool {
+    Rc::ptr_eq(a, b) || **a == **b
+}
+
+fn opt_rc_eq<T: PartialEq>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => rc_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl TranscriptRow {
@@ -460,6 +629,7 @@ struct TranscriptUi {
     highlight_clear_task: Option<Task<()>>,
     last_external_jump_gen: u64,
     scrolled_up: bool,
+    last_auto_reach_top_key: Option<(Option<SharedString>, usize)>,
 }
 
 impl TranscriptUi {
@@ -613,6 +783,7 @@ impl Render for TranscriptUi {
         });
 
         let scroll_pill_view_key = view_key.clone();
+        let backfill_ui = ui.clone();
         div()
             .relative()
             .size_full()
@@ -721,6 +892,19 @@ impl Render for TranscriptUi {
                         .into_any_element()
                 })
                 .size_full(),
+            )
+            .child(
+                canvas(
+                    move |_, window, cx| {
+                        schedule_underfilled_reach_top(&backfill_ui, window, cx);
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(0.0))
+                .h(px(0.0)),
             )
             .when(show_scroll_to_latest, |root| {
                 root.child(scroll_to_latest_pill(
@@ -878,10 +1062,14 @@ impl RenderOnce for TranscriptView {
                     .update(cx, |ui: &mut TranscriptUi, cx| {
                         // Never borrow `ui.list` inside GPUI's scroll_handler callback because
                         // `ListState` holds a mutable RefCell borrow while invoking it.
-                        if !event.is_following_tail || ui.scrolled_up {
+                        let next_scrolled_up = !event.is_following_tail;
+                        if next_scrolled_up != ui.scrolled_up {
+                            ui.scrolled_up = next_scrolled_up;
+                            #[cfg(test)]
+                            note_scroll_edge_notify();
                             cx.notify();
                         }
-                        if event.visible_range.start == 0 {
+                        if event.visible_range.start <= 2 {
                             ui.on_reach_top.clone()
                         } else {
                             None
@@ -912,6 +1100,7 @@ impl RenderOnce for TranscriptView {
                 highlight_clear_task: None,
                 last_external_jump_gen: 0,
                 scrolled_up: false,
+                last_auto_reach_top_key: None,
             }
         });
         let list_state = ui.read(cx).list.clone();
@@ -921,8 +1110,9 @@ impl RenderOnce for TranscriptView {
         let sync = plan_list_sync(&previous_entries, &entries);
         let mut boundary_rename: Option<(SharedString, SharedString)> = None;
         match sync {
-            ListSync::RemeasureAll => {
-                list_state.remeasure();
+            ListSync::Unchanged => {}
+            ListSync::RemeasureRange(range) => {
+                list_state.remeasure_items(range);
             }
             ListSync::PrependAbove {
                 above,
@@ -986,10 +1176,58 @@ impl RenderOnce for TranscriptView {
 
 #[derive(Debug, PartialEq, Eq)]
 enum ListSync {
+    Unchanged,
     Reset,
-    RemeasureAll,
+    RemeasureRange(std::ops::Range<usize>),
     PrependAbove { above: usize, boundary_merged: bool },
     AppendTail { held: usize, delta: usize },
+}
+
+fn schedule_underfilled_reach_top(ui: &Entity<TranscriptUi>, window: &mut Window, cx: &mut App) {
+    let should_trigger = ui.update(cx, |ui, _| {
+        if ui.entries.is_empty() {
+            ui.last_auto_reach_top_key = None;
+            return false;
+        }
+        if ui.on_reach_top.is_none() {
+            return false;
+        }
+        let viewport_h = f32::from(ui.list.viewport_bounds().size.height);
+        let max_scroll = f32::from(ui.list.max_offset_for_scrollbar().y);
+        if viewport_h <= 0.0 || max_scroll > 0.0 {
+            return false;
+        }
+        let key = (ui.first.clone(), ui.entries.len());
+        if ui.last_auto_reach_top_key.as_ref() == Some(&key) {
+            return false;
+        }
+        ui.last_auto_reach_top_key = Some(key);
+        true
+    });
+    if !should_trigger {
+        return;
+    }
+    let ui_weak = ui.downgrade();
+    window.on_next_frame(move |window, cx| {
+        let reach_top = ui_weak
+            .update(cx, |ui, _| {
+                if ui.entries.is_empty() {
+                    return None;
+                }
+                let viewport_h = f32::from(ui.list.viewport_bounds().size.height);
+                let max_scroll = f32::from(ui.list.max_offset_for_scrollbar().y);
+                if viewport_h > 0.0 && max_scroll <= 0.0 {
+                    ui.on_reach_top.clone()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(reach_top) = reach_top {
+            reach_top(window, cx);
+        }
+    });
 }
 
 fn entry_continues_first(entry: &Entry, prev_first: &Entry) -> bool {
@@ -1010,12 +1248,28 @@ fn entry_continues_first(entry: &Entry, prev_first: &Entry) -> bool {
 }
 
 fn plan_list_sync(previous: &[Entry], next: &[Entry]) -> ListSync {
+    if previous == next {
+        return ListSync::Unchanged;
+    }
     let held = previous.len();
     if held == 0 || next.is_empty() {
         return ListSync::Reset;
     }
     if held == next.len() {
-        return ListSync::RemeasureAll;
+        let mut first = None;
+        let mut last = 0;
+        for (ix, (prev, curr)) in previous.iter().zip(next.iter()).enumerate() {
+            if prev != curr {
+                if first.is_none() {
+                    first = Some(ix);
+                }
+                last = ix;
+            }
+        }
+        return match first {
+            Some(first) => ListSync::RemeasureRange(first..last + 1),
+            None => ListSync::Unchanged,
+        };
     }
     if next.len() > held
         && let Some(prev_first) = previous.first()
@@ -1230,7 +1484,7 @@ fn render_row(
                     descriptions: Some(agent_descriptions.as_ref()),
                 };
                 let state_id =
-                    ElementId::Name(SharedString::from(format!("{view_key}-user-msg:{ix}:{id}")));
+                    ElementId::Name(SharedString::from(format!("{view_key}-user-msg:{id}")));
                 let selector = format!("transcript-message-text-{id}");
                 let ui_weak = ui.downgrade();
                 let on_selection_change: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
@@ -1362,9 +1616,8 @@ fn render_row(
                     msg_id: id.as_ref(),
                     descriptions: Some(agent_descriptions.as_ref()),
                 };
-                let state_id = ElementId::Name(SharedString::from(format!(
-                    "{view_key}-prose-msg:{ix}:{id}"
-                )));
+                let state_id =
+                    ElementId::Name(SharedString::from(format!("{view_key}-prose-msg:{id}")));
                 let selector = format!("transcript-message-text-{id}");
                 let ui_weak = ui.downgrade();
                 let on_selection_change: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {

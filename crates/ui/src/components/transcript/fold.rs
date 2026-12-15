@@ -6,7 +6,7 @@ use gpui::SharedString;
 use super::{StepState, TranscriptRow, TurnState};
 
 /// One row of the list: a transcript row as it is, or the fold of the steps between two visible rows.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Entry {
     Row(Box<TranscriptRow>),
     Fold(Fold),
@@ -23,7 +23,7 @@ impl Entry {
 }
 
 /// The steps of one stretch of work, in order.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Fold {
     /// Named by its first step, so it keeps its id and its open state while more steps arrive.
     pub id: SharedString,

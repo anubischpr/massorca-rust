@@ -2771,3 +2771,336 @@ fn composer_task_list_syncs_with_swarm_tasks_and_checklist_and_drives_bug_f_stat
         );
     });
 }
+
+#[gpui::test]
+fn load_older_chat_requests_160_item_page_limit(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    epoch: "e1".to_owned(),
+                    seq: 2,
+                },
+                items: vec![ChatItem {
+                    id: "c".to_owned(),
+                    position: 2,
+                    seq: 2,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "Three".to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                has_older: true,
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    rig.shell
+        .update(cx, |shell, cx| shell.load_older_chat("s1", cx));
+    cx.run_until_parked();
+
+    let mut limit = None;
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Chat(crate::service::ChatCommand::History { params, .. }) = cmd {
+            limit = Some(params.limit);
+        }
+    }
+    assert_eq!(limit, Some(Some(160)));
+}
+
+#[gpui::test]
+fn session_frame_memoizes_transcript_rows_and_invalidates_on_key_changes(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::chat::{
+        ChatBatch, ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, ChatUpdate,
+        MessageState,
+    };
+    use massorca_protocol::methods::secrets::SecretRequest;
+    use massorca_protocol::methods::workspace_swarm::{
+        WorkspaceSwarmMission, WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
+        WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
+    };
+    use std::rc::Rc;
+
+    let mut chat = chat_s1(false);
+    chat.activity = Some(Activity {
+        state: ActivityState::Working,
+        ..crate::service::fixtures::base_activity()
+    });
+    let (rig, cx) = session_rig(cx, vec![kind(true)], vec![chat.clone()]);
+
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    epoch: "e1".to_owned(),
+                    seq: 1,
+                },
+                items: vec![ChatItem {
+                    id: "q-item".to_owned(),
+                    position: 1,
+                    seq: 1,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "```massorca-question\nquestion: Proceed?\n- Yes\n- No\n```"
+                            .to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+
+    // First frame builds once; second frame with identical inputs hits cache and shares Rc.
+    let (rows1, rows2, builds_after_two) = rig.shell.update(cx, |shell, cx| {
+        let f1 = shell.session_frame(cx).expect("open session");
+        let b1 = shell.transcript_cache_builds("s1");
+        let f2 = shell.session_frame(cx).expect("open session");
+        let b2 = shell.transcript_cache_builds("s1");
+        assert_eq!(b1, b2);
+        (f1.transcript.unwrap(), f2.transcript.unwrap(), b2)
+    });
+    assert!(Rc::ptr_eq(&rows1, &rows2));
+
+    // 1. chat_revision change invalidates cache.
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Batch(ChatBatch {
+                cursor: ChatCursor {
+                    epoch: "e1".to_owned(),
+                    seq: 2,
+                },
+                updates: vec![ChatUpdate::Item {
+                    item: ChatItem {
+                        id: "p-2".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "Follow-up".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                }],
+                ..crate::service::fixtures::base_chat_batch()
+            }),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    let builds = rig.shell.update(cx, |shell, cx| {
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 1);
+
+    // 2. session_working change invalidates cache.
+    chat.activity = Some(Activity {
+        state: ActivityState::Done,
+        ..crate::service::fixtures::base_activity()
+    });
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(chat)))
+        .expect("store listens");
+    cx.run_until_parked();
+    let builds = rig.shell.update(cx, |shell, cx| {
+        let _ = shell.session_frame(cx).expect("open session");
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 2);
+
+    // 3. question_state_fingerprint change invalidates cache.
+    let builds = rig.shell.update(cx, |shell, cx| {
+        shell
+            .question_answered
+            .insert(("s1".to_owned(), "q-item-q-0".to_owned()), "Yes".to_owned());
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 3);
+
+    // 4. secrets_fingerprint change invalidates cache.
+    rig.updates
+        .send(StoreUpdate::Secrets(
+            crate::service::SecretsUpdate::Requests(Ok(vec![SecretRequest {
+                id: "sec-1".to_owned(),
+                scope: "project:p1".to_owned(),
+                name: "API_KEY".to_owned(),
+                reason: "Auth".to_owned(),
+                session: Some("s1".to_owned()),
+                state: "pending".to_owned(),
+                created_at_ms: 1,
+                resolved_at_ms: None,
+            }])),
+        ))
+        .expect("store listens");
+    cx.run_until_parked();
+    let builds = rig.shell.update(cx, |shell, cx| {
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 4);
+
+    // 5. swarm_revision change invalidates cache.
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s1".to_owned(),
+            swarm: Some(WorkspaceSwarmSnapshot {
+                mission: WorkspaceSwarmMission {
+                    id: "m-1".to_owned(),
+                    workspace_id: "w1".to_owned(),
+                    coordinator_session_id: "s1".to_owned(),
+                    title: "Cache test".to_owned(),
+                    goal: "Verify".to_owned(),
+                    status: WorkspaceSwarmMissionStatus::Active,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    closed_at_ms: None,
+                },
+                members: Vec::new(),
+                messages: Vec::new(),
+                head_seq: 0,
+                threads: Vec::new(),
+                tasks: vec![WorkspaceSwarmTask {
+                    id: "t-1".to_owned(),
+                    mission_id: "m-1".to_owned(),
+                    thread_id: None,
+                    member_name: None,
+                    title: "Check".to_owned(),
+                    status: WorkspaceSwarmTaskStatus::Running,
+                    ordinal: 0,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                }],
+            }),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    let builds = rig.shell.update(cx, |shell, cx| {
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 5);
+
+    // 6. workspace_path change invalidates cache.
+    let mut ws2 = workspace("w1", "p1", "fix-login", 1);
+    ws2.path = "/tmp/updated-worktree".to_owned();
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(ws2))
+        .expect("store listens");
+    cx.run_until_parked();
+    let builds = rig.shell.update(cx, |shell, cx| {
+        let _ = shell.session_frame(cx).expect("open session");
+        let _ = shell.session_frame(cx).expect("open session");
+        shell.transcript_cache_builds("s1")
+    });
+    assert_eq!(builds, builds_after_two + 6);
+}
+
+#[gpui::test]
+fn underfilled_chat_session_auto_backfills_once_and_stops_when_has_older_is_false(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatHistoryPage, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "s1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    epoch: "e1".to_owned(),
+                    seq: 10,
+                },
+                items: vec![ChatItem {
+                    id: "c10".to_owned(),
+                    position: 10,
+                    seq: 10,
+                    body: ChatItemBody::AssistantMessage {
+                        text: "Latest message.".to_owned(),
+                        state: MessageState::Completed,
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                has_older: true,
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    while rig.script.next().is_some() {}
+
+    // Next frame after underfilled layout triggers load_older_chat automatically.
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+
+    let mut history_reply = None;
+    let mut history_count = 0usize;
+    while let Some(cmd) = rig.script.next() {
+        if let Command::Chat(crate::service::ChatCommand::History { params, reply }) = cmd {
+            assert_eq!(params.limit, Some(160));
+            history_count += 1;
+            history_reply = Some(reply);
+        }
+    }
+    assert_eq!(history_count, 1);
+
+    let page = ChatHistoryPage {
+        epoch: "e1".to_owned(),
+        items: vec![ChatItem {
+            id: "c9".to_owned(),
+            position: 9,
+            seq: 9,
+            body: ChatItemBody::AssistantMessage {
+                text: "Older message.".to_owned(),
+                state: MessageState::Completed,
+            },
+            ..crate::service::fixtures::base_chat_item()
+        }],
+        has_older: false,
+    };
+    rig.updates
+        .send(StoreUpdate::ChatHistory {
+            session: "s1".to_owned(),
+            page: page.clone(),
+        })
+        .expect("store listens");
+    let _ = history_reply.expect("history call waiting").send(Ok(page));
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+
+    let mut extra_history = 0usize;
+    while let Some(cmd) = rig.script.next() {
+        if matches!(
+            cmd,
+            Command::Chat(crate::service::ChatCommand::History { .. })
+        ) {
+            extra_history += 1;
+        }
+    }
+    assert_eq!(
+        extra_history, 0,
+        "must not issue extra history RPCs once has_older is false"
+    );
+}
