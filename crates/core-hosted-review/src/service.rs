@@ -14,7 +14,7 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewLookup, HostedReviewProviderStatus, HostedReviewProviderStatusList,
     HostedReviewRateLimit, HostedReviewStale, HostedReviewStaleReason,
 };
-use massorca_protocol::methods::hosted_services::GhAccountsStatus;
+use massorca_protocol::methods::hosted_services::{GhAccountsStatus, GhRepoList, GhReposParams};
 
 use crate::account::{self, GhAccountToken};
 use crate::cache::{LookupCache, Slot};
@@ -22,6 +22,7 @@ use crate::error::ReviewError;
 use crate::github::GitHub;
 use crate::pacing::{KeptBudget, LastKnown, Pause, unix_now};
 use crate::provider::{CreateRequest, ReviewProvider, Target};
+use crate::repos;
 use crate::sign_in::{self, Tool};
 
 /// How long a branch's answer is reused: long enough that a panel asking on every repaint asks `gh` once.
@@ -196,6 +197,16 @@ impl HostedReviews {
     /// An invalid host or login, a missing `gh`, or no usable sign-in for that account on this host.
     pub fn account_token(&self, host: &str, login: &str) -> Result<GhAccountToken, ReviewError> {
         account::account_token(&self.gh, host, login)
+    }
+
+    /// The repositories the account in `params` can reach, asked as that account without switching the host's active
+    /// `gh` account (decision 0262).
+    ///
+    /// # Errors
+    /// The same as [`Self::account_token`], or the provider refusing or failing to answer.
+    pub fn gh_repos(&self, params: &GhReposParams) -> Result<GhRepoList, ReviewError> {
+        let account = self.account_token(&params.host, &params.login)?;
+        repos::list(&self.gh, &account, params)
     }
 
     fn cached_status(

@@ -10,9 +10,17 @@ use massorca_core_git::Git;
 use massorca_core_hosted_review::{HostedReviews, ReviewError};
 use massorca_process::test_executable::copy_executable;
 use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
+use massorca_protocol::methods::hosted_services::GhReposParams;
 
 /// A placeholder, not a real token: the fake prints it and checks it comes back in the environment.
 const PLACEHOLDER_TOKEN: &str = "gho_PLACEHOLDER0000000000000000000000000";
+const REPOS: &str = r#"[
+  {"full_name":"acme/widgets","name":"widgets","owner":{"login":"acme"},"private":true,"fork":false,"archived":false,
+   "description":"The widget app","default_branch":"main","clone_url":"https://github.com/acme/widgets.git",
+   "ssh_url":"git@github.com:acme/widgets.git","pushed_at":"2026-12-01T10:00:00Z"},
+  {"full_name":"personal-user/notes","name":"notes","owner":{"login":"personal-user"},"private":false,
+   "description":"","clone_url":"https://github.com/personal-user/notes.git"}
+]"#;
 
 /// The fake `gh`, copied with its scenario folder beside it, so every call it gets (in any folder, with any
 /// environment) answers from and records to that folder.
@@ -62,11 +70,22 @@ impl Host {
     /// A signed-in `personal-user` whose token every listed call must carry.
     fn signed_in(&self) {
         self.answer("token.out", &format!("{PLACEHOLDER_TOKEN}\n"));
+        self.answer("repos.expect-token", PLACEHOLDER_TOKEN);
         self.answer("list.expect-token", PLACEHOLDER_TOKEN);
     }
 
     fn service(&self) -> HostedReviews {
         HostedReviews::new(self.gh())
+    }
+}
+
+fn params(login: &str) -> GhReposParams {
+    GhReposParams {
+        host: "github.com".to_owned(),
+        login: login.to_owned(),
+        query: None,
+        limit: None,
+        page: None,
     }
 }
 
@@ -116,7 +135,90 @@ fn a_login_that_reads_as_an_option_runs_nothing() {
     let service = host.service();
     assert!(service.account_token("github.com", "--user").is_err());
     assert!(service.account_token("--hostname", "u").is_err());
+    assert!(service.gh_repos(&params("-x")).is_err());
     assert!(host.calls().is_empty());
+}
+
+#[test]
+fn repositories_are_listed_as_the_account_with_its_token_in_the_environment() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer("repos.out", REPOS);
+
+    let list = host
+        .service()
+        .gh_repos(&params("personal-user"))
+        .expect("the repositories");
+
+    assert_eq!(list.repos.len(), 2);
+    assert_eq!(list.repos[0].full_name, "acme/widgets");
+    assert_eq!(list.repos[0].owner, "acme");
+    assert!(list.repos[0].private);
+    assert_eq!(list.repos[0].default_branch.as_deref(), Some("main"));
+    assert_eq!(
+        list.repos[1].description, None,
+        "an empty description is none"
+    );
+    assert_eq!(list.next_page, None, "a short page is the last");
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[1].starts_with("repos api user/repos?per_page=30&page=1&sort=pushed"),
+        "{calls:?}"
+    );
+    assert!(calls[1].ends_with("--hostname github.com"), "{calls:?}");
+    assert!(host.variable_names().iter().any(|name| name == "GH_TOKEN"));
+    assert!(calls.iter().all(|call| !call.contains("switch")));
+}
+
+#[test]
+fn a_full_page_offers_the_next_and_a_query_keeps_only_matches() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer("repos.out", REPOS);
+
+    let page = host
+        .service()
+        .gh_repos(&GhReposParams {
+            limit: Some(2),
+            page: Some(3),
+            ..params("personal-user")
+        })
+        .expect("a page");
+    assert_eq!(page.next_page, Some(4));
+    assert!(host.calls()[1].contains("per_page=2&page=3"));
+
+    let found = host
+        .service()
+        .gh_repos(&GhReposParams {
+            query: Some("WIDGET".to_owned()),
+            ..params("personal-user")
+        })
+        .expect("a search");
+    let names: Vec<&str> = found
+        .repos
+        .iter()
+        .map(|repo| repo.full_name.as_str())
+        .collect();
+    assert_eq!(names, ["acme/widgets"]);
+    assert_eq!(found.next_page, None);
+}
+
+#[test]
+fn a_refused_token_is_the_account_being_unavailable() {
+    let host = Host::new();
+    host.answer("token.out", "gho_STALE\n");
+    host.answer("repos.expect-token", PLACEHOLDER_TOKEN);
+
+    let error = host
+        .service()
+        .gh_repos(&params("personal-user"))
+        .expect_err("the provider refuses the token");
+
+    assert!(
+        matches!(error, ReviewError::AccountUnavailable { .. }),
+        "{error:?}"
+    );
 }
 
 fn git_in(dir: &Path, args: &[&str]) {

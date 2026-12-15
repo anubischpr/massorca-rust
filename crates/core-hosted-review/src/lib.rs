@@ -13,6 +13,7 @@ mod github;
 mod pacing;
 mod provider;
 pub mod refresh_queue;
+mod repos;
 mod service;
 mod sign_in;
 
