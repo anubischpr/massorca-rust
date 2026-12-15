@@ -14,14 +14,14 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::bridge::{Command, ServiceHandle};
 use super::refusal::Refusal;
-use super::update::StoreUpdate;
+use super::update::{StoreState, StoreUpdate};
 
 /// What a host without `teamwork/1` reports when Teamwork operations are requested.
 pub const NO_TEAMWORK: &str =
     "This host's service does not offer Teamwork mode yet. Update MassOrca on the host.";
 
 /// Full hydrated snapshot for one Teamwork Run (`mode == teamwork`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TeamworkSnapshot {
     pub run: OrchestrationRun,
     pub milestones: Vec<RunMilestone>,
@@ -31,6 +31,19 @@ pub struct TeamworkSnapshot {
     pub gates: Vec<RunGate>,
     pub artifacts: Vec<RunArtifact>,
     pub unread_messages: u64,
+}
+
+impl StoreState {
+    /// Prefer the latest invocation, not the first active run in Work panel order.
+    pub(crate) fn newest_teamwork_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<&TeamworkSnapshot> {
+        self.teamwork_runs
+            .values()
+            .filter(|snapshot| snapshot.run.origin_session_id.as_deref() == Some(session_id))
+            .max_by_key(|snapshot| (snapshot.run.created_at_ms, &snapshot.run.id))
+    }
 }
 
 impl TeamworkSnapshot {

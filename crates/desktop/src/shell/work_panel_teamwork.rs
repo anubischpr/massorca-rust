@@ -317,10 +317,6 @@ impl Shell {
     }
 
     /// Opens `Region::WorkPanel` and selects `run_id`'s Teamwork tab for `workspace_id`.
-    #[expect(
-        dead_code,
-        reason = "ready for session-view Teamwork status chip follow-up"
-    )]
     pub(super) fn open_teamwork_work_panel(
         &mut self,
         workspace_id: &str,

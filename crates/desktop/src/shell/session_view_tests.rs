@@ -1925,6 +1925,69 @@ fn chat_swarm_link_keeps_work_panel_closed_until_clicked_then_opens_swarm_tab(
 }
 
 #[gpui::test]
+fn chat_teamwork_link_keeps_work_panel_closed_until_clicked_then_opens_teamwork_tab(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::regions::Region;
+    use crate::service::TeamworkSnapshot;
+    use massorca_protocol::methods::orchestration::{
+        OrchestrationMode, OrchestrationRun, RunPhase,
+    };
+
+    let (rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.close_region(Region::WorkPanel);
+        cx.notify();
+    });
+    let snapshot = |id: &str, session: &str, created_at_ms| TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: id.to_owned(),
+            title: format!("Review {id}"),
+            origin_session_id: Some(session.to_owned()),
+            base_workspace_id: Some("w1".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Running),
+            created_at_ms,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let other = snapshot("other", "s2", 3);
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![other.clone()]))
+        .expect("another session's run");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-teamwork-link").is_none());
+
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![
+            other,
+            snapshot("new", "s1", 2),
+            snapshot("old", "s1", 1),
+        ]))
+        .expect("session teamwork runs");
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.model().region_visible(Region::WorkPanel));
+    });
+    assert!(cx.debug_bounds("session-teamwork-link").is_some());
+
+    click(cx, "session-teamwork-link");
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.model().region_visible(Region::WorkPanel));
+        assert_eq!(
+            shell.side_questions.selection.selected_teamwork("w1"),
+            Some("new")
+        );
+    });
+    assert!(cx.debug_bounds("teamwork-run-view-new").is_some());
+}
+
+#[gpui::test]
 fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_reply(
     cx: &mut TestAppContext,
 ) {
