@@ -482,6 +482,7 @@ pub(super) fn run_view(row: OrchestrationRunRow) -> OrchestrationRun {
     OrchestrationRun {
         id: row.id,
         title: row.title,
+        origin_session_id: row.origin_session_id,
         project_id: row.project_id,
         base_workspace_id: row.base_workspace_id,
         mode: Some(mode),

@@ -246,7 +246,9 @@ async fn g4_run_scope_isolates_orchestration_and_supports_session_binding() {
         })
         .await
         .expect("run b");
-    let run_b_id = run_b.run.expect("run b").id;
+    let run_b = run_b.run.expect("run b");
+    assert_eq!(run_b.origin_session_id, None, "plain terminal");
+    let run_b_id = run_b.id;
     let task_b: RunTaskMutation = owner
         .orchestration_task_create(&RunTaskCreateParams {
             selector: RunSelector {
@@ -371,6 +373,10 @@ async fn g4_run_scope_isolates_orchestration_and_supports_session_binding() {
         .await
         .expect("run_show in own project");
     assert_eq!(details_a.run.id, run_a_id);
+    assert_eq!(
+        details_a.run.origin_session_id.as_deref(),
+        Some(session_a.as_str())
+    );
 
     let receipt_a: RequestReceipt = run_a_client
         .orchestration_request_show(&RequestShowParams {
@@ -395,6 +401,23 @@ async fn g4_run_scope_isolates_orchestration_and_supports_session_binding() {
         .expect("run_list scoped");
     let listed_ids: Vec<&str> = list_a.runs.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(listed_ids, vec![run_a_id.as_str()]);
+
+    // The CLI sends only the terminal for terminal-backed sessions.
+    let terminal = started_a["terminal_id"].as_str().expect("agent terminal");
+    let from_terminal = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("terminal caller".to_owned()),
+            terminal: Some(terminal.to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("run from agent terminal");
+    assert_eq!(from_terminal.session_id, None);
+    let terminal_run = from_terminal.run.expect("terminal run");
+    assert_eq!(
+        terminal_run.origin_session_id.as_deref(),
+        Some(session_a.as_str())
+    );
 
     // G4 enforcement: Project A Principal::Run cannot reset, create unscoped/cross-project runs, read, bind, or mutate Project B or legacy runs.
     assert_run_scope_refused(
@@ -1857,6 +1880,13 @@ async fn m2_dispatch_isolation_routing_circuit_breaker_and_rotation() {
 
     // 6. 3-strike circuit breaker + ORCHESTRATION_CIRCUIT_BROKEN refusal on dispatch.
     let new_orch_sid = rotated.new_dispatch.session_id.expect("new orch sid");
+    let after_rotation = owner
+        .orchestration_run_show(&RunRef {
+            run: run.id.clone(),
+        })
+        .await
+        .expect("run_show after rotation");
+    assert_eq!(after_rotation.run.origin_session_id, Some(orch_sid.clone()));
     for attempt in 1..=3 {
         let disp = owner
             .orchestration_dispatch(&DispatchParams {

@@ -1100,6 +1100,7 @@ mod tests {
             crate::service::TeamworkSnapshot {
                 run: OrchestrationRun {
                     id: id.to_owned(),
+                    origin_session_id: None,
                     title: if id == "r-empty" {
                         String::new()
                     } else {

@@ -1,7 +1,7 @@
 //! Agent session rows (decision 0051): one row per session, with how its last run ended and its last activity.
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::agent_chat::SessionRunType;
 use crate::error::StoreError;
@@ -404,6 +404,19 @@ impl Store {
                 })
             },
         )
+    }
+
+    pub(crate) fn agent_session_id_for_terminal_in(
+        connection: &Connection,
+        terminal_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(connection
+            .query_row(
+                "SELECT id FROM agent_sessions WHERE terminal_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [terminal_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn get_agent_session(&self, id: &str) -> Result<Option<AgentSessionRow>, StoreError> {

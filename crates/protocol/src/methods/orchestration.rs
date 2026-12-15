@@ -791,10 +791,13 @@ pub struct RunConfigParams {
 }
 
 /// One Run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrchestrationRun {
     pub id: String,
     pub title: String,
+    /// Session that created the Run, independent of subsequent bindings and rotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

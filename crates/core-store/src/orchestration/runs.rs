@@ -11,6 +11,7 @@ pub struct OrchestrationRunRow {
     pub title: String,
     pub project_id: Option<String>,
     pub base_workspace_id: Option<String>,
+    pub origin_session_id: Option<String>,
     pub mode: String,
     pub phase: String,
     pub pause_reason: Option<String>,
@@ -35,6 +36,7 @@ impl OrchestrationRunRow {
             title: title.into(),
             project_id,
             base_workspace_id,
+            origin_session_id: None,
             mode: "manual".to_owned(),
             phase: "running".to_owned(),
             pause_reason: None,
@@ -57,11 +59,12 @@ pub struct OrchestrationBindingRow {
 }
 
 const SELECT_RUN: &str = "SELECT id, title, project_id, base_workspace_id, mode, phase, pause_reason, \
-     integrity_mode, integration_branch, integration_workspace_id, config_json, created_at \
+     integrity_mode, integration_branch, integration_workspace_id, config_json, created_at, origin_session_id \
      FROM orchestration_runs";
 
 const SELECT_RUN_ALIAS_R: &str = "SELECT r.id, r.title, r.project_id, r.base_workspace_id, r.mode, r.phase, \
-     r.pause_reason, r.integrity_mode, r.integration_branch, r.integration_workspace_id, r.config_json, r.created_at";
+     r.pause_reason, r.integrity_mode, r.integration_branch, r.integration_workspace_id, r.config_json, r.created_at, \
+     r.origin_session_id";
 
 pub(super) fn run_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationRunRow> {
     Ok(OrchestrationRunRow {
@@ -69,6 +72,7 @@ pub(super) fn run_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationRunRo
         title: row.get("title")?,
         project_id: row.get("project_id")?,
         base_workspace_id: row.get("base_workspace_id")?,
+        origin_session_id: row.get("origin_session_id")?,
         mode: row.get("mode")?,
         phase: row.get("phase")?,
         pause_reason: row.get("pause_reason")?,
@@ -228,11 +232,16 @@ pub(super) fn create_run(
     session_id: Option<String>,
     now: i64,
 ) -> Result<Result<Applied, OrchestrationOutcome>, StoreError> {
+    // Resolve the caller once, without turning a terminal binding into a session binding.
+    let origin_session_id = match (&session_id, &terminal) {
+        (None, Some(id)) => Store::agent_session_id_for_terminal_in(transaction, id)?,
+        _ => session_id.clone(),
+    };
     transaction.execute(
         "INSERT INTO orchestration_runs \
          (id, title, project_id, base_workspace_id, mode, phase, pause_reason, integrity_mode, \
-          integration_branch, integration_workspace_id, config_json, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          integration_branch, integration_workspace_id, config_json, created_at, origin_session_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             run.id,
             run.title,
@@ -245,7 +254,8 @@ pub(super) fn create_run(
             run.integration_branch,
             run.integration_workspace_id,
             run.config_json,
-            run.created_at
+            run.created_at,
+            origin_session_id,
         ],
     )?;
     if let Some(terminal) = &terminal {
