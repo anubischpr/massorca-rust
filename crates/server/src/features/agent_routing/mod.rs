@@ -859,8 +859,8 @@ pub(super) fn route_swarm_worker(
 }
 
 /// Selects the best installed agent kind, model, and effort for a Teamwork worker (`teamwork/1`, decision 0259),
-/// reusing `decide_for_kinds_with_loads`, `TaskProfile::assess`, active working counts, and `UsageBook` snapshots
-/// (excluding kinds at `>= 90%` utilization).
+/// reusing `decide_for_kinds_with_profile`, `TaskProfile::assess`, active working counts, and `UsageBook` snapshots
+/// (excluding kinds at `>= 90%` utilization and preferring Frontier-tier agents for heavy or writing work).
 #[expect(
     clippy::too_many_arguments,
     reason = "shared teamwork selector across agents, store, task context, usage snapshots, batch loads, and exclusions"
@@ -906,13 +906,14 @@ pub(crate) fn route_teamwork_worker(
     for (kind, count) in batch_loads {
         *combined_loads.entry(kind.clone()).or_insert(0) += *count;
     }
-    let (winner, _decision) = decide_for_kinds_with_loads(
+    let (winner, _decision) = decide_for_kinds_with_profile(
         &candidates,
         fallback,
         &default,
         snapshots,
         now_ms,
         &combined_loads,
+        Some((profile.tier(), read_only)),
     )?;
     let winner_account = candidates
         .iter()
