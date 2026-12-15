@@ -27,7 +27,7 @@ use massorca_ui::components::segmented_control::{
 };
 use massorca_ui::components::transcript::TranscriptView;
 use massorca_ui::tokens::{
-    RADIUS_FULL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
+    RADIUS_2XL, RADIUS_FULL, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG,
     TYPE_CAPTION, TYPE_MONO_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
@@ -108,6 +108,8 @@ impl WorkspaceSwarmPanelTab {
 #[derive(Debug, Default)]
 pub(super) struct WorkPanelSwarmState {
     active_tab: BTreeMap<String, WorkspaceSwarmPanelTab>,
+    goal_collapsed: BTreeSet<String>,
+    running_collapsed: BTreeSet<String>,
     summary_collapsed: BTreeSet<String>,
     group_collapsed: BTreeSet<String>,
     show_all_tasks: BTreeSet<String>,
@@ -126,6 +128,16 @@ impl WorkPanelSwarmState {
 
     pub(super) fn set_tab(&mut self, mission_id: &str, tab: WorkspaceSwarmPanelTab) {
         self.active_tab.insert(mission_id.to_owned(), tab);
+    }
+
+    fn is_running_collapsed(&self, mission_id: &str) -> bool {
+        self.running_collapsed.contains(mission_id)
+    }
+
+    fn toggle_running(&mut self, mission_id: &str) {
+        if !self.running_collapsed.remove(mission_id) {
+            self.running_collapsed.insert(mission_id.to_owned());
+        }
     }
 
     pub(super) fn inspecting_for(&self, mission_id: &str) -> Option<&str> {
@@ -573,6 +585,58 @@ impl Shell {
         theme: &Theme,
     ) -> AnyElement {
         let p = theme.palette;
+        let collapsed = self.work_panel_swarm.goal_collapsed.contains(&mission.id);
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let shell_toggle = shell.clone();
+        let toggle_mission = mission.id.clone();
+        let header = div()
+            .id(format!("workspace-swarm-goal-toggle-{}", mission.id))
+            .debug_selector(|| "workspace-swarm-goal-header".to_owned())
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(SPACE_3))
+            .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    let collapsed = &mut shell.work_panel_swarm.goal_collapsed;
+                    if !collapsed.remove(&toggle_mission) {
+                        collapsed.insert(toggle_mission.clone());
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .text_style(TYPE_BODY_STRONG)
+                    .text_color(p.text.primary)
+                    .child("Goal"),
+            )
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
+            );
+        let card = div()
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_2XL))
+            .border_1()
+            .border_color(p.border.subtle)
+            .bg(p.surface.sunken)
+            .overflow_hidden()
+            .child(header);
+
+        if collapsed {
+            return card.into_any_element();
+        }
+
         let goal_text = overview_goal_text(mission);
         let body_height = self
             .work_panel_swarm
@@ -659,25 +723,7 @@ impl Shell {
                     }),
             );
 
-        div()
-            .debug_selector(|| "workspace-swarm-goal-header".to_owned())
-            .flex()
-            .flex_col()
-            .rounded(px(RADIUS_MD))
-            .border_1()
-            .border_color(p.border.subtle)
-            .bg(p.surface.sunken)
-            .overflow_hidden()
-            .child(
-                div()
-                    .px(px(SPACE_3))
-                    .pt(px(SPACE_3))
-                    .pb(px(SPACE_1))
-                    .text_style(TYPE_BODY_STRONG)
-                    .text_color(p.text.primary)
-                    .child("Goal"),
-            )
-            .child(goal_body)
+        card.child(goal_body)
             .child(resize_handle)
             .into_any_element()
     }
@@ -691,6 +737,14 @@ impl Shell {
     ) -> AnyElement {
         let p = theme.palette;
         let running_count = overview.running_tasks.len();
+        let collapsed = self.work_panel_swarm.is_running_collapsed(&mission.id);
+        let chevron = if collapsed {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        };
+        let shell_toggle = shell.clone();
+        let toggle_mission = mission.id.clone();
         let (header_icon, header_color) = if running_count > 0 {
             (IconName::LoaderCircle, p.accent.fg)
         } else {
@@ -698,12 +752,21 @@ impl Shell {
         };
 
         let header = div()
+            .id(format!("workspace-swarm-running-toggle-{}", mission.id))
             .debug_selector(|| "workspace-swarm-running-header".to_owned())
             .flex()
             .items_center()
             .gap(px(SPACE_2))
             .px(px(SPACE_3))
             .py(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| {
+                let _ = shell_toggle.update(cx, |shell, cx| {
+                    shell.work_panel_swarm.toggle_running(&toggle_mission);
+                    cx.notify();
+                });
+            })
             .child(
                 Icon::new(header_icon)
                     .size(IconSize::Small)
@@ -729,18 +792,27 @@ impl Shell {
                         p.text.tertiary
                     })
                     .child(format!("{running_count}")),
+            )
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::Small)
+                    .color(p.text.tertiary),
             );
 
         let mut card = div()
             .debug_selector(|| "workspace-swarm-overview-running".to_owned())
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
             .overflow_hidden()
             .child(header);
+
+        if collapsed {
+            return card.into_any_element();
+        }
 
         if overview.running_tasks.is_empty() {
             return card
@@ -866,7 +938,7 @@ impl Shell {
             .debug_selector(|| "workspace-swarm-overview-summary".to_owned())
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -981,7 +1053,7 @@ impl Shell {
                 .debug_selector(|| "workspace-swarm-threads-empty".to_owned())
                 .px(px(SPACE_3))
                 .py(px(SPACE_2))
-                .rounded(px(RADIUS_MD))
+                .rounded(px(RADIUS_2XL))
                 .border_1()
                 .border_color(p.border.subtle)
                 .bg(p.surface.sunken)
@@ -1182,7 +1254,7 @@ impl Shell {
             .debug_selector(move || format!("workspace-swarm-thread-{card_selector_thread_id}"))
             .flex()
             .flex_col()
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -1423,7 +1495,7 @@ fn render_board_tab(snapshot: &WorkspaceSwarmSnapshot, theme: &Theme) -> AnyElem
             .flex_col()
             .gap(px(SPACE_1))
             .p(px(SPACE_3))
-            .rounded(px(RADIUS_MD))
+            .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
@@ -1519,7 +1591,7 @@ fn render_board_message_card(
         .flex_col()
         .gap(px(SPACE_1))
         .p(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
@@ -1580,7 +1652,7 @@ fn render_member_card(
         .flex_col()
         .gap(px(SPACE_1))
         .p(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.subtle)
         .bg(p.surface.sunken)
@@ -2609,7 +2681,7 @@ fn format_board_time(ms: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::service::StoreUpdate;
     use crate::service::fixtures::agent;
@@ -2625,7 +2697,20 @@ mod tests {
         WorkspaceSwarmThreadStatus,
     };
 
-    fn sample_snapshot(member_count: usize) -> WorkspaceSwarmSnapshot {
+    #[test]
+    fn running_collapse_defaults_to_open_and_toggles_per_mission() {
+        let mut state = WorkPanelSwarmState::default();
+        assert!(!state.is_running_collapsed("m1"));
+
+        state.toggle_running("m1");
+        assert!(state.is_running_collapsed("m1"));
+        assert!(!state.is_running_collapsed("m2"));
+
+        state.toggle_running("m1");
+        assert!(!state.is_running_collapsed("m1"));
+    }
+
+    pub(in crate::shell) fn sample_snapshot(member_count: usize) -> WorkspaceSwarmSnapshot {
         let mut members = vec![
             WorkspaceSwarmMember {
                 id: "mem-coord".to_owned(),
@@ -3507,6 +3592,25 @@ mod tests {
         assert_eq!(
             f32::from(grown_bounds.size.height),
             GOAL_BODY_DEFAULT_HEIGHT + 80.0
+        );
+
+        click(probe_cx, "workspace-swarm-goal-header");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("workspace-swarm-goal-body").is_none());
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-goal-resize-handle")
+                .is_none()
+        );
+
+        click(probe_cx, "workspace-swarm-goal-header");
+        draw(probe_cx);
+        assert_eq!(
+            probe_cx
+                .debug_bounds("workspace-swarm-goal-body")
+                .expect("reopened goal body")
+                .size,
+            grown_bounds.size,
         );
 
         // Dragging past max and min bounds clamps properly.
