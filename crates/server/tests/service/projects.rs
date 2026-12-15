@@ -1108,3 +1108,53 @@ async fn a_clone_or_a_repository_list_with_a_malformed_account_runs_nothing() {
     assert_eq!(remote_code(&error), codes::REQUEST_INVALID_PARAMS);
     stop(running).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_admin_device_cannot_clone_with_an_account_but_can_clone_without_one() {
+    let home = temp_home();
+    let source = home.path().join("source");
+    git_repo(&source);
+    let denied_dest = home.path().join("clone-with-account");
+    let allowed_dest = home.path().join("clone-without-account");
+    let running = super::network::start_listening(home.path()).await;
+    let (_client_home, hosts) = super::network::client_side();
+    let offer = super::network::offer(home.path(), false, None).await;
+    let (standard, _) = super::network::pair(&hosts, &offer, "plain")
+        .await
+        .expect("pair standard device");
+
+    let denied = standard
+        .call::<_, Value>(
+            projects::CLONE,
+            &projects::ProjectCloneParams {
+                url: source.to_str().expect("utf-8 path").to_owned(),
+                path: denied_dest.to_str().expect("utf-8 path").to_owned(),
+                name: None,
+                workspaces_root: None,
+                icon: None,
+                account: Some(github_account("github.com", "work-user")),
+            },
+        )
+        .await
+        .expect_err("cloning with an account needs HostAdmin");
+    assert_eq!(remote_code(&denied), codes::PERMISSION_DENIED);
+    assert!(!denied_dest.exists(), "nothing was cloned");
+
+    let cloned: Project = standard
+        .call(
+            projects::CLONE,
+            &projects::ProjectCloneParams {
+                url: source.to_str().expect("utf-8 path").to_owned(),
+                path: allowed_dest.to_str().expect("utf-8 path").to_owned(),
+                name: None,
+                workspaces_root: None,
+                icon: None,
+                account: None,
+            },
+        )
+        .await
+        .expect("cloning without an account only needs Workspace");
+    assert_eq!(cloned.name, "clone-without-account");
+    assert!(allowed_dest.join("README.md").is_file());
+    stop(running).await;
+}
