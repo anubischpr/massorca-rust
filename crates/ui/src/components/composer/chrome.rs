@@ -33,8 +33,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, RADIUS_MD,
-    RADIUS_XL, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_2XL, RADIUS_FULL, RADIUS_LG,
+    RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
     SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
@@ -969,32 +969,31 @@ impl Composer {
         )
     }
 
-    /// The attachment and browser-annotation chip row; collapses file attachments past four.
+    /// The scrollable attachment and browser-annotation chip row, capped at three chip rows.
     /// Inline `@` mentions render directly inside `TextArea`.
-    fn chips(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn chips(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         if self.attachments.is_empty() && self.annotations.is_empty() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap(px(SPACE_1));
+        let mut row = div()
+            .id("composer-chips")
+            .debug_selector(|| "composer-chips".to_owned())
+            .w_full()
+            .max_h(px(SIZE_CONTROL_COMPACT * 3.0 + SPACE_1 * 2.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap(px(SPACE_1));
         for annotation in &self.annotations {
             row = row.child(self.annotation_chip(annotation, window, cx));
         }
-        let (shown, hidden) = visible_attachments(self.attachments.len());
+        let (shown, _) = visible_attachments(self.attachments.len());
         for attachment in self.attachments.iter().take(shown) {
             row = row.child(self.attachment_chip(attachment, window, cx));
-        }
-        if hidden > 0 {
-            let p = cx.theme().palette;
-            row = row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(SIZE_CONTROL_COMPACT))
-                    .px(px(SPACE_2))
-                    .text_style(TYPE_LABEL)
-                    .text_color(p.text.secondary)
-                    .child(format!("+{hidden}")),
-            );
         }
         Some(row)
     }
@@ -1380,7 +1379,7 @@ impl Render for Composer {
             .flex_col()
             .gap(px(SPACE_2))
             .p(px(SPACE_3))
-            .rounded(px(RADIUS_XL))
+            .rounded(px(RADIUS_2XL))
             .bg(p.surface.raised)
             .border_1()
             .border_color(p.border.default)

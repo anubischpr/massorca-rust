@@ -13,7 +13,7 @@ use gpui::{
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Palette, RADIUS_MD, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM,
+    Palette, RADIUS_2XL, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM,
     TYPE_CAPTION, TYPE_LABEL,
 };
 
@@ -389,7 +389,7 @@ fn render_composer(
         .gap(px(SPACE_1 + SPACE_HALF))
         .px(px(SPACE_3))
         .py(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .cursor_pointer()
         .hover(move |style| style.bg(p.fill.hover_raised))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -437,7 +437,7 @@ fn render_composer(
     div()
         .debug_selector(move || root_key.clone())
         .w_full()
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.r#default)
         .bg(p.surface.raised)

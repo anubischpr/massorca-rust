@@ -30,8 +30,9 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::key_table::{self, KeyGroup};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Color, Palette, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_DEFAULT,
-    SIZE_HIT_POINTER, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY, TYPE_BODY_SM, TYPE_LABEL, TYPE_MONO,
+    Color, Palette, RADIUS_FULL, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMFORTABLE,
+    SIZE_CONTROL_DEFAULT, SIZE_HIT_POINTER, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY,
+    TYPE_BODY_SM, TYPE_LABEL, TYPE_MONO,
 };
 
 const ZWJ: char = '\u{200D}';
@@ -660,6 +661,7 @@ pub struct TextField {
     error: Option<SharedString>,
     leading_icon: Option<IconName>,
     comfortable: bool,
+    pill: bool,
     mono: bool,
     borderless: bool,
     clearable: bool,
@@ -700,6 +702,7 @@ impl fmt::Debug for TextField {
             .field("error", &self.error)
             .field("leading_icon", &self.leading_icon)
             .field("comfortable", &self.comfortable)
+            .field("pill", &self.pill)
             .field("mono", &self.mono)
             .field("borderless", &self.borderless)
             .field("clearable", &self.clearable)
@@ -746,6 +749,7 @@ impl TextField {
             error: None,
             leading_icon: None,
             comfortable: false,
+            pill: false,
             mono: false,
             borderless: false,
             clearable: false,
@@ -802,6 +806,12 @@ impl TextField {
         self
     }
 
+    /// A full-radius field with extra horizontal padding for compact pickers and search boxes.
+    pub fn pill(mut self) -> Self {
+        self.pill = true;
+        self
+    }
+
     /// Paths, IDs and values use the mono type style.
     pub fn mono(mut self) -> Self {
         self.mono = true;
@@ -854,6 +864,22 @@ impl TextField {
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
+    }
+
+    fn radius(&self) -> f32 {
+        if self.pill { RADIUS_FULL } else { RADIUS_MD }
+    }
+
+    fn inset(&self) -> f32 {
+        if self.borderless {
+            0.0
+        } else {
+            match (self.comfortable, self.pill) {
+                (true, true) => SPACE_4,
+                (false, true) | (true, false) => SPACE_3,
+                (false, false) => SPACE_2,
+            }
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -1253,13 +1279,7 @@ impl Render for TextField {
         } else {
             (palette.text.primary, palette.surface.sunken)
         };
-        let inset = if self.borderless {
-            0.0
-        } else if self.comfortable {
-            SPACE_3
-        } else {
-            SPACE_2
-        };
+        let inset = self.inset();
         let height = if self.comfortable {
             SIZE_CONTROL_COMFORTABLE
         } else {
@@ -1311,7 +1331,7 @@ impl Render for TextField {
         if !self.borderless {
             field = field
                 .px(px(inset - (width - 1.)))
-                .rounded(px(RADIUS_MD))
+                .rounded(px(self.radius()))
                 .border_color(outline);
             field = if width > 1. {
                 field.border_2()
@@ -1789,7 +1809,7 @@ fn is_extend(ch: char) -> bool {
 mod tests {
     use super::*;
     use crate::key_table::{REDO_KEYS, UNDO_KEYS, platform_keys};
-    use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{AppContext, EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
@@ -1797,6 +1817,27 @@ mod tests {
         let buffer = TextBuffer::new("abc");
         assert_eq!(buffer.selected(), 3..3);
         assert_eq!(buffer.cursor(), 3);
+    }
+
+    #[gpui::test]
+    fn pill_builder_uses_full_radius_and_wider_horizontal_padding(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let default = cx.new(TextField::new);
+            let comfortable = cx.new(|cx| TextField::new(cx).comfortable());
+            let borderless = cx.new(|cx| TextField::new(cx).borderless());
+            let pill = cx.new(|cx| TextField::new(cx).pill());
+            let comfortable_pill = cx.new(|cx| TextField::new(cx).comfortable().pill());
+
+            assert_eq!(default.read(cx).radius(), RADIUS_MD);
+            assert_eq!(default.read(cx).inset(), SPACE_2);
+            assert_eq!(comfortable.read(cx).radius(), RADIUS_MD);
+            assert_eq!(comfortable.read(cx).inset(), SPACE_3);
+            assert_eq!(borderless.read(cx).inset(), 0.0);
+            assert_eq!(pill.read(cx).radius(), RADIUS_FULL);
+            assert_eq!(pill.read(cx).inset(), SPACE_3);
+            assert_eq!(comfortable_pill.read(cx).radius(), RADIUS_FULL);
+            assert_eq!(comfortable_pill.read(cx).inset(), SPACE_4);
+        });
     }
 
     #[test]

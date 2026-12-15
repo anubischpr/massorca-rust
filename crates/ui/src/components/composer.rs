@@ -2838,6 +2838,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn eight_attachment_chips_are_all_reachable_and_removable(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        composer.update(cx, |composer, cx| {
+            composer.set_attachments(
+                (0..8)
+                    .map(|id| Attachment {
+                        id,
+                        name: format!("attachment-{id}.png").into(),
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        for (id, chip_selector, remove_selector) in [
+            (0, "composer-attachment-chip-0", "chip-remove-0"),
+            (1, "composer-attachment-chip-1", "chip-remove-1"),
+            (2, "composer-attachment-chip-2", "chip-remove-2"),
+            (3, "composer-attachment-chip-3", "chip-remove-3"),
+            (4, "composer-attachment-chip-4", "chip-remove-4"),
+            (5, "composer-attachment-chip-5", "chip-remove-5"),
+            (6, "composer-attachment-chip-6", "chip-remove-6"),
+            (7, "composer-attachment-chip-7", "chip-remove-7"),
+        ] {
+            assert!(
+                cx.debug_bounds(chip_selector).is_some(),
+                "attachment chip {id} is drawn"
+            );
+            let remove = cx
+                .debug_bounds(remove_selector)
+                .unwrap_or_else(|| panic!("remove button {id} is reachable"))
+                .center();
+            cx.simulate_click(remove, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                events
+                    .borrow()
+                    .contains(&ComposerEvent::RemoveAttachment(id)),
+                "remove button {id} emits its attachment id"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn paste_image_and_external_paths_forward_to_composer_events_and_render_preview_chips(
         cx: &mut TestAppContext,
     ) {
