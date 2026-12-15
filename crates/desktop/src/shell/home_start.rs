@@ -538,8 +538,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.home_project = Some(ProjectChoice::Project(project_id));
-        self.home_details.reset_for_project();
+        let next = ProjectChoice::Project(project_id);
+        // The branch choices belong to a project: keep them when the same project is reopened.
+        if self.home_project.as_ref() != Some(&next) {
+            self.home_details.reset_for_project();
+        }
+        self.home_project = Some(next);
         self.home_details.branch_menu = false;
         self.open_create_start(window, cx);
     }
