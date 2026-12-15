@@ -1585,7 +1585,7 @@ impl Agents {
             };
             (wakeup, true, true)
         } else {
-            (child_notice(child, outcome), false, true)
+            (child_notice(child, outcome), true, true)
         };
         if !notify_coordinator {
             return Some(parent.id);
@@ -1596,23 +1596,30 @@ impl Agents {
             return Some(parent.id);
         }
         let existing_rows = self.store().list_queued_prompts(&parent.id).ok();
-        if is_internal
-            && super::queue::is_swarm_board_wakeup(true, &notice_text)
-            && let Some(rows) = &existing_rows
-            && let Some(existing) = rows.iter().rev().find(|row| {
-                row.state == QueuedState::Waiting
-                    && super::queue::is_swarm_board_wakeup(row.internal, &row.text)
-            })
-        {
-            let merged = super::queue::coalesce_swarm_wakeup(&existing.text, &notice_text);
-            if self
+        if let Some(rows) = &existing_rows
+            && let Some((existing_id, merged)) =
+                super::queue::coalesce_waiting_internal_notice(rows, is_internal, &notice_text)
+            && self
                 .store()
-                .update_queued_prompt_text(&existing.id, &merged, true, now_ms())
+                .update_queued_prompt_text(&existing_id, &merged, true, now_ms())
                 .is_ok()
+        {
+            if !self.runs(live, &parent.id)
+                && rows
+                    .iter()
+                    .find(|row| row.id == existing_id)
+                    .is_some_and(|row| row.reason.is_none())
+                && let Err(error) = self.store().set_queued_prompt_state(
+                    &existing_id,
+                    QueuedState::Waiting,
+                    Some(QUEUE_REASON_PAUSED_STOPPED),
+                    now_ms(),
+                )
             {
-                self.notify(Change::Queue(parent.id.clone()));
-                return Some(parent.id);
+                tracing::warn!(parent = %parent.id, %error, "a child's notice could not be paused");
             }
+            self.notify(Change::Queue(parent.id.clone()));
+            return Some(parent.id);
         }
         let full = existing_rows.is_none_or(|rows| rows.len() >= MAX_QUEUED_PROMPTS);
         if full {
@@ -3064,15 +3071,20 @@ then report"
             );
         }
 
-        let list = agents.queue_list(&parent.id).unwrap();
-        assert_eq!(list.items.len(), 1, "{list:?}");
+        assert!(
+            agents.queue_list(&parent.id).unwrap().items.is_empty(),
+            "internal child completion notices must stay hidden from user-visible queue_list"
+        );
+        let stored = agents.store().list_queued_prompts(&parent.id).unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(stored[0].internal);
         assert_eq!(
-            list.items[0].reason.as_deref(),
+            stored[0].reason.as_deref(),
             Some(QUEUE_REASON_PAUSED_STOPPED)
         );
-        assert!(list.items[0].text.contains(&child.id));
+        assert!(stored[0].text.contains(&child.id));
         // The title is the caller's text: it never reaches a parent's queue, which types as host-admin.
-        assert!(!list.items[0].text.contains("secret"), "{list:?}");
+        assert!(!stored[0].text.contains("secret"), "{stored:?}");
         // A root has no parent to tell.
         let root = session_row(&workspace_id, None);
         assert_eq!(
@@ -3114,18 +3126,37 @@ then report"
             .unwrap(),
             ..HookRules::default()
         };
-        let told = || agents.queue_list(&parent.id).unwrap().items.len();
+        let notice_count = || {
+            agents
+                .store()
+                .list_queued_prompts(&parent.id)
+                .unwrap()
+                .iter()
+                .filter(|row| row.internal)
+                .map(|row| row.text.matches("MassOrca: child session ").count())
+                .sum::<usize>()
+        };
 
         // A repeated stop report is the same finished turn.
         report(&agents, &child.id, "stop");
         report(&agents, &child.id, "stop");
-        assert_eq!(told(), 1);
-        // An idle notification after it is not a new turn; a new turn that finishes is told again.
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+        assert_eq!(notice_count(), 1);
+        // An idle notification after it is not a new turn; a new turn that finishes is told again (and coalesces).
         report(&agents, &child.id, "notify");
-        assert_eq!(told(), 1);
+        assert_eq!(notice_count(), 1);
         report(&agents, &child.id, "prompt");
         report(&agents, &child.id, "stop");
-        assert_eq!(told(), 2);
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+        assert_eq!(
+            agents
+                .store()
+                .list_queued_prompts(&parent.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(notice_count(), 2);
     }
 
     #[test]
@@ -3133,7 +3164,6 @@ then report"
         let (agents, workspace_id, _profile) = service();
         let parent = claude_row(&workspace_id, None);
         agents.store().insert_agent_session(&parent).unwrap();
-        let told = || agents.queue_list(&parent.id).unwrap().items.len();
         for finished in [true, false] {
             // The child last reported `waiting`, as an idle notification after `done` does.
             let child = AgentSessionRow {
@@ -3164,12 +3194,14 @@ then report"
                 .record_exit(&mut live, &mut row, &terminal, end)
                 .unwrap();
         }
-        // Only the run whose turn was not told yet is told, as interrupted.
-        let list = agents.queue_list(&parent.id).unwrap();
-        assert_eq!(told(), 1, "{list:?}");
+        // Only the run whose turn was not told yet is told, as interrupted, and hidden from queue_list.
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+        let stored = agents.store().list_queued_prompts(&parent.id).unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(stored[0].internal);
         assert!(
-            list.items[0].text.contains("finished: interrupted."),
-            "{list:?}"
+            stored[0].text.contains("finished: interrupted."),
+            "{stored:?}"
         );
     }
 
@@ -3683,15 +3715,13 @@ then report"
                 Some(parent.id.clone())
             );
         }
-        let list = agents.queue_list(&parent.id).unwrap();
-        assert_eq!(list.items.len(), 1, "{list:?}");
-        assert_ne!(
-            list.items[0].reason.as_deref(),
-            Some(QUEUE_REASON_PAUSED_STOPPED),
-            "live chat parent must receive a non-paused notice"
+        assert!(
+            agents.queue_list(&parent.id).unwrap().items.is_empty(),
+            "internal child completion notices must stay hidden from user-visible queue_list"
         );
         let stored_queue = agents.store().list_queued_prompts(&parent.id).unwrap();
         assert_eq!(stored_queue.len(), 1);
+        assert!(stored_queue[0].internal);
         assert_eq!(stored_queue[0].reason, None);
 
         agents.stop(&child.id, true).unwrap();
@@ -4695,5 +4725,240 @@ then report"
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn non_swarm_child_notices_set_internal_hide_from_queue_list_and_coalesce() {
+        use massorca_protocol::methods::agents::MAX_QUEUED_PROMPTS;
+
+        let (agents, workspace_id, _profile) = service();
+
+        // 1. Live busy parent coalesces >MAX_QUEUED_PROMPTS non-swarm child completions into one internal row.
+        let busy_parent = AgentSessionRow {
+            activity: Some(massorca_core_store::StoredActivity {
+                state: "working".to_owned(),
+                outcome: None,
+                source: "hook".to_owned(),
+                at: now_ms(),
+                seen_at: None,
+            }),
+            ..claude_row(&workspace_id, None)
+        };
+        agents.store().insert_agent_session(&busy_parent).unwrap();
+        live_run(&agents, &busy_parent.id, "busy-parent-token");
+
+        for index in 0..(MAX_QUEUED_PROMPTS + 5) {
+            let child = session_row(&workspace_id, Some(&busy_parent.id));
+            agents.store().insert_agent_session(&child).unwrap();
+            let live = lock(&agents.inner.status);
+            assert_eq!(
+                agents.queue_child_notice(&live, &child, "done", &format!("done:{index}")),
+                Some(busy_parent.id.clone())
+            );
+        }
+
+        assert!(
+            agents.queue_list(&busy_parent.id).unwrap().items.is_empty(),
+            "non-swarm child completion notices must be hidden from queue_list"
+        );
+        let stored_busy = agents.store().list_queued_prompts(&busy_parent.id).unwrap();
+        assert_eq!(
+            stored_busy.len(),
+            1,
+            "multiple child completions while busy must coalesce into one waiting internal row"
+        );
+        assert!(stored_busy[0].internal);
+        assert_eq!(stored_busy[0].reason, None);
+        assert!(
+            stored_busy[0].text.starts_with("MassOrca: child session "),
+            "{stored_busy:?}"
+        );
+
+        // 2. Paused parent (!self.runs) preserves QUEUE_REASON_PAUSED_STOPPED across coalescing.
+        let paused_parent = claude_row(&workspace_id, None);
+        agents.store().insert_agent_session(&paused_parent).unwrap();
+        let child_a = session_row(&workspace_id, Some(&paused_parent.id));
+        let child_b = session_row(&workspace_id, Some(&paused_parent.id));
+        agents.store().insert_agent_session(&child_a).unwrap();
+        agents.store().insert_agent_session(&child_b).unwrap();
+        {
+            let live = lock(&agents.inner.status);
+            assert_eq!(
+                agents.queue_child_notice(&live, &child_a, "done", "done:a"),
+                Some(paused_parent.id.clone())
+            );
+            assert_eq!(
+                agents.queue_child_notice(&live, &child_b, "failed", "done:b"),
+                Some(paused_parent.id.clone())
+            );
+        }
+
+        assert!(
+            agents
+                .queue_list(&paused_parent.id)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let stored_paused = agents
+            .store()
+            .list_queued_prompts(&paused_parent.id)
+            .unwrap();
+        assert_eq!(stored_paused.len(), 1, "{stored_paused:?}");
+        assert!(stored_paused[0].internal);
+        assert_eq!(
+            stored_paused[0].reason.as_deref(),
+            Some(QUEUE_REASON_PAUSED_STOPPED)
+        );
+        assert!(stored_paused[0].text.contains(&child_a.id));
+        assert!(stored_paused[0].text.contains(&child_b.id));
+    }
+
+    #[test]
+    fn non_swarm_child_notice_delivers_internally_without_user_message_in_parent_journal() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let parent = AgentSessionRow {
+            terminal_id: None,
+            exit: None,
+            ..claude_row(&workspace_id, None)
+        };
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let parent_run = agents.spawn_test_chat_run(
+            &parent.id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &parent,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&parent_run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = lock(&agents.inner.journals);
+            let state =
+                crate::chat::journal::JournalState::open(agents.store(), &parent.id).unwrap();
+            journals.insert(parent.id.clone(), state);
+        }
+
+        let child = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&child).unwrap();
+        {
+            let live = lock(&agents.inner.status);
+            let notified = agents.queue_child_notice(&live, &child, "done", "done:1");
+            assert_eq!(notified.as_deref(), Some(parent.id.as_str()));
+        }
+        agents.drain_parent_later(parent.id.clone());
+
+        let expected = format!("MassOrca: child session {} finished: done.", child.id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if encoded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(&expected))
+                && agents
+                    .store()
+                    .list_queued_prompts(&parent.id)
+                    .unwrap()
+                    .is_empty()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for silent child notice delivery"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(agents.queue_list(&parent.id).unwrap().items.is_empty());
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: parent.id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !history
+                .items
+                .iter()
+                .any(|item| matches!(item.body, ChatItemBody::UserMessage { .. })),
+            "internal child notice must never write a UserMessage to parent journal: {:?}",
+            history.items
+        );
+        assert!(
+            history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::Turn(turn) if turn.user_item.is_none()
+            )),
+            "internal child notice must open an internal turn in parent journal: {:?}",
+            history.items
+        );
+
+        agents.stop_chat_run(&parent.id, true);
     }
 }

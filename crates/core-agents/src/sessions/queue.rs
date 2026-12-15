@@ -252,17 +252,13 @@ impl Agents {
             ));
         }
         let existing_rows = self.store().list_queued_prompts(&row.id)?;
-        if is_swarm_board_wakeup(true, text)
-            && let Some(existing) = existing_rows.iter().rev().find(|item| {
-                item.state == QueuedState::Waiting
-                    && is_swarm_board_wakeup(item.internal, &item.text)
-            })
+        if let Some((existing_id, merged)) =
+            coalesce_waiting_internal_notice(&existing_rows, true, text)
         {
-            let merged = coalesce_swarm_wakeup(&existing.text, text);
             self.store()
-                .update_queued_prompt_text(&existing.id, &merged, true, now_ms())?;
+                .update_queued_prompt_text(&existing_id, &merged, true, now_ms())?;
             self.notify(Change::Queue(row.id.clone()));
-            let shown = self.queued_item(&mut live, &row.id, &existing.id)?;
+            let shown = self.queued_item(&mut live, &row.id, &existing_id)?;
             drop(live);
             self.drain_queue(&row.id);
             return Ok(shown);
@@ -297,7 +293,8 @@ impl Agents {
     }
 
     /// The session's user-visible queue, head first (decision 0084).
-    /// Internal Swarm Board wakeups are omitted so background coordination never crowds the user's queue drawer.
+    /// Internal prompts (`internal = true`, including Swarm Board wakeups and child session completion notices)
+    /// are omitted so background coordination never crowds the user's queue drawer.
     pub fn queue_list(&self, selector: &str) -> Result<AgentQueueList, AgentError> {
         let row = self.resolve(selector)?;
         let mut live = lock(&self.inner.status);
@@ -1036,23 +1033,66 @@ pub(super) fn is_swarm_board_wakeup(internal: bool, text: &str) -> bool {
     internal && text.starts_with("[Swarm Board")
 }
 
+pub(super) fn is_child_session_notice(internal: bool, text: &str) -> bool {
+    internal && text.starts_with("MassOrca: child session ")
+}
+
 const MAX_COALESCED_WAKEUP_BYTES: usize = 4096;
 const SWARM_WAKEUP_TRUNCATED_NOTE: &str =
     "\n(Additional Swarm Board updates truncated; run `massorca swarm read`.)";
+const CHILD_NOTICE_TRUNCATED_NOTE: &str =
+    "\n(Additional child session notices truncated; run `massorca agent list`.)";
 
-/// Appends a pending Swarm Board wakeup onto an already waiting wakeup row, keeping size bounded.
-pub(super) fn coalesce_swarm_wakeup(existing_text: &str, new_text: &str) -> String {
+fn coalesce_bounded(existing_text: &str, new_text: &str, truncated_note: &str) -> String {
     let candidate_len = existing_text.len() + 1 + new_text.len();
     if candidate_len <= MAX_COALESCED_WAKEUP_BYTES {
         return format!("{existing_text}\n{new_text}");
     }
-    if existing_text.ends_with(SWARM_WAKEUP_TRUNCATED_NOTE) {
+    if existing_text.ends_with(truncated_note) {
         return existing_text.to_owned();
     }
-    if existing_text.len() + SWARM_WAKEUP_TRUNCATED_NOTE.len() <= MAX_COALESCED_WAKEUP_BYTES {
-        return format!("{existing_text}{SWARM_WAKEUP_TRUNCATED_NOTE}");
+    if existing_text.len() + truncated_note.len() <= MAX_COALESCED_WAKEUP_BYTES {
+        return format!("{existing_text}{truncated_note}");
     }
     existing_text.to_owned()
+}
+
+/// Appends a pending Swarm Board wakeup onto an already waiting wakeup row, keeping size bounded.
+pub(super) fn coalesce_swarm_wakeup(existing_text: &str, new_text: &str) -> String {
+    coalesce_bounded(existing_text, new_text, SWARM_WAKEUP_TRUNCATED_NOTE)
+}
+
+/// Appends a pending child session completion notice onto an already waiting notice row, keeping size bounded.
+pub(super) fn coalesce_child_notice(existing_text: &str, new_text: &str) -> String {
+    coalesce_bounded(existing_text, new_text, CHILD_NOTICE_TRUNCATED_NOTE)
+}
+
+/// Returns `(existing_row_id, merged_text)` when `text` is a coalescible internal notice and `rows` already holds a
+/// waiting internal row of the same kind.
+pub(super) fn coalesce_waiting_internal_notice(
+    rows: &[QueuedPromptRow],
+    internal: bool,
+    text: &str,
+) -> Option<(String, String)> {
+    if is_swarm_board_wakeup(internal, text) {
+        let existing = rows.iter().rev().find(|row| {
+            row.state == QueuedState::Waiting && is_swarm_board_wakeup(row.internal, &row.text)
+        })?;
+        return Some((
+            existing.id.clone(),
+            coalesce_swarm_wakeup(&existing.text, text),
+        ));
+    }
+    if is_child_session_notice(internal, text) {
+        let existing = rows.iter().rev().find(|row| {
+            row.state == QueuedState::Waiting && is_child_session_notice(row.internal, &row.text)
+        })?;
+        return Some((
+            existing.id.clone(),
+            coalesce_child_notice(&existing.text, text),
+        ));
+    }
+    None
 }
 
 /// How many delivered request ids a session remembers (decision 0084).
@@ -2529,5 +2569,247 @@ mod tests {
         assert!(stored[0].text.contains("[Swarm Board #1]"));
         assert!(stored[0].text.contains("[Swarm Board #2]"));
         assert!(!stored[1].internal);
+    }
+
+    #[test]
+    fn queue_list_hides_all_internal_items_and_coalesces_waiting_child_notices() {
+        let (agents, workspace_id, _profile) = service();
+        let session = new_id();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id,
+                    parent_id: None,
+                    title: Some("Child queue".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: Some(massorca_core_store::StoredActivity {
+                        state: "working".to_owned(),
+                        outcome: None,
+                        source: "hook".to_owned(),
+                        at: now_ms(),
+                        seen_at: None,
+                    }),
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-child-q"),
+                false,
+            )
+            .unwrap();
+
+        // Arbitrary internal prompts (not just Swarm Board wakeups) are hidden from queue_list.
+        let generic_internal = agents
+            .queue_internal_prompt(&session, "Internal background reminder", None)
+            .unwrap();
+
+        // Multiple child completion notices coalesce into one waiting internal row without hitting MAX_QUEUED_PROMPTS.
+        let first_notice = agents
+            .queue_internal_prompt(
+                &session,
+                "MassOrca: child session child-0 finished: done. Read its result with massorca agent status child-0 --json, or bring it back with massorca agent bring-back child-0.",
+                None,
+            )
+            .unwrap();
+        assert_ne!(first_notice.id, generic_internal.id);
+        for index in 1..=(MAX_QUEUED_PROMPTS + 5) {
+            let text = format!(
+                "MassOrca: child session child-{index} finished: done. Read its result with massorca agent status child-{index} --json, or bring it back with massorca agent bring-back child-{index}."
+            );
+            let next = agents.queue_internal_prompt(&session, &text, None).unwrap();
+            assert_eq!(
+                next.id, first_notice.id,
+                "waiting child notices must coalesce into one row"
+            );
+        }
+
+        let user = agents
+            .queue_add(&session, "user prompt stays visible", None, false)
+            .unwrap();
+
+        let visible = agents.queue_list(&session).unwrap().items;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, user.id);
+
+        let stored = agents.store().list_queued_prompts(&session).unwrap();
+        assert_eq!(stored.len(), 3, "{stored:?}");
+        assert!(stored[0].internal);
+        assert_eq!(stored[0].text, "Internal background reminder");
+        assert!(stored[1].internal);
+        assert!(stored[1].text.contains("child-0"));
+        assert!(stored[1].text.contains("child-1"));
+        assert!(!stored[2].internal);
+    }
+
+    #[test]
+    fn internal_child_notice_delivers_via_drain_without_user_message_in_journal() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let session = new_id();
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let run = agents.spawn_test_chat_run(
+            &session,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(RecordingAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        let row = AgentSessionRow {
+            id: session.clone(),
+            kind: "claude".to_owned(),
+            workspace_id: workspace,
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+            unlisted: false,
+            side_question_of: None,
+        };
+        agents
+            .store()
+            .insert_agent_session_started(
+                &row,
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state = crate::chat::journal::JournalState::open(agents.store(), &session).unwrap();
+            journals.insert(session.clone(), state);
+        }
+
+        let notice = "MassOrca: child session c-1 finished: done. Read its result with massorca agent status c-1 --json, or bring it back with massorca agent bring-back c-1.";
+        agents
+            .queue_internal_prompt(&session, notice, None)
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if encoded.lock().unwrap().iter().any(|line| line == notice)
+                && agents
+                    .store()
+                    .list_queued_prompts(&session)
+                    .unwrap()
+                    .is_empty()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for internal child notice delivery"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(agents.queue_list(&session).unwrap().items.is_empty());
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !history
+                .items
+                .iter()
+                .any(|item| matches!(item.body, ChatItemBody::UserMessage { .. })),
+            "internal child notice must never insert a UserMessage into parent journal: {:?}",
+            history.items
+        );
+        assert!(
+            history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::Turn(turn) if turn.user_item.is_none()
+            )),
+            "internal child notice must open an internal turn: {:?}",
+            history.items
+        );
+
+        agents.stop_chat_run(&session, true);
     }
 }

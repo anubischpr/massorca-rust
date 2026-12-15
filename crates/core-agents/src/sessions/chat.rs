@@ -2031,8 +2031,45 @@ mod tests {
     #[test]
     fn delegated_child_interrupt_and_acp_cancel_notify_parent_without_breaking_top_level_idle() {
         use massorca_protocol::methods::agents::ActivityState;
-        use std::sync::Arc;
         use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingTestAdapter {
+            inner: crate::chat::TestAdapter,
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingTestAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                self.inner.launch_args(planned)
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                self.inner.encode_prompt(text)
+            }
+
+            fn encode_approval(
+                &mut self,
+                request_id: &str,
+                answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                self.inner.encode_approval(request_id, answer)
+            }
+
+            fn forget_request(&mut self, request_id: &str) {
+                self.inner.forget_request(request_id);
+            }
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                self.inner.encode_interrupt()
+            }
+
+            fn translate(&mut self, line: &str) -> Vec<crate::chat::JournalOp> {
+                self.inner.translate(line)
+            }
+        }
 
         let (agents, workspace_id, _profile) = service();
         let workspace_path = agents
@@ -2106,11 +2143,15 @@ mod tests {
 
         // 1. Top-level session interrupted transitions to Idle (no parent to notify).
         let parent_id = new_id();
+        let parent_encoded = Arc::new(Mutex::new(Vec::new()));
         let _parent_run = insert_chat(
             &parent_id,
             "claude",
             None,
-            Box::<crate::chat::TestAdapter>::default(),
+            Box::new(RecordingTestAdapter {
+                inner: crate::chat::TestAdapter::default(),
+                encoded: Arc::clone(&parent_encoded),
+            }),
         );
         agents.prompt(&parent_id, "top-level task", false).unwrap();
         let interrupted = agents.chat_interrupt(&parent_id).unwrap();
@@ -2137,32 +2178,22 @@ mod tests {
         let noticed = loop {
             let items = agents.store().list_queued_prompts(&parent_id).unwrap();
             if let Some(item) = items.iter().find(|row| {
-                row.text.contains(&child_int_id) && row.text.contains("finished: interrupted.")
+                row.internal
+                    && row.text.contains(&child_int_id)
+                    && row.text.contains("finished: interrupted.")
             }) {
                 break item.text.clone();
             }
-            // If parent drained it already, check delivered requests.
-            if agents.show(&parent_id).unwrap().activity.map(|a| a.state)
-                == Some(ActivityState::Working)
+            if let Some(text) = parent_encoded
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|text| {
+                    text.contains(&child_int_id) && text.contains("finished: interrupted.")
+                })
+                .cloned()
             {
-                let history = agents
-                    .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
-                        session: parent_id.clone(),
-                        before: None,
-                        limit: None,
-                    })
-                    .unwrap();
-                if let Some(text) = history.items.iter().find_map(|item| match &item.body {
-                    ChatItemBody::UserMessage { text, .. }
-                        if text.contains(&child_int_id)
-                            && text.contains("finished: interrupted.") =>
-                    {
-                        Some(text.clone())
-                    }
-                    _ => None,
-                }) {
-                    break text;
-                }
+                break text;
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -2171,6 +2202,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(noticed.contains("finished: interrupted."), "{noticed}");
+        assert!(agents.queue_list(&parent_id).unwrap().items.is_empty());
+        let parent_history = agents
+            .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                session: parent_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !parent_history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::UserMessage { text, .. } if text.contains("MassOrca: child session ")
+            )),
+            "internal child interrupt notice must never insert a UserMessage in parent journal"
+        );
 
         // 3. Delegated Antigravity ACP child cancelled via `stopReason: "cancelled"` notifies parent with `cancelled`.
         let child_acp_id = new_id();
@@ -2208,22 +2254,15 @@ mod tests {
         loop {
             let queued = agents.store().list_queued_prompts(&parent_id).unwrap();
             let in_queue = queued.iter().any(|row| {
-                row.text.contains(&child_acp_id) && row.text.contains("finished: cancelled.")
+                row.internal
+                    && row.text.contains(&child_acp_id)
+                    && row.text.contains("finished: cancelled.")
             });
-            let history = agents
-                .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
-                    session: parent_id.clone(),
-                    before: None,
-                    limit: None,
-                })
-                .unwrap();
-            let in_history = history.items.iter().any(|item| match &item.body {
-                ChatItemBody::UserMessage { text, .. } => {
+            let in_stdin =
+                parent_encoded.lock().unwrap().iter().any(|text| {
                     text.contains(&child_acp_id) && text.contains("finished: cancelled.")
-                }
-                _ => false,
-            });
-            if in_queue || in_history {
+                });
+            if in_queue || in_stdin {
                 break;
             }
             assert!(
@@ -2232,6 +2271,21 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(agents.queue_list(&parent_id).unwrap().items.is_empty());
+        let parent_history = agents
+            .chat_history(&massorca_protocol::methods::chat::ChatHistoryParams {
+                session: parent_id.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !parent_history.items.iter().any(|item| matches!(
+                &item.body,
+                ChatItemBody::UserMessage { text, .. } if text.contains("MassOrca: child session ")
+            )),
+            "internal ACP cancelled notice must never insert a UserMessage in parent journal"
+        );
 
         // 4. Delegated child interrupted by its own parent does NOT enqueue a notice.
         let child_by_parent_id = new_id();
