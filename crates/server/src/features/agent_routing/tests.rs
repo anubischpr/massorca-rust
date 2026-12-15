@@ -1197,3 +1197,175 @@ fn select_teamwork_model_and_effort_calibrates_explicit_kind_and_respects_overri
         (Some("gpt-6.3-astra".to_owned()), Some("low".to_owned()))
     );
 }
+
+#[test]
+fn assess_teamwork_task_profile_prevents_routine_xhigh_escalation_and_calibrates_antigravity() {
+    use massorca_protocol::methods::agents::{AgentModel, ModelSource};
+
+    let agy: KindDecl = KindDecl::from_json(include_str!(
+        "../../../../core-agents/kinds/antigravity.json"
+    ))
+    .expect("antigravity kind");
+    let agy_models = vec![
+        AgentModel {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gemini-4-carbon".into(),
+            label: "Gemini 4 Carbon".into(),
+            default: false,
+            efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gemini-4-hydrogen".into(),
+            label: "Gemini 4 Hydrogen".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+    ];
+
+    // Routine multi-line Teamwork worker task mentioning lint/sql/auth/contract/merge must NOT
+    // escalate to Heavy + xhigh.
+    let routine_worker = super::assess_teamwork_task_profile(
+        "FIX-04a: Fix module contract lint and auth middleware sql query\n\
+         - Update guard helper in modules/core/auth.ts\n\
+         - Run unit tests and prepare clean merge",
+        "worker",
+        false,
+    );
+    assert_eq!(routine_worker.tier(), TaskTier::Balanced);
+    assert_eq!(routine_worker.desired_effort(), "medium");
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, routine_worker, None, None),
+        (Some("gemini-4-neon".to_owned()), Some("medium".to_owned()))
+    );
+
+    // Explorer stays Lightweight + low (picks gemini-4-hydrogen · low on Antigravity).
+    let explorer = super::assess_teamwork_task_profile(
+        "Inspect repository structure, sql schemas, and list modules",
+        "explorer",
+        true,
+    );
+    assert_eq!(explorer.tier(), TaskTier::Lightweight);
+    assert_eq!(explorer.desired_effort(), "low");
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, explorer, None, None),
+        (Some("gemini-4-hydrogen".to_owned()), Some("low".to_owned()))
+    );
+
+    // Auditor / critic / challenger floor at Balanced + medium, never xhigh for routine reviews.
+    for role in ["auditor", "critic", "challenger"] {
+        let profile =
+            super::assess_teamwork_task_profile("Verify milestone tests pass", role, true);
+        assert_eq!(profile.tier(), TaskTier::Balanced, "{role}");
+        assert_eq!(profile.desired_effort(), "medium", "{role}");
+    }
+
+    // Orchestrator and success_auditor escalate to Heavy + high (still NOT xhigh by default).
+    for role in ["orchestrator", "success_auditor"] {
+        let profile =
+            super::assess_teamwork_task_profile("Coordinate milestone delivery", role, true);
+        assert_eq!(profile.tier(), TaskTier::Heavy, "{role}");
+        assert_eq!(profile.desired_effort(), "high", "{role}");
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, &agy_models, profile, None, None),
+            (Some("gemini-4-neon".to_owned()), Some("high".to_owned())),
+            "{role}"
+        );
+    }
+
+    // Only genuinely critical, ambiguous security/deadlock/data-corruption work reaches xhigh.
+    let critical = super::assess_teamwork_task_profile(
+        "Investigate intermittent deadlock and race condition causing data corruption in auth boundary; root cause unknown",
+        "worker",
+        false,
+    );
+    assert_eq!(critical.tier(), TaskTier::Heavy);
+    assert_eq!(critical.desired_effort(), "xhigh");
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_models, critical, None, None),
+        (Some("gemini-4-neon".to_owned()), Some("xhigh".to_owned()))
+    );
+}
+
+#[test]
+fn teamwork_kind_reservation_distributes_concurrent_dispatches_across_frontier_kinds() {
+    let candidates = vec![
+        KindCandidate {
+            kind: "antigravity".to_owned(),
+            account: None,
+        },
+        KindCandidate {
+            kind: "claude".to_owned(),
+            account: None,
+        },
+        KindCandidate {
+            kind: "codex".to_owned(),
+            account: None,
+        },
+    ];
+    let snapshots = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 30.0)],
+        ),
+        usage_ok("claude", HOST_ACCOUNT, vec![win(WindowKind::Session, 30.0)]),
+        usage_ok("codex", HOST_ACCOUNT, vec![win(WindowKind::Session, 30.0)]),
+    ];
+
+    // Simulate 3 concurrent dispatches picking kinds while reservations are held before DB rows exist.
+    let mut held = Vec::new();
+    let mut picked = Vec::new();
+    for _ in 0..3 {
+        let loads = {
+            let guard = super::ACTIVE_DELEGATE_RESERVATIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        let (winner, _) = super::decide_for_kinds_with_profile(
+            &candidates,
+            "antigravity",
+            "claude",
+            &snapshots,
+            NOW,
+            &loads,
+            Some((TaskTier::Balanced, false)),
+        )
+        .expect("route");
+        picked.push(winner.kind.clone());
+        held.push(super::KindReservation::acquire(&winner.kind));
+    }
+    drop(held);
+
+    // Every Frontier kind should get 1 worker instead of piling all 3 onto antigravity.
+    let unique: std::collections::HashSet<&str> = picked.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "concurrent teamwork reservations must distribute across all 3 equal-usage Frontier kinds: {picked:?}"
+    );
+}

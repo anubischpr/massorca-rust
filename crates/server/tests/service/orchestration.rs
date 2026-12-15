@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use massorca_client::{Client, ClientError};
 use massorca_core_store::{OrchestrationChange, OrchestrationDispatchRow, Store, now_ms};
+use massorca_protocol::methods::agents::AgentListParams;
 use massorca_protocol::methods::agents::RunAuth;
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ORCHESTRATION_CHANGED};
 use massorca_protocol::methods::orchestration::{
@@ -16,12 +17,13 @@ use massorca_protocol::methods::orchestration::{
     MessageSendResult, MilestoneCreateParams, MilestoneList, MilestoneListParams,
     MilestoneMutation, MilestoneStatus, MilestoneUpdateParams, OrchestrationMode,
     OrchestrationRole, OrchestrationRun, RequestReceipt, RequestShowParams, RequestState,
-    ResetParams, ResetScope, RotateParams, RotateResult, RunArtifact, RunCreateParams,
-    RunCurrentParams, RunDetails, RunList, RunMutation, RunPhase, RunPhaseParams, RunRef,
-    RunSelector, RunTaskCreateParams, RunTaskList, RunTaskListParams, RunTaskMutation,
+    ResetParams, ResetScope, RotateParams, RotateResult, RunArtifact, RunConfigParams,
+    RunCreateParams, RunCurrentParams, RunDetails, RunList, RunMutation, RunPhase, RunPhaseParams,
+    RunRef, RunSelector, RunTaskCreateParams, RunTaskList, RunTaskListParams, RunTaskMutation,
     RunTaskStatus, RunTaskUpdateParams, RunUseParams, WorkerDoneParams, WorkerDoneResult,
 };
 use massorca_protocol::methods::projects::{ProjectAddParams, ProjectKind};
+use massorca_protocol::methods::workspaces::{LinkOrigin, WorkspaceRef};
 use massorca_protocol::{capabilities, codes};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -2427,6 +2429,433 @@ async fn m2_gate2_guards_retry_circuit_breaker_and_rotate_binding_replacement() 
             .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
             .await;
     }
+    drop(owner);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn teamwork_run_config_hidden_unlisted_workers_session_cleanup_and_worker_wake() {
+    use massorca_protocol::methods::orchestration::TeamworkConfig;
+
+    let home = temp_home();
+    let prof = profile(home.path(), "default");
+    let log_dir = prof.dir().join("tw_v2_logs");
+    let gate_file = prof.dir().join("tw_v2_gate.txt");
+    write_m2_kind(&prof, "orch-tw-v2", &log_dir, &gate_file);
+
+    let repo_a = home.path().join("tw-v2-repo-a");
+    let dir_b = home.path().join("tw-v2-folder-b");
+    super::workspaces::git_repo(&repo_a);
+    std::fs::create_dir_all(&dir_b).expect("dir b");
+
+    let running = start(home.path(), "default").await;
+    let owner = connect(home.path(), "default").await;
+
+    let proj_a = owner
+        .project_add(&ProjectAddParams {
+            path: repo_a.to_string_lossy().into_owned(),
+            name: Some("tw-v2-a".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("proj a");
+    let ws_a = owner
+        .workspace_create(&create_params(&proj_a.id, "ws-a"))
+        .await
+        .expect("ws a");
+
+    let proj_b = owner
+        .project_add(&ProjectAddParams {
+            path: dir_b.to_string_lossy().into_owned(),
+            name: Some("tw-v2-b".to_owned()),
+            kind: Some(ProjectKind::Folder),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("proj b");
+    let ws_b = owner
+        .workspace_create(&create_params(&proj_b.id, "ws-b"))
+        .await
+        .expect("ws b");
+
+    let started_b: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-tw-v2", "workspace": ws_b.id }),
+        )
+        .await
+        .expect("start b");
+    let session_b = started_b["id"].as_str().expect("sid b").to_owned();
+    let log_b = wait_for_session_log(&log_dir, &session_b).await;
+    let token_b = log_b.split('|').nth(1).expect("token b").to_owned();
+    let mut opts_b = client_options();
+    opts_b.auth = Some(RunAuth::new(session_b.clone(), token_b).to_auth());
+    let client_b = Client::connect(&prof, opts_b).await.expect("client b");
+
+    // 1. Create a Teamwork Run and update its config in place via `orchestration.run_config`.
+    let run = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("config-and-cleanup".to_owned()),
+            workspace: Some(ws_a.id.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Balanced),
+            config: Some(TeamworkConfig {
+                max_parallel: 2,
+                verification_command: Some("echo old".to_owned()),
+                auto_dispatch: false,
+                ..Default::default()
+            }),
+            auto_dispatch: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("run create")
+        .run
+        .expect("run row");
+
+    // Cross-project Principal::Run is refused with PERMISSION_RUN_SCOPE.
+    assert_run_scope_refused(
+        client_b
+            .orchestration_run_config(&RunConfigParams {
+                selector: RunSelector {
+                    run: Some(run.id.clone()),
+                    ..Default::default()
+                },
+                verification_command: Some("echo hijacked".to_owned()),
+                ..Default::default()
+            })
+            .await,
+        "run_config cross-project",
+    );
+
+    // Invalid max_parallel == 0 is refused.
+    let zero_err = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            max_parallel: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect_err("max_parallel 0 must be refused");
+    assert_eq!(remote_code(&zero_err), codes::REQUEST_INVALID_PARAMS);
+
+    // Valid partial update succeeds and is idempotent under request_id.
+    let cfg_res = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            max_parallel: Some(4),
+            verification_command: Some("echo updated-check".to_owned()),
+            auto_dispatch: Some(false),
+            request_id: Some("req-cfg-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("run_config update");
+    assert!(!cfg_res.repeated);
+    let updated_run = cfg_res.run.expect("updated run");
+    let updated_cfg = updated_run.config.expect("updated config");
+    assert_eq!(updated_cfg.max_parallel, 4);
+    assert_eq!(
+        updated_cfg.verification_command.as_deref(),
+        Some("echo updated-check")
+    );
+
+    let cfg_repeat = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            max_parallel: Some(4),
+            verification_command: Some("echo updated-check".to_owned()),
+            auto_dispatch: Some(false),
+            request_id: Some("req-cfg-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("run_config repeat");
+    assert!(cfg_repeat.repeated);
+
+    // Clear verification_command in place while keeping max_parallel == 4.
+    let cleared = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            clear_verification_command: true,
+            ..Default::default()
+        })
+        .await
+        .expect("clear verification_command")
+        .run
+        .expect("cleared run")
+        .config
+        .expect("cleared cfg");
+    assert_eq!(cleared.verification_command, None);
+    assert_eq!(cleared.max_parallel, 4);
+
+    // Invalid config combinations (quota_resume_pct > quota_pause_pct or non-positive threshold in full config)
+    // must be refused cleanly.
+    let bad_hysteresis = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            quota_pause_pct: Some(70.0),
+            quota_resume_pct: Some(85.0),
+            ..Default::default()
+        })
+        .await
+        .expect_err("quota_resume_pct > quota_pause_pct must be refused");
+    assert_eq!(remote_code(&bad_hysteresis), codes::REQUEST_INVALID_PARAMS);
+
+    let bad_full = owner
+        .orchestration_run_config(&RunConfigParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            config: Some(TeamworkConfig {
+                stall_threshold_ms: 0,
+                ..TeamworkConfig::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("non-positive stall_threshold_ms in config must be refused");
+    assert_eq!(remote_code(&bad_full), codes::REQUEST_INVALID_PARAMS);
+
+    // 2. Move run to running and dispatch two tasks: verify flat + unlisted + orchestration worktree parent.
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("phase running");
+
+    let task1 = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Task cleanup".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/one.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("task1")
+        .task
+        .expect("task1 row");
+    let task2 = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Task cancel".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/two.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("task2")
+        .task
+        .expect("task2 row");
+
+    let d1 = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: task1.id.clone(),
+            kind: Some("orch-tw-v2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch 1")
+        .dispatch
+        .expect("d1");
+    let d1_sid = d1.session_id.clone().expect("d1 sid");
+    let d1_ws = d1.workspace_id.clone().expect("d1 ws");
+
+    // Flat (`parent_id: None`) AND unlisted (`unlisted: true`) so it does NOT appear in default sidebar list.
+    let listed_default = owner
+        .agent_list_with(&AgentListParams {
+            workspace: None,
+            include_archived: true,
+            include_unlisted: false,
+        })
+        .await
+        .expect("default agent list");
+    assert!(
+        !listed_default.sessions.iter().any(|s| s.id == d1_sid),
+        "teamwork worker session must be hidden from default agent.list"
+    );
+    let listed_all = owner
+        .agent_list_with(&AgentListParams {
+            workspace: None,
+            include_archived: true,
+            include_unlisted: true,
+        })
+        .await
+        .expect("all agent list");
+    let d1_session = listed_all
+        .sessions
+        .iter()
+        .find(|s| s.id == d1_sid)
+        .expect("d1 session present when include_unlisted=true");
+    assert!(d1_session.unlisted);
+    assert!(d1_session.parent_id.is_none());
+
+    // Worker worktree is linked to `ws_a` with `LinkOrigin::Orchestration`.
+    let d1_ws_info = owner
+        .workspace_show(&WorkspaceRef {
+            workspace: d1_ws.clone(),
+        })
+        .await
+        .expect("d1 ws info");
+    assert_eq!(
+        d1_ws_info
+            .parent
+            .as_ref()
+            .map(|p| (p.id.as_str(), p.origin)),
+        Some((ws_a.id.as_str(), LinkOrigin::Orchestration))
+    );
+
+    // Sending a message to the live worker dispatch wakes/delivers cleanly without failing.
+    let wake_msg = owner
+        .orchestration_message_send(&MessageSendParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            recipient: d1.id.clone(),
+            body: "Please verify edge case before finishing".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("message_send to worker");
+    assert_eq!(wake_msg.recipients, vec![d1.id.clone()]);
+
+    // 3. `worker_done` automatically stops the settled worker session.
+    owner
+        .orchestration_worker_done(&WorkerDoneParams {
+            dispatch_id: Some(d1.id.clone()),
+            success: true,
+            summary: Some("all done".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("worker_done d1");
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match owner
+            .call::<_, Value>("agent.show", &json!({ "session": d1_sid }))
+            .await
+        {
+            Ok(show) if show["execution"]["state"] == json!("exited") => break,
+            Err(err) if remote_code(&err) == codes::AGENT_NOT_FOUND => break,
+            Ok(show) => {
+                assert!(
+                    tokio::time::Instant::now() < stop_deadline,
+                    "worker_done must stop worker session: {show}"
+                );
+            }
+            Err(err) => panic!("unexpected show d1 error: {err:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. Cancelling a run marks active worker dispatches cancelled and stops their sessions.
+    let d2 = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: task2.id.clone(),
+            kind: Some("orch-tw-v2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch 2")
+        .dispatch
+        .expect("d2");
+    let d2_sid = d2.session_id.clone().expect("d2 sid");
+
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Cancelled,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("cancel run");
+
+    let after_cancel = owner
+        .orchestration_run_show(&RunRef {
+            run: run.id.clone(),
+        })
+        .await
+        .expect("show after cancel");
+    let d2_after = after_cancel
+        .dispatches
+        .iter()
+        .find(|d| d.id == d2.id)
+        .expect("d2 row");
+    assert_eq!(d2_after.status, DispatchStatus::Cancelled);
+
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match owner
+            .call::<_, Value>("agent.show", &json!({ "session": d2_sid }))
+            .await
+        {
+            Ok(show) if show["execution"]["state"] == json!("exited") => break,
+            Err(err) if remote_code(&err) == codes::AGENT_NOT_FOUND => break,
+            Ok(show) => {
+                assert!(
+                    tokio::time::Instant::now() < cancel_deadline,
+                    "run cancel must stop active worker session: {show}"
+                );
+            }
+            Err(err) => panic!("unexpected show d2 error: {err:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::write(&gate_file, "done").expect("gate file");
+    let _ = owner
+        .call::<_, Value>(
+            "agent.stop",
+            &json!({ "session": session_b, "force": true }),
+        )
+        .await;
+    drop(client_b);
     drop(owner);
     stop(running).await;
 }

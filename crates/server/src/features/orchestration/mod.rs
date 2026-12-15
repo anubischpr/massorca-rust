@@ -97,6 +97,13 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         )?,
         methods.register(
             Owner::Core,
+            orchestration::RUN_CONFIG,
+            teamwork,
+            write,
+            runs::run_config,
+        )?,
+        methods.register(
+            Owner::Core,
             orchestration::TASK_CREATE,
             cap1,
             write,
@@ -806,8 +813,124 @@ pub(super) async fn wake_orchestrator(
     .unwrap_or(false)
 }
 
+/// Wakes live non-orchestrator worker dispatches named in `target_dispatch_ids` via `agent-queue/1`,
+/// falling back to `Agents::prompt` for hookless terminal-only kinds (`AGENT_QUEUE_UNAVAILABLE`) so
+/// Orchestrator directives reach active workers without waiting for manual polling.
+pub(super) async fn wake_dispatch_targets(
+    state: &AppState,
+    run_id: &str,
+    target_dispatch_ids: &[String],
+    text: &str,
+    request_key: &str,
+) -> usize {
+    let single_line: String = text
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ↵ ");
+    let single_line = single_line.replace('\0', "");
+    if single_line.is_empty() || target_dispatch_ids.is_empty() {
+        return 0;
+    }
+
+    let store = state.store.clone();
+    let agents = state.agents.clone();
+    let run_id_owned = run_id.to_owned();
+    let targets: HashSet<String> = target_dispatch_ids.iter().cloned().collect();
+    let request_key = request_key.to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let Ok(live) = store.orchestration_live_dispatches(&run_id_owned) else {
+            return 0;
+        };
+        let mut sessions = Vec::new();
+        let mut seen = HashSet::new();
+        for dispatch in live {
+            if dispatch.role == "orchestrator" || !targets.contains(&dispatch.id) {
+                continue;
+            }
+            if let Some(sid) = dispatch.session_id
+                && seen.insert(sid.clone())
+            {
+                sessions.push(sid);
+            }
+        }
+        let mut delivered = 0usize;
+        for (idx, sid) in sessions.into_iter().enumerate() {
+            let req = format!("{request_key}:w{idx}");
+            match agents.queue_add(&sid, &single_line, Some(&req), true) {
+                Ok(_) => delivered += 1,
+                Err(err) if err.code == codes::AGENT_QUEUE_UNAVAILABLE => {
+                    if agents.prompt(&sid, &single_line, false).is_ok() {
+                        delivered += 1;
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        run_id = %run_id_owned,
+                        session_id = %sid,
+                        code = %err.code,
+                        "worker wake skipped; unread message persists in inbox"
+                    );
+                }
+            }
+        }
+        delivered
+    })
+    .await
+    .unwrap_or(0)
+}
+
+/// Stops a settled Teamwork worker session cleanly without ever cascading to siblings.
+/// When `caller_session_id` matches `session_id`, defers stopping briefly so the worker's CLI receives
+/// its RPC response cleanly.
+pub(super) async fn stop_dispatch_session(
+    state: &AppState,
+    session_id: String,
+    caller_session_id: Option<&str>,
+) {
+    let caller_is_target = caller_session_id == Some(session_id.as_str());
+    let agents = state.agents.clone();
+    if caller_is_target {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = tokio::task::spawn_blocking(move || agents.stop(&session_id, false)).await;
+        });
+    } else {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = agents.stop(&session_id, false);
+        })
+        .await;
+    }
+}
+
+/// Counts live Teamwork dispatches not already accounted for by `agents.active_working_session_kinds()`
+/// so neither starting/unlinked dispatches nor hookless/idle workers are undercounted, while live
+/// sessions already counted by `Agents::active_working_kind_counts()` are never double-counted.
+pub(super) fn effective_dispatch_loads(
+    already_counted_sessions: &HashSet<String>,
+    dispatches: &[OrchestrationDispatchRow],
+) -> HashMap<String, usize> {
+    let mut loads = HashMap::new();
+    for dispatch in dispatches {
+        if dispatch.role == "orchestrator" {
+            continue;
+        }
+        let counted = dispatch
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| already_counted_sessions.contains(sid));
+        if !counted {
+            *loads.entry(dispatch.kind.clone()).or_insert(0) += 1;
+        }
+    }
+    loads
+}
+
 /// Counts only live dispatches without a `session_id` yet so already-started
 /// sessions are not double-counted alongside `Agents::active_working_kind_counts()`.
+#[cfg(test)]
 pub(super) fn unlinked_dispatch_loads(
     dispatches: &[OrchestrationDispatchRow],
 ) -> HashMap<String, usize> {
@@ -860,6 +983,25 @@ mod tests {
         let loads = unlinked_dispatch_loads(&dispatches);
         assert_eq!(loads.get("codex"), Some(&1));
         assert_eq!(loads.get("claude"), Some(&2));
+    }
+
+    #[test]
+    fn effective_dispatch_loads_counts_uncounted_linked_workers_without_double_counting() {
+        let mut orch = sample_dispatch("d-orch", "antigravity", Some("sess-orch"));
+        orch.role = "orchestrator".to_owned();
+        let dispatches = vec![
+            orch,
+            // Linked and already counted in `already_counted_sessions` -> NOT double-counted.
+            sample_dispatch("d-counted", "claude", Some("sess-claude-1")),
+            // Linked but NOT in `already_counted_sessions` (e.g., hookless terminal) -> MUST count.
+            sample_dispatch("d-hookless", "antigravity", Some("sess-agy-1")),
+            // Starting / unlinked -> MUST count.
+            sample_dispatch("d-unlinked", "antigravity", None),
+        ];
+        let counted = HashSet::from(["sess-claude-1".to_owned()]);
+        let loads = effective_dispatch_loads(&counted, &dispatches);
+        assert_eq!(loads.get("claude"), None);
+        assert_eq!(loads.get("antigravity"), Some(&2));
     }
 
     #[test]
