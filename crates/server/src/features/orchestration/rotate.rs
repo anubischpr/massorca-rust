@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use massorca_core_store::{
@@ -179,23 +179,31 @@ pub(super) async fn rotate(
         let old_dispatch_kind = old_orch_dispatch.as_ref().map(|d| d.kind.clone());
         let fallback_kind = old_dispatch_kind.or(old_session_kind);
 
+        let brief = summary.as_deref().unwrap_or(&run.title);
         let (kind, model, effort) = match explicit_kind {
             Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
                 let _ = agents.kinds();
                 agents.declared_kind(&kind_name).map_err(ErrorBody::from)?;
-                (kind_name, explicit_model, explicit_effort)
+                let (model, effort) = agent_routing::select_teamwork_model_and_effort(
+                    agents,
+                    &kind_name,
+                    None,
+                    OrchestrationRole::Orchestrator.as_str(),
+                    brief,
+                    false,
+                    explicit_model.as_deref(),
+                    explicit_effort.as_deref(),
+                );
+                (kind_name, model, effort)
             }
             _ => {
-                let mut batch_loads = HashMap::new();
-                for d in &live_dispatches {
-                    *batch_loads.entry(d.kind.clone()).or_insert(0) += 1;
-                }
+                let batch_loads = super::unlinked_dispatch_loads(&live_dispatches);
                 let routed = agent_routing::route_teamwork_worker(
                     agents,
                     store,
                     run.project_id.as_deref(),
                     OrchestrationRole::Orchestrator.as_str(),
-                    summary.as_deref().unwrap_or(&run.title),
+                    brief,
                     false,
                     fallback_kind.as_deref(),
                     explicit_model.as_deref(),

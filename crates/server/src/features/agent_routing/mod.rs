@@ -271,6 +271,14 @@ impl TaskProfile {
                 || r.eq_ignore_ascii_case("planner")
                 || r.eq_ignore_ascii_case("architect")
         });
+        let success_auditor_role = role.map(str::trim).is_some_and(|r| {
+            r.eq_ignore_ascii_case("success_auditor") || r.eq_ignore_ascii_case("success-auditor")
+        });
+        let audit_review_role = role.map(str::trim).is_some_and(|r| {
+            r.eq_ignore_ascii_case("auditor")
+                || r.eq_ignore_ascii_case("critic")
+                || r.eq_ignore_ascii_case("challenger")
+        });
         let high_complexity_cues = [
             "architecture",
             "arquitectura",
@@ -321,6 +329,7 @@ impl TaskProfile {
             "coordinador del swarm",
         ];
         let complexity = if orchestrator_role
+            || success_auditor_role
             || has_any(&high_complexity_cues)
             || contains_any(&[
                 "root cause",
@@ -333,7 +342,8 @@ impl TaskProfile {
             || multi_clause
         {
             TaskLevel::High
-        } else if error_impact == TaskLevel::Low
+        } else if !audit_review_role
+            && error_impact == TaskLevel::Low
             && !multi_clause
             && (prompt.len() <= 120
                 || (read_only
@@ -919,11 +929,34 @@ pub(crate) fn route_teamwork_worker(
         .iter()
         .find(|c| c.kind == winner.kind)
         .and_then(|c| c.account.as_deref());
-    let (model, effort) = match agents.declared_kind(&winner.kind) {
+    let (model, effort) = select_model_and_effort_for_kind_profile(
+        agents,
+        &winner.kind,
+        winner_account,
+        profile,
+        explicit_model,
+        explicit_effort,
+    );
+    Ok(TeamworkWorkerSelection {
+        kind: winner.kind,
+        model,
+        effort,
+    })
+}
+
+fn select_model_and_effort_for_kind_profile(
+    agents: &Agents,
+    kind: &str,
+    account: Option<&str>,
+    profile: TaskProfile,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    match agents.declared_kind(kind) {
         Ok(decl) => select_model_and_effort_for_agents(
             agents,
             &decl,
-            winner_account,
+            account,
             profile,
             explicit_model,
             explicit_effort,
@@ -932,12 +965,34 @@ pub(crate) fn route_teamwork_worker(
             explicit_model.map(str::to_owned),
             explicit_effort.map(str::to_owned),
         ),
-    };
-    Ok(TeamworkWorkerSelection {
-        kind: winner.kind,
-        model,
-        effort,
-    })
+    }
+}
+
+/// Resolves the calibrated model and effort for a Teamwork dispatch or rotation
+/// even when the caller pinned an explicit `--kind` rather than `"auto"`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "teamwork dispatch and rotation pass explicit role, brief, and overrides together"
+)]
+pub(crate) fn select_teamwork_model_and_effort(
+    agents: &Agents,
+    kind: &str,
+    account: Option<&str>,
+    role: &str,
+    brief: &str,
+    read_only: bool,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let profile = TaskProfile::assess(brief, Some(role), read_only);
+    select_model_and_effort_for_kind_profile(
+        agents,
+        kind,
+        account,
+        profile,
+        explicit_model,
+        explicit_effort,
+    )
 }
 
 /// Shared selector over already-materialized [`AgentKind`] views (used by Swarm routing tests & diagnostics).

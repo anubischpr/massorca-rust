@@ -10,7 +10,7 @@ use massorca_protocol::methods::usage::{
 use super::{
     BotCandidate, KEPT_MS, KindCandidate, STALE_FALLBACK_UTILIZATION_PCT, TaskLevel, TaskProfile,
     TaskTier, decide_for_bots, decide_for_kinds, decide_for_kinds_with_loads,
-    decide_for_kinds_with_profile, select_model_and_effort,
+    decide_for_kinds_with_profile, select_model_and_effort, select_teamwork_model_and_effort,
 };
 
 const NOW: i64 = 1_000_000_000;
@@ -1075,4 +1075,125 @@ fn rigorous_model_ranking_never_picks_gemma4_for_coding_and_respects_agent_tiers
     )
     .expect("gentle-shell still serves as failover when all Frontier agents exceed cutoff");
     assert_eq!(failover_winner.kind, "gentle-shell");
+}
+
+#[test]
+fn teamwork_audit_roles_floor_at_balanced_and_success_auditor_escalates_heavy() {
+    for role in ["auditor", "critic", "challenger"] {
+        let short_audit = TaskProfile::assess("Verify tests", Some(role), true);
+        assert_eq!(
+            short_audit.tier(),
+            TaskTier::Balanced,
+            "role `{role}` must not downgrade to Lightweight on short briefs"
+        );
+        let deep_audit = TaskProfile::assess(
+            "Verify end-to-end security race and root cause in crates/server",
+            Some(role),
+            true,
+        );
+        assert_eq!(deep_audit.tier(), TaskTier::Heavy);
+    }
+
+    for role in ["success_auditor", "success-auditor"] {
+        let signoff = TaskProfile::assess("Final sign off", Some(role), true);
+        assert_eq!(
+            signoff.tier(),
+            TaskTier::Heavy,
+            "role `{role}` must escalate to Heavy"
+        );
+    }
+
+    let lookup = TaskProfile::assess("Find Cargo.toml", Some("explorer"), true);
+    assert_eq!(lookup.tier(), TaskTier::Lightweight);
+}
+
+#[test]
+fn select_teamwork_model_and_effort_calibrates_explicit_kind_and_respects_overrides() {
+    use std::sync::Arc;
+
+    use massorca_core_agents::{
+        Agents, AgentsConfig, BuiltInPackages, KindSettingsStore, SearchEnv, VendorSearch,
+    };
+    use massorca_core_git::Git;
+    use massorca_core_store::Store;
+    use massorca_core_terminal::{
+        ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+    };
+    use massorca_core_workspace::Workspaces;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Store::open_in_memory().expect("in-memory store");
+    let agents = Agents::new(AgentsConfig {
+        store: store.clone(),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
+        workspaces: Arc::new(Workspaces::new(
+            store,
+            Git::with_binary("git"),
+            dir.path().join("workspaces"),
+        )),
+        profile_dir: dir.path().join("profile"),
+        massorca_bin: std::path::PathBuf::from("massorca"),
+        conversations_default: dir.path().join("conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::current()),
+        kind_settings: Some(KindSettingsStore::in_memory()),
+    });
+
+    assert_eq!(
+        select_teamwork_model_and_effort(
+            &agents,
+            "codex",
+            None,
+            "explorer",
+            "Find Cargo.toml",
+            true,
+            None,
+            None,
+        ),
+        (Some("gpt-6-luna".to_owned()), Some("low".to_owned()))
+    );
+    assert_eq!(
+        select_teamwork_model_and_effort(
+            &agents,
+            "codex",
+            None,
+            "auditor",
+            "Verify tests",
+            true,
+            None,
+            None,
+        ),
+        (Some("gpt-6.2-sol".to_owned()), Some("medium".to_owned()))
+    );
+    assert_eq!(
+        select_teamwork_model_and_effort(
+            &agents,
+            "codex",
+            None,
+            "success_auditor",
+            "Final sign off",
+            true,
+            None,
+            None,
+        ),
+        (Some("gpt-6.3-astra".to_owned()), Some("high".to_owned()))
+    );
+    assert_eq!(
+        select_teamwork_model_and_effort(
+            &agents,
+            "codex",
+            None,
+            "worker",
+            "Implement feature",
+            false,
+            Some("gpt-6.3-astra"),
+            Some("low"),
+        ),
+        (Some("gpt-6.3-astra".to_owned()), Some("low".to_owned()))
+    );
 }
