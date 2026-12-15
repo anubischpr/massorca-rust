@@ -19,7 +19,7 @@ use massorca_ui::components::task_list::{TaskItem, TaskListData, TaskStatus};
 use super::agent_models::declared_models;
 use super::chat_transcript::ChatTranscript;
 use super::shell::{Agent, AgentState, SessionRow};
-use crate::service::{Refusal, StoreState};
+use crate::service::{Refusal, StoreState, TeamworkSnapshot};
 
 /// The title of a session the service has no title for and whose workspace is not known.
 const UNTITLED: &str = "Untitled session";
@@ -53,6 +53,7 @@ pub fn top_session_rows(state: &StoreState, keep: impl Fn(&str) -> bool) -> Vec<
             seen_offered: state.agent_seen,
             kinds: &kinds,
             workspace_swarms: Some(&state.workspace_swarms),
+            teamwork_runs: Some(&state.teamwork_runs),
             chat: Some(&state.chat),
         },
         keep,
@@ -69,6 +70,7 @@ pub fn host_session_rows(sessions: &[AgentSession], workspaces: &[Workspace]) ->
             seen_offered: false,
             kinds: &[],
             workspace_swarms: None,
+            teamwork_runs: None,
             chat: None,
         },
         |_| true,
@@ -83,6 +85,7 @@ struct Listed<'a> {
     /// The agent kinds the store lists, with their models, for the names and model labels a row shows.
     kinds: &'a [AgentKind],
     workspace_swarms: Option<&'a BTreeMap<String, WorkspaceSwarmSnapshot>>,
+    teamwork_runs: Option<&'a BTreeMap<String, TeamworkSnapshot>>,
     chat: Option<&'a BTreeMap<String, ChatTranscript>>,
 }
 
@@ -92,6 +95,20 @@ impl Listed<'_> {
     }
 }
 
+fn is_teamwork_dispatch_session(
+    teamwork_runs: Option<&BTreeMap<String, TeamworkSnapshot>>,
+    session_id: &str,
+) -> bool {
+    teamwork_runs.is_some_and(|runs| {
+        runs.values().any(|snapshot| {
+            snapshot
+                .dispatches
+                .iter()
+                .any(|d| d.session_id.as_deref() == Some(session_id))
+        })
+    })
+}
+
 fn rows_of(
     sessions: &[AgentSession],
     listed: Listed<'_>,
@@ -99,7 +116,9 @@ fn rows_of(
 ) -> Vec<SessionRow> {
     let mut ordered: Vec<&AgentSession> = sessions
         .iter()
-        .filter(|session| !session.unlisted)
+        .filter(|session| {
+            !session.unlisted && !is_teamwork_dispatch_session(listed.teamwork_runs, &session.id)
+        })
         .collect();
     ordered.sort_by_key(|session| session.created_at_ms);
     let known: HashSet<&str> = ordered.iter().map(|s| s.id.as_str()).collect();

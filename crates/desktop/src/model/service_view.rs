@@ -19,7 +19,7 @@ use crate::model::marketplace::DEFAULT_AGENT_KEY;
 use crate::service::{ConnectionState, StoreState};
 use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
-use massorca_protocol::methods::workspaces::Workspace;
+use massorca_protocol::methods::workspaces::{LinkOrigin, Workspace};
 
 /// The one host a local service stands for in the tree (A10).
 pub const LOCAL_HOST: &str = "This PC";
@@ -36,7 +36,9 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
             .iter()
             .any(|project| project.id == workspace.project_id)
     };
-    let shown = |workspace: &Workspace| !hidden_team_folder(state, workspace);
+    let shown = |workspace: &Workspace| {
+        !hidden_team_folder(state, workspace) && !hidden_teamwork_workspace(state, workspace)
+    };
     let shown_id = |id: &str| state.workspace(id).is_none_or(&shown);
     let mut projects: Vec<ProjectGroup> =
         state
@@ -77,11 +79,12 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
     // A conversation's folder belongs to the hidden project of the conversations folder, which the service never
     // lists (decision 0092). Any workspace whose project is not listed is one of those: it goes under No project, last.
     let conversations = top_session_rows(state, |id| {
-        state
-            .workspace(id)
-            .is_some_and(|workspace| !listed(workspace))
+        shown_id(id)
+            && state
+                .workspace(id)
+                .is_some_and(|workspace| !listed(workspace))
     });
-    if !conversations.is_empty() || state.workspaces.iter().any(|w| !listed(w)) {
+    if !conversations.is_empty() || state.workspaces.iter().any(|w| !listed(w) && shown(w)) {
         projects.push(ProjectGroup {
             id: NO_PROJECT_LABEL.to_owned(),
             name: NO_PROJECT_LABEL.to_owned(),
@@ -91,9 +94,13 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
             hosts: vec![HostGroup {
                 name: LOCAL_HOST.to_owned(),
                 reach,
-                workspaces: workspace_rows(state.workspaces.iter().filter(|w| !listed(w))),
+                workspaces: workspace_rows(
+                    state.workspaces.iter().filter(|w| !listed(w) && shown(w)),
+                ),
                 sessions: conversations,
-                placeholders: placeholder_rows(state, |workspace| !listed(workspace)),
+                placeholders: placeholder_rows(state, |workspace| {
+                    !listed(workspace) && shown(workspace)
+                }),
             }],
         });
     }
@@ -159,6 +166,36 @@ fn hidden_team_folder(state: &StoreState, workspace: &Workspace) -> bool {
         .iter()
         .flatten()
         .any(|record| record.team.id == workspace.name && record.team.workspaces)
+}
+
+/// Internal Teamwork integration (`tw-int-*`) and temporary worker (`tw-*`) worktrees belong to a Run
+/// and stay hidden from the top-level Workspaces sidebar so they never render as fake parent sessions.
+fn hidden_teamwork_workspace(state: &StoreState, workspace: &Workspace) -> bool {
+    if workspace
+        .parent
+        .as_ref()
+        .is_some_and(|parent| parent.origin == LinkOrigin::Orchestration)
+    {
+        return true;
+    }
+    if workspace
+        .branch
+        .as_deref()
+        .is_some_and(|b| b.starts_with("teamwork/"))
+        && (workspace.name.starts_with("tw-int-") || workspace.name.starts_with("tw-"))
+    {
+        return true;
+    }
+    state.teamwork_runs.values().any(|snapshot| {
+        if snapshot.run.base_workspace_id.as_deref() == Some(workspace.id.as_str()) {
+            return false;
+        }
+        snapshot.run.integration_workspace_id.as_deref() == Some(workspace.id.as_str())
+            || snapshot
+                .dispatches
+                .iter()
+                .any(|d| d.workspace_id.as_deref() == Some(workspace.id.as_str()))
+    })
 }
 
 /// Whether `session` belongs to a Bot Teams team folder or Conference room turn rather than a Workspaces chat.
@@ -1146,6 +1183,146 @@ mod tests {
                 bot_teams_waiting: 0,
                 bot_teams_running: 2,
             }
+        );
+    }
+
+    #[test]
+    fn hidden_teamwork_workspaces_and_unlisted_workers_stay_out_of_sidebar_and_placeholders() {
+        use massorca_protocol::methods::orchestration::{
+            DispatchStatus, OrchestrationMode, OrchestrationRole, OrchestrationRun, RunDispatch,
+            RunPhase,
+        };
+        use massorca_protocol::methods::workspaces::WorkspaceParent;
+
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        state.apply(StoreUpdate::Connection(connected()), now);
+
+        let mut base_ws = workspace("w-base", "p1", "identia", 1);
+        base_ws.branch = Some("main".to_owned());
+
+        // 1) Integration worktree linked with LinkOrigin::Orchestration.
+        let mut int_ws = workspace("w-int", "p1", "tw-int-b3f2e2b9070b", 2);
+        int_ws.branch = Some("teamwork/b3f2e2b9070b".to_owned());
+        int_ws.parent = Some(WorkspaceParent {
+            id: "w-base".to_owned(),
+            origin: LinkOrigin::Orchestration,
+        });
+        // 2) Temporary worker worktree created BEFORE parent link arrives (race window).
+        let mut unlinked_worker_ws = workspace("w-tw-race", "p1", "tw-fix-04a", 3);
+        unlinked_worker_ws.branch = Some("teamwork/b3f2e2b9070b-fix04a".to_owned());
+        // 3) Arbitrary worktree referenced by Teamwork dispatch snapshot without tw-* prefix.
+        let mut snap_worker_ws = workspace("w-snap-disp", "p1", "custom-worker", 4);
+        snap_worker_ws.branch = Some("feat/x".to_owned());
+
+        state.apply(
+            StoreUpdate::Resync {
+                projects: vec![project("p1", "Identia")],
+                workspaces: vec![base_ws.clone()],
+            },
+            now,
+        );
+        state.apply(
+            StoreUpdate::TeamworkRunsResync(vec![crate::service::TeamworkSnapshot {
+                run: OrchestrationRun {
+                    id: "run-1".to_owned(),
+                    title: "Identia Teamwork".to_owned(),
+                    project_id: Some("p1".to_owned()),
+                    base_workspace_id: Some("w-base".to_owned()),
+                    mode: Some(OrchestrationMode::Teamwork),
+                    phase: Some(RunPhase::Running),
+                    pause_reason: None,
+                    integrity_mode: None,
+                    integration_branch: Some("teamwork/b3f2e2b9070b".to_owned()),
+                    integration_workspace_id: Some("w-int".to_owned()),
+                    config: None,
+                    created_at_ms: 1,
+                },
+                milestones: Vec::new(),
+                tasks: Vec::new(),
+                dispatches: vec![
+                    RunDispatch {
+                        id: "disp-1".to_owned(),
+                        run_id: "run-1".to_owned(),
+                        task_id: None,
+                        role: OrchestrationRole::Worker,
+                        session_id: Some("s-worker".to_owned()),
+                        workspace_id: Some("w-snap-disp".to_owned()),
+                        kind: "antigravity".to_owned(),
+                        model: Some("gemini-4-neon".to_owned()),
+                        effort: Some("medium".to_owned()),
+                        branch: Some("teamwork/b3f2e2b9070b-fix04a".to_owned()),
+                        status: DispatchStatus::Running,
+                        attempt: 1,
+                        prompt_path: "PROMPT.md".to_owned(),
+                        summary: None,
+                        error: None,
+                        last_activity_at_ms: Some(10),
+                        started_at_ms: 10,
+                        finished_at_ms: None,
+                    },
+                    // Pre-existing (legacy `unlisted = false`) read-only worker in `base_workspace_id`
+                    // must ALSO stay hidden from the top-level sidebar.
+                    RunDispatch {
+                        id: "disp-legacy-ro".to_owned(),
+                        run_id: "run-1".to_owned(),
+                        task_id: None,
+                        role: OrchestrationRole::Auditor,
+                        session_id: Some("s-legacy-worker".to_owned()),
+                        workspace_id: Some("w-base".to_owned()),
+                        kind: "claude".to_owned(),
+                        model: Some("sonnet".to_owned()),
+                        effort: Some("medium".to_owned()),
+                        branch: None,
+                        status: DispatchStatus::Running,
+                        attempt: 1,
+                        prompt_path: "PROMPT.md".to_owned(),
+                        summary: None,
+                        error: None,
+                        last_activity_at_ms: Some(15),
+                        started_at_ms: 15,
+                        finished_at_ms: None,
+                    },
+                ],
+                gates: Vec::new(),
+                artifacts: Vec::new(),
+                messages: Vec::new(),
+                unread_messages: 0,
+            }]),
+            now,
+        );
+
+        // Live WorkspaceChanged events for internal Teamwork worktrees must NOT add placeholders.
+        state.apply(StoreUpdate::WorkspaceChanged(int_ws), now);
+        state.apply(StoreUpdate::WorkspaceChanged(unlinked_worker_ws), now);
+        state.apply(StoreUpdate::WorkspaceChanged(snap_worker_ws), now);
+
+        // Main listed orchestrator session stays visible; unlisted flat worker and legacy listed
+        // Teamwork dispatch session both stay hidden.
+        let main_session = agent("s-main", "w-base", 10);
+        let mut worker_session = agent("s-worker", "w-snap-disp", 20);
+        worker_session.unlisted = true;
+        worker_session.title = Some("[worker] FIX-04a".to_owned());
+        let mut legacy_worker = agent("s-legacy-worker", "w-base", 25);
+        legacy_worker.unlisted = false;
+        legacy_worker.title = Some("[auditor] LEGACY-0".to_owned());
+        state.apply(
+            StoreUpdate::AgentsResync(vec![main_session, worker_session, legacy_worker]),
+            now,
+        );
+
+        let snapshot = service_snapshot(&state, now);
+        let host = &snapshot.projects[0].hosts[0];
+        assert!(
+            host.placeholders.is_empty(),
+            "internal Teamwork worktrees must never appear as sidebar placeholders: {:?}",
+            host.placeholders
+        );
+        let session_ids: Vec<&str> = host.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            session_ids,
+            vec!["s-main"],
+            "only the listed main session may appear in the sidebar (no Teamwork worktree placeholders or unlisted workers)"
         );
     }
 }
