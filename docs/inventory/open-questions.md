@@ -236,7 +236,7 @@ Ordered by the same judgement as the blocking section. Each item keeps its domai
    - Options: core host (where the repository lives); desktop.
    - Source: [providers-and-trackers.md](providers-and-trackers.md) "Open decisions for the owner" (SCM-29). Related: blocking item 15.
 
-17. **Providers: GitHub login.** Does the first version need one GitHub login, or per-repository account binding?
+17. **Providers: GitHub login.** Does the first version need one GitHub login, or per-repository account binding? **Decided on the owner's behalf, pending review** (plan 2026-12-15 default D6, decision 0262): per-project account binding, chosen from the host's signed-in `gh` accounts and applied per invocation without switching the active account. The owner must confirm.
    - Why it matters: binding adds per-host, per-project account state and gh version gating.
    - Options: one GitHub login; per-repository account binding.
    - Source: [providers-and-trackers.md](providers-and-trackers.md) SCM-02. Related: blocking item 16.
