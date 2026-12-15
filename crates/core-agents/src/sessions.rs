@@ -541,6 +541,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Default)]
+struct SessionStartExtra<'a> {
+    attachments: &'a [String],
+    teamwork_env: Option<&'a BTreeMap<String, String>>,
+}
+
 impl Agents {
     /// The model listings the service keeps (decision 0166).
     pub(crate) fn model_cache(&self) -> &Arc<crate::model_catalog::ModelCache> {
@@ -923,8 +929,10 @@ impl Agents {
             effective_grant,
             RunStart::Terminal,
             None,
-            &[],
-            Some(&teamwork_env),
+            SessionStartExtra {
+                attachments: &[],
+                teamwork_env: Some(&teamwork_env),
+            },
         )
     }
 
@@ -961,7 +969,17 @@ impl Agents {
         fork: Option<&ForkFrom>,
         attachments: &[String],
     ) -> Result<AgentSession, AgentError> {
-        self.start_session_inner(params, parent, grant, run, fork, attachments, None)
+        self.start_session_inner(
+            params,
+            parent,
+            grant,
+            run,
+            fork,
+            SessionStartExtra {
+                attachments,
+                teamwork_env: None,
+            },
+        )
     }
 
     fn start_session_inner(
@@ -971,8 +989,7 @@ impl Agents {
         grant: SecretGrant,
         run: RunStart,
         fork: Option<&ForkFrom>,
-        attachments: &[String],
-        teamwork_env: Option<&BTreeMap<String, String>>,
+        extra: SessionStartExtra<'_>,
     ) -> Result<AgentSession, AgentError> {
         let chat = matches!(run, RunStart::Chat(_));
         // A fork's conversation is a copy of its source's, so it holds what the source holds (decision 0168).
@@ -1001,10 +1018,10 @@ impl Agents {
         let caller_args = standing.args_with(&params.args);
         let mut run_env = standing.env_for(grant, &params.env);
         let mut is_orchestrator_teamwork = false;
-        if let Some(extra) = teamwork_env {
+        if let Some(extra_env) = extra.teamwork_env {
             is_orchestrator_teamwork =
-                extra.get("MASSORCA_ROLE").map(String::as_str) == Some("orchestrator");
-            for (key, value) in extra {
+                extra_env.get("MASSORCA_ROLE").map(String::as_str) == Some("orchestrator");
+            for (key, value) in extra_env {
                 if Self::TEAMWORK_ENV_KEYS.iter().any(|allowed| allowed == key) {
                     run_env.env.insert(key.clone(), value.clone());
                 }
@@ -1090,10 +1107,10 @@ impl Agents {
             error.data = Some(json!({ "session": holder }));
             return Err(error);
         }
-        let files = if attachments.is_empty() {
+        let files = if extra.attachments.is_empty() {
             Vec::new()
         } else {
-            let files = attachments::resolve(Path::new(&workspace.path), attachments)?;
+            let files = attachments::resolve(Path::new(&workspace.path), extra.attachments)?;
             if !chat {
                 attachments::refuse_images(&files, attachments::TERMINAL_IMAGE_REFUSAL)?;
             }

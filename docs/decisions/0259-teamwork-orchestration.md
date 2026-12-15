@@ -47,14 +47,14 @@ Status: accepted, 2026-12-13. Evolves `orchestration/1` ([0190](0190-orchestrati
 - **`G-RO` (Read-Only Mode Lock):** `modes.rs` and `sessions.rs` (`start_session_as`, `set_mode_with_grant`, `resume_at`, and `fork`) lock `read_only: true` sessions to read-only modes (`plan`, `read-only`, `read-only-never`) and refuse transitions into writing modes with `AGENT_MODE_UNAVAILABLE`.
 - **Restart Exclusion:** `Store::is_orchestration_dispatch_session` identifies Teamwork dispatch sessions (`orchestration_dispatches.session_id`), and `Agents::sessions_to_resume_after_restart` skips them so `follow_teamwork` controls recovery strictly by Run phase.
 
-### 4. Database Schemas (`0251` & `0252`)
+### 4. Database Schemas (`0252` & `0253`)
 
 Per ADR 0119, both migrations are standalone `.sql` files in `crates/core-store/migrations/`, leaving `crates/core-store/src/migrations.rs` frozen:
 
-- **`0251-202612131900_orchestration_scope_and_sessions.sql`** (starts with `-- foreign_keys_off`):
+- **`0252-202612131900_orchestration_scope_and_sessions.sql`** (starts with `-- foreign_keys_off`):
   - Adds nullable `project_id` (`REFERENCES projects(id) ON DELETE CASCADE`) and `base_workspace_id` (`REFERENCES workspaces(id) ON DELETE SET NULL`) plus `idx_orchestration_runs_project` to `orchestration_runs`.
   - Rebuilds `orchestration_bindings` with `id TEXT PRIMARY KEY`, nullable unique `terminal_id`, nullable unique `session_id`, and `CHECK(terminal_id IS NOT NULL OR session_id IS NOT NULL)`, migrating existing rows as `'term:' || terminal_id` so both terminal and terminal-less chat Coordinators bind via `bind_terminal` / `bind_session`.
-- **`0252-202612131910_teamwork_orchestration.sql`**:
+- **`0253-202612131910_teamwork_orchestration.sql`**:
   - Extends `orchestration_runs` (`mode`, `phase`, `pause_reason`, `integrity_mode`, `integration_branch`, `integration_workspace_id`, `config_json`) and `orchestration_tasks` (`milestone_id`, `role`, `depends_on_json`, `owned_paths_json`, `attempt_count`, `max_attempts`, `circuit_broken`, `priority`).
   - Creates `orchestration_milestones`, `orchestration_dispatches`, `orchestration_messages` (atomic per-run `seq` allocation inside `TransactionBehavior::Immediate`), `orchestration_gates`, and `orchestration_artifacts`.
 
@@ -70,7 +70,7 @@ Per ADR 0119, both migrations are standalone `.sql` files in `crates/core-store/
 
 ### 6. M0–M3 Scope Boundary
 
-- **In scope (M0–M3):** Security closures (`G4`, `G1`, `G-RO`), migrations `0251`–`0252`, `orchestration/2` + `teamwork/1` protocol/client/server/CLI, flat worker dispatch, `PROMPT.md`, rotation, `follow_teamwork`, `integrate.rs`, bundled `packages/skills/teamwork/SKILL.md`, `/massorca:teamwork` server command interception, `massorca teamwork` CLI, and deterministic `fake_agent` E2E verification (`teamwork_e2e.rs`) for CLI/VPS dogfooding.
+- **In scope (M0–M3):** Security closures (`G4`, `G1`, `G-RO`), migrations `0252`–`0253`, `orchestration/2` + `teamwork/1` protocol/client/server/CLI, flat worker dispatch, `PROMPT.md`, rotation, `follow_teamwork`, `integrate.rs`, bundled `packages/skills/teamwork/SKILL.md`, `/massorca:teamwork` server command interception, `massorca teamwork` CLI, and deterministic `fake_agent` E2E verification (`teamwork_e2e.rs`) for CLI/VPS dogfooding.
 - **Explicitly deferred:** Milestone 4 (Desktop GPUI composer autocomplete and Teamwork panels) and Milestone 5 (Android Companion integration) remain out of scope until Gate M3 passes.
 
 ## Alternatives Considered

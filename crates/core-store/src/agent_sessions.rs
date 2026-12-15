@@ -825,7 +825,7 @@ impl Store {
 
     /// Whether `session_id` belongs to a Teamwork `orchestration_dispatches` row.
     ///
-    /// Returns `Ok(false)` when `orchestration_dispatches` does not yet exist (pre-migration `0252` schemas).
+    /// Returns `Ok(false)` when `orchestration_dispatches` does not yet exist (pre-migration `0253` schemas).
     pub fn is_orchestration_dispatch_session(&self, session_id: &str) -> Result<bool, StoreError> {
         let connection = self.lock();
         let has_table: bool = connection.query_row(
@@ -939,9 +939,9 @@ mod tests {
 
     #[test]
     fn is_orchestration_dispatch_session_handles_missing_and_present_table() {
-        // 1. Pre-0252 databases without `orchestration_dispatches` return Ok(false) cleanly.
-        let pre_0252 = Store::open_in_memory().unwrap();
-        pre_0252
+        // 1. Pre-0253 databases without `orchestration_dispatches` return Ok(false) cleanly.
+        let pre_0253 = Store::open_in_memory().unwrap();
+        pre_0253
             .lock()
             .execute_batch(
                 "DROP TABLE orchestration_messages;
@@ -950,12 +950,12 @@ mod tests {
             )
             .unwrap();
         assert!(
-            !pre_0252
+            !pre_0253
                 .is_orchestration_dispatch_session("sess-1")
                 .unwrap()
         );
 
-        // 2. Post-0252 databases with `orchestration_dispatches` return Ok(true) only for matching `session_id`.
+        // 2. Post-0253 databases with `orchestration_dispatches` return Ok(true) only for matching `session_id`.
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
             id: new_id(),
