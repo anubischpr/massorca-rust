@@ -236,7 +236,7 @@ fn transcript_rows_inner(
     rows
 }
 
-fn is_mid_turn_continuation(body: &wire::ChatItemBody) -> bool {
+fn is_mid_turn_work_step(body: &wire::ChatItemBody) -> bool {
     matches!(
         body,
         wire::ChatItemBody::ToolUse(_)
@@ -244,8 +244,11 @@ fn is_mid_turn_continuation(body: &wire::ChatItemBody) -> bool {
             | wire::ChatItemBody::Diff { .. }
             | wire::ChatItemBody::Subagent { .. }
             | wire::ChatItemBody::Plan { .. }
-            | wire::ChatItemBody::AssistantMessage { .. }
     )
+}
+
+fn is_mid_turn_continuation(body: &wire::ChatItemBody) -> bool {
+    is_mid_turn_work_step(body) || matches!(body, wire::ChatItemBody::AssistantMessage { .. })
 }
 
 fn is_mid_turn_assistant_message(items: &[wire::ChatItem], index: usize) -> bool {
@@ -265,7 +268,7 @@ fn is_mid_turn_assistant_message(items: &[wire::ChatItem], index: usize) -> bool
             },
             None => match &later.body {
                 wire::ChatItemBody::UserMessage { .. } | wire::ChatItemBody::Turn(_) => break,
-                body if is_mid_turn_continuation(body) => return true,
+                body if is_mid_turn_work_step(body) => return true,
                 _ => {}
             },
         }
@@ -3319,7 +3322,7 @@ mod tests {
         assert_eq!(ids(&rows), ["a1", "a1-tl-0", "a1-p-1", "a2-tl-0", "a3"]);
         assert!(matches!(
             &rows[0],
-            TranscriptRow::Thinking { text, streaming: false, .. }
+            TranscriptRow::Prose { text, .. }
                 if text.as_ref() == "Before checklist." && !text.contains("massorca-checklist")
         ));
         assert!(matches!(
@@ -3329,7 +3332,7 @@ mod tests {
         ));
         assert!(matches!(
             &rows[2],
-            TranscriptRow::Thinking { text, streaming: false, .. }
+            TranscriptRow::Prose { text, .. }
                 if text.as_ref() == "After checklist."
         ));
         assert!(matches!(
