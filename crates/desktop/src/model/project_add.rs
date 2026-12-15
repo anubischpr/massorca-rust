@@ -2,7 +2,11 @@
 //! where a refusal shows, and the warning for a folder that is not a Git repository (WS-31). The service
 //! picks the project's name.
 
-use massorca_protocol::methods::projects::{ProjectAddParams, ProjectIcon, ProjectKind};
+use massorca_protocol::methods::hosted_review::HostedReviewSignedIn;
+use massorca_protocol::methods::hosted_services::{GhAccount, GhAccountsStatus, GhRepo};
+use massorca_protocol::methods::projects::{
+    GithubAccountRef, ProjectAddParams, ProjectCloneParams, ProjectIcon, ProjectKind,
+};
 
 use crate::model::workspace_flow::{DialogCopy, DialogKind};
 use crate::service::Refusal;
@@ -28,9 +32,29 @@ pub fn plain_folder_copy() -> DialogCopy {
     }
 }
 
+/// Where the project comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddProjectSource {
+    #[default]
+    Local,
+    GitHub,
+}
+
 /// The form's state: the typed path, where a refusal is shown, and the folder the warning is about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddProjectForm {
+    pub source: AddProjectSource,
+    /// Signed-in `gh` accounts only. Tokens are never part of this state.
+    pub accounts: Vec<GhAccount>,
+    pub accounts_loading: bool,
+    pub accounts_loaded: bool,
+    pub accounts_error: Option<String>,
+    pub account: Option<GithubAccountRef>,
+    pub repo_query: String,
+    pub repos: Vec<GhRepo>,
+    pub repos_loading: bool,
+    pub repos_error: Option<String>,
+    pub repo: Option<GhRepo>,
     pub path: String,
     pub busy: bool,
     /// A refusal about the path, shown under the path field.
@@ -47,20 +71,128 @@ pub struct AddProjectForm {
     pub icon_refusal: Option<String>,
 }
 
+pub fn account_key(account: &GhAccount) -> String {
+    format!("{}/{}", account.host, account.login)
+}
+
 impl AddProjectForm {
     pub fn can_submit(&self) -> bool {
-        !self.busy && !self.path.trim().is_empty()
+        !self.busy
+            && !self.path.trim().is_empty()
+            && match self.source {
+                AddProjectSource::Local => true,
+                AddProjectSource::GitHub => self.account.is_some() && self.repo.is_some(),
+            }
+    }
+
+    pub fn set_source(&mut self, source: AddProjectSource) {
+        self.source = source;
+        self.error = None;
+        self.path_error = None;
+        self.plain_folder = None;
     }
 
     /// The `project.add` params for the typed path and the chosen icon. The name and the kind are left to the service.
     pub fn params(&self) -> Option<ProjectAddParams> {
-        self.can_submit().then(|| ProjectAddParams {
+        (self.source == AddProjectSource::Local && self.can_submit()).then(|| ProjectAddParams {
             icon: self.icon.clone(),
             path: self.path.trim().to_owned(),
             name: None,
             kind: None,
             workspaces_root: None,
         })
+    }
+
+    /// The `project.clone` params for the chosen account, repository, destination, and icon.
+    pub fn clone_params(&self) -> Option<ProjectCloneParams> {
+        (self.source == AddProjectSource::GitHub && self.can_submit()).then(|| ProjectCloneParams {
+            url: self.repo.as_ref().expect("checked above").clone_url.clone(),
+            path: self.path.trim().to_owned(),
+            name: None,
+            workspaces_root: None,
+            icon: self.icon.clone(),
+            account: self.account.clone(),
+        })
+    }
+
+    pub fn begin_accounts(&mut self) {
+        self.accounts_loading = true;
+        self.accounts_error = None;
+    }
+
+    pub fn apply_accounts(&mut self, status: GhAccountsStatus) {
+        self.accounts = status
+            .accounts
+            .into_iter()
+            .filter(|account| account.signed_in == HostedReviewSignedIn::Yes)
+            .collect();
+        self.accounts_loading = false;
+        self.accounts_loaded = true;
+        self.accounts_error = None;
+        if self.account.as_ref().is_some_and(|chosen| {
+            !self
+                .accounts
+                .iter()
+                .any(|account| account.host == chosen.host && account.login == chosen.login)
+        }) {
+            self.account = None;
+            self.repo = None;
+            self.repos.clear();
+            self.repos_loading = false;
+            self.repos_error = None;
+        }
+    }
+
+    pub fn refuse_accounts(&mut self, message: String) {
+        self.accounts_loading = false;
+        self.accounts_error = Some(message);
+    }
+
+    pub fn choose_account(&mut self, key: &str) {
+        self.account = self
+            .accounts
+            .iter()
+            .find(|account| account_key(account) == key)
+            .map(|account| GithubAccountRef {
+                host: account.host.clone(),
+                login: account.login.clone(),
+            });
+        self.repo = None;
+        self.repos.clear();
+        self.repos_loading = false;
+        self.repos_error = None;
+        self.error = None;
+    }
+
+    pub fn set_repo_query(&mut self, query: String) {
+        self.repo_query = query;
+        self.repo = None;
+        self.repos_error = None;
+    }
+
+    pub fn begin_repo_search(&mut self) {
+        self.repos_loading = true;
+        self.repos_error = None;
+    }
+
+    pub fn apply_repos(&mut self, repos: Vec<GhRepo>) {
+        self.repos = repos;
+        self.repos_loading = false;
+        self.repos_error = None;
+    }
+
+    pub fn refuse_repos(&mut self, message: String) {
+        self.repos_loading = false;
+        self.repos_error = Some(message);
+    }
+
+    pub fn choose_repo(&mut self, full_name: &str) {
+        self.repo = self
+            .repos
+            .iter()
+            .find(|repo| repo.full_name == full_name)
+            .cloned();
+        self.error = None;
     }
 
     /// Sends the form: busy until the service answers, with no earlier refusal shown.
@@ -124,6 +256,162 @@ impl AddProjectForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use massorca_protocol::methods::hosted_review::HostedReviewProgram;
+
+    fn github_account(login: &str) -> GhAccount {
+        GhAccount {
+            host: "github.com".into(),
+            login: login.into(),
+            protocol: Some("https".into()),
+            active: false,
+            signed_in: HostedReviewSignedIn::Yes,
+            scopes: Vec::new(),
+        }
+    }
+
+    fn github_repo() -> GhRepo {
+        GhRepo {
+            full_name: "acme/rocket".into(),
+            owner: "acme".into(),
+            name: "rocket".into(),
+            private: false,
+            fork: false,
+            archived: false,
+            description: None,
+            default_branch: Some("main".into()),
+            clone_url: "https://github.com/acme/rocket.git".into(),
+            ssh_url: None,
+            pushed_at: None,
+        }
+    }
+
+    #[test]
+    fn github_clone_requires_an_account_repository_and_destination() {
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            path: "  /repos/rocket  ".into(),
+            ..AddProjectForm::default()
+        };
+        assert!(!form.can_submit());
+        assert!(form.clone_params().is_none());
+
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat")],
+            diagnostic: String::new(),
+        });
+        form.choose_account("github.com/octocat");
+        assert!(!form.can_submit(), "a repository is still required");
+
+        form.apply_repos(vec![github_repo()]);
+        form.choose_repo("acme/rocket");
+        assert!(form.can_submit());
+        let params = form.clone_params().expect("complete GitHub form");
+        assert_eq!(params.url, "https://github.com/acme/rocket.git");
+        assert_eq!(params.path, "/repos/rocket");
+        assert_eq!(
+            params.account,
+            Some(GithubAccountRef {
+                host: "github.com".into(),
+                login: "octocat".into(),
+            })
+        );
+        assert!(form.params().is_none(), "GitHub never uses project.add");
+    }
+
+    #[test]
+    fn github_account_loading_lists_only_signed_in_accounts() {
+        let mut signed_out = github_account("signed-out");
+        signed_out.signed_in = HostedReviewSignedIn::No;
+        let mut form = AddProjectForm::default();
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat"), signed_out],
+            diagnostic: String::new(),
+        });
+        assert_eq!(form.accounts, vec![github_account("octocat")]);
+        assert!(form.accounts_loaded);
+        assert!(!form.accounts_loading);
+    }
+
+    #[test]
+    fn changing_account_or_query_clears_the_previous_repository_choice() {
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            path: "/repos/rocket".into(),
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat"), github_account("hubot")],
+            diagnostic: String::new(),
+        });
+        form.choose_account("github.com/octocat");
+        form.apply_repos(vec![github_repo()]);
+        form.choose_repo("acme/rocket");
+        form.set_repo_query("other".to_owned());
+        assert_eq!(form.repo, None);
+        assert!(!form.can_submit());
+        form.choose_repo("acme/rocket");
+        form.choose_account("github.com/hubot");
+        assert_eq!(form.repo, None);
+        assert!(form.repos.is_empty());
+        assert_eq!(
+            form.repo_query, "other",
+            "the query stays for the new account"
+        );
+    }
+
+    #[test]
+    fn an_account_that_leaves_the_list_frees_the_repo_search_and_keeps_the_query() {
+        let accounts = |logins: &[&str]| GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: logins.iter().map(|login| github_account(login)).collect(),
+            diagnostic: String::new(),
+        };
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(accounts(&["octocat", "hubot"]));
+        form.choose_account("github.com/octocat");
+        form.set_repo_query("rocket".to_owned());
+
+        // A search still on its way is not left Searching once its account leaves the list.
+        form.begin_repo_search();
+        form.apply_accounts(accounts(&["hubot"]));
+        assert_eq!(form.account, None);
+        assert_eq!(form.repo, None);
+        assert!(form.repos.is_empty());
+        assert!(!form.repos_loading, "no stuck Searching state");
+        assert_eq!(form.repos_error, None);
+        assert_eq!(form.repo_query, "rocket", "the visible query stays");
+
+        // A refusal the removed account's search left behind is cleared the same way.
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(accounts(&["octocat", "hubot"]));
+        form.choose_account("github.com/octocat");
+        form.set_repo_query("rocket".to_owned());
+        form.refuse_repos("gh is offline.".to_owned());
+        form.apply_accounts(accounts(&["hubot"]));
+        assert_eq!(
+            form.repos_error, None,
+            "the removed account's refusal is cleared"
+        );
+        assert!(!form.repos_loading);
+        assert_eq!(form.repo_query, "rocket");
+    }
 
     #[test]
     fn an_empty_or_busy_form_cannot_be_sent() {

@@ -168,6 +168,22 @@ pub(crate) enum Command {
         params: ProjectAddParams,
         reply: oneshot::Sender<Result<Project, Refusal>>,
     },
+    CloneProject {
+        params: massorca_protocol::methods::projects::ProjectCloneParams,
+        reply: oneshot::Sender<Result<Project, Refusal>>,
+    },
+    ProjectGithubAccountGet {
+        project: String,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::projects::ProjectGithubAccount, Refusal>,
+        >,
+    },
+    ProjectGithubAccountSet {
+        params: massorca_protocol::methods::projects::ProjectGithubAccountSetParams,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::projects::ProjectGithubAccount, Refusal>,
+        >,
+    },
     UpdateProject {
         params: massorca_protocol::methods::projects::ProjectUpdateParams,
         reply: oneshot::Sender<Result<Project, Refusal>>,
@@ -683,6 +699,31 @@ impl ServiceHandle {
         answer
             .await
             .unwrap_or_else(|_| Err(Refusal::unavailable(BRIDGE_STOPPED)))
+    }
+
+    /// `project.clone`, including the per-project GitHub account chosen for the clone.
+    pub async fn clone_project(
+        &self,
+        params: massorca_protocol::methods::projects::ProjectCloneParams,
+    ) -> Result<Project, Refusal> {
+        self.ask(|reply| Command::CloneProject { params, reply })
+            .await
+    }
+
+    pub async fn project_github_account_get(
+        &self,
+        project: String,
+    ) -> Result<massorca_protocol::methods::projects::ProjectGithubAccount, Refusal> {
+        self.ask(|reply| Command::ProjectGithubAccountGet { project, reply })
+            .await
+    }
+
+    pub async fn project_github_account_set(
+        &self,
+        params: massorca_protocol::methods::projects::ProjectGithubAccountSetParams,
+    ) -> Result<massorca_protocol::methods::projects::ProjectGithubAccount, Refusal> {
+        self.ask(|reply| Command::ProjectGithubAccountSet { params, reply })
+            .await
     }
 
     /// `project.set_base`. A blank base clears it. The project list changes through the resulting event.
@@ -2087,6 +2128,33 @@ fn spawn_call(
                 let _ = reply.send(result);
             });
         }
+        Command::CloneProject { params, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_clone(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectGithubAccountGet { project, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_github_account_get(&ProjectRef { project })
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::ProjectGithubAccountSet { params, reply } => {
+            tokio::spawn(async move {
+                let result = client
+                    .project_github_account_set(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
         Command::SetProjectBase { params, reply } => {
             tokio::spawn(async move {
                 let result = client
@@ -2371,7 +2439,11 @@ fn refuse_while_down(command: Command) {
         Command::WorkspaceArchive { reply, .. } | Command::WorkspacePin { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
-        Command::AddProject { reply, .. } => {
+        Command::AddProject { reply, .. } | Command::CloneProject { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::ProjectGithubAccountGet { reply, .. }
+        | Command::ProjectGithubAccountSet { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::UpdateProject { reply, .. } => {

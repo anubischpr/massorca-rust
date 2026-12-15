@@ -1,15 +1,24 @@
 //! The "Edit project" modal: rename, icon picker (Lucide or PNG upload), local or paired-host
-//! additional folders, per-project Marketplace component toggles, and Delete project.
+//! additional folders, the per-project GitHub account, per-project Marketplace component
+//! toggles, and Delete project.
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Focusable, SharedString, Subscription,
     WeakEntity, Window, div, prelude::*, px,
 };
-use massorca_protocol::methods::projects::{ProjectComponentKind, ProjectFolder, ProjectIcon};
+use massorca_protocol::methods::hosted_review::HostedReviewSignedIn;
+use massorca_protocol::methods::hosted_services::{GhAccount, GhAccountsStatus};
+use massorca_protocol::methods::projects::{
+    GithubAccountRef, ProjectComponentKind, ProjectFolder, ProjectGithubAccount,
+    ProjectGithubAccountSetParams, ProjectIcon,
+};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogWidth};
 use massorca_ui::components::icon_button::IconButton;
+use massorca_ui::components::picker::{
+    PickerEvent, PickerItem, PickerState, PickerStatus, PickerView,
+};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::project_icon_popover::{ProjectIconChoice, ProjectIconControl};
 use massorca_ui::components::select::{SelectEvent, SelectView};
@@ -29,6 +38,31 @@ use crate::model::project_edit::{ProjectComponentEntry, ProjectEditForm};
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::workspace_flow::{DialogCopy, DialogKind};
 
+/// The clear choice of the GitHub account picker (SW-10): the project keeps no account, and
+/// operations use whatever `git` and `gh` would use on their own (decision 0262).
+const NO_GITHUB_ACCOUNT: &str = "edit-project-no-github-account";
+
+/// The per-project GitHub account of the "Edit project" modal (SW-10): the account the project
+/// keeps, the signed-in `gh` accounts that can replace it, and the flags of their loads. It
+/// never holds a token; the accounts are names and hosts only (decision 0262).
+#[derive(Debug, Default)]
+pub(super) struct ProjectGithubState {
+    /// The project's account, from `project.github_account.get`.
+    pub current: Option<GithubAccountRef>,
+    /// The host's signed-in `gh` accounts, from `marketplace.service.gh_accounts`.
+    pub accounts: Vec<GhAccount>,
+    /// Whether `project.github_account.get` is still on its way.
+    pub current_loading: bool,
+    /// Whether `marketplace.service.gh_accounts` is still on its way.
+    pub accounts_loading: bool,
+    /// Whether the account-list load failed; a later current-account answer must not clear it.
+    pub accounts_failed: bool,
+    /// Whether a `project.github_account.set` is in flight.
+    pub busy: bool,
+    /// The last refusal, shown inline until the next choice or retry.
+    pub error: Option<String>,
+}
+
 /// The "Edit project" modal state held by [`Shell`].
 #[derive(Debug)]
 pub(super) struct ProjectEditDialog {
@@ -38,6 +72,11 @@ pub(super) struct ProjectEditDialog {
     pub folder_label: Entity<TextField>,
     pub host_select: Entity<SelectView>,
     pub host_options: Vec<Option<String>>,
+    /// The GitHub account row's state (SW-10).
+    pub github: ProjectGithubState,
+    /// The GitHub account picker: the signed-in `gh` accounts, the kept account when the host
+    /// does not list it, and the clear row.
+    pub github_account: Entity<PickerView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -98,6 +137,18 @@ impl Shell {
                 .selected(Some(0))
                 .layer(OverlayLayer::Dialog)
         });
+        let github_account = cx.new(|cx| {
+            PickerView::new(
+                "edit-project-github-account",
+                "GitHub account",
+                "Loading the GitHub account…",
+                PickerState::new("accounts", Vec::new()),
+                cx,
+            )
+            .layer(OverlayLayer::Dialog)
+            .searchable(false)
+            .trigger_selector("edit-project-github-account")
+        });
 
         let focus = name.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -136,6 +187,17 @@ impl Shell {
                 shell.select_edit_project_folder_host(*index, cx);
             },
         );
+        let sub_github_account = cx.subscribe_in(
+            &github_account,
+            window,
+            |shell, _, event: &PickerEvent, _, cx| match event {
+                PickerEvent::Chosen(key) => {
+                    shell.choose_edit_project_github_account(key.as_ref(), cx)
+                }
+                PickerEvent::Retry => shell.retry_edit_project_github_accounts(cx),
+                _ => {}
+            },
+        );
 
         self.project_edit = Some(ProjectEditDialog {
             form,
@@ -144,15 +206,31 @@ impl Shell {
             folder_label,
             host_select,
             host_options,
-            _subscriptions: vec![sub_name, sub_folder_path, sub_folder_label, sub_host],
+            github: ProjectGithubState {
+                current_loading: true,
+                accounts_loading: true,
+                ..ProjectGithubState::default()
+            },
+            github_account,
+            _subscriptions: vec![
+                sub_name,
+                sub_folder_path,
+                sub_folder_label,
+                sub_host,
+                sub_github_account,
+            ],
         });
         cx.notify();
+        self.sync_edit_project_github_picker(PickerStatus::Loading, cx);
 
         let Some(service) = self.service.clone() else {
             if let Some(dialog) = self.project_edit.as_mut() {
                 dialog.form.folders_loading = false;
                 dialog.form.components_loading = false;
+                dialog.github.current_loading = false;
+                dialog.github.accounts_loading = false;
             }
+            self.sync_edit_project_github_picker(PickerStatus::Ready, cx);
             return;
         };
         let project_for_folders = project.id.clone();
@@ -167,6 +245,18 @@ impl Shell {
         })
         .detach();
 
+        let project_for_github = project.id.clone();
+        let service_github = service.clone();
+        cx.spawn(async move |this, cx| {
+            let result = service_github
+                .project_github_account_get(project_for_github.clone())
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_load_project_github_account(&project_for_github, result, cx);
+            });
+        })
+        .detach();
+
         let project_for_components = project.id;
         cx.spawn(async move |this, cx| {
             let result = service
@@ -177,6 +267,230 @@ impl Shell {
             });
         })
         .detach();
+
+        self.load_edit_project_github_accounts(cx);
+    }
+
+    /// Reads the host's signed-in `gh` accounts for the account picker (SW-10). Tokens stay in
+    /// the service; the answer holds names and hosts only. The account load and its retry share
+    /// this one path.
+    fn load_edit_project_github_accounts(&mut self, cx: &mut Context<Self>) {
+        let (Some(service), Some(dialog)) = (self.service.clone(), self.project_edit.as_mut())
+        else {
+            return;
+        };
+        if dialog.github.busy {
+            return;
+        }
+        let project_id = dialog.form.project_id.clone();
+        dialog.github.accounts_loading = true;
+        dialog.github.accounts_failed = false;
+        dialog.github.error = None;
+        dialog.github_account.update(cx, |picker, cx| {
+            picker.set_status(PickerStatus::Loading, cx)
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service.gh_accounts(None, false).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_load_edit_github_accounts(&project_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Retry in the account picker's error state: reads the accounts again (SW-10).
+    fn retry_edit_project_github_accounts(&mut self, cx: &mut Context<Self>) {
+        self.load_edit_project_github_accounts(cx);
+    }
+
+    /// The account the project keeps, once `project.github_account.get` answers (SW-10). A closed
+    /// dialog or another project's answer is dropped.
+    fn finish_load_project_github_account(
+        &mut self,
+        project_id: &str,
+        result: Result<ProjectGithubAccount, crate::service::Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.project_edit.as_mut() else {
+            return;
+        };
+        if dialog.form.project_id != project_id {
+            return;
+        }
+        match result {
+            Ok(account) => {
+                dialog.github.current = account.account;
+                dialog.github.current_loading = false;
+            }
+            Err(refusal) => {
+                dialog.github.current_loading = false;
+                dialog.github.error = Some(refusal.message());
+            }
+        }
+        let status = if dialog.github.accounts_loading {
+            PickerStatus::Loading
+        } else if dialog.github.accounts_failed {
+            PickerStatus::Error
+        } else {
+            PickerStatus::Ready
+        };
+        self.sync_edit_project_github_picker(status, cx);
+    }
+
+    /// The signed-in `gh` accounts, once `marketplace.service.gh_accounts` answers (SW-10). Only
+    /// the signed-in ones are kept; a closed dialog or another project's answer is dropped.
+    fn finish_load_edit_github_accounts(
+        &mut self,
+        project_id: &str,
+        result: Result<GhAccountsStatus, crate::service::Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let status = {
+            let Some(dialog) = self.project_edit.as_mut() else {
+                return;
+            };
+            if dialog.form.project_id != project_id {
+                return;
+            }
+            match result {
+                Ok(list) => {
+                    dialog.github.accounts = list
+                        .accounts
+                        .into_iter()
+                        .filter(|account| account.signed_in == HostedReviewSignedIn::Yes)
+                        .collect();
+                    dialog.github.accounts_loading = false;
+                    dialog.github.accounts_failed = false;
+                    if dialog.github.current_loading || dialog.github.busy {
+                        PickerStatus::Loading
+                    } else {
+                        PickerStatus::Ready
+                    }
+                }
+                Err(refusal) => {
+                    dialog.github.accounts_loading = false;
+                    dialog.github.accounts_failed = true;
+                    dialog.github.error = Some(refusal.message());
+                    PickerStatus::Error
+                }
+            }
+        };
+        self.sync_edit_project_github_picker(status, cx);
+    }
+
+    /// A chosen account (SW-10): the picker already shows the choice, and `project.github_account.set`
+    /// saves it — `NO_GITHUB_ACCOUNT` clears the account. Until the answer the picker is disabled
+    /// and saving; on a refusal the saved account stays and the picker's selection returns to it.
+    fn choose_edit_project_github_account(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (Some(service), Some(dialog)) = (self.service.clone(), self.project_edit.as_mut())
+        else {
+            return;
+        };
+        if dialog.github.busy || dialog.github.current_loading || dialog.github.accounts_loading {
+            return;
+        }
+        let account = if key == NO_GITHUB_ACCOUNT {
+            None
+        } else {
+            let Some((host, login)) = key.split_once('/') else {
+                return;
+            };
+            Some(GithubAccountRef {
+                host: host.to_owned(),
+                login: login.to_owned(),
+            })
+        };
+        let project_id = dialog.form.project_id.clone();
+        dialog.github.busy = true;
+        dialog.github.error = None;
+        dialog.github_account.update(cx, |picker, cx| {
+            picker.set_disabled(true, Some(SharedString::from("Saving…")), cx);
+            picker.set_status(PickerStatus::Loading, cx);
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = service
+                .project_github_account_set(ProjectGithubAccountSetParams {
+                    project: project_id.clone(),
+                    account,
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_set_edit_project_github_account(&project_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The answer of `project.github_account.set` (SW-10): `Ok` keeps the saved account, `Err`
+    /// keeps the one before and shows the refusal inline. A closed dialog or another project's
+    /// answer is dropped.
+    fn finish_set_edit_project_github_account(
+        &mut self,
+        project_id: &str,
+        result: Result<ProjectGithubAccount, crate::service::Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let status = {
+            let Some(dialog) = self.project_edit.as_mut() else {
+                return;
+            };
+            if dialog.form.project_id != project_id {
+                return;
+            }
+            dialog.github.busy = false;
+            match result {
+                Ok(account) => {
+                    dialog.github.current = account.account;
+                    dialog.github.error = None;
+                }
+                Err(refusal) => {
+                    // The saved account stays; the sync below restores the picker's selection to it.
+                    dialog.github.error = Some(refusal.message());
+                }
+            }
+            if dialog.github.current_loading || dialog.github.accounts_loading {
+                PickerStatus::Loading
+            } else if dialog.github.accounts_failed {
+                PickerStatus::Error
+            } else {
+                PickerStatus::Ready
+            }
+        };
+        self.sync_edit_project_github_picker(status, cx);
+    }
+
+    /// Refreshes the GitHub account picker from the dialog's state after each load and set (SW-10):
+    /// the items (the signed-in accounts, the kept account when the host does not list it, and the
+    /// clear row), the selection (the kept account, or the clear row), the status, and the busy
+    /// state.
+    fn sync_edit_project_github_picker(&mut self, status: PickerStatus, cx: &mut Context<Self>) {
+        let Some(dialog) = self.project_edit.as_mut() else {
+            return;
+        };
+        let items = edit_github_picker_items(&dialog.github);
+        let selected = if dialog.github.current_loading || dialog.github.accounts_loading {
+            None
+        } else {
+            Some(edit_github_selected_key(&dialog.github))
+        };
+        let busy = dialog.github.busy;
+        let loading = dialog.github.current_loading || dialog.github.accounts_loading;
+        let reason = if busy {
+            Some(SharedString::from("Saving…"))
+        } else if loading {
+            Some(SharedString::from("Loading…"))
+        } else {
+            None
+        };
+        dialog.github_account.update(cx, |picker, cx| {
+            picker.set_items(items, cx);
+            picker.set_status(status, cx);
+            picker.set_selected(selected.as_deref(), cx);
+            picker.set_disabled(busy || loading, reason, cx);
+        });
+        cx.notify();
     }
 
     fn sync_edit_project_fields(&mut self, cx: &mut Context<Self>) {
@@ -589,6 +903,7 @@ fn edit_project_body(
         .child(icon_control)
         .child(div().flex_1().min_w_0().child(dialog.name.clone()));
 
+    let github_section = github_account_section(dialog, &theme);
     let folders_section = folders_section(dialog, shell, &theme);
     let components_section = components_section(form, shell, &theme);
 
@@ -597,9 +912,107 @@ fn edit_project_body(
         .flex_col()
         .gap(px(SPACE_3))
         .child(identity_row)
+        .child(github_section)
         .child(folders_section)
         .child(components_section)
         .into_any_element()
+}
+
+/// The GitHub account row of the "Edit project" modal (SW-10): the account the project keeps,
+/// chosen from the host's signed-in `gh` accounts, with a clear choice.
+fn github_account_section(dialog: &ProjectEditDialog, theme: &massorca_ui::Theme) -> AnyElement {
+    let github = &dialog.github;
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .child(section_heading("GITHUB ACCOUNT", theme))
+        .child(dialog.github_account.clone());
+
+    if github.busy {
+        section = section.child(
+            div()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.text.tertiary)
+                .child("Saving…"),
+        );
+    } else if github.current_loading {
+        section = section.child(
+            div()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.text.tertiary)
+                .child("Loading the project's GitHub account…"),
+        );
+    }
+    if github.accounts_loading {
+        section = section.child(
+            div()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.text.tertiary)
+                .child("Loading GitHub accounts…"),
+        );
+    }
+
+    if let Some(error) = &github.error {
+        section = section.child(
+            div()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.status.danger_fg)
+                .child(error.clone()),
+        );
+    }
+
+    section.into_any_element()
+}
+
+/// The key of a GitHub account in the edit-project picker: `host/login`, such as
+/// `github.com/octocat`.
+fn github_account_key(host: &str, login: &str) -> String {
+    format!("{host}/{login}")
+}
+
+fn github_account_picker_item(key: &str, login: &str, host: &str) -> PickerItem {
+    PickerItem::new(key, format!("{login} ({host})"))
+}
+
+/// The picker's rows (SW-10): the kept account when the host does not list it, the signed-in
+/// accounts, and the clear row last.
+fn edit_github_picker_items(github: &ProjectGithubState) -> Vec<PickerItem> {
+    let mut items: Vec<PickerItem> = Vec::new();
+    if let Some(current) = &github.current {
+        let key = github_account_key(&current.host, &current.login);
+        if !github
+            .accounts
+            .iter()
+            .any(|account| github_account_key(&account.host, &account.login) == key)
+        {
+            items.push(github_account_picker_item(
+                &key,
+                &current.login,
+                &current.host,
+            ));
+        }
+    }
+    for account in &github.accounts {
+        items.push(github_account_picker_item(
+            &github_account_key(&account.host, &account.login),
+            &account.login,
+            &account.host,
+        ));
+    }
+    items.push(PickerItem::new(
+        NO_GITHUB_ACCOUNT,
+        "No GitHub account / host default",
+    ));
+    items
+}
+
+/// The picker's selection (SW-10): the kept account, or the clear row when the project keeps none.
+fn edit_github_selected_key(github: &ProjectGithubState) -> String {
+    match &github.current {
+        Some(account) => github_account_key(&account.host, &account.login),
+        None => NO_GITHUB_ACCOUNT.to_owned(),
+    }
 }
 
 fn folders_section(
@@ -918,15 +1331,239 @@ fn section_heading(label: &'static str, theme: &massorca_ui::Theme) -> AnyElemen
 #[cfg(test)]
 mod tests {
     use gpui::{ClipboardItem, TestAppContext};
+    use massorca_protocol::methods::hosted_review::{HostedReviewProgram, HostedReviewSignedIn};
+    use massorca_protocol::methods::hosted_services::{GhAccount, GhAccountsStatus};
     use massorca_protocol::methods::projects::{
-        ProjectComponentKind, ProjectComponentOverride, ProjectComponentOverrideList,
-        ProjectFolder, ProjectFolderList, ProjectIcon,
+        GithubAccountRef, ProjectComponentKind, ProjectComponentOverride,
+        ProjectComponentOverrideList, ProjectFolder, ProjectFolderList, ProjectGithubAccount,
+        ProjectIcon,
     };
+    use massorca_ui::components::picker::PickerEvent;
 
     use super::super::service_tests::{click, draw, rig};
     use super::super::workspace_dialogs::{MenuTarget, ProjectContextAction};
-    use crate::service::Command;
     use crate::service::fixtures::project;
+    use crate::service::{Command, Refusal, ServicesCommand};
+
+    fn edit_github_account(login: &str) -> GhAccount {
+        GhAccount {
+            host: "github.com".into(),
+            login: login.into(),
+            protocol: Some("https".into()),
+            active: false,
+            signed_in: HostedReviewSignedIn::Yes,
+            scopes: Vec::new(),
+        }
+    }
+
+    #[gpui::test]
+    fn edit_project_github_account_loads_changes_clears_and_restores_on_error(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        let mut saw_get = false;
+        let mut saw_accounts = false;
+        while !(saw_get && saw_accounts) {
+            match rig.script.next() {
+                Some(Command::ProjectGithubAccountGet { project, reply }) => {
+                    assert_eq!(project, "p1");
+                    let _ = reply.send(Ok(ProjectGithubAccount {
+                        project: "p1".into(),
+                        account: Some(GithubAccountRef {
+                            host: "github.com".into(),
+                            login: "octocat".into(),
+                        }),
+                    }));
+                    saw_get = true;
+                }
+                Some(Command::HostedServices {
+                    host: None,
+                    command: ServicesCommand::GhAccounts { reply, .. },
+                }) => {
+                    let _ = reply.send(Ok(GhAccountsStatus {
+                        program: HostedReviewProgram::Found,
+                        version: None,
+                        signed_in: HostedReviewSignedIn::Yes,
+                        accounts: vec![
+                            edit_github_account("octocat"),
+                            edit_github_account("hubot"),
+                        ],
+                        diagnostic: String::new(),
+                    }));
+                    saw_accounts = true;
+                }
+                Some(_) => {}
+                None => panic!("expected GitHub account loads"),
+            }
+        }
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("edit-project-github-account").is_some());
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert_eq!(
+                dialog.github.current.as_ref().map(|a| a.login.as_str()),
+                Some("octocat")
+            );
+            assert_eq!(dialog.github.accounts.len(), 2);
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen("github.com/hubot".into()));
+            });
+        });
+        cx.run_until_parked();
+        match rig.script.next() {
+            Some(Command::ProjectGithubAccountSet { params, reply }) => {
+                assert_eq!(params.project, "p1");
+                assert_eq!(
+                    params.account.as_ref().map(|a| a.login.as_str()),
+                    Some("hubot")
+                );
+                let _ = reply.send(Ok(ProjectGithubAccount {
+                    project: "p1".into(),
+                    account: params.account,
+                }));
+            }
+            _ => panic!("expected account change"),
+        }
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert_eq!(
+                dialog.github.current.as_ref().map(|a| a.login.as_str()),
+                Some("hubot")
+            );
+        });
+
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen(super::NO_GITHUB_ACCOUNT.into()));
+            });
+        });
+        cx.run_until_parked();
+        match rig.script.next() {
+            Some(Command::ProjectGithubAccountSet { params, reply }) => {
+                assert_eq!(params.account, None);
+                let _ = reply.send(Ok(ProjectGithubAccount {
+                    project: "p1".into(),
+                    account: None,
+                }));
+            }
+            _ => panic!("expected account clear"),
+        }
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen("github.com/octocat".into()));
+            });
+        });
+        cx.run_until_parked();
+        match rig.script.next() {
+            Some(Command::ProjectGithubAccountSet { reply, .. }) => {
+                let _ = reply.send(Err(Refusal::unavailable("Could not update the account.")));
+            }
+            _ => panic!("expected account change that fails"),
+        }
+        cx.run_until_parked();
+        draw(cx);
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert_eq!(
+                dialog.github.current, None,
+                "failed set keeps the saved value"
+            );
+            assert_eq!(
+                dialog.github.error.as_deref(),
+                Some("Could not update the account.")
+            );
+            assert!(!dialog.github.busy);
+        });
+    }
+
+    #[gpui::test]
+    fn edit_project_github_account_loads_keep_the_picker_disabled_until_ready(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        // While the account and its list are still loading, the trigger cannot open the picker.
+        click(cx, "edit-project-github-account");
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(dialog.github.current_loading);
+            assert!(dialog.github.accounts_loading);
+            assert!(
+                !dialog.github_account.read(cx).is_open(),
+                "the picker stays disabled while its loads are out"
+            );
+        });
+
+        // A choice that arrives anyway is not saved: no project.github_account.set is sent.
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen("github.com/octocat".into()));
+            });
+        });
+        cx.run_until_parked();
+        let mut account_get = None;
+        let mut accounts = None;
+        while let Some(command) = rig.script.next() {
+            match command {
+                Command::ProjectGithubAccountSet { .. } => {
+                    panic!("a load-time choice must not be saved")
+                }
+                Command::ProjectGithubAccountGet { reply, .. } => account_get = Some(reply),
+                Command::HostedServices {
+                    command: ServicesCommand::GhAccounts { reply, .. },
+                    ..
+                } => accounts = Some(reply),
+                _ => {}
+            }
+        }
+
+        // Once both loads answer, the picker is ready and opens again.
+        let _ = account_get
+            .expect("the project's account is loaded")
+            .send(Ok(ProjectGithubAccount {
+                project: "p1".into(),
+                account: None,
+            }));
+        let _ = accounts
+            .expect("the host's accounts are loaded")
+            .send(Ok(GhAccountsStatus {
+                program: HostedReviewProgram::Found,
+                version: None,
+                signed_in: HostedReviewSignedIn::Yes,
+                accounts: vec![edit_github_account("octocat")],
+                diagnostic: String::new(),
+            }));
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "edit-project-github-account");
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(
+                dialog.github_account.read(cx).is_open(),
+                "the picker is enabled once its loads have answered"
+            );
+        });
+    }
 
     #[gpui::test]
     fn sidebar_new_project_button_opens_add_project_dialog(cx: &mut TestAppContext) {
@@ -938,6 +1575,31 @@ mod tests {
                 "clicking + New Project opens Add a project"
             );
         });
+    }
+
+    #[gpui::test]
+    fn project_context_new_session_preselects_the_project(cx: &mut TestAppContext) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_context_menu("p1".to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+        rig.shell.update_in(cx, |shell, window, cx| {
+            let open = shell.dialogs.menu.take().expect("project context menu");
+            shell.menu_chosen_for_test(open.target, 0, window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(
+            rig.shell
+                .read_with(cx, |shell, _| shell.home_project.clone()),
+            Some(super::super::ProjectChoice::Project("p1".to_owned()))
+        );
+        assert!(
+            cx.debug_bounds("home-start-column").is_some(),
+            "the same create screen as + Create opens"
+        );
     }
 
     #[gpui::test]
@@ -961,6 +1623,7 @@ mod tests {
                     assert_eq!(
                         rows,
                         &vec![
+                            Some(ProjectContextAction::NewSession),
                             Some(ProjectContextAction::CopyName),
                             Some(ProjectContextAction::Edit),
                             Some(ProjectContextAction::ShowInExplorer),
@@ -977,7 +1640,7 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("stale".to_owned()));
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 0, window, cx);
+                shell.menu_chosen_for_test(open.target, 1, window, cx);
             }
         });
         assert_eq!(
@@ -994,7 +1657,7 @@ mod tests {
         cx.run_until_parked();
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 1, window, cx);
+                shell.menu_chosen_for_test(open.target, 2, window, cx);
             }
         });
         cx.run_until_parked();
@@ -1090,7 +1753,7 @@ mod tests {
         cx.run_until_parked();
         rig.shell.update_in(cx, |shell, window, cx| {
             if let Some(open) = shell.dialogs.menu.take() {
-                shell.menu_chosen_for_test(open.target, 4, window, cx);
+                shell.menu_chosen_for_test(open.target, 5, window, cx);
             }
         });
         rig.shell.read_with(cx, |shell, _| {
