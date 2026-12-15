@@ -952,3 +952,159 @@ async fn update_rename_folders_and_component_overrides_persist_and_publish_event
 
     stop(running).await;
 }
+
+// SW-04 (decision 0262): the host `gh` account of a project. These tests never reach `gh`: they keep and read the
+// account, and check that a malformed account is refused before any tool runs.
+
+fn github_account(host: &str, login: &str) -> projects::GithubAccountRef {
+    projects::GithubAccountRef {
+        host: host.to_owned(),
+        login: login.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_project_github_account_is_kept_read_and_cleared_without_running_gh() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    assert!(client.has_capability(massorca_protocol::capabilities::PROJECT_GITHUB_ACCOUNT));
+    assert!(client.has_capability(massorca_protocol::capabilities::GH_REPOS));
+    let project: Project = client
+        .call(projects::ADD, &add_params(&repo))
+        .await
+        .expect("project.add");
+    let by_name = ProjectRef {
+        project: "repo".to_owned(),
+    };
+
+    let none: projects::ProjectGithubAccount = client
+        .call(projects::GITHUB_ACCOUNT_GET, &by_name)
+        .await
+        .expect("get");
+    assert_eq!(none.project, project.id);
+    assert_eq!(none.account, None);
+
+    let set: projects::ProjectGithubAccount = client
+        .call(
+            projects::GITHUB_ACCOUNT_SET,
+            &projects::ProjectGithubAccountSetParams {
+                project: "repo".to_owned(),
+                account: Some(github_account(" github.com ", "work-user")),
+            },
+        )
+        .await
+        .expect("set");
+    assert_eq!(set.account, Some(github_account("github.com", "work-user")));
+    let read: projects::ProjectGithubAccount = client
+        .call(projects::GITHUB_ACCOUNT_GET, &by_name)
+        .await
+        .expect("get");
+    assert_eq!(read, set);
+    // The project itself is unchanged: the account is not a field of it.
+    let shown: Project = client.call(projects::SHOW, &by_name).await.expect("show");
+    assert_eq!(shown, project);
+
+    let cleared: projects::ProjectGithubAccount = client
+        .call(
+            projects::GITHUB_ACCOUNT_SET,
+            &projects::ProjectGithubAccountSetParams {
+                project: project.id.clone(),
+                account: None,
+            },
+        )
+        .await
+        .expect("clear");
+    assert_eq!(cleared.account, None);
+    let read: projects::ProjectGithubAccount = client
+        .call(projects::GITHUB_ACCOUNT_GET, &by_name)
+        .await
+        .expect("get");
+    assert_eq!(read.account, None);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn a_malformed_account_or_an_unknown_project_is_refused() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let _: Project = client
+        .call(projects::ADD, &add_params(&repo))
+        .await
+        .expect("project.add");
+
+    for account in [
+        github_account("github.com", "--user"),
+        github_account("--hostname", "work-user"),
+        github_account("github.com", "a b"),
+    ] {
+        let error = client
+            .call::<_, Value>(
+                projects::GITHUB_ACCOUNT_SET,
+                &projects::ProjectGithubAccountSetParams {
+                    project: "repo".to_owned(),
+                    account: Some(account.clone()),
+                },
+            )
+            .await
+            .expect_err("a malformed account is refused");
+        assert_eq!(
+            remote_code(&error),
+            codes::REQUEST_INVALID_PARAMS,
+            "{account:?}"
+        );
+    }
+    let error = client
+        .call::<_, Value>(
+            projects::GITHUB_ACCOUNT_GET,
+            &ProjectRef {
+                project: "no-such-project".to_owned(),
+            },
+        )
+        .await
+        .expect_err("unknown project");
+    assert_eq!(remote_code(&error), codes::PROJECT_NOT_FOUND);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn a_clone_or_a_repository_list_with_a_malformed_account_runs_nothing() {
+    let home = temp_home();
+    let source = home.path().join("source");
+    git_repo(&source);
+    let dest = home.path().join("clone");
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let error = client
+        .call::<_, Value>(
+            projects::CLONE,
+            &projects::ProjectCloneParams {
+                url: source.to_str().expect("utf-8 path").to_owned(),
+                path: dest.to_str().expect("utf-8 path").to_owned(),
+                name: None,
+                workspaces_root: None,
+                icon: None,
+                account: Some(github_account("github.com", "-x")),
+            },
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(remote_code(&error), codes::REQUEST_INVALID_PARAMS);
+    assert!(!dest.exists(), "nothing was cloned");
+
+    let error = client
+        .call::<_, Value>(
+            massorca_protocol::methods::hosted_services::GH_REPOS,
+            &json!({ "host": "github.com", "login": "--paginate" }),
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(remote_code(&error), codes::REQUEST_INVALID_PARAMS);
+    stop(running).await;
+}

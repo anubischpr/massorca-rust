@@ -75,8 +75,12 @@ impl fmt::Debug for GhAccountToken {
     }
 }
 
-/// A plain host and login, refused before any process runs when either could be read as an option.
-pub(crate) fn checked_account(host: &str, login: &str) -> Result<(String, String), ReviewError> {
+/// A plain host and login, refused before any process runs when either could be read as an option. Returns them
+/// trimmed.
+///
+/// # Errors
+/// `ReviewError::Unavailable` naming which of the two is not plain.
+pub fn checked_account(host: &str, login: &str) -> Result<(String, String), ReviewError> {
     let host = plain_host(host.trim())
         .ok_or_else(|| ReviewError::Unavailable("invalid GitHub host name".to_owned()))?;
     let login = plain_name(login.trim())

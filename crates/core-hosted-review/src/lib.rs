@@ -17,7 +17,7 @@ mod repos;
 mod service;
 mod sign_in;
 
-pub use account::GhAccountToken;
+pub use account::{GhAccountToken, checked_account};
 pub use error::ReviewError;
 pub use refresh_queue::RefreshQueue;
 pub use service::HostedReviews;

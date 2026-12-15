@@ -195,6 +195,7 @@ const READS: &[&str] = &[
     "network.status",
     "project.components.list",
     "project.folders.list",
+    "project.github_account.get",
     "project.inspect",
     "project.list",
     "project.scripts",
@@ -583,6 +584,8 @@ const HOST_WIDE: &[&str] = &[
     "marketplace.service.connect",
     "marketplace.service.disconnect",
     "marketplace.service.gh_accounts",
+    // The repositories of one host `gh` account (decision 0262).
+    "marketplace.service.gh_repos",
     "marketplace.service.gh_switch",
     "orchestration.reset",
     "project.add",
@@ -590,6 +593,8 @@ const HOST_WIDE: &[&str] = &[
     "project.components.set",
     "project.folders.add",
     "project.folders.remove",
+    // Picks which host `gh` sign-in a project acts as (decision 0262).
+    "project.github_account.set",
     "project.trust_script",
     "service.shutdown",
     "skills.agents",
