@@ -18,7 +18,7 @@ mod tasks;
 
 pub(crate) use supervisor::follow_teamwork;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use massorca_core_store::{
     OrchestrationArtifactRow, OrchestrationChange, OrchestrationDispatchRow, OrchestrationGateRow,
@@ -806,10 +806,61 @@ pub(super) async fn wake_orchestrator(
     .unwrap_or(false)
 }
 
+/// Counts only live dispatches without a `session_id` yet so already-started
+/// sessions are not double-counted alongside `Agents::active_working_kind_counts()`.
+pub(super) fn unlinked_dispatch_loads(
+    dispatches: &[OrchestrationDispatchRow],
+) -> HashMap<String, usize> {
+    let mut loads = HashMap::new();
+    for dispatch in dispatches {
+        if dispatch.session_id.is_none() {
+            *loads.entry(dispatch.kind.clone()).or_insert(0) += 1;
+        }
+    }
+    loads
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::permission::tests::run_principal;
+
+    fn sample_dispatch(id: &str, kind: &str, session_id: Option<&str>) -> OrchestrationDispatchRow {
+        OrchestrationDispatchRow {
+            id: id.to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: None,
+            role: "worker".to_owned(),
+            session_id: session_id.map(str::to_owned),
+            workspace_id: None,
+            kind: kind.to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: "running".to_owned(),
+            attempt: 1,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(1_000),
+            started_at: 1_000,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn unlinked_dispatch_loads_skips_dispatches_with_sessions() {
+        let dispatches = vec![
+            sample_dispatch("d1", "codex", Some("sess-1")),
+            sample_dispatch("d2", "codex", None),
+            sample_dispatch("d3", "claude", Some("sess-2")),
+            sample_dispatch("d4", "claude", None),
+            sample_dispatch("d5", "claude", None),
+        ];
+        let loads = unlinked_dispatch_loads(&dispatches);
+        assert_eq!(loads.get("codex"), Some(&1));
+        assert_eq!(loads.get("claude"), Some(&2));
+    }
 
     #[test]
     fn a_coordinator_run_binds_only_terminals_of_its_own_project() {

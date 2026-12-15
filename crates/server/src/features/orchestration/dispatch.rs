@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -694,21 +694,33 @@ pub(super) async fn dispatch_with_state(
             &effective_paths,
         )?;
 
+        let brief = if task.body.is_empty() {
+            task.title.clone()
+        } else {
+            format!("{}\n{}", task.title, task.body)
+        };
         let (kind, model, effort) = match explicit_kind {
             Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
                 // Validate kind exists before creating worktrees or dispatches.
                 let _ = agents.kinds();
                 agents.declared_kind(&kind_name).map_err(ErrorBody::from)?;
-                (kind_name, explicit_model, explicit_effort)
+                let (model, effort) = agent_routing::select_teamwork_model_and_effort(
+                    agents,
+                    &kind_name,
+                    None,
+                    role.as_str(),
+                    &brief,
+                    role.is_read_only(),
+                    explicit_model.as_deref(),
+                    explicit_effort.as_deref(),
+                );
+                (kind_name, model, effort)
             }
             _ => {
                 let live = store
                     .orchestration_live_dispatches(&run.id)
                     .map_err(store_error)?;
-                let mut batch_loads = HashMap::new();
-                for d in &live {
-                    *batch_loads.entry(d.kind.clone()).or_insert(0) += 1;
-                }
+                let batch_loads = super::unlinked_dispatch_loads(&live);
                 let fallback_kind = store
                     .orchestration_run_bindings(&run.id)
                     .map_err(store_error)?
@@ -716,11 +728,6 @@ pub(super) async fn dispatch_with_state(
                     .find_map(|b| b.session_id)
                     .and_then(|sid| agents.show(&sid).ok())
                     .map(|s| s.kind);
-                let brief = if task.body.is_empty() {
-                    task.title.clone()
-                } else {
-                    format!("{}\n{}", task.title, task.body)
-                };
                 let routed = agent_routing::route_teamwork_worker(
                     agents,
                     store,
