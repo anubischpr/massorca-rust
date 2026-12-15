@@ -21,6 +21,7 @@ use super::service_tests::{Rig, click, connected, draw, rig};
 use super::work_panel::{
     BrowserEngineEvent, BrowserEventSink, PANE_WAIT_FRAMES, should_keep_recycled_webview,
 };
+use super::work_panel_swarm::tests::sample_snapshot;
 use super::*;
 use crate::model::work_panel::{
     LogicalRect, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS, WorkTabId, rects_overlap,
@@ -110,6 +111,46 @@ fn start_page(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
     cx.run_until_parked();
     draw(cx);
     (rig, cx)
+}
+
+#[gpui::test]
+fn swarm_running_header_hides_rows_but_keeps_the_count_and_reopens(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut coordinator = crate::service::fixtures::agent("s-coord", "w1", 1);
+    coordinator.run = massorca_protocol::methods::chat::RunType::Chat;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![coordinator]))
+        .expect("agents");
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmOffered(true))
+        .expect("swarm capability");
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s-coord".to_owned(),
+            swarm: Some(sample_snapshot(2)),
+        })
+        .expect("swarm snapshot");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s-coord", cx);
+        shell.open_workspace_swarm_panel("w1", "m1", cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let row = "workspace-swarm-running-row-mem-w2";
+    let header = "workspace-swarm-running-header";
+    assert!(cx.debug_bounds(row).is_some());
+
+    click(cx, header);
+    draw(cx);
+    assert!(cx.debug_bounds(row).is_none());
+    assert!(cx.debug_bounds("workspace-swarm-running-count-1").is_some());
+
+    click(cx, header);
+    draw(cx);
+    assert!(cx.debug_bounds(row).is_some());
 }
 
 /// "Open terminal" on the start page, answered with the live terminal t1 the store then lists.
