@@ -1186,3 +1186,20 @@ fn project_clone_params_carry_the_url_and_destination_and_omit_unset_options() {
     assert_eq!(named.name.as_deref(), Some("app"));
     assert_eq!(named.workspaces_root.as_deref(), Some("/ws"));
 }
+
+#[test]
+fn orchestration_run_origin_is_optional_on_the_wire() {
+    use massorca_protocol::methods::orchestration::OrchestrationRun;
+
+    let mut run = OrchestrationRun {
+        id: "r1".to_owned(),
+        title: "Review".to_owned(),
+        created_at_ms: 42,
+        ..Default::default()
+    };
+    let mut wire = json!({"id": "r1", "title": "Review", "created_at_ms": 42});
+    assert_wire(&run, &wire);
+    run.origin_session_id = Some("s1".to_owned());
+    wire["origin_session_id"] = json!("s1");
+    assert_wire(&run, &wire);
+}

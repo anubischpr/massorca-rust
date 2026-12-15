@@ -231,6 +231,7 @@ pub(super) async fn run_create(
             title,
             project_id: resolved_project,
             base_workspace_id,
+            origin_session_id: None,
             mode: mode.as_str().to_owned(),
             phase: phase.as_str().to_owned(),
             pause_reason: None,

@@ -337,6 +337,7 @@ mod tests {
     fn sample_run(phase: RunPhase) -> OrchestrationRun {
         OrchestrationRun {
             id: "run-1".to_owned(),
+            origin_session_id: None,
             title: "Ship Desktop M4".to_owned(),
             project_id: Some("proj-1".to_owned()),
             base_workspace_id: Some("ws-1".to_owned()),

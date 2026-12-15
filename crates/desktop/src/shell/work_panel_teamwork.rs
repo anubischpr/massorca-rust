@@ -3816,6 +3816,7 @@ mod tests {
         TeamworkSnapshot {
             run: OrchestrationRun {
                 id: "run-1".to_owned(),
+                origin_session_id: None,
                 title: "Teamwork Run".to_owned(),
                 project_id: None,
                 base_workspace_id: None,
