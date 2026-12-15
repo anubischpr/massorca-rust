@@ -4,22 +4,28 @@ use super::Shell;
 use super::path_field::{PickKind, path_field};
 use super::project_mark::project_mark;
 use super::workspace_dialogs::AddProjectDialog;
-use crate::model::project_add::{AddProjectForm, plain_folder_copy};
+use crate::model::project_add::{AddProjectForm, AddProjectSource, plain_folder_copy};
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::session_delete::{SessionDeleteFlow, SessionDeleteStage};
 use crate::model::workspace_flow::{DialogCopy, DialogKind, KEEP_BRANCH_LATER, RemoveFlow};
 use gpui::{AnyElement, App, Focusable, SharedString, WeakEntity, Window, div, prelude::*, px};
 use massorca_protocol::methods::projects::ProjectIcon;
 use massorca_ui::ActiveTheme;
-use massorca_ui::components::button::Button;
+use massorca_ui::IconName;
+use massorca_ui::TextStyled;
+use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::project_icon_popover::ProjectIconControl;
-use massorca_ui::tokens::SPACE_3;
+use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
+use massorca_ui::tokens::{SPACE_3, TYPE_BODY_SM};
 
-/// "Add a project…": one path field. A refusal about the path shows under it, any other refusal in
-/// the dialog (A38). A folder that is not a Git repository shows the warning instead (WS-31).
+/// "Add a project…": a source switch between a local folder and a GitHub repository (SW-10), then
+/// the fields of the source. The local source is one path field; the GitHub source adds the
+/// account picker and the repository search. A refusal about the path shows under it, any other
+/// refusal in the dialog (A38). A folder that is not a Git repository shows the warning instead
+/// (WS-31).
 pub(super) fn add_project_dialog(
     dialog: &AddProjectDialog,
     shell: &WeakEntity<Shell>,
@@ -30,10 +36,19 @@ pub(super) fn add_project_dialog(
         return plain_folder_dialog(dialog, shell, init_git_offered, cx);
     }
     let form = &dialog.form;
+    let github = form.source == AddProjectSource::GitHub;
     let (on_action, on_dismiss) = (shell.clone(), shell.clone());
     let mut view = Dialog::new("add-project", "Add a project")
         .open(true)
         .variant(DialogVariant::OneField)
+        .child(add_project_source_control(form, shell));
+    if github {
+        // The GitHub fields sit between the source and the destination (SW-10).
+        for row in add_project_github_body(dialog, shell, cx) {
+            view = view.child(row);
+        }
+    }
+    view = view
         .child(path_field(
             "add-project-browse",
             "add-project-field",
@@ -45,7 +60,11 @@ pub(super) fn add_project_dialog(
         ))
         .child(add_project_icon_row(form, shell))
         .field(dialog.path.read(cx).focus_handle(cx))
-        .action("Add project")
+        .action(if github {
+            "Clone and add"
+        } else {
+            "Add project"
+        })
         .action_disabled(!form.can_submit())
         .busy(form.busy)
         .on_action(move |_, cx| {
@@ -60,6 +79,161 @@ pub(super) fn add_project_dialog(
     view
 }
 
+/// The source switch of "Add a project…" (SW-10): a local folder, or a GitHub repository cloned
+/// with a signed-in account.
+fn add_project_source_control(
+    form: &AddProjectForm,
+    shell: &WeakEntity<Shell>,
+) -> SegmentedControl {
+    let on_change = shell.clone();
+    SegmentedControl::new(
+        "add-project-source",
+        "Project source",
+        vec![Segment::text("Local folder"), Segment::text("GitHub")],
+    )
+    .selected(match form.source {
+        AddProjectSource::Local => 0,
+        AddProjectSource::GitHub => 1,
+    })
+    .on_change(move |index, _, cx| {
+        let source = match index {
+            1 => AddProjectSource::GitHub,
+            _ => AddProjectSource::Local,
+        };
+        let _ = on_change.update(cx, |shell, cx| shell.set_add_project_source(source, cx));
+    })
+}
+
+/// The GitHub source's fields (SW-10): the account picker with its loading, error and no-account
+/// states, the repository search with its list, and the clone progress while the clone is out.
+/// The destination and the icon are shared with the local source.
+fn add_project_github_body(
+    dialog: &AddProjectDialog,
+    shell: &WeakEntity<Shell>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let form = &dialog.form;
+    let mut rows: Vec<AnyElement> = Vec::new();
+    rows.push(
+        div()
+            .w_full()
+            .child(dialog.account.clone())
+            .into_any_element(),
+    );
+    if form.accounts_loading {
+        rows.push(quiet_line("Checking GitHub CLI accounts\u{2026}", cx));
+    }
+    if let Some(error) = &form.accounts_error {
+        rows.push(danger_line(error.clone(), cx));
+    }
+    if form.accounts_loaded && form.accounts.is_empty() {
+        rows.push(
+            div()
+                .debug_selector(|| "add-project-no-accounts".to_owned())
+                .text_style(TYPE_BODY_SM)
+                .text_color(cx.theme().palette.text.secondary)
+                .child(
+                    "No signed-in GitHub accounts yet. Sign in under Marketplace > GitHub CLI > Connection.",
+                )
+                .into_any_element(),
+        );
+    }
+    rows.push(
+        div()
+            .w_full()
+            .debug_selector(|| "add-project-repo-search".to_owned())
+            .child(dialog.repo_search.clone())
+            .into_any_element(),
+    );
+    rows.push(add_project_repo_list(dialog, shell, cx));
+    if form.busy {
+        rows.push(
+            div()
+                .debug_selector(|| "add-project-clone-progress".to_owned())
+                .text_style(TYPE_BODY_SM)
+                .text_color(cx.theme().palette.text.secondary)
+                .child("Cloning the repository\u{2026}")
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
+/// The chosen account's repositories (SW-10): a button per repository, over loading, empty and
+/// error copy, in a list that scrolls. The chosen repository is the one the clone uses.
+fn add_project_repo_list(
+    dialog: &AddProjectDialog,
+    shell: &WeakEntity<Shell>,
+    cx: &App,
+) -> AnyElement {
+    let form = &dialog.form;
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if form.repos_loading {
+        rows.push(quiet_line("Searching repositories\u{2026}", cx));
+    }
+    if let Some(error) = &form.repos_error {
+        rows.push(danger_line(error.clone(), cx));
+    }
+    if !form.repos_loading
+        && form.repos_error.is_none()
+        && form.account.is_some()
+        && form.repos.is_empty()
+    {
+        rows.push(quiet_line("No repositories found.", cx));
+    }
+    for (index, repo) in form.repos.iter().enumerate() {
+        let chosen = form.repo.as_ref().is_some_and(|picked| picked == repo);
+        let mut button = Button::new(format!("add-project-repo-{index}"), repo.full_name.clone())
+            .variant(if chosen {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            })
+            .disabled(form.busy);
+        if chosen {
+            button = button.leading_icon(IconName::Check);
+        }
+        let (shell, full_name) = (shell.clone(), repo.full_name.clone());
+        rows.push(
+            button
+                .on_click(move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.choose_add_project_repo(full_name.as_str(), cx)
+                    });
+                })
+                .into_any_element(),
+        );
+    }
+    div()
+        .id("add-project-repo-scroll")
+        .debug_selector(|| "add-project-repo-list".to_owned())
+        .max_h(px(240.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .children(rows)
+        .into_any_element()
+}
+
+/// A quiet line of copy inside the dialog, such as a loading or an empty state (SW-10).
+fn quiet_line(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    div()
+        .text_style(TYPE_BODY_SM)
+        .text_color(cx.theme().palette.text.secondary)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// A line of copy in the danger colour, such as a load that failed (SW-10).
+fn danger_line(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    div()
+        .text_style(TYPE_BODY_SM)
+        .text_color(cx.theme().palette.status.danger_fg)
+        .child(text.into())
+        .into_any_element()
+}
+
 /// The icon row of "Add a project…": the icon button and its grid, which choose the icon the project is added with.
 fn add_project_icon_row(form: &AddProjectForm, shell: &WeakEntity<Shell>) -> impl IntoElement {
     let (on_open, on_choose) = (shell.clone(), shell.clone());
@@ -67,7 +241,7 @@ fn add_project_icon_row(form: &AddProjectForm, shell: &WeakEntity<Shell>) -> imp
         Some(ProjectIcon::Lucide { name, .. }) => Some(name.clone()),
         _ => None,
     };
-    ProjectIconControl::new(
+    let control = ProjectIconControl::new(
         "add-project-icon",
         project_mark(&ProjectGlyph::of(form.icon.as_ref())),
         form.icon_open,
@@ -81,7 +255,10 @@ fn add_project_icon_row(form: &AddProjectForm, shell: &WeakEntity<Shell>) -> imp
     .current(current.as_deref())
     .refusal(form.icon_refusal.clone().map(SharedString::from))
     .reset_label("Detect from files")
-    .layer(OverlayLayer::Dialog)
+    .layer(OverlayLayer::Dialog);
+    div()
+        .debug_selector(|| "add-project-icon".to_owned())
+        .child(control)
 }
 
 /// The warning for a folder that is not a Git repository: what it loses, then Continue without Git or Cancel back

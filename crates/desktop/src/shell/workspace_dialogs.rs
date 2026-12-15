@@ -6,9 +6,13 @@ use super::path_field::PickKind;
 use super::project_icon::read_icon_file;
 use super::project_mark::project_mark;
 use std::path::Path;
+use std::time::Duration;
 
 use super::Shell;
-use crate::model::project_add::{ADD_PROJECT_LABEL, AddProjectForm, NO_PROJECTS_LABEL};
+
+use crate::model::project_add::{
+    ADD_PROJECT_LABEL, AddProjectForm, AddProjectSource, NO_PROJECTS_LABEL, account_key,
+};
 use crate::model::regions::Region;
 use crate::model::service_view::is_teams_folder;
 use crate::model::session_delete::{SessionDeleteFlow, SessionDeleteStage};
@@ -23,8 +27,10 @@ use crate::model::workspace_flow::{
 };
 use crate::service::Refusal;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Subscription, Window,
+    App, AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Subscription, Task,
+    Window,
 };
+use massorca_protocol::methods::hosted_services::{GhAccount, GhReposParams};
 use massorca_protocol::methods::projects::{
     Project, ProjectAddParams, ProjectKind, ProjectRemoveParams,
 };
@@ -32,16 +38,51 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{WorkspaceCreateParams, WorkspaceKind};
 use massorca_ui::IconName;
 use massorca_ui::components::menu::{MenuChoice, MenuEntry, MenuEvent, MenuItem, MenuView};
+use massorca_ui::components::picker::{
+    PickerEvent, PickerItem, PickerState, PickerStatus, PickerView,
+};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::project_icon_popover::ProjectIconChoice;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 
-/// The "Add a project" dialog: its path field, and the form the field feeds.
-#[derive(Debug)]
+/// The "Add a project" dialog: its path field, the form the fields feed, and the GitHub source's
+/// account picker and repository search (SW-10). The request generations and the debounce task
+/// stay here, shell-side: the form keeps only the plain state the service answers move. Tokens
+/// never reach this state; the accounts are names and hosts only.
 pub(super) struct AddProjectDialog {
     pub form: AddProjectForm,
     pub path: Entity<TextField>,
+    /// The GitHub account picker: signed-in `gh` accounts only.
+    pub account: Entity<PickerView>,
+    /// The repository search field of the chosen account.
+    pub repo_search: Entity<TextField>,
+    /// Which account request is current; an older answer is dropped.
+    accounts_generation: u64,
+    /// Which repository request is current; an older answer is dropped.
+    repos_generation: u64,
+    /// The repository search that waits out the debounce; closing the dialog cancels it.
+    repo_debounce: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for AddProjectDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The debounce task is not `Debug`; nothing here needs more than the form.
+        f.debug_struct("AddProjectDialog")
+            .field("form", &self.form)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long the repository search waits after the last keystroke (SW-10).
+const REPO_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// One signed-in account as a picker choice: its key, and "login (host)".
+fn account_picker_item(account: &GhAccount) -> PickerItem {
+    PickerItem::new(
+        account_key(account),
+        format!("{} ({})", account.login, account.host),
+    )
 }
 
 /// The rows of a project menu: every project with `chosen` checked, a caption when there are no
@@ -570,7 +611,9 @@ impl Shell {
             .map(|workspace| workspace.path.clone())
     }
 
-    /// "Add a project…": a dialog for the path of a folder or repository (A38). Needs a service.
+    /// "Add a project…": a dialog for the path of a folder or repository (A38), with a local and a
+    /// GitHub source (SW-10). Needs a service. The GitHub accounts are not read until the person
+    /// switches to that source.
     pub(super) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.service.is_none() || self.dialogs.add_project.is_some() {
             return;
@@ -580,9 +623,26 @@ impl Shell {
                 .label("Folder path")
                 .placeholder("Path to a folder or Git repository")
         });
+        let account = cx.new(|cx| {
+            PickerView::new(
+                "add-project-github-account",
+                "GitHub account",
+                "Choose a signed-in account",
+                PickerState::new("accounts", Vec::new()),
+                cx,
+            )
+            .layer(OverlayLayer::Dialog)
+            .searchable(false)
+            .trigger_selector("add-project-github-account")
+        });
+        let repo_search = cx.new(|cx| {
+            TextField::new(cx)
+                .label("Search repositories")
+                .placeholder("Search repositories")
+        });
         let focus = path.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        let subscription = cx.subscribe_in(
+        let path_events = cx.subscribe_in(
             &path,
             window,
             |shell, _, event: &TextFieldEvent, _, cx| match event {
@@ -590,10 +650,32 @@ impl Shell {
                 TextFieldEvent::Submitted => shell.submit_add_project(cx),
             },
         );
+        let repo_events = cx.subscribe_in(
+            &repo_search,
+            window,
+            |shell, _, event: &TextFieldEvent, _, cx| match event {
+                TextFieldEvent::Changed => shell.read_add_project_repo_query(cx),
+                TextFieldEvent::Submitted => shell.search_add_project_repos_now(cx),
+            },
+        );
+        let account_events = cx.subscribe_in(
+            &account,
+            window,
+            |shell, _, event: &PickerEvent, _, cx| match event {
+                PickerEvent::Chosen(key) => shell.choose_add_project_account(key.as_ref(), cx),
+                PickerEvent::Retry => shell.retry_add_project_accounts(cx),
+                _ => {}
+            },
+        );
         self.dialogs.add_project = Some(AddProjectDialog {
             form: AddProjectForm::default(),
             path,
-            _subscriptions: vec![subscription],
+            account,
+            repo_search,
+            accounts_generation: 0,
+            repos_generation: 0,
+            repo_debounce: None,
+            _subscriptions: vec![path_events, repo_events, account_events],
         });
         cx.notify();
     }
@@ -612,36 +694,268 @@ impl Shell {
         cx.notify();
     }
 
-    /// Sends the path. The service says first whether it is a Git repository: a plain folder waits for the
-    /// warning (WS-31), anything else goes to `project.add`. The dialog stays open and busy until then.
+    /// The source switch of the add-project dialog (SW-10): a local folder, or a GitHub repository
+    /// cloned with a signed-in account. The accounts are read once, on the first switch to GitHub.
+    pub(super) fn set_add_project_source(
+        &mut self,
+        source: AddProjectSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return;
+        };
+        if dialog.form.source == source {
+            return;
+        }
+        let first_github = source == AddProjectSource::GitHub
+            && !dialog.form.accounts_loaded
+            && !dialog.form.accounts_loading;
+        dialog.form.set_source(source);
+        dialog.repo_debounce = None;
+        cx.notify();
+        if first_github {
+            self.load_add_project_accounts(cx);
+        }
+    }
+
+    /// Reads the signed-in `gh` accounts for the GitHub source (SW-10). Tokens stay in the service;
+    /// the answer holds names and hosts only.
+    fn load_add_project_accounts(&mut self, cx: &mut Context<Self>) {
+        let (Some(handle), Some(dialog)) =
+            (self.service.clone(), self.dialogs.add_project.as_mut())
+        else {
+            return;
+        };
+        if dialog.form.source != AddProjectSource::GitHub {
+            return;
+        }
+        dialog.accounts_generation += 1;
+        let generation = dialog.accounts_generation;
+        dialog.form.begin_accounts();
+        dialog.account.update(cx, |picker, cx| {
+            picker.set_status(PickerStatus::Loading, cx)
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = handle.gh_accounts(None, false).await;
+            this.update(cx, |shell, cx| {
+                // A closed dialog, another source, or a newer request: the answer is not for this view.
+                let Some(dialog) = shell.dialogs.add_project.as_mut() else {
+                    return;
+                };
+                if dialog.form.source != AddProjectSource::GitHub
+                    || dialog.accounts_generation != generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        dialog.form.apply_accounts(status);
+                        let items: Vec<PickerItem> = dialog
+                            .form
+                            .accounts
+                            .iter()
+                            .map(account_picker_item)
+                            .collect();
+                        let selected = dialog
+                            .form
+                            .account
+                            .as_ref()
+                            .map(|account| format!("{}/{}", account.host, account.login));
+                        dialog.account.update(cx, |picker, cx| {
+                            picker.set_items(items, cx);
+                            picker.set_status(PickerStatus::Ready, cx);
+                            picker.set_selected(selected.as_deref(), cx);
+                        });
+                    }
+                    Err(refusal) => {
+                        let message = refusal.message();
+                        dialog.form.refuse_accounts(message);
+                        dialog
+                            .account
+                            .update(cx, |picker, cx| picker.set_status(PickerStatus::Error, cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Retry in the account picker's error state: reads the accounts again (SW-10).
+    fn retry_add_project_accounts(&mut self, cx: &mut Context<Self>) {
+        if self
+            .dialogs
+            .add_project
+            .as_ref()
+            .is_some_and(|dialog| dialog.form.source == AddProjectSource::GitHub)
+        {
+            self.load_add_project_accounts(cx);
+        }
+    }
+
+    /// A chosen account: the form keeps the account, and its repositories are read at once (SW-10).
+    /// Choosing another account clears the repositories the previous one listed.
+    fn choose_add_project_account(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return;
+        };
+        if dialog.form.source != AddProjectSource::GitHub {
+            return;
+        }
+        dialog.form.choose_account(key);
+        if dialog.form.account.is_none() {
+            return;
+        }
+        dialog
+            .account
+            .update(cx, |picker, cx| picker.set_selected(Some(key), cx));
+        self.load_add_project_repos(cx);
+    }
+
+    /// The repository search's keystrokes: the form keeps the query, and a new request waits out
+    /// the debounce, replacing the one before it (SW-10).
+    fn read_add_project_repo_query(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return;
+        };
+        let query = dialog.repo_search.read(cx).text().to_owned();
+        dialog.form.set_repo_query(query);
+        dialog.repo_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REPO_SEARCH_DEBOUNCE).await;
+            this.update(cx, |shell, cx| {
+                if let Some(dialog) = shell.dialogs.add_project.as_mut()
+                    && dialog.form.source == AddProjectSource::GitHub
+                    && dialog.form.account.is_some()
+                {
+                    shell.load_add_project_repos(cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// The repository search's Enter: the request goes out at once, without waiting for the debounce.
+    fn search_add_project_repos_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialogs.add_project.as_mut() {
+            dialog.repo_debounce = None;
+        }
+        self.load_add_project_repos(cx);
+    }
+
+    /// Reads the chosen account's repositories from `gh` (SW-10): every search asks for the first
+    /// page of a hundred, with the query only when it is not empty. An answer that no longer
+    /// matches the account or the query the person sees is dropped.
+    fn load_add_project_repos(&mut self, cx: &mut Context<Self>) {
+        let (Some(handle), Some(dialog)) =
+            (self.service.clone(), self.dialogs.add_project.as_mut())
+        else {
+            return;
+        };
+        if dialog.form.source != AddProjectSource::GitHub {
+            return;
+        }
+        let Some(account) = dialog.form.account.clone() else {
+            return;
+        };
+        let query = dialog.form.repo_query.trim().to_owned();
+        let params = GhReposParams {
+            host: account.host.clone(),
+            login: account.login.clone(),
+            query: (!query.is_empty()).then(|| query.clone()),
+            limit: Some(100),
+            page: Some(1),
+        };
+        dialog.repos_generation += 1;
+        let generation = dialog.repos_generation;
+        dialog.form.begin_repo_search();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = handle.gh_repos(None, params).await;
+            this.update(cx, |shell, cx| {
+                // A closed dialog, another source or account, a newer request, or more typing: the
+                // answer is not the repositories the person should see.
+                let Some(dialog) = shell.dialogs.add_project.as_mut() else {
+                    return;
+                };
+                if dialog.form.source != AddProjectSource::GitHub
+                    || dialog.repos_generation != generation
+                    || dialog.form.account.as_ref() != Some(&account)
+                    || dialog.form.repo_query.trim() != query
+                {
+                    return;
+                }
+                match result {
+                    Ok(list) => dialog.form.apply_repos(list.repos),
+                    Err(refusal) => dialog.form.refuse_repos(refusal.message()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A chosen repository: the one the clone uses. Any earlier refusal is cleared (SW-10).
+    pub(super) fn choose_add_project_repo(&mut self, full_name: &str, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialogs.add_project.as_mut() {
+            dialog.form.choose_repo(full_name);
+            cx.notify();
+        }
+    }
+
+    /// Sends the form. The local source asks the service first whether the path is a Git repository: a plain
+    /// folder waits for the warning (WS-31), anything else goes to `project.add`. The GitHub source clones
+    /// the chosen repository with the chosen account (SW-10); both stay open and busy until the answer.
     pub(super) fn submit_add_project(&mut self, cx: &mut Context<Self>) {
         let (Some(handle), Some(dialog)) =
             (self.service.clone(), self.dialogs.add_project.as_mut())
         else {
             return;
         };
-        let Some(params) = dialog.form.params() else {
-            return;
-        };
-        dialog.form.begin();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            match handle.inspect_project(params.path.clone()).await {
-                Ok(found) if found.kind == ProjectKind::Folder && found.registered.is_none() => {
-                    this.update(cx, |shell, cx| {
-                        shell.warn_about_plain_folder(params.path, cx)
-                    })
-                    .ok();
-                }
-                // A repository, a folder already added, or an answer this build cannot read: `project.add` decides.
-                _ => {
-                    let result = handle.add_project(params).await;
+        match dialog.form.source {
+            AddProjectSource::GitHub => {
+                let Some(params) = dialog.form.clone_params() else {
+                    return;
+                };
+                dialog.form.begin();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = handle.clone_project(params).await;
                     this.update(cx, |shell, cx| shell.finish_add_project(result, cx))
                         .ok();
-                }
+                })
+                .detach();
             }
-        })
-        .detach();
+            AddProjectSource::Local => {
+                let Some(params) = dialog.form.params() else {
+                    return;
+                };
+                dialog.form.begin();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    match handle.inspect_project(params.path.clone()).await {
+                        Ok(found)
+                            if found.kind == ProjectKind::Folder && found.registered.is_none() =>
+                        {
+                            this.update(cx, |shell, cx| {
+                                shell.warn_about_plain_folder(params.path, cx)
+                            })
+                            .ok();
+                        }
+                        // A repository, a folder already added, or an answer this build cannot read: `project.add` decides.
+                        _ => {
+                            let result = handle.add_project(params).await;
+                            this.update(cx, |shell, cx| shell.finish_add_project(result, cx))
+                                .ok();
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
     }
 
     /// The folder is not a Git repository: the add waits on the warning, and nothing is added yet (WS-31).
