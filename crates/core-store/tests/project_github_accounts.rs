@@ -60,7 +60,10 @@ fn an_unknown_project_is_refused_and_a_forgotten_project_takes_its_account_along
     let refused = store
         .set_project_github_account("no-such-project", "github.com", "work-user", 1)
         .unwrap_err();
-    assert!(matches!(refused, StoreError::Constraint { .. }), "{refused:?}");
+    assert!(
+        matches!(refused, StoreError::Constraint { .. }),
+        "{refused:?}"
+    );
 
     let app = project_row("app");
     store.insert_project(&app).unwrap();
