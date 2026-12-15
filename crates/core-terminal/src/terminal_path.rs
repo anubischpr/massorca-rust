@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use crate::shell::EnvSnapshot;
 #[cfg(windows)]
-use crate::windows_registry::{Hive, RegistryPath, read_path};
+use crate::windows_registry::{Hive, RegistryPath, read_env_var, read_path};
 
 /// Where a terminal's PATH came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +59,22 @@ pub enum HiveValue {
 /// The merged PATH for these registry values, or `None` when the service's own PATH must be used: neither value is
 /// set, or one could not be read. A partial read would drop that hive's entries while still claiming the registry.
 pub fn registry_merge(machine: &HiveValue, user: &HiveValue, base: &EnvSnapshot) -> Option<String> {
+    registry_merge_with_lookup(machine, user, base, |name| {
+        base.get(name).map(str::to_owned)
+    })
+}
+
+fn registry_merge_with_lookup(
+    machine: &HiveValue,
+    user: &HiveValue,
+    base: &EnvSnapshot,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     let text = |value: &HiveValue| match value {
         HiveValue::Text {
             text,
             expandable: true,
-        } => Some(expand_references(text, base)),
+        } => Some(expand_references_with(text, &lookup)),
         HiveValue::Text { text, .. } => Some(text.clone()),
         HiveValue::Missing | HiveValue::Unreadable => None,
     };
@@ -83,7 +94,42 @@ pub fn registry_merge(machine: &HiveValue, user: &HiveValue, base: &EnvSnapshot)
 
 #[cfg(windows)]
 fn registry_path(base: &EnvSnapshot) -> Option<String> {
-    registry_merge(&hive_value(Hive::Machine), &hive_value(Hive::User), base)
+    registry_merge_with_lookup(
+        &hive_value(Hive::Machine),
+        &hive_value(Hive::User),
+        base,
+        |name| lookup_env_or_registry(base, name),
+    )
+}
+
+/// Looks up `name` in `base`, falling back on Windows to HKCU and HKLM Environment registry values so variables
+/// added after the service started (e.g. `NVM_SYMLINK`, `NVM_HOME`) still expand cleanly.
+pub fn expand_path_references(value: &str, base: &EnvSnapshot) -> String {
+    #[cfg(windows)]
+    {
+        expand_references_with(value, |name| lookup_env_or_registry(base, name))
+    }
+    #[cfg(not(windows))]
+    {
+        expand_references(value, base)
+    }
+}
+
+#[cfg(windows)]
+fn lookup_env_or_registry(base: &EnvSnapshot, name: &str) -> Option<String> {
+    if let Some(found) = base.get(name) {
+        return Some(found.to_owned());
+    }
+    for hive in [Hive::User, Hive::Machine] {
+        if let Ok(Some(val)) = read_env_var(hive, name) {
+            return Some(if val.expandable {
+                expand_references(&val.text, base)
+            } else {
+                val.text
+            });
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -134,6 +180,11 @@ fn comparable(entry: &str) -> String {
 
 /// Expands `%NAME%` references from `env`; an unknown or unclosed reference is kept as written.
 pub fn expand_references(value: &str, env: &EnvSnapshot) -> String {
+    expand_references_with(value, |name| env.get(name).map(str::to_owned))
+}
+
+/// Expands `%NAME%` references via `lookup`; an unknown or unclosed reference is kept as written.
+pub fn expand_references_with(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(start) = rest.find('%') {
@@ -143,9 +194,9 @@ pub fn expand_references(value: &str, env: &EnvSnapshot) -> String {
         };
         let name = &after[..end];
         out.push_str(&rest[..start]);
-        match env.get(name) {
-            Some(found) if !name.is_empty() => out.push_str(found),
-            _ => out.push_str(&rest[start..start + end + 2]),
+        match (!name.is_empty()).then(|| lookup(name)).flatten() {
+            Some(found) => out.push_str(&found),
+            None => out.push_str(&rest[start..start + end + 2]),
         }
         rest = &after[end + 1..];
     }

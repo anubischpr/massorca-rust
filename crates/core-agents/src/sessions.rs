@@ -897,7 +897,10 @@ impl Agents {
         "MASSORCA_ROLE",
     ];
 
-    /// Starts a flat (`parent_id = None`), terminal-backed Teamwork session (`teamwork/1`, decision 0259).
+    /// Starts a flat (`parent_id = None`) Teamwork session (`teamwork/1`, decision 0259), preferring structured chat
+    /// (`RunStart::Chat`) when the kind declares a supported chat adapter (e.g. `antigravity-acp`, `claude-stream-json`,
+    /// `codex-app-server`, `gentle-shell-rpc`) and falling back to terminal-backed execution (`RunStart::Terminal`) when
+    /// chat is unsupported.
     ///
     /// Caller-supplied `params.env` still undergoes `check_caller_env`, while server-controlled `teamwork_env`
     /// (`MASSORCA_RUN_ID`, `MASSORCA_TASK_ID`, `MASSORCA_DISPATCH_ID`, `MASSORCA_ROLE`) is merged afterward.
@@ -923,11 +926,24 @@ impl Agents {
         } else {
             grant
         };
+        let run = match self.startable_kind(&params.kind) {
+            Ok((decl, program)) => {
+                if decl.chat.is_some() {
+                    let _ = crate::instructions::help_output(&decl, &program);
+                }
+                match chat::chat_adapter_for(self, &decl, &program, true) {
+                    Ok(adapter) => RunStart::Chat(adapter),
+                    Err(error) if error.code == codes::AGENT_CHAT_UNSUPPORTED => RunStart::Terminal,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(_) => RunStart::Terminal,
+        };
         self.start_session_inner(
             params,
             None,
             effective_grant,
-            RunStart::Terminal,
+            run,
             None,
             SessionStartExtra {
                 attachments: &[],
@@ -7874,6 +7890,150 @@ mod extension_runtime_tests {
             thread::sleep(Duration::from_millis(25));
         };
         assert_eq!(dumped, "run-tw-1|task-tw-1|disp-tw-1|explorer");
+        // While the hookless (`status.mechanism: "none"`) terminal session is alive, it MUST be
+        // counted by `active_working_session_kinds` / `active_working_kind_counts` so routing
+        // balances load away from it; once stopped, its load drops back to zero.
+        let active_kinds = agents.active_working_session_kinds();
+        assert_eq!(
+            active_kinds.get(&started.id).map(String::as_str),
+            Some("tw-probe")
+        );
+        assert_eq!(
+            agents.active_working_kind_counts().get("tw-probe"),
+            Some(&1)
+        );
+
+        let _ = agents.stop(&started.id, true);
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while agents
+            .active_working_session_kinds()
+            .contains_key(&started.id)
+            && Instant::now() < stop_deadline
+        {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !agents
+                .active_working_session_kinds()
+                .contains_key(&started.id),
+            "stopped hookless terminal session must leave active_working_session_kinds"
+        );
+    }
+
+    #[test]
+    fn start_teamwork_session_prefers_chat_mode_while_staying_flat_and_unlisted() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, ws_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let kinds = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds).unwrap();
+
+        #[cfg(windows)]
+        let prog = {
+            let ps_path = profile.path().join("tw_chat_probe.ps1");
+            std::fs::write(
+                &ps_path,
+                "if ($args -contains '--version') { Write-Output '2.0.0'; exit 0 }\r\n\
+                 Start-Sleep -Seconds 30\r\n",
+            )
+            .unwrap();
+            let cmd = profile.path().join("tw_chat_probe.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            let sh_path = profile.path().join("tw_chat_probe.sh");
+            std::fs::write(
+                &sh_path,
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\nsleep 30\n",
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+
+        crate::chat::version::allow_test_version_probe(&prog);
+        std::fs::write(
+            kinds.join("tw-chat.json"),
+            json!({
+                "id": "tw-chat",
+                "name": "TW Chat",
+                "program": [prog.to_string_lossy()],
+                "args": [],
+                "prompt": { "mode": "argv" },
+                "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+                "resume": ["--resume", "{ref}"],
+                "chat": { "adapter": "claude-stream-json", "min_version": "0.0.0", "max_major": 99 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut tw_env = BTreeMap::new();
+        tw_env.insert("MASSORCA_RUN_ID".to_owned(), "run-tw-chat".to_owned());
+        tw_env.insert("MASSORCA_ROLE".to_owned(), "worker".to_owned());
+
+        let started = agents
+            .start_teamwork_session(
+                AgentStartParams {
+                    account: None,
+                    workspace: Some(ws_id),
+                    kind: "tw-chat".to_owned(),
+                    prompt: Some("Read PROMPT.md".to_owned()),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    read_only: false,
+                    title: Some("[worker] Chat test".to_owned()),
+                    cols: None,
+                    rows: None,
+                    request_id: None,
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    trust_vendor_home: None,
+                    unlisted: true,
+                    side_question_of: None,
+                    wire_prompt: None,
+                },
+                tw_env,
+                SecretGrant::Withhold("test"),
+            )
+            .expect("chat-capable teamwork session starts");
+
+        assert_eq!(started.run, massorca_protocol::methods::chat::RunType::Chat);
+        assert!(started.terminal_id.is_none());
+        assert!(
+            started.parent_id.is_none(),
+            "teamwork session must stay flat"
+        );
+        assert!(
+            started.unlisted,
+            "teamwork worker session must stay unlisted"
+        );
+        assert!(
+            agents.chat_last_output_at_ms(&started.id).is_some(),
+            "live chat teamwork session must expose last_output_at_ms for stall watchdogs"
+        );
+
         let _ = agents.stop(&started.id, true);
     }
 }

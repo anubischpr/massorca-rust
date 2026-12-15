@@ -324,3 +324,18 @@ pub(super) fn update_run_phase(
     )?;
     Ok(Ok((Some(run_id.clone()), Some(run_id), phase)))
 }
+
+pub(super) fn update_run_config(
+    transaction: &Transaction<'_>,
+    run_id: String,
+    config_json: String,
+) -> Result<Result<Applied, OrchestrationOutcome>, StoreError> {
+    if !run_exists(transaction, &run_id)? {
+        return Ok(Err(OrchestrationOutcome::RunNotFound(run_id)));
+    }
+    transaction.execute(
+        "UPDATE orchestration_runs SET config_json = ?2 WHERE id = ?1",
+        params![run_id, config_json],
+    )?;
+    Ok(Ok((Some(run_id.clone()), Some(run_id), String::new())))
+}
