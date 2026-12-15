@@ -6,7 +6,7 @@
 //! is the process (no terminal: [`crate::chat::pipe`]) and where its output goes (the journal).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use massorca_core_store::{
@@ -75,6 +75,8 @@ pub(crate) struct ChatRun {
     pub(crate) finished: AtomicBool,
     /// Whether the session's parent explicitly stopped or interrupted this chat run, suppressing spurious notices.
     pub(crate) stopped_by_parent: AtomicBool,
+    /// Epoch milliseconds when this chat run last emitted journal output (used by Teamwork stall watchdogs).
+    pub(crate) last_output_at_ms: AtomicI64,
     /// How the run's kind names an attached file, `{path}` for its path (decision 0172).
     mention: Option<String>,
     /// Mode held before an in-flight live switch, restored if the CLI refuses the switch.
@@ -363,6 +365,7 @@ impl Agents {
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             stopped_by_parent: AtomicBool::new(false),
+            last_output_at_ms: AtomicI64::new(now_ms()),
             mention,
             previous_mode: Mutex::new(None),
         });
@@ -769,6 +772,11 @@ impl Agents {
                 });
             // What was applied before a failure is announced, so the stream matches the store.
             if let Some(mut batch) = batch {
+                if !batch.updates.is_empty()
+                    && let Some(ref run) = chat_run
+                {
+                    run.last_output_at_ms.store(now_ms(), Ordering::Relaxed);
+                }
                 batch.activity = recorded.as_ref().map(|(_, _, _, wire)| wire.clone());
                 self.notify(Change::Chat(Box::new(ChatChanged {
                     session: session.to_owned(),
@@ -1507,6 +1515,13 @@ impl Agents {
         lock(&self.inner.chat_runs).get(session).cloned()
     }
 
+    /// Epoch milliseconds when `session`'s live chat run last emitted journal updates (`None` if not a live chat).
+    pub fn chat_last_output_at_ms(&self, session: &str) -> Option<i64> {
+        self.chat_run(session)
+            .filter(|run| run.is_live())
+            .map(|run| run.last_output_at_ms.load(Ordering::Relaxed))
+    }
+
     /// The newest standard error of a session's chat run, for the exit's evidence (decision 0160).
     pub(super) fn chat_output(&self, session: &str) -> Option<String> {
         self.chat_run(session).map(|run| run.pipe.stderr_tail())
@@ -1702,7 +1717,7 @@ impl Agents {
 /// else the one the kind's `chat` block names, once the probed CLI version is in its range. With `wait`, a probe still
 /// pending is waited for, bounded ([`Agents::chat_support`]); without, as under a gate, the cached support is read
 /// ([`Agents::chat_support_now`]).
-fn chat_adapter_for(
+pub(super) fn chat_adapter_for(
     agents: &Agents,
     decl: &KindDecl,
     program: &Path,
@@ -1787,6 +1802,7 @@ impl Agents {
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             stopped_by_parent: AtomicBool::new(false),
+            last_output_at_ms: AtomicI64::new(now_ms()),
             mention: None,
             previous_mode: Mutex::new(None),
         });

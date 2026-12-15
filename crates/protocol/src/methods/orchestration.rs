@@ -21,6 +21,8 @@ pub const RUN_LIST: &str = "orchestration.run_list";
 pub const RUN_SHOW: &str = "orchestration.run_show";
 /// Params: [`RunPhaseParams`]. Result: [`RunMutation`]. (`teamwork/1`)
 pub const RUN_PHASE: &str = "orchestration.run_phase";
+/// Params: [`RunConfigParams`]. Result: [`RunMutation`]. (`teamwork/1`)
+pub const RUN_CONFIG: &str = "orchestration.run_config";
 /// Params: [`RunTaskCreateParams`]. Result: [`RunTaskMutation`]. (`orchestration/1`)
 pub const TASK_CREATE: &str = "orchestration.task_create";
 /// Params: [`RunTaskListParams`]. Result: [`RunTaskList`], oldest first. (`orchestration/1`)
@@ -755,6 +757,35 @@ pub struct RunPhaseParams {
     pub phase: RunPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<PauseReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Params of `orchestration.run_config` (`teamwork/1`): updates Teamwork configuration on an existing Run without
+/// cloning or restarting it. Supply `config` to replace the config wholesale, or individual fields to patch the
+/// existing config in place; set `clear_verification_command` to clear `verification_command`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RunConfigParams {
+    #[serde(flatten)]
+    pub selector: RunSelector,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<TeamworkConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_threshold_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_timeout_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_pause_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_command: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_verification_command: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_dispatch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }

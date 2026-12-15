@@ -12,11 +12,22 @@ use crate::workspaces::Workspaces;
 impl Workspaces {
     /// Makes the workspace `parent` names the parent of the workspace `selector` names, or clears the parent when
     /// `parent` is `None`, and returns the child. A workspace cannot be its own parent, and no link may close a loop of
-    /// parents. Each link is `manual` for now (decision 0202).
+    /// parents. Each manual link uses `WorkspaceParentOrigin::Manual` (decision 0202).
     pub fn set_workspace_parent(
         &self,
         selector: &str,
         parent: Option<&str>,
+    ) -> Result<Workspace, DomainError> {
+        self.set_workspace_parent_with_origin(selector, parent, WorkspaceParentOrigin::Manual)
+    }
+
+    /// [`Self::set_workspace_parent`] recording an explicit [`WorkspaceParentOrigin`] (e.g. `Orchestration` for
+    /// Teamwork integration and worker worktrees).
+    pub fn set_workspace_parent_with_origin(
+        &self,
+        selector: &str,
+        parent: Option<&str>,
+        origin: WorkspaceParentOrigin,
     ) -> Result<Workspace, DomainError> {
         // Taken before anything is resolved, as create and remove take it: the resolve, the loop walk and the update
         // see one state, so a concurrent link or removal cannot slip between them (decision 0202).
@@ -28,7 +39,7 @@ impl Workspaces {
                 self.refuse_parent_loop(&child.id, &parent_row.id)?;
                 Some(WorkspaceParentLink {
                     parent_id: parent_row.id,
-                    origin: WorkspaceParentOrigin::Manual,
+                    origin,
                 })
             }
             None => None,

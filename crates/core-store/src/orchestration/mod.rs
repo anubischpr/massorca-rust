@@ -100,6 +100,11 @@ pub enum OrchestrationChange {
         integration_branch: Option<String>,
         integration_workspace_id: Option<String>,
     },
+    /// Updates Run `config_json` in place without altering phase or tasks.
+    UpdateRunConfig {
+        run_id: String,
+        config_json: String,
+    },
     CreateMilestone(OrchestrationMilestoneRow),
     UpdateMilestoneStatus {
         milestone_id: String,
@@ -308,6 +313,10 @@ fn apply(
             integration_branch,
             integration_workspace_id,
         ),
+        OrchestrationChange::UpdateRunConfig {
+            run_id,
+            config_json,
+        } => runs::update_run_config(transaction, run_id, config_json),
         OrchestrationChange::CreateMilestone(milestone) => {
             milestones::create_milestone(transaction, milestone)
         }

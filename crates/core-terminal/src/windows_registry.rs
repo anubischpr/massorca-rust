@@ -1,7 +1,10 @@
 //! The `Path` value of the machine and user environment, read from the registry (decision 0032, TERM-17).
 //!
 //! Read-only. Each call opens its key, reads the value and closes the key again.
-#![allow(unsafe_code)]
+#![allow(
+    unsafe_code,
+    reason = "read-only Win32 registry queries via RegOpenKeyExW/RegQueryValueExW/RegCloseKey"
+)]
 
 use std::ptr;
 
@@ -42,6 +45,11 @@ pub enum ReadError {
 
 /// The `Path` value of `hive`: `Ok(None)` when the key or the value is not there.
 pub fn read_path(hive: Hive) -> Result<Option<RegistryPath>, ReadError> {
+    read_env_var(hive, PATH_VALUE)
+}
+
+/// Reads an environment variable `name` from `hive`: `Ok(None)` when the key or value is not there.
+pub fn read_env_var(hive: Hive, name: &str) -> Result<Option<RegistryPath>, ReadError> {
     let (root, subkey) = match hive {
         Hive::Machine => (HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT),
         Hive::User => (HKEY_CURRENT_USER, USER_ENVIRONMENT),
@@ -49,7 +57,7 @@ pub fn read_path(hive: Hive) -> Result<Option<RegistryPath>, ReadError> {
     let Some(key) = Key::open(root, subkey)? else {
         return Ok(None);
     };
-    key.read_string(PATH_VALUE)
+    key.read_string(name)
 }
 
 /// An open registry key, closed when dropped.

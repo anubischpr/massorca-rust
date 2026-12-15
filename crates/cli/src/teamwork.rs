@@ -8,9 +8,9 @@ use massorca_client::ClientError;
 use massorca_protocol::codes;
 use massorca_protocol::methods::orchestration::{
     GateListParams, GateResolveParams, GateStatus, IntegrityMode, OrchestrationMode, PauseReason,
-    RotateParams, RotateResult, RunArtifact, RunCreateParams, RunDetails, RunDispatch, RunGate,
-    RunMilestone, RunMutation, RunPhase, RunPhaseParams, RunRef, RunSelector, RunTask,
-    TeamworkConfig,
+    RotateParams, RotateResult, RunArtifact, RunConfigParams, RunCreateParams, RunDetails,
+    RunDispatch, RunGate, RunMilestone, RunMutation, RunPhase, RunPhaseParams, RunRef, RunSelector,
+    RunTask, TeamworkConfig,
 };
 
 use crate::connect::connect;
@@ -48,6 +48,8 @@ pub enum TeamworkCommand {
     },
     /// Rotates the Teamwork Orchestrator with a durable handoff artifact while active workers keep running.
     Rotate(RotateArgs),
+    /// Updates Teamwork configuration (e.g. `--verification-command`, `--max-parallel`, `--auto-dispatch`) on an existing Run.
+    Config(ConfigArgs),
 }
 
 #[derive(Debug, Args)]
@@ -138,6 +140,35 @@ pub struct RotateArgs {
     /// Reasoning effort override for the new Orchestrator.
     #[arg(long, value_name = "EFFORT")]
     pub effort: Option<String>,
+    #[command(flatten)]
+    pub request: RequestArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    /// Run id.
+    pub run: String,
+    /// Maximum concurrent worker dispatches (`1..=16`).
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+    /// Verification command executed in the integration worktree after merging worker branches.
+    #[arg(long, value_name = "CMD")]
+    pub verification_command: Option<String>,
+    /// Clears the run's post-merge verification command.
+    #[arg(long)]
+    pub clear_verification_command: bool,
+    /// Enables or disables automatic supervisor dispatch of ready tasks.
+    #[arg(long, value_name = "BOOL")]
+    pub auto_dispatch: Option<bool>,
+    /// PTY silence threshold in milliseconds before stall alerts fire.
+    #[arg(long, value_name = "MS")]
+    pub stall_threshold_ms: Option<i64>,
+    /// Utilization percentage at or above which Teamwork pauses active runs.
+    #[arg(long, value_name = "PCT")]
+    pub quota_pause_pct: Option<f64>,
+    /// Utilization percentage below which quota-paused runs auto-resume.
+    #[arg(long, value_name = "PCT")]
+    pub quota_resume_pct: Option<f64>,
     #[command(flatten)]
     pub request: RequestArgs,
 }
@@ -357,6 +388,30 @@ pub async fn execute(
                 .await
                 .map_err(|error| mutation_error(error, &request))?;
             output.success(&rotated, &rotate_lines(&rotated));
+        }
+        TeamworkCommand::Config(args) => {
+            let request = request_id(args.request);
+            let params = RunConfigParams {
+                selector: RunSelector {
+                    run: Some(args.run),
+                    ..Default::default()
+                },
+                config: None,
+                max_parallel: args.max_parallel,
+                stall_threshold_ms: args.stall_threshold_ms,
+                ask_timeout_ms: None,
+                quota_pause_pct: args.quota_pause_pct,
+                quota_resume_pct: args.quota_resume_pct,
+                verification_command: args.verification_command,
+                clear_verification_command: args.clear_verification_command,
+                auto_dispatch: args.auto_dispatch,
+                request_id: Some(request.clone()),
+            };
+            let updated = client
+                .orchestration_run_config(&params)
+                .await
+                .map_err(|error| mutation_error(error, &request))?;
+            output.success(&updated, &run_mutation_lines(&updated, "configured"));
         }
     }
     Ok(())

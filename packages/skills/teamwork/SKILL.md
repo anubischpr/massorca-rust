@@ -42,7 +42,7 @@ Once `plan_approval` is approved, the Run transitions to `running` and MassOrca'
 
 #### Flat Agent Roles
 
-All agents launch as flat run-owned sessions (`parent_id = None`, `terminal-host/1`-backed) with file-backed `PROMPT.md` and `< 512`-byte pointer prompts:
+All agents launch as flat run-owned unlisted sessions (`parent_id = None`, `unlisted = true`, chat-first with terminal fallback when a kind has no chat adapter) with file-backed `PROMPT.md` and `< 512`-byte pointer prompts:
 - `worker`: Writing role; runs in an isolated git worktree (`teamwork/<run_slug>-<dispatch>`) for Git projects or serialized in Folder projects.
 - `explorer`: Read-only (`read_only = true`, locked to `plan`/read-only mode); codebase/schema reconnaissance.
 - `critic`: Read-only; challenges plan assumptions and architecture boundaries.
@@ -77,6 +77,7 @@ Rotation writes a durable `handoff` artifact (`rotation-<seq>`), starts a new fl
 ### `massorca teamwork` (Operator & Coordinator Commands)
 
 - `massorca teamwork start [--title <TEXT>] [--project <PROJECT>] [--workspace <WORKSPACE>] [--integrity-mode <fast|balanced|strict>] [--max-parallel <N>] [--verification-command <CMD>] [--request-id <ID>]`: Create and bind a Teamwork Run (`orchestration.run_create` with `mode: teamwork`).
+- `massorca teamwork config <RUN> [--max-parallel <N>] [--verification-command <CMD> | --clear-verification-command] [--auto-dispatch <BOOL>] [--stall-threshold-ms <MS>] [--quota-pause-pct <PCT>] [--quota-resume-pct <PCT>] [--request-id <ID>]`: Update mutable Teamwork Run configuration in place (`orchestration.run_config`).
 - `massorca teamwork status <RUN>`: Show Run phase, pause reason, integrity mode, milestones, tasks, and dispatches (`orchestration.run_show`).
 - `massorca teamwork board <RUN>`: Render the full Teamwork board: Run state, milestones, task DAG, live dispatches, pending gates, artifacts, and unread inbox count (`orchestration.run_show`).
 - `massorca teamwork pause <RUN> [--reason <user|quota|gate|circuit_breaker>] [--request-id <ID>]`: Pause a Teamwork Run (`orchestration.run_phase`).

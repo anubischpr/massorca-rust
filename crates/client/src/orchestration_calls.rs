@@ -9,8 +9,8 @@ use massorca_protocol::methods::orchestration::{
     MessageAckParams, MessageAckResult, MessageList, MessageListParams, MessageSendParams,
     MessageSendResult, MilestoneCreateParams, MilestoneList, MilestoneListParams,
     MilestoneMutation, MilestoneUpdateParams, OrchestrationRun, RequestReceipt, RequestShowParams,
-    ResetParams, ResetResult, RotateParams, RotateResult, RunArtifact, RunCreateParams,
-    RunCurrentParams, RunDetails, RunList, RunMutation, RunPhaseParams, RunRef,
+    ResetParams, ResetResult, RotateParams, RotateResult, RunArtifact, RunConfigParams,
+    RunCreateParams, RunCurrentParams, RunDetails, RunList, RunMutation, RunPhaseParams, RunRef,
     RunTaskCreateParams, RunTaskList, RunTaskListParams, RunTaskMutation, RunTaskUpdateParams,
     RunUseParams, WorkerDoneParams, WorkerDoneResult,
 };
@@ -90,6 +90,14 @@ impl Client {
     ) -> Result<RunMutation, ClientError> {
         self.require_teamwork()?;
         self.call(orchestration::RUN_PHASE, params).await
+    }
+
+    pub async fn orchestration_run_config(
+        &self,
+        params: &RunConfigParams,
+    ) -> Result<RunMutation, ClientError> {
+        self.require_teamwork()?;
+        self.call(orchestration::RUN_CONFIG, params).await
     }
 
     pub async fn orchestration_task_create(

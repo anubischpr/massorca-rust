@@ -344,6 +344,10 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the resolved run via require_run_scope",
     ),
     (
+        "orchestration.run_config",
+        "the handler checks the resolved run via require_run_scope",
+    ),
+    (
         "orchestration.run_create",
         "the handler resolves project/workspace from params, terminal, or session_id and checks require_run_scope",
     ),
@@ -1363,6 +1367,7 @@ mod tests {
             "orchestration.run_list",
             "orchestration.run_show",
             "orchestration.run_phase",
+            "orchestration.run_config",
             "orchestration.milestone_create",
             "orchestration.milestone_list",
             "orchestration.milestone_update",

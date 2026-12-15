@@ -420,7 +420,18 @@ impl Agents {
     }
 
     /// Counts currently active (`Working`) sessions per kind without inflating with idle or done open chats.
+    /// Live terminal sessions whose kind declares no status hook (`StatusMechanism::None`) are counted while
+    /// their terminal has not exited so hookless terminal workers are never treated as zero load.
     pub fn active_working_kind_counts(&self) -> std::collections::HashMap<String, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for kind in self.active_working_session_kinds().into_values() {
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Maps each currently active (`Working`) session id to its agent kind.
+    pub fn active_working_session_kinds(&self) -> std::collections::HashMap<String, String> {
         let mut status_unsettled_ids: HashSet<String> = HashSet::new();
         let mut typed_ids: HashSet<String> = HashSet::new();
         for (id, run) in lock(&self.inner.status).iter() {
@@ -437,7 +448,16 @@ impl Agents {
                 chat_working_ids.insert(id.clone());
             }
         }
-        let mut counts = std::collections::HashMap::new();
+        let live_terminals: HashSet<String> = self
+            .inner
+            .config
+            .terminals
+            .list(None)
+            .into_iter()
+            .filter(|t| t.exit.is_none())
+            .map(|t| t.id)
+            .collect();
+        let mut active = std::collections::HashMap::new();
         if let Ok(rows) = self.store().list_agent_sessions(None) {
             for row in rows {
                 if row.exit.is_some() {
@@ -447,15 +467,49 @@ impl Agents {
                     Some("working") => true,
                     Some(_) => typed_ids.contains(&row.id) || chat_working_ids.contains(&row.id),
                     None => {
-                        status_unsettled_ids.contains(&row.id) || chat_working_ids.contains(&row.id)
+                        status_unsettled_ids.contains(&row.id)
+                            || chat_working_ids.contains(&row.id)
+                            || (row
+                                .terminal_id
+                                .as_deref()
+                                .is_some_and(|tid| live_terminals.contains(tid))
+                                && self.declared_kind(&row.kind).ok().is_some_and(|decl| {
+                                    decl.status.mechanism == crate::kind::StatusMechanism::None
+                                }))
                     }
                 };
                 if is_working {
-                    *counts.entry(row.kind).or_insert(0) += 1;
+                    active.insert(row.id, row.kind);
                 }
             }
         }
-        counts
+        active
+    }
+
+    /// Maps a reference session's effective permission tier (e.g. a Teamwork Run's active or bound
+    /// orchestrator session) onto `target_kind`, reusing [`resolve_delegate_permission_mode`] so flat
+    /// Teamwork sessions never degrade to interactive prompts when the orchestrator runs in auto/bypass
+    /// mode, and never escalate above the reference session's permission tier.
+    pub fn inherit_permission_mode_for(
+        &self,
+        reference_session_id: &str,
+        target_kind: &str,
+        read_only: bool,
+    ) -> Option<String> {
+        let reference = self
+            .store()
+            .get_agent_session(reference_session_id)
+            .ok()
+            .flatten()?;
+        let target_decl = self.declared_kind(target_kind).ok()?;
+        let reference_decl = self.declared_kind(&reference.kind).ok();
+        resolve_delegate_permission_mode(
+            &reference,
+            reference_decl.as_ref(),
+            &target_decl,
+            None,
+            read_only,
+        )
     }
 
     /// Checks whether `kind` is startable and has a usable account for `project_id`; returns `Ok(None)` when ineligible
@@ -2467,6 +2521,20 @@ then report"
         assert_eq!(
             codex_ro.session.permission_mode.as_deref(),
             Some("full-access")
+        );
+
+        // Flat Teamwork sessions inherit the orchestrator's permission tier via `inherit_permission_mode_for`.
+        assert_eq!(
+            agents.inherit_permission_mode_for(&parent.id, "claude", false),
+            Some("bypassPermissions".to_owned())
+        );
+        assert_eq!(
+            agents.inherit_permission_mode_for(&parent.id, "codex", false),
+            Some("full-access".to_owned())
+        );
+        assert_eq!(
+            agents.inherit_permission_mode_for(&parent.id, "codex", true),
+            Some("full-access".to_owned())
         );
 
         // Stepping down explicitly to plan works even with a run token.
