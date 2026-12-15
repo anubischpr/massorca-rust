@@ -73,7 +73,9 @@ pub(crate) fn list(
     }
     let Some(query) = query else {
         let repos = fetch(program, account, page, limit)?;
-        let next_page = (repos.len() == limit as usize).then_some(page + 1);
+        let next_page = (repos.len() == limit as usize)
+            .then(|| page.checked_add(1))
+            .flatten();
         return Ok(GhRepoList { repos, next_page });
     };
     let mut repos = Vec::new();
@@ -81,7 +83,13 @@ pub(crate) fn list(
         let batch = fetch(program, account, page, MAX_PER_PAGE)?;
         let full = batch.len() == MAX_PER_PAGE as usize;
         repos.extend(batch.into_iter().filter(|repo| matches(repo, &query)));
-        page += 1;
+        let Some(next) = page.checked_add(1) else {
+            return Ok(GhRepoList {
+                repos,
+                next_page: None,
+            });
+        };
+        page = next;
         if !full {
             return Ok(GhRepoList {
                 repos,

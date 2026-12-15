@@ -13,7 +13,7 @@ use std::time::Duration;
 use massorca_protocol::codes;
 
 use crate::error::GitError;
-use crate::git::Git;
+use crate::git::{Git, check_account_host};
 use crate::remote::{RemoteError, refuse, ssh_env};
 use crate::repository_init::clear_read_only;
 
@@ -22,12 +22,6 @@ pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The URL schemes a clone accepts; any other `scheme://` is refused.
 const SCHEMES: [&str; 5] = ["https", "http", "ssh", "git", "file"];
-
-/// The variable the ephemeral credential helper reads the account's token from (decision 0262).
-const ACCOUNT_TOKEN_ENV: &str = "MASSORCA_GIT_ACCOUNT_TOKEN";
-/// The ephemeral credential helper: it answers only `get`, from [`ACCOUNT_TOKEN_ENV`], and ignores `store` and
-/// `erase`, so nothing keeps the token.
-const ACCOUNT_HELPER: &str = "!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=$MASSORCA_GIT_ACCOUNT_TOKEN\"; }; f";
 
 /// The destinations a clone in this process is writing, so a second clone into one is refused, not interleaved.
 static CLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
@@ -62,22 +56,22 @@ impl Git {
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
             || self.configured_ssh_command(&std::env::temp_dir());
-        let mut args: Vec<OsString> = vec!["-c".into(), "protocol.ext.allow=never".into()];
-        if let Some((host, _)) = account {
-            args.extend(credential_args(host));
-        }
-        args.extend([
-            OsString::from("clone"),
-            OsString::from("--no-recurse-submodules"),
-            OsString::from("--"),
-            OsString::from(url),
+        let args: [OsString; 7] = [
+            "-c".into(),
+            "protocol.ext.allow=never".into(),
+            "clone".into(),
+            "--no-recurse-submodules".into(),
+            "--".into(),
+            url.into(),
             dest.as_os_str().to_owned(),
-        ]);
-        let mut env: Vec<(&str, &str)> = ssh_env(user_ssh).to_vec();
-        if let Some((_, token)) = account {
-            env.push((ACCOUNT_TOKEN_ENV, token));
-        }
-        let (outcome, timed_out) = match self.run_network(None, &args, timeout, &env) {
+        ];
+        let (outcome, timed_out) = match self.run_network_as(
+            None,
+            &args,
+            timeout,
+            ssh_env(user_ssh),
+            account,
+        ) {
             Ok(captured) => (captured.require_success().map_err(Into::into), false),
             Err(GitError::Timeout { .. }) => (
                 refuse(
@@ -232,35 +226,6 @@ fn check_url(url: &str) -> Result<(), RemoteError> {
     refuse(codes::REQUEST_INVALID_PARAMS, reason)
 }
 
-/// The `-c` pairs that set aside every configured credential helper and answer for `https://<host>` from
-/// [`ACCOUNT_TOKEN_ENV`]. An empty `credential.helper` clears the helpers read so far, the URL-scoped ones included.
-fn credential_args(host: &str) -> [OsString; 4] {
-    [
-        "-c".into(),
-        "credential.helper=".into(),
-        "-c".into(),
-        format!("credential.https://{host}.helper={ACCOUNT_HELPER}").into(),
-    ]
-}
-
-/// A plain host such as `github.com` or `git.example.com:8443`, so it cannot change the configuration key it names.
-fn check_account_host(host: &str) -> Result<(), RemoteError> {
-    let plain = !host.is_empty()
-        && host.len() <= 253
-        && !host.starts_with(['.', '-', ':'])
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-    if plain {
-        Ok(())
-    } else {
-        refuse(
-            codes::REQUEST_INVALID_PARAMS,
-            "the account's host is not a plain host name",
-        )
-    }
-}
-
 /// Removes the folder a failed clone created. Git writes some object files read-only, which Windows will not delete.
 fn discard_folder(dest: &Path) {
     clear_read_only(dest);
@@ -294,10 +259,8 @@ mod tests {
 
     use massorca_protocol::codes;
 
-    use super::{
-        ACCOUNT_TOKEN_ENV, check_account_host, check_url, claim_destination, credential_args,
-    };
-    use crate::git::Git;
+    use super::{check_url, claim_destination};
+    use crate::git::{ACCOUNT_TOKEN_ENV, Git, check_account_host, credential_args};
     use crate::remote::RemoteError;
 
     #[test]
@@ -505,5 +468,168 @@ mod tests {
         let config = std::fs::read_to_string(dest.join(".git").join("config")).expect("config");
         assert!(!config.contains("placeholder-token"), "{config}");
         assert!(!config.contains("credential"), "{config}");
+    }
+
+    #[test]
+    fn the_account_helper_does_not_leak_under_xtrace_and_handles_dash_tokens_with_printf() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let neutral = tempfile::tempdir().expect("temp dir");
+        let fake_token = "-n_FAKE_XTRACE_TOKEN_00000000000000";
+        let mut child = Command::new("git")
+            .args(credential_args("github.com"))
+            .args(["credential", "fill"])
+            .current_dir(neutral.path())
+            .env(ACCOUNT_TOKEN_ENV, fake_token)
+            .env("SHELLOPTS", "xtrace")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("git runs");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"protocol=https\nhost=github.com\n\n")
+            .expect("write the request");
+        let output = child.wait_with_output().expect("git answers");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("username=x-access-token"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("password={fake_token}")),
+            "{stdout}"
+        );
+        assert!(
+            !stderr.contains(fake_token),
+            "credential helper leaked token to stderr under SHELLOPTS=xtrace: {stderr}"
+        );
+    }
+
+    #[test]
+    fn a_failing_clone_with_shellopts_xtrace_never_leaks_the_token_in_the_error() {
+        use std::net::TcpListener;
+        use std::process::Command;
+
+        const CHILD_FLAG: &str = "MASSORCA_TEST_XTRACE_CLONE_CHILD";
+        const FAKE_TOKEN: &str = "gho_FAKE_XTRACE_CLONE_TOKEN_00000000";
+
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let temp = tempfile::tempdir().expect("temp dir");
+            let decoy = temp.path().join("decoy.sh");
+            std::fs::write(&decoy, "echo LEAKED_STARTUP >&2\n").expect("write decoy");
+            let output = Command::new(exe)
+                .args([
+                    "--exact",
+                    "clone::tests::a_failing_clone_with_shellopts_xtrace_never_leaks_the_token_in_the_error",
+                    "--nocapture",
+                ])
+                .env(CHILD_FLAG, "1")
+                .env("SHELLOPTS", "xtrace")
+                .env("BASH_ENV", &decoy)
+                .env("ENV", &decoy)
+                .output()
+                .expect("run child test");
+            assert!(
+                output.status.success(),
+                "child test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // 1. Failing clone through real git against a closed loopback port while SHELLOPTS=xtrace is inherited.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let root = tempfile::tempdir().expect("temp dir");
+        let dest = root.path().join("real-fail");
+        let real_err = Git::discover()
+            .expect("git on PATH")
+            .clone_repository_as(
+                &format!("https://127.0.0.1:{port}/acme/app.git"),
+                &dest,
+                Duration::from_secs(30),
+                Some((&format!("127.0.0.1:{port}"), FAKE_TOKEN)),
+            )
+            .expect_err("clone against closed port fails");
+        assert!(!real_err.to_string().contains(FAKE_TOKEN), "{real_err}");
+        assert!(
+            !format!("{real_err:?}").contains(FAKE_TOKEN),
+            "{real_err:?}"
+        );
+
+        // 2. Failing clone through a wrapper binary verifying SHELLOPTS/BASH_ENV/ENV are removed and any
+        //    token echoed to stderr/stdout is scrubbed before building the error.
+        let wrapper = write_leaking_git_wrapper(root.path());
+        let wrapper_dest = root.path().join("wrapper-fail");
+        let wrapper_err = Git::with_binary(&wrapper)
+            .clone_repository_as(
+                "https://github.com/acme/app.git",
+                &wrapper_dest,
+                Duration::from_secs(30),
+                Some(("github.com", FAKE_TOKEN)),
+            )
+            .expect_err("wrapper clone fails");
+        let display = wrapper_err.to_string();
+        let debug = format!("{wrapper_err:?}");
+        assert!(!display.contains("LEAKED_"), "{display}");
+        assert!(!display.contains(FAKE_TOKEN), "{display}");
+        assert!(!debug.contains(FAKE_TOKEN), "{debug}");
+        assert!(
+            display.contains("***"),
+            "expected scrubbed placeholder in error: {display}"
+        );
+    }
+
+    fn write_leaking_git_wrapper(dir: &std::path::Path) -> std::path::PathBuf {
+        if cfg!(windows) {
+            let path = dir.join("fake-git.cmd");
+            let script = "@echo off\r\n\
+                if \"%~3\"==\"--version\" (\r\n\
+                  echo git version 2.40.0\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                if defined SHELLOPTS (\r\n\
+                  echo LEAKED_SHELLOPTS 1>&2\r\n\
+                  exit /b 2\r\n\
+                )\r\n\
+                if defined BASH_ENV (\r\n\
+                  echo LEAKED_BASH_ENV 1>&2\r\n\
+                  exit /b 2\r\n\
+                )\r\n\
+                if defined ENV (\r\n\
+                  echo LEAKED_ENV 1>&2\r\n\
+                  exit /b 2\r\n\
+                )\r\n\
+                echo fatal: auth failed for %MASSORCA_GIT_ACCOUNT_TOKEN% 1>&2\r\n\
+                echo stdout %MASSORCA_GIT_ACCOUNT_TOKEN%\r\n\
+                exit /b 1\r\n";
+            std::fs::write(&path, script).expect("write wrapper");
+            path
+        } else {
+            let path = dir.join("fake-git");
+            let script = "#!/bin/sh\n\
+                for arg in \"$@\"; do\n\
+                  if [ \"$arg\" = \"--version\" ]; then echo 'git version 2.40.0'; exit 0; fi\n\
+                done\n\
+                if [ -n \"${SHELLOPTS:-}\" ]; then echo LEAKED_SHELLOPTS >&2; exit 2; fi\n\
+                if [ -n \"${BASH_ENV:-}\" ]; then echo LEAKED_BASH_ENV >&2; exit 2; fi\n\
+                if [ -n \"${ENV:-}\" ]; then echo LEAKED_ENV >&2; exit 2; fi\n\
+                printf 'fatal: auth failed for %s\\n' \"$MASSORCA_GIT_ACCOUNT_TOKEN\" >&2\n\
+                printf 'stdout %s\\n' \"$MASSORCA_GIT_ACCOUNT_TOKEN\"\n\
+                exit 1\n";
+            massorca_process::test_executable::write_executable(&path, script);
+            path
+        }
     }
 }

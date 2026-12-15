@@ -28,13 +28,13 @@ use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::features::config::{PROJECTS_FETCH_OWNER_AVATAR, workspace_layout};
 use crate::features::git::{git_runner, remote_error};
-use crate::features::hosted_review::{account_token, checked_account};
+use crate::features::hosted_review::{account_token, checked_account, invalidate_caches};
 use crate::features::workspace_domain::{
     blocking, core_setting, for_mutation, publish, publish_in, shared,
 };
 use crate::owner::Owner;
 use crate::owner_avatar::fetch_owner_avatar;
-use crate::permission::{Permission, scope_project_list};
+use crate::permission::{Permission, authorize, scope_project_list};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -391,6 +391,10 @@ async fn init_git(ctx: RequestCtx, params: ProjectRef) -> Result<Project, ErrorB
 /// Clones `url` into a new folder on the host, then registers it as `project.add` does (decision 0201). The request
 /// waits for the clone, up to its ten-minute limit.
 async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, ErrorBody> {
+    // Choosing which host `gh` sign-in a clone acts as picks a host credential, like `project.github_account.set`.
+    if params.account.is_some() {
+        authorize(&ctx.principal, Permission::HostAdmin)?;
+    }
     let dest = PathBuf::from(&params.path);
     if !dest.is_absolute() {
         return Err(ErrorBody::new(
@@ -504,6 +508,7 @@ async fn github_account_set(
     let domain = shared(&ctx);
     let project = blocking(move || domain.show_project(&params.project)).await?;
     store_account(&ctx, project.id.clone(), account.clone()).await?;
+    invalidate_caches();
     publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
     Ok(ProjectGithubAccount {
         project: project.id,

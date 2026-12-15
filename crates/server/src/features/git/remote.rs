@@ -13,6 +13,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use super::{blocking, git_error, repository};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::hosted_review::project_git_account;
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
@@ -54,15 +55,22 @@ async fn fetch(ctx: RequestCtx, params: GitFetchParams) -> Result<GitFetched, Er
     let timeout = timeout(params.timeout_ms);
     let repository = repository(&ctx, params.workspace).await?;
     let _guard = repository.lock().await;
+    let store = ctx.state.store.clone();
     blocking(move || {
         let target = match (&params.remote, params.all) {
             (_, true) => FetchTarget::All,
             (Some(remote), false) => FetchTarget::Remote(remote),
             (None, false) => FetchTarget::Default,
         };
+        let account = project_git_account(&store, &repository.project_id, |host| {
+            repository
+                .git
+                .fetch_matches_host(&repository.dir, target, host)
+        })?;
+        let credential = account.as_ref().map(|token| (token.host(), token.secret()));
         repository
             .git
-            .fetch(&repository.dir, target, timeout)
+            .fetch_as(&repository.dir, target, timeout, credential)
             .map_err(remote_error)
     })
     .await
@@ -72,10 +80,15 @@ async fn pull(ctx: RequestCtx, params: GitPullParams) -> Result<GitPulled, Error
     let timeout = timeout(params.timeout_ms);
     let repository = repository(&ctx, params.workspace).await?;
     let _guard = repository.lock().await;
+    let store = ctx.state.store.clone();
     blocking(move || {
+        let account = project_git_account(&store, &repository.project_id, |host| {
+            repository.git.pull_matches_host(&repository.dir, host)
+        })?;
+        let credential = account.as_ref().map(|token| (token.host(), token.secret()));
         repository
             .git
-            .pull(&repository.dir, params.mode, timeout)
+            .pull_as(&repository.dir, params.mode, timeout, credential)
             .map_err(remote_error)
     })
     .await
@@ -85,14 +98,22 @@ async fn push(ctx: RequestCtx, params: GitPushParams) -> Result<GitPushed, Error
     let timeout = timeout(params.timeout_ms);
     let repository = repository(&ctx, params.workspace).await?;
     let _guard = repository.lock().await;
+    let store = ctx.state.store.clone();
     blocking(move || {
+        let account = project_git_account(&store, &repository.project_id, |host| {
+            repository
+                .git
+                .push_matches_host(&repository.dir, params.remote.as_deref(), host)
+        })?;
+        let credential = account.as_ref().map(|token| (token.host(), token.secret()));
         repository
             .git
-            .push(
+            .push_as(
                 &repository.dir,
                 params.remote.as_deref(),
                 params.force_with_lease.as_deref(),
                 timeout,
+                credential,
             )
             .map_err(remote_error)
     })

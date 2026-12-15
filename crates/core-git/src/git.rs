@@ -20,6 +20,50 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Environment variable that overrides the git executable.
 const BINARY_ENV: &str = "MASSORCA_GIT";
 
+/// The variable the ephemeral credential helper reads the account's token from (decision 0262).
+pub(crate) const ACCOUNT_TOKEN_ENV: &str = "MASSORCA_GIT_ACCOUNT_TOKEN";
+
+/// Shell trace and startup variables removed from git's child environment whenever an account
+/// credential helper runs, so inherited `SHELLOPTS=xtrace`, `BASH_ENV`, or `ENV` cannot leak the
+/// token to stderr or execute startup hooks.
+pub(crate) const ACCOUNT_REMOVED_ENV: [&str; 3] = ["SHELLOPTS", "BASH_ENV", "ENV"];
+
+/// The ephemeral credential helper: disables xtrace first, answers only `get` from
+/// [`ACCOUNT_TOKEN_ENV`] using `printf`, and ignores `store` and `erase`, so nothing keeps or
+/// traces the token.
+const ACCOUNT_HELPER: &str = "!set +x; f() { set +x; test \"$1\" = get && printf '%s\\n' 'username=x-access-token' \"password=$MASSORCA_GIT_ACCOUNT_TOKEN\"; }; f";
+
+/// The `-c` pairs that set aside every configured credential helper and answer for `https://<host>`
+/// from [`ACCOUNT_TOKEN_ENV`]. An empty `credential.helper` clears the helpers read so far, the
+/// URL-scoped ones included.
+pub(crate) fn credential_args(host: &str) -> [OsString; 4] {
+    [
+        "-c".into(),
+        "credential.helper=".into(),
+        "-c".into(),
+        format!("credential.https://{host}.helper={ACCOUNT_HELPER}").into(),
+    ]
+}
+
+/// A plain host such as `github.com` or `git.example.com:8443`, so it cannot change the
+/// configuration key it names.
+pub(crate) fn check_account_host(host: &str) -> Result<(), crate::remote::RemoteError> {
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-', ':'])
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if plain {
+        Ok(())
+    } else {
+        crate::remote::refuse(
+            massorca_protocol::codes::REQUEST_INVALID_PARAMS,
+            "the account's host is not a plain host name",
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Git {
     binary: PathBuf,
@@ -87,8 +131,17 @@ impl Git {
 
     /// The version of the git binary, from `git --version`. Not gated: it is the probe the gate itself runs.
     pub fn version(&self) -> Result<GitVersion, GitError> {
-        let captured =
-            self.spawn_limited(None, ["--version"], Some(self.timeout), true, None, &[])?;
+        let captured = self.spawn_limited(
+            ["--version"],
+            RunOptions {
+                cwd: None,
+                timeout: Some(self.timeout),
+                read_only: true,
+                max_stdout: None,
+                env: &[],
+                env_remove: &[],
+            },
+        )?;
         captured.require_success()?;
         let text = captured.text()?;
         GitVersion::parse_version_output(text).ok_or_else(|| {
@@ -123,7 +176,17 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_limited(cwd, args, Some(self.timeout), true, None, &[])
+        self.run_limited(
+            args,
+            RunOptions {
+                cwd,
+                timeout: Some(self.timeout),
+                read_only: true,
+                max_stdout: None,
+                env: &[],
+                env_remove: &[],
+            },
+        )
     }
 
     /// Like `run`, keeping at most `max_stdout` bytes of output; `Captured::truncated` says whether more existed.
@@ -137,7 +200,17 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_limited(cwd, args, Some(self.timeout), true, Some(max_stdout), &[])
+        self.run_limited(
+            args,
+            RunOptions {
+                cwd,
+                timeout: Some(self.timeout),
+                read_only: true,
+                max_stdout: Some(max_stdout),
+                env: &[],
+                env_remove: &[],
+            },
+        )
     }
 
     /// Like `run`, for a command that changes the repository or belongs to one that does.
@@ -150,7 +223,17 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_limited(cwd, args, self.mutation_timeout, false, None, &[])
+        self.run_limited(
+            args,
+            RunOptions {
+                cwd,
+                timeout: self.mutation_timeout,
+                read_only: false,
+                max_stdout: None,
+                env: &[],
+                env_remove: &[],
+            },
+        )
     }
 
     /// Like `run_mutation`, bounded by `timeout` unless the configured mutation timeout is shorter.
@@ -167,35 +250,71 @@ impl Git {
         let timeout = self
             .mutation_timeout
             .map_or(timeout, |own| own.min(timeout));
-        self.run_limited(cwd, args, Some(timeout), false, None, &[])
+        self.run_limited(
+            args,
+            RunOptions {
+                cwd,
+                timeout: Some(timeout),
+                read_only: false,
+                max_stdout: None,
+                env: &[],
+                env_remove: &[],
+            },
+        )
     }
 
     /// Runs a command that talks to a remote, bounded by `timeout`, with `env` added (decision 0013).
-    pub(crate) fn run_network<I, S>(
+    /// When `account` (`(host, token)`) is given (decision 0262), configured credential helpers are
+    /// cleared, an ephemeral helper answers for `https://<host>` from [`ACCOUNT_TOKEN_ENV`],
+    /// [`ACCOUNT_REMOVED_ENV`] variables are removed from the child environment, and `token` is
+    /// scrubbed from captured stdout and stderr before returning.
+    pub(crate) fn run_network_as<I, S>(
         &self,
         cwd: Option<&Path>,
         args: I,
         timeout: Duration,
         env: &[(&str, &str)],
+        account: Option<(&str, &str)>,
     ) -> Result<Captured, GitError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_limited(cwd, args, Some(timeout), false, None, env)
+        let Some((host, token)) = account else {
+            return self.run_limited(
+                args,
+                RunOptions {
+                    cwd,
+                    timeout: Some(timeout),
+                    read_only: false,
+                    max_stdout: None,
+                    env,
+                    env_remove: &[],
+                },
+            );
+        };
+        let mut full_args: Vec<OsString> = credential_args(host).into_iter().collect();
+        full_args.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
+        let mut full_env: Vec<(&str, &str)> = env.to_vec();
+        full_env.push((ACCOUNT_TOKEN_ENV, token));
+        let mut captured = self.run_limited(
+            full_args,
+            RunOptions {
+                cwd,
+                timeout: Some(timeout),
+                read_only: false,
+                max_stdout: None,
+                env: &full_env,
+                env_remove: &ACCOUNT_REMOVED_ENV,
+            },
+        )?;
+        captured.scrub_secret(token);
+        Ok(captured)
     }
 
     /// Refuses every command with `GitError::TooOld` when the binary predates the baseline (ADR 0014). A probe
     /// that could not run git lets the command report its own failure.
-    fn run_limited<I, S>(
-        &self,
-        cwd: Option<&Path>,
-        args: I,
-        timeout: Option<Duration>,
-        read_only: bool,
-        max_stdout: Option<usize>,
-        env: &[(&str, &str)],
-    ) -> Result<Captured, GitError>
+    fn run_limited<I, S>(&self, args: I, options: RunOptions<'_>) -> Result<Captured, GitError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -206,18 +325,10 @@ impl Git {
                 required: GitVersion::BASELINE,
             });
         }
-        self.spawn_limited(cwd, args, timeout, read_only, max_stdout, env)
+        self.spawn_limited(args, options)
     }
 
-    fn spawn_limited<I, S>(
-        &self,
-        cwd: Option<&Path>,
-        args: I,
-        timeout: Option<Duration>,
-        read_only: bool,
-        max_stdout: Option<usize>,
-        env: &[(&str, &str)],
-    ) -> Result<Captured, GitError>
+    fn spawn_limited<I, S>(&self, args: I, options: RunOptions<'_>) -> Result<Captured, GitError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -232,7 +343,7 @@ impl Git {
             .collect();
         let mut global = Vec::new();
         if let Some(hooks) = &self.untrusted {
-            if !read_only {
+            if !options.read_only {
                 return Err(GitError::UnsafeForCaller {
                     reason: format!(
                         "`git {}` changes the repository or reaches a remote",
@@ -240,15 +351,22 @@ impl Git {
                     ),
                 });
             }
-            let driver_keys = match cwd {
+            let driver_keys = match options.cwd {
                 Some(dir) => self.repository_driver_keys(dir)?,
                 None => String::new(),
             };
             global = untrusted::global_args(hooks, &driver_keys)?;
             untrusted::command_args(&mut args);
         }
-        let mut command = self.prepare_command(cwd, read_only, &global, &args, env);
-        match run_bounded(&mut command, timeout, max_stdout) {
+        let mut command = self.prepare_command(
+            options.cwd,
+            options.read_only,
+            &global,
+            &args,
+            options.env,
+            options.env_remove,
+        );
+        match run_bounded(&mut command, options.timeout, options.max_stdout) {
             Ok(Bounded::Finished(output)) => Ok(Captured {
                 args: shown,
                 output,
@@ -338,6 +456,7 @@ impl Git {
         global: &[OsString],
         args: &[OsString],
         env: &[(&str, &str)],
+        env_remove: &[&str],
     ) -> std::process::Command {
         let mut command = self.command(read_only);
         if self.untrusted.is_none()
@@ -348,6 +467,9 @@ impl Git {
             }
         }
         command.args(global).args(args);
+        for name in env_remove {
+            command.env_remove(name);
+        }
         command.envs(env.iter().copied());
         if let Some(dir) = cwd {
             command.current_dir(dir);
@@ -406,6 +528,16 @@ fn linked_worktree_main_root(worktree_dir: &Path, dot_git: &Path) -> Option<Path
         }
     }
     None
+}
+
+/// Parameters controlling one bounded git invocation.
+struct RunOptions<'a> {
+    cwd: Option<&'a Path>,
+    timeout: Option<Duration>,
+    read_only: bool,
+    max_stdout: Option<usize>,
+    env: &'a [(&'a str, &'a str)],
+    env_remove: &'a [&'a str],
 }
 
 /// The most configuration output an untrusted run reads before it refuses.
@@ -467,6 +599,37 @@ impl Captured {
             args: self.args.clone(),
             reason: reason.into(),
         }
+    }
+
+    /// Replaces every occurrence of `secret` in captured stdout and stderr with `***` so an account
+    /// token can never leak into a `GitError` or caller-visible output.
+    pub(crate) fn scrub_secret(&mut self, secret: &str) {
+        let needle = secret.as_bytes();
+        scrub_bytes(&mut self.output.stdout, needle);
+        scrub_bytes(&mut self.output.stderr, needle);
+    }
+}
+
+fn scrub_bytes(bytes: &mut Vec<u8>, secret: &[u8]) {
+    if secret.is_empty() || bytes.len() < secret.len() {
+        return;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i + secret.len() <= bytes.len() {
+        if &bytes[i..i + secret.len()] == secret {
+            out.extend_from_slice(b"***");
+            i += secret.len();
+            changed = true;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if changed {
+        out.extend_from_slice(&bytes[i..]);
+        *bytes = out;
     }
 }
 
@@ -568,7 +731,7 @@ mod tests {
 
         let git = super::Git::with_binary("git");
         let args = [OsString::from("status")];
-        let cmd = git.prepare_command(Some(&sub), true, &[], &args, &[]);
+        let cmd = git.prepare_command(Some(&sub), true, &[], &args, &[], &[]);
         let cmd_args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -604,7 +767,7 @@ mod tests {
     fn trusted_commands_without_cwd_do_not_add_safe_directory() {
         let git = super::Git::with_binary("git");
         let args = [OsString::from("--version")];
-        let cmd = git.prepare_command(None, true, &[], &args, &[]);
+        let cmd = git.prepare_command(None, true, &[], &args, &[], &[]);
         let cmd_args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -627,7 +790,7 @@ mod tests {
 
         let git = super::Git::with_binary("git").for_untrusted_caller(&hooks);
         let args = [OsString::from("status")];
-        let cmd = git.prepare_command(Some(&repo), true, &[], &args, &[]);
+        let cmd = git.prepare_command(Some(&repo), true, &[], &args, &[], &[]);
         let cmd_args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -638,5 +801,42 @@ mod tests {
                 .any(|arg| arg.starts_with("safe.directory=")),
             "untrusted callers must never pass safe.directory: {cmd_args:?}"
         );
+    }
+
+    #[test]
+    fn account_env_removals_strip_shell_trace_and_startup_vars() {
+        let git = super::Git::with_binary("git");
+        let args = [OsString::from("fetch")];
+        let cmd = git.prepare_command(
+            None,
+            false,
+            &[],
+            &args,
+            &[(super::ACCOUNT_TOKEN_ENV, "placeholder-token")],
+            &super::ACCOUNT_REMOVED_ENV,
+        );
+        let envs: Vec<(OsString, Option<OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        for removed in ["SHELLOPTS", "BASH_ENV", "ENV"] {
+            assert!(
+                envs.iter().any(|(k, v)| k == removed && v.is_none()),
+                "{removed} must be explicitly removed: {envs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_bytes_replaces_every_occurrence_of_the_secret() {
+        let mut text = b"+ printf %s\\n password=tok_SECRET123 and tok_SECRET123\n".to_vec();
+        super::scrub_bytes(&mut text, b"tok_SECRET123");
+        assert_eq!(
+            String::from_utf8(text).expect("utf-8"),
+            "+ printf %s\\n password=*** and ***\n"
+        );
+        let mut untouched = b"plain output".to_vec();
+        super::scrub_bytes(&mut untouched, b"");
+        assert_eq!(untouched, b"plain output");
     }
 }

@@ -205,6 +205,46 @@ fn a_full_page_offers_the_next_and_a_query_keeps_only_matches() {
 }
 
 #[test]
+fn page_at_u32_max_never_overflows_with_or_without_a_query() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer("repos.out", REPOS);
+
+    let full_page = host
+        .service()
+        .gh_repos(&GhReposParams {
+            limit: Some(2),
+            page: Some(u32::MAX),
+            ..params("personal-user")
+        })
+        .expect("full page at u32::MAX does not overflow");
+    assert_eq!(full_page.repos.len(), 2);
+    assert_eq!(full_page.next_page, None);
+
+    let hundred: Vec<String> = (0..100)
+        .map(|i| {
+            format!(
+                r#"{{"full_name":"acme/widget-{i}","name":"widget-{i}","owner":{{"login":"acme"}},"clone_url":"https://github.com/acme/widget-{i}.git"}}"#
+            )
+        })
+        .collect();
+    host.answer("repos.out", &format!("[{}]", hundred.join(",")));
+
+    let searched = host
+        .service()
+        .gh_repos(&GhReposParams {
+            query: Some("widget-99".to_owned()),
+            limit: Some(10),
+            page: Some(u32::MAX),
+            ..params("personal-user")
+        })
+        .expect("queried full page at u32::MAX does not overflow");
+    assert_eq!(searched.repos.len(), 1);
+    assert_eq!(searched.repos[0].full_name, "acme/widget-99");
+    assert_eq!(searched.next_page, None);
+}
+
+#[test]
 fn a_refused_token_is_the_account_being_unavailable() {
     let host = Host::new();
     host.answer("token.out", "gho_STALE\n");
@@ -275,4 +315,89 @@ fn a_branch_review_asked_as_an_account_carries_its_token_and_one_without_does_no
         !host.variable_names().iter().any(|name| name == "GH_TOKEN"),
         "without an account no token is passed"
     );
+}
+
+#[test]
+fn invalidate_caches_drops_cached_and_last_known_branch_reviews() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer(
+        "list.out",
+        r#"[{"number":1,"title":"First","state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/1","statusCheckRollup":[]}]"#,
+    );
+    let repo = tempfile::tempdir().expect("a repository folder");
+    let dir = repo.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git_in(
+        dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    let git = Git::discover().expect("git on the test host");
+    let service = host.service();
+    let token = service
+        .account_token("github.com", "personal-user")
+        .expect("a token");
+
+    let first = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("first lookup");
+    assert!(
+        matches!(&first, HostedReviewForBranch::Review { review, .. } if review.number == 1),
+        "{first:?}"
+    );
+    let list_calls_before = host
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("list "))
+        .count();
+    assert_eq!(list_calls_before, 1);
+
+    // Second lookup within TTL hits the cache.
+    let cached = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("cached lookup");
+    assert_eq!(cached, first);
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|call| call.starts_with("list "))
+            .count(),
+        1
+    );
+
+    // After invalidation, the next lookup asks the provider again instead of returning the old answer.
+    service.invalidate_caches();
+    host.answer(
+        "list.out",
+        r#"[{"number":2,"title":"Second","state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/2","statusCheckRollup":[]}]"#,
+    );
+    let refreshed = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("lookup after invalidation");
+    assert!(
+        matches!(&refreshed, HostedReviewForBranch::Review { review, .. } if review.number == 2),
+        "{refreshed:?}"
+    );
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|call| call.starts_with("list "))
+            .count(),
+        2
+    );
+
+    // Last-known fallback is also cleared so a subsequent failure does not return the previous account's review.
+    service.invalidate_caches();
+    host.answer("list.fail", "");
+    host.answer("list.err", "network down\n");
+    let err = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect_err("no stale fallback after invalidation");
+    assert!(matches!(err, ReviewError::Unavailable(_)), "{err:?}");
 }

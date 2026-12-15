@@ -12,7 +12,7 @@ use massorca_protocol::methods::git::remote::{
 use massorca_protocol::methods::git::status::GitOperation;
 
 use crate::error::GitError;
-use crate::git::Git;
+use crate::git::{Git, check_account_host};
 
 const BATCH_SSH: &str = "ssh -o BatchMode=yes";
 
@@ -41,18 +41,32 @@ impl Git {
         target: FetchTarget<'_>,
         timeout: Duration,
     ) -> Result<GitFetched, RemoteError> {
+        self.fetch_as(dir, target, timeout, None)
+    }
+
+    /// [`Self::fetch`] using `account` (`(host, token)`) through the ephemeral credential helper
+    /// when the target remote's `https://` host matches `host` (decision 0262).
+    pub fn fetch_as(
+        &self,
+        dir: &Path,
+        target: FetchTarget<'_>,
+        timeout: Duration,
+        account: Option<(&str, &str)>,
+    ) -> Result<GitFetched, RemoteError> {
         let remote = match target {
             FetchTarget::Remote(name) => Some(self.known_remote(dir, name)?),
             FetchTarget::Default => Some(self.default_remote(dir)?),
             FetchTarget::All => None,
         };
+        let credential = self.matched_account(dir, remote.as_deref(), false, account)?;
         let before = self.remote_refs(dir)?;
         let mut args = vec!["fetch", "--prune", "--no-recurse-submodules"];
         match remote.as_deref() {
             Some(name) => args.extend(["--", name]),
             None => args.push("--all"),
         }
-        self.network(dir, &args, timeout)?.require_success()?;
+        self.network_as(dir, &args, timeout, credential)?
+            .require_success()?;
         let after = self.remote_refs(dir)?;
         Ok(GitFetched {
             updated: changes(&before, &after),
@@ -67,9 +81,22 @@ impl Git {
         base: &str,
         timeout: Duration,
     ) -> Result<Option<GitFetched>, RemoteError> {
+        self.fetch_tracking_base_as(dir, base, timeout, None)
+    }
+
+    /// [`Self::fetch_tracking_base`] using `account` (`(host, token)`) through the ephemeral
+    /// credential helper when the tracking base's remote uses `https://<host>` (decision 0262).
+    pub fn fetch_tracking_base_as(
+        &self,
+        dir: &Path,
+        base: &str,
+        timeout: Duration,
+        account: Option<(&str, &str)>,
+    ) -> Result<Option<GitFetched>, RemoteError> {
         let Some((remote, branch)) = self.tracking_branch_of(dir, base)? else {
             return Ok(None);
         };
+        let credential = self.matched_account(dir, Some(remote.as_str()), false, account)?;
         let before = self.remote_refs(dir)?;
         let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
         let args = [
@@ -81,7 +108,7 @@ impl Git {
             refspec.as_str(),
         ];
         let result = self
-            .network(dir, &args, timeout)
+            .network_as(dir, &args, timeout, credential)
             .and_then(|captured| captured.require_success());
         if let Err(error) = &result {
             tracing::warn!(%base, %error, "could not refresh the base from its remote");
@@ -100,6 +127,18 @@ impl Git {
         mode: PullMode,
         timeout: Duration,
     ) -> Result<GitPulled, RemoteError> {
+        self.pull_as(dir, mode, timeout, None)
+    }
+
+    /// [`Self::pull`] using `account` (`(host, token)`) through the ephemeral credential helper
+    /// when the upstream remote uses `https://<host>` (decision 0262).
+    pub fn pull_as(
+        &self,
+        dir: &Path,
+        mode: PullMode,
+        timeout: Duration,
+        account: Option<(&str, &str)>,
+    ) -> Result<GitPulled, RemoteError> {
         let branch = self.branch_name(dir)?;
         let Some((remote, upstream)) = self.upstream_of(dir, &branch)? else {
             return refuse(
@@ -107,10 +146,12 @@ impl Git {
                 format!("`{branch}` has no upstream to pull from"),
             );
         };
-        self.network(
+        let credential = self.matched_account(dir, Some(remote.as_str()), false, account)?;
+        self.network_as(
             dir,
             &["fetch", "--no-recurse-submodules", "--", &remote],
             timeout,
+            credential,
         )?
         .require_success()?;
         let head = self.rev(dir, "HEAD")?;
@@ -165,6 +206,19 @@ impl Git {
         force_with_lease: Option<&str>,
         timeout: Duration,
     ) -> Result<GitPushed, RemoteError> {
+        self.push_as(dir, remote, force_with_lease, timeout, None)
+    }
+
+    /// [`Self::push`] using `account` (`(host, token)`) through the ephemeral credential helper
+    /// when the target remote's push URL uses `https://<host>` (decision 0262).
+    pub fn push_as(
+        &self,
+        dir: &Path,
+        remote: Option<&str>,
+        force_with_lease: Option<&str>,
+        timeout: Duration,
+        account: Option<(&str, &str)>,
+    ) -> Result<GitPushed, RemoteError> {
         let branch = self.branch_name(dir)?;
         let (remote, remote_branch, set_upstream) = match self.upstream_of(dir, &branch)? {
             Some((remote, upstream)) => {
@@ -180,6 +234,7 @@ impl Git {
                 true,
             ),
         };
+        let credential = self.matched_account(dir, Some(remote.as_str()), true, account)?;
         let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
         let mut args = vec!["push".to_owned(), "--porcelain".to_owned()];
         if let Some(expected) = force_with_lease {
@@ -197,7 +252,7 @@ impl Git {
             args.push("--set-upstream".to_owned());
         }
         args.extend(["--".to_owned(), remote.clone(), refspec]);
-        let captured = self.network(dir, &args, timeout)?;
+        let captured = self.network_as(dir, &args, timeout, credential)?;
         let outcome = parse_push(captured.text()?);
         match outcome {
             Some(outcome) => Ok(GitPushed {
@@ -207,6 +262,68 @@ impl Git {
             }),
             None => Err(captured.failure().into()),
         }
+    }
+
+    /// Whether `fetch` for `target` in `dir` contacts an `https://` remote on `host`.
+    pub fn fetch_matches_host(
+        &self,
+        dir: &Path,
+        target: FetchTarget<'_>,
+        host: &str,
+    ) -> Result<bool, GitError> {
+        match target {
+            FetchTarget::Remote(name) => self.remote_matches_host(dir, name, false, host),
+            FetchTarget::Default => {
+                let name = match self.default_remote_name(dir)? {
+                    Some(name) => name,
+                    None => return Ok(false),
+                };
+                self.remote_matches_host(dir, &name, false, host)
+            }
+            FetchTarget::All => self.any_remote_matches_host(dir, host),
+        }
+    }
+
+    /// Whether `pull` in `dir` contacts an `https://` remote on `host`.
+    pub fn pull_matches_host(&self, dir: &Path, host: &str) -> Result<bool, GitError> {
+        let Some(branch) = self.current_branch_name(dir)? else {
+            return Ok(false);
+        };
+        let Some((remote, _)) = self.upstream_of(dir, &branch)? else {
+            return Ok(false);
+        };
+        self.remote_matches_host(dir, &remote, false, host)
+    }
+
+    /// Whether `push` in `dir` (for the branch's upstream or `remote`, defaulting to `origin`)
+    /// contacts an `https://` remote on `host`.
+    pub fn push_matches_host(
+        &self,
+        dir: &Path,
+        remote: Option<&str>,
+        host: &str,
+    ) -> Result<bool, GitError> {
+        let Some(branch) = self.current_branch_name(dir)? else {
+            return Ok(false);
+        };
+        let name = match self.upstream_of(dir, &branch)? {
+            Some((remote, _)) => remote,
+            None => remote.unwrap_or("origin").to_owned(),
+        };
+        self.remote_matches_host(dir, &name, true, host)
+    }
+
+    /// Whether `fetch_tracking_base` for `base` in `dir` contacts an `https://` remote on `host`.
+    pub fn tracking_base_matches_host(
+        &self,
+        dir: &Path,
+        base: &str,
+        host: &str,
+    ) -> Result<bool, GitError> {
+        let Some((remote, _)) = self.tracking_branch_of(dir, base)? else {
+            return Ok(false);
+        };
+        self.remote_matches_host(dir, &remote, false, host)
     }
 
     /// Aborts the merge, rebase, cherry-pick or revert in progress.
@@ -226,21 +343,95 @@ impl Git {
     }
 
     /// Runs a network command with SSH in batch mode, unless the user set an SSH command of their own.
-    fn network<S: AsRef<str>>(
+    fn network_as<S: AsRef<str>>(
         &self,
         dir: &Path,
         args: &[S],
         timeout: Duration,
+        account: Option<(&str, &str)>,
     ) -> Result<crate::git::Captured, GitError> {
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
             || self.config_value(dir, "core.sshCommand")?.is_some();
-        self.run_network(
+        self.run_network_as(
             Some(dir),
             args.iter().map(AsRef::as_ref),
             timeout,
             ssh_env(user_ssh),
+            account,
         )
+    }
+
+    fn matched_account<'a>(
+        &self,
+        dir: &Path,
+        remote: Option<&str>,
+        push: bool,
+        account: Option<(&'a str, &'a str)>,
+    ) -> Result<Option<(&'a str, &'a str)>, RemoteError> {
+        let Some((host, token)) = account else {
+            return Ok(None);
+        };
+        check_account_host(host)?;
+        let matches = match remote {
+            Some(name) => self.remote_matches_host(dir, name, push, host)?,
+            None => self.any_remote_matches_host(dir, host)?,
+        };
+        Ok(matches.then_some((host, token)))
+    }
+
+    fn remote_url(&self, dir: &Path, remote: &str, push: bool) -> Result<Option<String>, GitError> {
+        if push
+            && let Some(push_url) = self.config_value(dir, &format!("remote.{remote}.pushurl"))?
+        {
+            return Ok(Some(push_url));
+        }
+        self.config_value(dir, &format!("remote.{remote}.url"))
+    }
+
+    fn remote_matches_host(
+        &self,
+        dir: &Path,
+        remote: &str,
+        push: bool,
+        host: &str,
+    ) -> Result<bool, GitError> {
+        let url = self.remote_url(dir, remote, push)?;
+        Ok(url.is_some_and(|url| account_host_matches(&url, host)))
+    }
+
+    fn any_remote_matches_host(&self, dir: &Path, host: &str) -> Result<bool, GitError> {
+        let captured = self.run(Some(dir), ["remote"])?;
+        captured.require_success()?;
+        for name in captured.text()?.lines().filter(|line| !line.is_empty()) {
+            if self.remote_matches_host(dir, name, false, host)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn current_branch_name(&self, dir: &Path) -> Result<Option<String>, GitError> {
+        let captured = self.run(Some(dir), ["symbolic-ref", "--short", "-q", "HEAD"])?;
+        if !captured.succeeded() {
+            return Ok(None);
+        }
+        Ok(Some(captured.text()?.trim().to_owned()))
+    }
+
+    fn default_remote_name(&self, dir: &Path) -> Result<Option<String>, GitError> {
+        if let Some(branch) = self.current_branch_name(dir)?
+            && let Some(remote) = self.config_value(dir, &format!("branch.{branch}.remote"))?
+        {
+            return Ok(Some(remote));
+        }
+        let captured = self.run(Some(dir), ["remote"])?;
+        captured.require_success()?;
+        Ok(captured
+            .text()?
+            .lines()
+            .any(|line| line == "origin")
+            .then(|| "origin".to_owned()))
     }
 
     fn config_value(&self, dir: &Path, key: &str) -> Result<Option<String>, GitError> {
@@ -418,6 +609,34 @@ pub(crate) fn ssh_env(user_ssh: bool) -> &'static [(&'static str, &'static str)]
     }
 }
 
+/// The lowercased `host[:port]` of an `https://` remote URL (with `:443` stripped), or `None` for
+/// any other scheme or local path.
+pub(crate) fn https_remote_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_port.is_empty() {
+        return None;
+    }
+    let lower = host_port.to_ascii_lowercase();
+    Some(lower.strip_suffix(":443").unwrap_or(&lower).to_owned())
+}
+
+fn account_host_matches(remote_url: &str, account_host: &str) -> bool {
+    let Some(remote_host) = https_remote_host(remote_url) else {
+        return false;
+    };
+    let account_host = account_host.trim().to_ascii_lowercase();
+    let account_host = account_host.strip_suffix(":443").unwrap_or(&account_host);
+    !account_host.is_empty() && remote_host == account_host
+}
+
 pub(crate) fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, RemoteError> {
     Err(RemoteError::Refused {
         code,
@@ -429,7 +648,49 @@ pub(crate) fn refuse<T>(code: &'static str, message: impl Into<String>) -> Resul
 mod tests {
     use massorca_protocol::methods::git::remote::PushOutcome;
 
-    use super::parse_push;
+    use super::{account_host_matches, https_remote_host, parse_push};
+
+    #[test]
+    fn https_remote_host_matches_only_https_remotes_for_the_same_host() {
+        assert_eq!(
+            https_remote_host("https://github.com/acme/app.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            https_remote_host("HTTPS://user@GitHub.com:443/acme/app.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            https_remote_host("https://ghe.example.com:8443/acme/app.git").as_deref(),
+            Some("ghe.example.com:8443")
+        );
+        assert_eq!(https_remote_host("http://github.com/acme/app.git"), None);
+        assert_eq!(https_remote_host("git@github.com:acme/app.git"), None);
+        assert_eq!(https_remote_host("ssh://git@github.com/acme/app.git"), None);
+        assert_eq!(https_remote_host("/tmp/repo.git"), None);
+        assert_eq!(https_remote_host("file:///tmp/repo.git"), None);
+
+        assert!(account_host_matches(
+            "https://GitHub.com/acme/app.git",
+            "github.com"
+        ));
+        assert!(account_host_matches(
+            "https://ghe.example.com:8443/acme/app.git",
+            "ghe.example.com:8443"
+        ));
+        assert!(!account_host_matches(
+            "https://ghe.example.com:8443/acme/app.git",
+            "ghe.example.com"
+        ));
+        assert!(!account_host_matches(
+            "https://gitlab.com/acme/app.git",
+            "github.com"
+        ));
+        assert!(!account_host_matches(
+            "https://github.com.evil.example/acme/app.git",
+            "github.com"
+        ));
+    }
 
     #[test]
     fn porcelain_push_lines_map_to_outcomes() {

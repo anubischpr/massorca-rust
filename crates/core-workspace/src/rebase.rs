@@ -6,7 +6,7 @@ use massorca_core_git::{RebaseOutcome, RemoteError};
 use massorca_core_store::{WorkspaceKind, WorkspaceState};
 use massorca_protocol::codes;
 
-use crate::create::BASE_REFRESH_TIMEOUT;
+use crate::create::{BASE_REFRESH_TIMEOUT, TokenResolver};
 use crate::error::DomainError;
 use crate::paths;
 use crate::workspaces::Workspaces;
@@ -21,6 +21,26 @@ impl Workspaces {
         &self,
         selector: &str,
         refresh: bool,
+    ) -> Result<RebaseOutcome, DomainError> {
+        self.rebase_workspace_base_inner(selector, refresh, None)
+    }
+
+    /// [`Self::rebase_workspace_base`] resolving a stored per-project GitHub account token through
+    /// `resolve_token` when `refresh` fetches from a matching remote (decision 0262).
+    pub fn rebase_workspace_base_with_token_resolver(
+        &self,
+        selector: &str,
+        refresh: bool,
+        resolve_token: TokenResolver<'_>,
+    ) -> Result<RebaseOutcome, DomainError> {
+        self.rebase_workspace_base_inner(selector, refresh, Some(resolve_token))
+    }
+
+    fn rebase_workspace_base_inner(
+        &self,
+        selector: &str,
+        refresh: bool,
+        resolve_token: Option<TokenResolver<'_>>,
     ) -> Result<RebaseOutcome, DomainError> {
         let row = self.resolve_workspace(selector)?;
         if row.kind == WorkspaceKind::Folder {
@@ -89,7 +109,7 @@ impl Workspaces {
             ));
         };
         if refresh {
-            self.refresh_base(repo, &base.revision)?;
+            self.refresh_base(&project.id, repo, &base.revision, resolve_token)?;
         }
         if !self.git.ref_exists(repo, &base.revision)? {
             return Err(DomainError::new(
@@ -101,10 +121,20 @@ impl Workspaces {
     }
 
     /// Fetches the remote-tracking branch `revision` names; a base that is not one fetches nothing.
-    fn refresh_base(&self, repo: &Path, revision: &str) -> Result<(), DomainError> {
+    fn refresh_base(
+        &self,
+        project_id: &str,
+        repo: &Path,
+        revision: &str,
+        resolve_token: Option<TokenResolver<'_>>,
+    ) -> Result<(), DomainError> {
+        let account = self.tracking_base_account(project_id, repo, revision, resolve_token)?;
+        let credential = account
+            .as_ref()
+            .map(|(host, token)| (host.as_str(), token.as_str()));
         match self
             .git
-            .fetch_tracking_base(repo, revision, BASE_REFRESH_TIMEOUT)
+            .fetch_tracking_base_as(repo, revision, BASE_REFRESH_TIMEOUT, credential)
         {
             Ok(_) => Ok(()),
             Err(RemoteError::Refused { code, message }) => Err(DomainError::new(code, message)),
