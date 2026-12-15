@@ -685,8 +685,19 @@ impl StoreState {
             }
             StoreUpdate::WorkspaceChanged(workspace) => {
                 // Only a workspace that appears after the first list was created while this app runs (A97).
+                // Skip internal Teamwork integration/worker worktrees so they never appear as top-level placeholders.
+                let is_teamwork_internal = workspace.parent.as_ref().is_some_and(|parent| {
+                    parent.origin
+                        == massorca_protocol::methods::workspaces::LinkOrigin::Orchestration
+                }) || (workspace
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with("teamwork/"))
+                    && (workspace.name.starts_with("tw-int-")
+                        || workspace.name.starts_with("tw-")));
                 if self.loaded
                     && !workspace.archived
+                    && !is_teamwork_internal
                     && self.workspace(&workspace.id).is_none()
                     && !self.workspace_has_session(&workspace.id)
                 {
@@ -870,6 +881,20 @@ impl StoreState {
                 }
             },
             StoreUpdate::TeamworkRunsResync(runs) => {
+                for snapshot in &runs {
+                    if let Some(ref int_ws) = snapshot.run.integration_workspace_id
+                        && snapshot.run.base_workspace_id.as_deref() != Some(int_ws.as_str())
+                    {
+                        self.awaiting_session.remove(int_ws);
+                    }
+                    for dispatch in &snapshot.dispatches {
+                        if let Some(ref ws_id) = dispatch.workspace_id
+                            && snapshot.run.base_workspace_id.as_deref() != Some(ws_id.as_str())
+                        {
+                            self.awaiting_session.remove(ws_id);
+                        }
+                    }
+                }
                 self.teamwork_runs = runs
                     .into_iter()
                     .map(|snapshot| (snapshot.run.id.clone(), snapshot))
@@ -877,6 +902,18 @@ impl StoreState {
             }
             StoreUpdate::TeamworkSnapshotRead { run_id, snapshot } => match snapshot {
                 Some(snapshot) => {
+                    if let Some(ref int_ws) = snapshot.run.integration_workspace_id
+                        && snapshot.run.base_workspace_id.as_deref() != Some(int_ws.as_str())
+                    {
+                        self.awaiting_session.remove(int_ws);
+                    }
+                    for dispatch in &snapshot.dispatches {
+                        if let Some(ref ws_id) = dispatch.workspace_id
+                            && snapshot.run.base_workspace_id.as_deref() != Some(ws_id.as_str())
+                        {
+                            self.awaiting_session.remove(ws_id);
+                        }
+                    }
                     self.teamwork_runs.insert(snapshot.run.id.clone(), snapshot);
                 }
                 None => {
