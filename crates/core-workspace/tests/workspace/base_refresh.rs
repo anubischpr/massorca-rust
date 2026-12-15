@@ -178,3 +178,135 @@ fn a_refresh_is_refused_for_an_existing_branch_and_for_a_folder_project() {
         codes::REQUEST_INVALID_PARAMS,
     );
 }
+
+fn configure_https_instead_of(repo: &Path, bare: &Path, https_url: &str) {
+    let bare_slash = bare.to_string_lossy().replace('\\', "/");
+    let bare_file_url = if bare_slash.starts_with('/') {
+        format!("file://{bare_slash}")
+    } else {
+        format!("file:///{bare_slash}")
+    };
+    run_git(repo, &["remote", "set-url", "origin", https_url]);
+    run_git(
+        repo,
+        &[
+            "config",
+            &format!("url.{bare_file_url}.insteadOf"),
+            https_url,
+        ],
+    );
+}
+
+#[test]
+fn create_and_rebase_refresh_use_stored_project_account_when_remote_host_matches_and_refuse_signed_out()
+ {
+    use std::sync::Mutex;
+
+    let fx = Fixture::new();
+    let (bare, project) = clone_project(&fx);
+    let clone = fx.path("clone");
+    configure_https_instead_of(&clone, &bare, "https://github.com/acme/app.git");
+    fx.store
+        .set_project_github_account(&project.id, "github.com", "work-user", 1)
+        .expect("store project account");
+
+    // 1. Signed-in matching account: resolver is invoked and create --refresh-base advances.
+    advance_remote(&fx, &bare, "first.txt");
+    let tip_one = rev(&bare, "refs/heads/main");
+    let seen = Mutex::new(Vec::<(String, String)>::new());
+    let mut create_ok = create_params(&project.name, "signed-in");
+    create_ok.refresh_base = true;
+    let created = fx
+        .workspaces
+        .create_workspace_once_with_token_resolver(create_ok, &|host, login| {
+            seen.lock()
+                .unwrap()
+                .push((host.to_owned(), login.to_owned()));
+            Ok("placeholder-token-0000".to_owned())
+        })
+        .expect("create succeeds");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("github.com".to_owned(), "work-user".to_owned())]
+    );
+    assert_eq!(rev(Path::new(&created.workspace.path), "HEAD"), tip_one);
+    assert_eq!(
+        created.workspace.base_refresh,
+        Some(BaseRefresh::Fetched { moved: true })
+    );
+
+    // 2. Signed-out matching account: create reports clear BaseRefresh::Failed without falling back;
+    //    rebase refuses with HOSTED_REVIEW_NOT_AUTHENTICATED and does not advance origin/main.
+    advance_remote(&fx, &bare, "second.txt");
+    let mut create_signed_out = create_params(&project.name, "signed-out");
+    create_signed_out.refresh_base = true;
+    let signed_out = fx
+        .workspaces
+        .create_workspace_once_with_token_resolver(create_signed_out, &|host, login| {
+            Err((
+                codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+                format!("gh on this host has no usable sign-in for {login} on {host}"),
+            ))
+        })
+        .expect("create keeps local copy on failed refresh");
+    assert!(
+        matches!(
+            &signed_out.workspace.base_refresh,
+            Some(BaseRefresh::Failed { reason })
+                if reason.contains("work-user") && reason.contains("github.com")
+        ),
+        "{:?}",
+        signed_out.workspace.base_refresh
+    );
+    assert_eq!(
+        rev(&clone, "refs/remotes/origin/main"),
+        tip_one,
+        "signed-out account must never silently fetch with another credential"
+    );
+
+    let rebase_err = fx
+        .workspaces
+        .rebase_workspace_base_with_token_resolver(&created.workspace.name, true, &|host, login| {
+            Err((
+                codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+                format!("gh on this host has no usable sign-in for {login} on {host}"),
+            ))
+        })
+        .expect_err("rebase with signed-out account must refuse");
+    assert_eq!(rebase_err.code(), codes::HOSTED_REVIEW_NOT_AUTHENTICATED);
+    assert!(rebase_err.message().contains("work-user"));
+    assert_eq!(rev(&clone, "refs/remotes/origin/main"), tip_one);
+
+    // 3. Signed-in matching account on rebase: resolver is invoked and rebase advances.
+    let tip_two = rev(&bare, "refs/heads/main");
+    let rebased = fx
+        .workspaces
+        .rebase_workspace_base_with_token_resolver(&created.workspace.name, true, &|_, _| {
+            Ok("placeholder-token-0000".to_owned())
+        })
+        .expect("rebase succeeds with signed-in account");
+    assert!(
+        matches!(rebased, massorca_core_git::RebaseOutcome::Rebased { .. }),
+        "{rebased:?}"
+    );
+    assert_eq!(rev(Path::new(&created.workspace.path), "HEAD"), tip_two);
+
+    // 4. Non-matching remote host: resolver is NOT called even if it would fail, and refresh succeeds.
+    configure_https_instead_of(&clone, &bare, "https://gitlab.com/acme/app.git");
+    advance_remote(&fx, &bare, "third.txt");
+    let tip_three = rev(&bare, "refs/heads/main");
+    let rebased_other_host = fx
+        .workspaces
+        .rebase_workspace_base_with_token_resolver(&created.workspace.name, true, &|_, _| {
+            panic!("resolver must not be called when remote host does not match")
+        })
+        .expect("non-matching remote host falls back to normal behaviour");
+    assert!(
+        matches!(
+            rebased_other_host,
+            massorca_core_git::RebaseOutcome::Rebased { .. }
+        ),
+        "{rebased_other_host:?}"
+    );
+    assert_eq!(rev(Path::new(&created.workspace.path), "HEAD"), tip_three);
+}

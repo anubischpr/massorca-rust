@@ -10,6 +10,7 @@ use massorca_protocol::{ErrorBody, capabilities};
 use super::{blocking, repository};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::hosted_review::resolve_account_token_for_workspace;
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
@@ -38,7 +39,11 @@ async fn rebase_base(
     let workspaces = Arc::clone(&ctx.state.workspaces);
     blocking(move || {
         workspaces
-            .rebase_workspace_base(&params.workspace, params.refresh)
+            .rebase_workspace_base_with_token_resolver(
+                &params.workspace,
+                params.refresh,
+                &resolve_account_token_for_workspace,
+            )
             .map(outcome)
             .map_err(ErrorBody::from)
     })

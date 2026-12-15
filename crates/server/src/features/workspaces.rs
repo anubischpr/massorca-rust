@@ -31,6 +31,7 @@ use massorca_core_workspace::{DelegatedChildren, RemovalWaivers, Workspaces};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::agents::on_agents;
+use crate::features::hosted_review::resolve_account_token_for_workspace;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
 use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
@@ -212,7 +213,11 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
     let startup_agent = params.startup_agent.clone();
     let domain = for_mutation(&ctx).await?;
     // Why: a blank name asks for a generated one; the domain refuses a blank typed name.
-    let created = blocking(move || domain.create_workspace_once(params)).await?;
+    let created = blocking(move || {
+        domain
+            .create_workspace_once_with_token_resolver(params, &resolve_account_token_for_workspace)
+    })
+    .await?;
     let mut workspace = created.workspace;
     publish(&ctx, TOPIC_WORKSPACE_CREATED, &workspace.id);
     // A repeated request id changed nothing, so it neither rewrites the runner nor starts setup again. An in-place

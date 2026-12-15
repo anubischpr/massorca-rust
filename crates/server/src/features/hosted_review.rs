@@ -347,6 +347,76 @@ fn project_account(store: &Store, project_id: &str) -> Result<Option<GhAccountTo
         .transpose()
 }
 
+/// The project's own `gh` account for one git network operation when its host matches the target
+/// remote (decision 0262). Returns `Ok(None)` when the project has no stored account or the remote
+/// is on another host; refuses clearly when a matching stored account has no usable sign-in, never
+/// silently falling back to another credential. Runs on the blocking pool.
+pub(crate) fn project_git_account<F>(
+    store: &Store,
+    project_id: &str,
+    matches_host: F,
+) -> Result<Option<GhAccountToken>, ErrorBody>
+where
+    F: FnOnce(&str) -> Result<bool, massorca_core_git::GitError>,
+{
+    let chosen = store
+        .get_project_github_account(project_id)
+        .map_err(|error| {
+            ErrorBody::new(
+                codes::INTERNAL,
+                format!("the project's GitHub account could not be read: {error}"),
+            )
+        })?;
+    let Some((host, login)) = chosen else {
+        return Ok(None);
+    };
+    if !matches_host(&host).map_err(git_error)? {
+        return Ok(None);
+    }
+    REVIEWS
+        .account_token(&host, &login)
+        .map(Some)
+        .map_err(review_error)
+}
+
+/// Resolves one host `gh` account token on the blocking pool for `core-workspace` base-refresh
+/// fetches (decision 0262), returning `(protocol_code, message)` on refusal.
+pub(crate) fn resolve_account_token_for_workspace(
+    host: &str,
+    login: &str,
+) -> Result<String, (&'static str, String)> {
+    REVIEWS
+        .account_token(host, login)
+        .map(|token| token.secret().to_owned())
+        .map_err(|error| match error {
+            ReviewError::CliMissing => (
+                codes::HOSTED_REVIEW_PROVIDER_CLI_MISSING,
+                "the provider's command-line tool is not installed on this host".to_owned(),
+            ),
+            ReviewError::NotAuthenticated => (
+                codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+                "the provider's command-line tool is not logged in on this host; log it in there, then retry"
+                    .to_owned(),
+            ),
+            ReviewError::RateLimited => (
+                codes::HOSTED_REVIEW_UNAVAILABLE,
+                "the provider's rate limit is reached; try again after it resets".to_owned(),
+            ),
+            ReviewError::AccountUnavailable { host, login } => (
+                codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+                format!(
+                    "gh on this host has no usable sign-in for {login} on {host}; sign it in there with `gh auth login`, then retry"
+                ),
+            ),
+            ReviewError::Unavailable(message) => (codes::HOSTED_REVIEW_UNAVAILABLE, message),
+            ReviewError::CreateFailed | ReviewError::AlreadyExists => (
+                codes::HOSTED_REVIEW_CREATE_FAILED,
+                "the provider refused to create the review".to_owned(),
+            ),
+            ReviewError::Git(error) => (codes::GIT_FAILED, error.to_string()),
+        })
+}
+
 async fn for_branch(
     ctx: RequestCtx,
     params: HostedReviewWorkspaceParams,

@@ -19,11 +19,13 @@ showed:
 - `gh auth token --hostname github.com --user <login>` prints the token of a non-active account; the active account
   stays as it was.
 - `GH_TOKEN=<token> gh api user` answers as that account.
-- `git -c credential.helper= -c 'credential.https://github.com.helper=!f() { test "$1" = get && echo
-  username=x-access-token && echo "password=$VAR"; }; f'` makes git use the token in `$VAR` for `github.com` alone. The
-  empty `credential.helper` clears every helper git read before it, URL-scoped ones included (here the system
-  `manager` and the global `gh auth git-credential`), so neither answers first nor is asked to store the token. Another
-  host gets no credential. A bogus token fails with git's authentication error.
+- `git -c credential.helper= -c 'credential.https://github.com.helper=!set +x; f() { set +x; test "$1" = get && printf
+  '\''%s\n'\'' '\''username=x-access-token'\'' "password=$VAR"; }; f'` makes git use the token in `$VAR` for
+  `github.com` alone, while stripping `SHELLOPTS`, `BASH_ENV`, and `ENV` from the child environment and scrubbing the
+  token from captured stdout/stderr before building any error. The empty `credential.helper` clears every helper git
+  read before it, URL-scoped ones included (here the system `manager` and the global `gh auth git-credential`), so
+  neither answers first nor is asked to store the token. Another host gets no credential. A bogus token fails with
+  git's authentication error.
 - `gh auth git-credential get` with a `username` other than the active account answers nothing, so remembering a
   username in the clone's configuration would not select the account.
 
@@ -33,8 +35,10 @@ showed:
   login, updated_at)`, one row per project at most, deleted with the project, in the manner of
   `agent_account_choices`. `Project` gets no field: it does not derive `Default` and is built literally in about forty
   places. The account is read and written with `project.github_account.get` (`read`) and `project.github_account.set`
-  (`host-admin`, because it picks which host credential a project acts as, like `gh_switch`). A set with no account
-  clears it. Only plain names are checked on set; whether `gh` holds the sign-in is checked when it is used.
+  (`host-admin`, because it picks which host credential a project acts as, like `gh_switch`); passing `account` to
+  `project.clone` requires `host-admin` for the same reason, while cloning without `account` keeps `workspace`. A set
+  with no account clears it, and every `project.github_account.set` invalidates the hosted-review caches like
+  `gh_switch`. Only plain names are checked on set; whether `gh` holds the sign-in is checked when it is used.
 - D2 Per-invocation token. When an operation runs for a project with an account, the service asks
   `gh auth token --hostname H --user L` (status environment, neutral folder, ten-second limit) and passes the token to
   that one child process: to `gh` as `GH_TOKEN` (`GH_ENTERPRISE_TOKEN` with `GH_HOST` for another host), set after the
@@ -44,11 +48,17 @@ showed:
 - D3 No silent fallback. A project whose account has no usable sign-in is refused with
   `hosted_review.not_authenticated` naming the account, never served as the host's active account. The background
   review refresh skips such a project.
-- D4 Where it applies now: `project.clone` with `account` (the account is then kept for the project), and the hosted
-  review calls `hosted_review.for_branch`, `.refresh_now`, `.creation_eligibility`, `.create` and the background
-  refresh. `git fetch`, `pull` and `push` in a project's workspaces do not take the account yet: their runner lives in
-  `crates/server/src/features/git/` and `crates/core-git/src/remote.rs`, outside this lane. `Git::clone_repository_as`
-  holds the mechanism they will reuse.
+- D4 Where it applies:
+  - Wired now: `project.clone` with `account` (the account is then kept for the project), the hosted review calls
+    `hosted_review.for_branch`, `.refresh_now`, `.creation_eligibility`, `.create` and the background refresh, and the
+    workspace git network operations `git.fetch`, `git.pull`, `git.push`, and `Git::fetch_tracking_base` during
+    `workspace.create --refresh-base` and `git.rebase_base --refresh` whenever the target remote's `https://` host
+    matches the project's stored account (reusing the shared ephemeral credential runner in `crates/core-git/src/git.rs`
+    and falling back to normal behaviour when there is no stored account or the remote is on another host). A signed-out
+    stored account fails clearly with `hosted_review.not_authenticated` (or `BaseRefresh::Failed` during
+    `workspace.create --refresh-base`) rather than silently using another credential.
+  - Not wired (out of scope): interactive terminals and agent runs launched inside a workspace still inherit the host's
+    ambient `gh`/`git` environment rather than the per-project account.
 - D5 Repository list. `marketplace.service.gh_repos {host, login, query?, limit?, page?}` (`read`, capability
   `gh-repos/1`) runs `gh api "user/repos?per_page=N&page=P&sort=pushed&affiliation=owner,collaborator,organization_member"
   --hostname H` as the account. Only two numbers from the request reach the command line. Without `query` it is one
@@ -79,4 +89,5 @@ showed:
   `github.com` was exercised in the spike.
 - The helper is a `!` shell helper: git runs it with its own `sh` (Git for Windows ships one). It was exercised on
   Windows; Linux is unverified on this host.
-- The desktop flow (SW-10) builds on these methods; workspace `fetch`/`pull`/`push` with the account is follow-up work.
+- The desktop flow (SW-10) builds on these methods; interactive terminals and agent runs remain out of scope for
+  per-project GitHub account injection.
