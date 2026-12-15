@@ -476,11 +476,19 @@ impl Shell {
             Some(edit_github_selected_key(&dialog.github))
         };
         let busy = dialog.github.busy;
+        let loading = dialog.github.current_loading || dialog.github.accounts_loading;
+        let reason = if busy {
+            Some(SharedString::from("Saving…"))
+        } else if loading {
+            Some(SharedString::from("Loading…"))
+        } else {
+            None
+        };
         dialog.github_account.update(cx, |picker, cx| {
             picker.set_items(items, cx);
             picker.set_status(status, cx);
             picker.set_selected(selected.as_deref(), cx);
-            picker.set_disabled(busy, busy.then(|| SharedString::from("Saving…")), cx);
+            picker.set_disabled(busy || loading, reason, cx);
         });
         cx.notify();
     }
@@ -1479,6 +1487,81 @@ mod tests {
                 Some("Could not update the account.")
             );
             assert!(!dialog.github.busy);
+        });
+    }
+
+    #[gpui::test]
+    fn edit_project_github_account_loads_keep_the_picker_disabled_until_ready(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        // While the account and its list are still loading, the trigger cannot open the picker.
+        click(cx, "edit-project-github-account");
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(dialog.github.current_loading);
+            assert!(dialog.github.accounts_loading);
+            assert!(
+                !dialog.github_account.read(cx).is_open(),
+                "the picker stays disabled while its loads are out"
+            );
+        });
+
+        // A choice that arrives anyway is not saved: no project.github_account.set is sent.
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen("github.com/octocat".into()));
+            });
+        });
+        cx.run_until_parked();
+        let mut account_get = None;
+        let mut accounts = None;
+        while let Some(command) = rig.script.next() {
+            match command {
+                Command::ProjectGithubAccountSet { .. } => {
+                    panic!("a load-time choice must not be saved")
+                }
+                Command::ProjectGithubAccountGet { reply, .. } => account_get = Some(reply),
+                Command::HostedServices {
+                    command: ServicesCommand::GhAccounts { reply, .. },
+                    ..
+                } => accounts = Some(reply),
+                _ => {}
+            }
+        }
+
+        // Once both loads answer, the picker is ready and opens again.
+        let _ = account_get
+            .expect("the project's account is loaded")
+            .send(Ok(ProjectGithubAccount {
+                project: "p1".into(),
+                account: None,
+            }));
+        let _ = accounts
+            .expect("the host's accounts are loaded")
+            .send(Ok(GhAccountsStatus {
+                program: HostedReviewProgram::Found,
+                version: None,
+                signed_in: HostedReviewSignedIn::Yes,
+                accounts: vec![edit_github_account("octocat")],
+                diagnostic: String::new(),
+            }));
+        cx.run_until_parked();
+        draw(cx);
+        click(cx, "edit-project-github-account");
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(
+                dialog.github_account.read(cx).is_open(),
+                "the picker is enabled once its loads have answered"
+            );
         });
     }
 

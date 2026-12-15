@@ -1,7 +1,7 @@
 //! The Add a project dialog's icon: the grid chooses a bundled icon, Reset leaves the icon to the service, and an upload
 //! is kept as the icon or refused with its reason under the grid. A fake picker answers in place of the system's dialog.
 
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::methods::hosted_review::{HostedReviewProgram, HostedReviewSignedIn};
 use massorca_protocol::methods::hosted_services::{
     GhAccount, GhAccountsStatus, GhRepo, GhRepoList, GhReposParams,
@@ -10,7 +10,7 @@ use massorca_protocol::methods::projects::{GithubAccountRef, ProjectIcon, Projec
 use massorca_ui::components::picker::PickerEvent;
 
 use super::path_field::{PickKind, answering};
-use super::service_tests::{click, draw, inspection, rig};
+use super::service_tests::{Rig, click, draw, inspection, rig};
 use crate::model::project_add::AddProjectSource;
 use crate::model::workspace_flow::ProjectChoice;
 use crate::service::fixtures::project;
@@ -52,19 +52,98 @@ fn github_accounts(accounts: Vec<GhAccount>) -> GhAccountsStatus {
 }
 
 fn github_repo() -> GhRepo {
+    github_repo_named("acme/rocket")
+}
+
+/// A repository with a chosen `owner/name`, so answers the test tells apart stay apart.
+fn github_repo_named(full_name: &str) -> GhRepo {
+    let (owner, name) = full_name.split_once('/').expect("owner/name");
     GhRepo {
-        full_name: "acme/rocket".into(),
-        owner: "acme".into(),
-        name: "rocket".into(),
+        full_name: full_name.into(),
+        owner: owner.into(),
+        name: name.into(),
         private: false,
         fork: false,
         archived: false,
         description: Some("A repository".into()),
         default_branch: Some("main".into()),
-        clone_url: "https://github.com/acme/rocket.git".into(),
+        clone_url: format!("https://github.com/{full_name}.git"),
         ssh_url: None,
         pushed_at: None,
     }
+}
+
+/// Opens the Add a project dialog on the GitHub source and answers its account load (SW-10).
+fn github_add_project_dialog(rig: &mut Rig, cx: &mut VisualTestContext, logins: &[&str]) {
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+    rig.shell.update(cx, |shell, cx| {
+        shell.set_add_project_source(AddProjectSource::GitHub, cx);
+    });
+    cx.run_until_parked();
+    match rig.script.next() {
+        Some(Command::HostedServices {
+            command: ServicesCommand::GhAccounts { reply, .. },
+            ..
+        }) => {
+            let _ = reply.send(Ok(github_accounts(
+                logins
+                    .iter()
+                    .map(|login| github_account(login, HostedReviewSignedIn::Yes))
+                    .collect(),
+            )));
+        }
+        _ => panic!("expected gh accounts"),
+    }
+    cx.run_until_parked();
+}
+
+/// Chooses the account `key` in the dialog's account picker.
+fn choose_add_account(rig: &Rig, cx: &mut VisualTestContext, key: &str) {
+    rig.shell.update(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .account
+            .update(cx, |_, cx| cx.emit(PickerEvent::Chosen(key.into())));
+    });
+    cx.run_until_parked();
+}
+
+/// The dialog's next repository request, checking the account and query it asks for.
+fn next_repo_request(
+    rig: &mut Rig,
+    login: &str,
+    query: Option<&str>,
+) -> tokio::sync::oneshot::Sender<Result<GhRepoList, Refusal>> {
+    match rig.script.next() {
+        Some(Command::HostedServices {
+            command: ServicesCommand::GhRepos { params, reply },
+            ..
+        }) => {
+            assert_eq!(params.login, login);
+            assert_eq!(params.query.as_deref(), query);
+            reply
+        }
+        _ => panic!("expected a gh repos request for {login}"),
+    }
+}
+
+/// Types `query` into the repository search, without waiting out its debounce.
+fn type_repo_query(rig: &Rig, cx: &mut VisualTestContext, query: &str) {
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .repo_search
+            .update(cx, |field, cx| field.set_text(query, window, cx));
+    });
+    cx.run_until_parked();
+}
+
+/// Waits out the repository search's debounce, so its request goes out.
+fn wait_out_debounce(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -432,6 +511,170 @@ fn an_upload_that_is_not_a_png_keeps_the_grid_open_with_its_reason(cx: &mut Test
                 .is_some_and(|reason| reason.starts_with("The icon was not set:")),
             "the refusal says why: {:?}",
             form.icon_refusal
+        );
+    });
+}
+
+/// SW-10: a chosen account keeps the typed query — the query belongs to the search, not to one
+/// account — and the requests of the account before cannot become the new account's answers.
+#[gpui::test]
+fn choosing_another_account_keeps_the_query_and_drops_its_stale_repo_answers(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat", "hubot"]);
+
+    // octocat's repositories are asked for and stay unanswered while hubot is chosen.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let octocat_reply = next_repo_request(&mut rig, "octocat", None);
+
+    // The typed query is preserved across the switch: hubot's request carries it, and the
+    // visible field and the form agree on what it is.
+    type_repo_query(&rig, cx, "rocket");
+    assert!(rig.script.next().is_none(), "the search is still debounced");
+    choose_add_account(&rig, cx, "github.com/hubot");
+    let hubot_reply = next_repo_request(&mut rig, "hubot", Some("rocket"));
+    rig.shell.read_with(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        assert_eq!(dialog.form.repo_query, "rocket");
+        assert_eq!(dialog.repo_search.read(cx).text(), "rocket");
+        assert!(dialog.form.repos_loading, "hubot's request is out");
+    });
+
+    // The account switch cancelled the pending debounce: no duplicate request follows it.
+    wait_out_debounce(cx);
+    assert!(
+        rig.script.next().is_none(),
+        "the debounce was cancelled by the account switch"
+    );
+
+    // octocat's late answer must not become hubot's repositories.
+    let _ = octocat_reply.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("octocat/spoon-knife")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let form = &shell
+            .dialogs
+            .add_project
+            .as_ref()
+            .expect("dialog open")
+            .form;
+        assert!(form.repos.is_empty(), "octocat's stale answer is dropped");
+        assert!(form.repos_loading, "hubot's request is still out");
+    });
+
+    let _ = hubot_reply.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("hubot/hubot.io")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let form = &shell
+            .dialogs
+            .add_project
+            .as_ref()
+            .expect("dialog open")
+            .form;
+        assert_eq!(
+            form.repos
+                .iter()
+                .map(|repo| repo.full_name.clone())
+                .collect::<Vec<_>>(),
+            vec!["hubot/hubot.io".to_owned()],
+            "hubot's answer is the one that counts"
+        );
+        assert!(!form.repos_loading);
+    });
+}
+
+/// SW-10: a query that has been replaced cannot put its repositories back, and a repository
+/// request that outlives its dialog answers into nothing.
+#[gpui::test]
+fn a_stale_query_answer_cannot_win_and_a_late_answer_after_close_is_harmless(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["hubot"]);
+    choose_add_account(&rig, cx, "github.com/hubot");
+    let first = next_repo_request(&mut rig, "hubot", None);
+    let _ = first.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("hubot/hubot.io")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+
+    // Query Q1 goes out, then Q2 replaces it while Q1 is still unanswered.
+    type_repo_query(&rig, cx, "git");
+    assert!(rig.script.next().is_none(), "still debounced");
+    wait_out_debounce(cx);
+    let q1 = next_repo_request(&mut rig, "hubot", Some("git"));
+    type_repo_query(&rig, cx, "admin");
+    assert!(rig.script.next().is_none(), "still debounced");
+    wait_out_debounce(cx);
+    let q2 = next_repo_request(&mut rig, "hubot", Some("admin"));
+
+    // Q1's answer arrives after Q2 was sent: it must not replace the current repositories.
+    let _ = q1.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("hubot/git-flux")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let form = &shell
+            .dialogs
+            .add_project
+            .as_ref()
+            .expect("dialog open")
+            .form;
+        assert_eq!(
+            form.repos,
+            vec![github_repo_named("hubot/hubot.io")],
+            "Q1's stale answer is dropped"
+        );
+        assert!(form.repos_loading, "Q2's request is still out");
+    });
+
+    let _ = q2.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("hubot/admin-console")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        let form = &shell
+            .dialogs
+            .add_project
+            .as_ref()
+            .expect("dialog open")
+            .form;
+        assert_eq!(
+            form.repos,
+            vec![github_repo_named("hubot/admin-console")],
+            "Q2's answer wins"
+        );
+        assert!(!form.repos_loading);
+    });
+
+    // A request still out when the dialog closes answers into nothing: no clone is out, so the
+    // dialog closes, and the late answer changes no state.
+    type_repo_query(&rig, cx, "final");
+    wait_out_debounce(cx);
+    let in_flight = next_repo_request(&mut rig, "hubot", Some("final"));
+    rig.shell
+        .update(cx, |shell, cx| shell.close_add_project(cx));
+    cx.run_until_parked();
+    rig.shell
+        .read_with(cx, |shell, _| assert!(shell.dialogs.add_project.is_none()));
+    let _ = in_flight.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("hubot/late-answer")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.dialogs.add_project.is_none(),
+            "the late answer changes nothing"
         );
     });
 }

@@ -804,6 +804,9 @@ impl Shell {
         if dialog.form.source != AddProjectSource::GitHub {
             return;
         }
+        // The query belongs to the search, not one account. Keep it visible and use it for the
+        // new account, but cancel the old account's pending debounce.
+        dialog.repo_debounce = None;
         dialog.form.choose_account(key);
         if dialog.form.account.is_none() {
             return;

@@ -138,6 +138,8 @@ impl AddProjectForm {
             self.account = None;
             self.repo = None;
             self.repos.clear();
+            self.repos_loading = false;
+            self.repos_error = None;
         }
     }
 
@@ -155,7 +157,6 @@ impl AddProjectForm {
                 host: account.host.clone(),
                 login: account.login.clone(),
             });
-        self.repo_query.clear();
         self.repo = None;
         self.repos.clear();
         self.repos_loading = false;
@@ -361,7 +362,55 @@ mod tests {
         form.choose_account("github.com/hubot");
         assert_eq!(form.repo, None);
         assert!(form.repos.is_empty());
-        assert_eq!(form.repo_query, "");
+        assert_eq!(
+            form.repo_query, "other",
+            "the query stays for the new account"
+        );
+    }
+
+    #[test]
+    fn an_account_that_leaves_the_list_frees_the_repo_search_and_keeps_the_query() {
+        let accounts = |logins: &[&str]| GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: logins.iter().map(|login| github_account(login)).collect(),
+            diagnostic: String::new(),
+        };
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(accounts(&["octocat", "hubot"]));
+        form.choose_account("github.com/octocat");
+        form.set_repo_query("rocket".to_owned());
+
+        // A search still on its way is not left Searching once its account leaves the list.
+        form.begin_repo_search();
+        form.apply_accounts(accounts(&["hubot"]));
+        assert_eq!(form.account, None);
+        assert_eq!(form.repo, None);
+        assert!(form.repos.is_empty());
+        assert!(!form.repos_loading, "no stuck Searching state");
+        assert_eq!(form.repos_error, None);
+        assert_eq!(form.repo_query, "rocket", "the visible query stays");
+
+        // A refusal the removed account's search left behind is cleared the same way.
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(accounts(&["octocat", "hubot"]));
+        form.choose_account("github.com/octocat");
+        form.set_repo_query("rocket".to_owned());
+        form.refuse_repos("gh is offline.".to_owned());
+        form.apply_accounts(accounts(&["hubot"]));
+        assert_eq!(
+            form.repos_error, None,
+            "the removed account's refusal is cleared"
+        );
+        assert!(!form.repos_loading);
+        assert_eq!(form.repo_query, "rocket");
     }
 
     #[test]
