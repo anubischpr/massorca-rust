@@ -389,7 +389,9 @@ fn render_composer(
         .gap(px(SPACE_1 + SPACE_HALF))
         .px(px(SPACE_3))
         .py(px(SPACE_2))
-        .rounded(px(RADIUS_2XL))
+        // Inset by the card's 1 px border; square at the bottom while the list is open below it.
+        .rounded_t(px(RADIUS_2XL - 1.0))
+        .when(!expanded, |el| el.rounded_b(px(RADIUS_2XL - 1.0)))
         .cursor_pointer()
         .hover(move |style| style.bg(p.fill.hover_raised))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
