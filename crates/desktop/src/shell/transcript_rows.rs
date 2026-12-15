@@ -144,12 +144,14 @@ fn transcript_rows_inner(
                 annotations,
             } => {
                 later_prose_or_turn = true;
-                latest_user = Some((
-                    index,
-                    text.as_str(),
-                    reply_to.is_some(),
-                    !annotations.is_empty(),
-                ));
+                if !is_legacy_internal_user_message(&item.body) {
+                    latest_user = Some((
+                        index,
+                        text.as_str(),
+                        reply_to.is_some(),
+                        !annotations.is_empty(),
+                    ));
+                }
             }
             wire::ChatItemBody::Turn(_) => {
                 later_prose_or_turn = true;
@@ -185,7 +187,18 @@ fn transcript_rows_inner(
             {
                 consumed_user_answers[answer.user_index] = true;
             }
-            rows.extend(assistant_rows);
+            if !has_question && is_mid_turn_assistant_message(items, index) {
+                rows.extend(assistant_rows.into_iter().map(|row| match row {
+                    TranscriptRow::Prose { id, text } => TranscriptRow::Thinking {
+                        id,
+                        text,
+                        streaming: !settle,
+                    },
+                    other => other,
+                }));
+            } else {
+                rows.extend(assistant_rows);
+            }
         } else if let wire::ChatItemBody::ToolUse(tool) = &item.body
             && item.parent.is_none()
             && tool.status != wire::ToolStatus::Failed
@@ -202,6 +215,8 @@ fn transcript_rows_inner(
                 list,
                 previous,
             });
+        } else if is_legacy_internal_user_message(&item.body) {
+            // Suppress legacy persisted internal notifications from older sessions.
         } else if matches!(
             &item.body,
             wire::ChatItemBody::UserMessage { annotations, .. } if annotations.is_empty()
@@ -219,6 +234,55 @@ fn transcript_rows_inner(
         rows.extend(item_row(turn, !session_working, workspace_path));
     }
     rows
+}
+
+fn is_mid_turn_continuation(body: &wire::ChatItemBody) -> bool {
+    matches!(
+        body,
+        wire::ChatItemBody::ToolUse(_)
+            | wire::ChatItemBody::Thinking { .. }
+            | wire::ChatItemBody::Diff { .. }
+            | wire::ChatItemBody::Subagent { .. }
+            | wire::ChatItemBody::Plan { .. }
+            | wire::ChatItemBody::AssistantMessage { .. }
+    )
+}
+
+fn is_mid_turn_assistant_message(items: &[wire::ChatItem], index: usize) -> bool {
+    let current_turn = items[index].turn.as_deref();
+    for later in &items[index + 1..] {
+        match current_turn {
+            Some(turn_id) => match &later.body {
+                wire::ChatItemBody::UserMessage { .. } => break,
+                wire::ChatItemBody::Turn(_) if later.id != turn_id => break,
+                _ if later.turn.as_deref().is_some_and(|t| t != turn_id) => break,
+                body if later.turn.as_deref() == Some(turn_id)
+                    && is_mid_turn_continuation(body) =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            None => match &later.body {
+                wire::ChatItemBody::UserMessage { .. } | wire::ChatItemBody::Turn(_) => break,
+                body if is_mid_turn_continuation(body) => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+fn is_legacy_internal_user_message(body: &wire::ChatItemBody) -> bool {
+    matches!(
+        body,
+        wire::ChatItemBody::UserMessage {
+            text,
+            reply_to: None,
+            annotations,
+        } if annotations.is_empty()
+            && (text.starts_with("MassOrca: child session ") || text.starts_with("[Swarm Board"))
+    )
 }
 
 pub(super) fn summarize_answer(raw: &str) -> String {
@@ -3255,7 +3319,7 @@ mod tests {
         assert_eq!(ids(&rows), ["a1", "a1-tl-0", "a1-p-1", "a2-tl-0", "a3"]);
         assert!(matches!(
             &rows[0],
-            TranscriptRow::Prose { text, .. }
+            TranscriptRow::Thinking { text, streaming: false, .. }
                 if text.as_ref() == "Before checklist." && !text.contains("massorca-checklist")
         ));
         assert!(matches!(
@@ -3265,7 +3329,8 @@ mod tests {
         ));
         assert!(matches!(
             &rows[2],
-            TranscriptRow::Prose { text, .. } if text.as_ref() == "After checklist."
+            TranscriptRow::Thinking { text, streaming: false, .. }
+                if text.as_ref() == "After checklist."
         ));
         assert!(matches!(
             &rows[3],
@@ -3538,6 +3603,248 @@ mod tests {
         assert!(matches!(
             &rows[1],
             TranscriptRow::Step { step, .. } if step.detail.as_ref() == "cargo test | Tee-Object out.log"
+        ));
+    }
+
+    #[test]
+    fn mid_turn_assistant_narration_folds_into_thinking_while_final_reply_stays_prose() {
+        let mut tool_1 = item(
+            "t1",
+            1,
+            wire::ChatItemBody::ToolUse(wire::ToolUse {
+                tool_use_id: "tu1".into(),
+                name: "Read".into(),
+                input_summary: "src/lib.rs".into(),
+                status: wire::ToolStatus::Completed,
+                ..crate::service::fixtures::base_tool_use()
+            }),
+        );
+        tool_1.turn = Some("turn-1".into());
+        let mut narration_1 = item(
+            "a1",
+            2,
+            wire::ChatItemBody::AssistantMessage {
+                text: "narration 1".to_owned(),
+                state: wire::MessageState::Completed,
+            },
+        );
+        narration_1.turn = Some("turn-1".into());
+        let mut tool_2 = item(
+            "t2",
+            3,
+            wire::ChatItemBody::ToolUse(wire::ToolUse {
+                tool_use_id: "tu2".into(),
+                name: "Read".into(),
+                input_summary: "src/main.rs".into(),
+                status: wire::ToolStatus::Completed,
+                ..crate::service::fixtures::base_tool_use()
+            }),
+        );
+        tool_2.turn = Some("turn-1".into());
+        let mut narration_2 = item(
+            "a2",
+            4,
+            wire::ChatItemBody::AssistantMessage {
+                text: "narration 2".to_owned(),
+                state: wire::MessageState::Completed,
+            },
+        );
+        narration_2.turn = Some("turn-1".into());
+        let mut tool_3 = item(
+            "t3",
+            5,
+            wire::ChatItemBody::ToolUse(wire::ToolUse {
+                tool_use_id: "tu3".into(),
+                name: "Bash".into(),
+                input_summary: "cargo test".into(),
+                status: wire::ToolStatus::Completed,
+                ..crate::service::fixtures::base_tool_use()
+            }),
+        );
+        tool_3.turn = Some("turn-1".into());
+        let mut final_reply = item(
+            "a3",
+            6,
+            wire::ChatItemBody::AssistantMessage {
+                text: "final answer".to_owned(),
+                state: wire::MessageState::Completed,
+            },
+        );
+        final_reply.turn = Some("turn-1".into());
+
+        let t = transcript(
+            vec![
+                tool_1,
+                narration_1,
+                tool_2,
+                narration_2,
+                tool_3,
+                final_reply,
+            ],
+            Some(turn("turn-1", 7, wire::TurnState::Running)),
+        );
+        let rows = transcript_rows_for_session(
+            &t,
+            &[],
+            true,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &BTreeSet::new(),
+                answered: &HashMap::new(),
+            },
+            None,
+        );
+
+        assert_eq!(ids(&rows), ["t1", "a1", "t2", "a2", "t3", "a3", "turn-1"]);
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::Thinking {
+                text,
+                streaming: false,
+                ..
+            } if text.as_ref() == "narration 1"
+        ));
+        assert!(matches!(
+            &rows[3],
+            TranscriptRow::Thinking {
+                text,
+                streaming: false,
+                ..
+            } if text.as_ref() == "narration 2"
+        ));
+        assert!(matches!(
+            &rows[5],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "final answer"
+        ));
+    }
+
+    #[test]
+    fn mid_turn_assistant_message_with_question_stays_visible() {
+        let q_md =
+            "Checking first:\n\n```massorca-question\nquestion: Which mode?\n- Fast\n- Safe\n```";
+        let t = transcript(
+            vec![
+                item(
+                    "a1",
+                    1,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: q_md.to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+                item(
+                    "t1",
+                    2,
+                    wire::ChatItemBody::ToolUse(wire::ToolUse {
+                        tool_use_id: "tu1".into(),
+                        name: "Read".into(),
+                        input_summary: "Cargo.toml".into(),
+                        status: wire::ToolStatus::Completed,
+                        ..crate::service::fixtures::base_tool_use()
+                    }),
+                ),
+                item(
+                    "a2",
+                    3,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Done.".to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+            ],
+            None,
+        );
+        let rows = transcript_rows_for_session(
+            &t,
+            &[],
+            false,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &BTreeSet::new(),
+                answered: &HashMap::new(),
+            },
+            None,
+        );
+
+        assert_eq!(ids(&rows), ["a1", "a1-q-0", "t1", "a2"]);
+        assert!(matches!(
+            &rows[0],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "Checking first:"
+        ));
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::Question { question, .. } if question.prompt.as_ref() == "Which mode?"
+        ));
+        assert!(matches!(
+            &rows[3],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "Done."
+        ));
+    }
+
+    #[test]
+    fn legacy_internal_user_messages_are_suppressed_unless_annotated_or_quoted() {
+        let t = transcript(
+            vec![
+                item(
+                    "legacy-child",
+                    1,
+                    wire::ChatItemBody::UserMessage {
+                        text: "MassOrca: child session s2 finished".to_owned(),
+                        reply_to: None,
+                        annotations: Vec::new(),
+                    },
+                ),
+                item(
+                    "legacy-board",
+                    2,
+                    wire::ChatItemBody::UserMessage {
+                        text: "[Swarm Board #12] update".to_owned(),
+                        reply_to: None,
+                        annotations: Vec::new(),
+                    },
+                ),
+                item(
+                    "quoted-legacy",
+                    3,
+                    wire::ChatItemBody::UserMessage {
+                        text: "MassOrca: child session quoted".to_owned(),
+                        reply_to: Some(wire::ChatReplyRef {
+                            item_id: "a0".to_owned(),
+                            speaker: "Assistant".to_owned(),
+                            preview: "Prev".to_owned(),
+                            is_excerpt: false,
+                        }),
+                        annotations: Vec::new(),
+                    },
+                ),
+                item(
+                    "real-user",
+                    4,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Continue please".to_owned(),
+                        reply_to: None,
+                        annotations: Vec::new(),
+                    },
+                ),
+            ],
+            None,
+        );
+        let rows = transcript_rows_for_session(
+            &t,
+            &[],
+            false,
+            QuestionTracking {
+                session_id: "s1",
+                sending: &BTreeSet::new(),
+                answered: &HashMap::new(),
+            },
+            None,
+        );
+
+        assert_eq!(ids(&rows), ["quoted-legacy", "real-user"]);
+        assert!(matches!(
+            &rows[1],
+            TranscriptRow::UserMessage { text, .. } if text.as_ref() == "Continue please"
         ));
     }
 }
