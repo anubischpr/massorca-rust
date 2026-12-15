@@ -285,12 +285,21 @@ pub(crate) async fn switch_gh_account(
     host: String,
     login: String,
 ) -> Result<GhAccountsStatus, ErrorBody> {
-    blocking(move || {
+    let status = blocking(move || {
         REVIEWS
             .switch_gh_account(&host, &login)
             .map_err(review_error)
     })
-    .await
+    .await?;
+    announced().clear();
+    Ok(status)
+}
+
+/// Clears the process-wide hosted-review caches after a project's GitHub account changes (decision
+/// 0262), matching `switch_gh_account`.
+pub(crate) fn invalidate_caches() {
+    REVIEWS.invalidate_caches();
+    announced().clear();
 }
 
 /// The repositories of one host `gh` account, asked as that account without switching the host's active one (decision

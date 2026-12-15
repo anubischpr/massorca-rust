@@ -28,7 +28,7 @@ use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::features::config::{PROJECTS_FETCH_OWNER_AVATAR, workspace_layout};
 use crate::features::git::{git_runner, remote_error};
-use crate::features::hosted_review::{account_token, checked_account};
+use crate::features::hosted_review::{account_token, checked_account, invalidate_caches};
 use crate::features::workspace_domain::{
     blocking, core_setting, for_mutation, publish, publish_in, shared,
 };
@@ -508,6 +508,7 @@ async fn github_account_set(
     let domain = shared(&ctx);
     let project = blocking(move || domain.show_project(&params.project)).await?;
     store_account(&ctx, project.id.clone(), account.clone()).await?;
+    invalidate_caches();
     publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
     Ok(ProjectGithubAccount {
         project: project.id,

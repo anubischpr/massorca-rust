@@ -316,3 +316,88 @@ fn a_branch_review_asked_as_an_account_carries_its_token_and_one_without_does_no
         "without an account no token is passed"
     );
 }
+
+#[test]
+fn invalidate_caches_drops_cached_and_last_known_branch_reviews() {
+    let host = Host::new();
+    host.signed_in();
+    host.answer(
+        "list.out",
+        r#"[{"number":1,"title":"First","state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/1","statusCheckRollup":[]}]"#,
+    );
+    let repo = tempfile::tempdir().expect("a repository folder");
+    let dir = repo.path();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git_in(
+        dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    let git = Git::discover().expect("git on the test host");
+    let service = host.service();
+    let token = service
+        .account_token("github.com", "personal-user")
+        .expect("a token");
+
+    let first = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("first lookup");
+    assert!(
+        matches!(&first, HostedReviewForBranch::Review { review, .. } if review.number == 1),
+        "{first:?}"
+    );
+    let list_calls_before = host
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("list "))
+        .count();
+    assert_eq!(list_calls_before, 1);
+
+    // Second lookup within TTL hits the cache.
+    let cached = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("cached lookup");
+    assert_eq!(cached, first);
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|call| call.starts_with("list "))
+            .count(),
+        1
+    );
+
+    // After invalidation, the next lookup asks the provider again instead of returning the old answer.
+    service.invalidate_caches();
+    host.answer(
+        "list.out",
+        r#"[{"number":2,"title":"Second","state":"OPEN","isDraft":false,"url":"https://github.com/acme/widgets/pull/2","statusCheckRollup":[]}]"#,
+    );
+    let refreshed = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect("lookup after invalidation");
+    assert!(
+        matches!(&refreshed, HostedReviewForBranch::Review { review, .. } if review.number == 2),
+        "{refreshed:?}"
+    );
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|call| call.starts_with("list "))
+            .count(),
+        2
+    );
+
+    // Last-known fallback is also cleared so a subsequent failure does not return the previous account's review.
+    service.invalidate_caches();
+    host.answer("list.fail", "");
+    host.answer("list.err", "network down\n");
+    let err = service
+        .for_branch_as(&git, dir, Some(&token))
+        .expect_err("no stale fallback after invalidation");
+    assert!(matches!(err, ReviewError::Unavailable(_)), "{err:?}");
+}

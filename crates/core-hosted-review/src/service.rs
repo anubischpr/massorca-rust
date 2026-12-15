@@ -184,10 +184,17 @@ impl HostedReviews {
         login: &str,
     ) -> Result<GhAccountsStatus, ReviewError> {
         sign_in::switch_gh_account(&self.gh, host, login)?;
+        self.invalidate_caches();
+        Ok(self.gh_accounts(true))
+    }
+
+    /// Clears cached branch lookups, last-known fallback answers, sign-in status, and rate-limit
+    /// budget after an account change so subsequent lookups ask the provider under the new account.
+    pub fn invalidate_caches(&self) {
         *self.status_cache() = None;
         self.cache().clear();
         self.budget().clear();
-        Ok(self.gh_accounts(true))
+        self.last_known().clear();
     }
 
     /// The token of the host `gh` account `login` on `host`, asked of `gh` now and kept nowhere (decision 0262). The

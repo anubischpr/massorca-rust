@@ -68,6 +68,11 @@ impl LastKnown {
     pub(crate) fn forget(&mut self, dir: &Path) {
         self.entries.retain(|(kept, _, _), _| kept != dir);
     }
+
+    /// Drops every last-known fallback answer, such as after switching or changing a project's account.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// The pause after a rate-limit refusal: no lookup asks the provider before it ends.
