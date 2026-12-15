@@ -350,6 +350,12 @@ fn review_error(error: ReviewError) -> ErrorBody {
             codes::HOSTED_REVIEW_UNAVAILABLE,
             "the provider's rate limit is reached; try again after it resets",
         ),
+        ReviewError::AccountUnavailable { host, login } => ErrorBody::new(
+            codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+            format!(
+                "gh on this host has no usable sign-in for {login} on {host}; sign it in there with `gh auth login`, then retry"
+            ),
+        ),
         ReviewError::Unavailable(message) => {
             ErrorBody::new(codes::HOSTED_REVIEW_UNAVAILABLE, message)
         }

@@ -23,6 +23,9 @@ pub enum ReviewError {
     /// The provider says a review for the branch already exists.
     #[error("a review for this branch already exists")]
     AlreadyExists,
+    /// The host's `gh` holds no usable sign-in for this account (decision 0262). Names the account, never a token.
+    #[error("gh on this host has no usable sign-in for {login} on {host}")]
+    AccountUnavailable { host: String, login: String },
     #[error(transparent)]
     Git(#[from] GitError),
 }

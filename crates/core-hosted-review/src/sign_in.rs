@@ -434,7 +434,7 @@ fn scopes(text: &str) -> Vec<String> {
 }
 
 /// A host such as `github.com` or `git.example.com:8443`; anything else is not kept.
-fn plain_host(word: &str) -> Option<String> {
+pub(crate) fn plain_host(word: &str) -> Option<String> {
     let plain = !word.is_empty()
         && word.len() <= 253
         && word.contains(['.', ':'])
@@ -446,7 +446,7 @@ fn plain_host(word: &str) -> Option<String> {
 }
 
 /// An account name such as `octo-user`; punctuation around it is dropped and anything else is not kept.
-fn plain_name(word: &str) -> Option<String> {
+pub(crate) fn plain_name(word: &str) -> Option<String> {
     let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ':' | '\'' | '"' | '.'));
     let plain = !word.is_empty()
         && word.len() <= 100
