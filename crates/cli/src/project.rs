@@ -346,6 +346,7 @@ fn clone_params(args: ProjectCloneArgs, paths: PathRules) -> Result<ProjectClone
         name: args.name,
         workspaces_root,
         icon,
+        account: None,
     })
 }
 

@@ -247,3 +247,9 @@ pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
 pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
 /// Live embedded browser control (`browser.*`): list tabs, inspect DOM, navigate, and evaluate JS on MassOrca Desktop.
 pub const BROWSER: &str = "browser/1";
+/// The GitHub CLI account of a project (decision 0262): `account` on `project.clone`, and `project.github_account.get` and
+/// `.set`. The service applies the account per invocation to the project's clone and `gh` calls, never by switching the
+/// host's active `gh` account. A client refuses a clone with an account when the host does not offer it.
+pub const PROJECT_GITHUB_ACCOUNT: &str = "project-github-account/1";
+/// `marketplace.service.gh_repos` (decision 0262): the repositories of one host `gh` account. Read only; no token leaves.
+pub const GH_REPOS: &str = "gh-repos/1";
