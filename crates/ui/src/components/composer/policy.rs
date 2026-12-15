@@ -699,13 +699,9 @@ impl SentHistory {
     }
 }
 
-/// How many attachment chips are drawn: up to four, then three and a "+N" chip.
+/// Every attachment chip is drawn; the scrollable chip row bounds their height.
 pub fn visible_attachments(count: usize) -> (usize, usize) {
-    if count <= 4 {
-        (count, 0)
-    } else {
-        (3, count - 3)
-    }
+    (count, 0)
 }
 
 /// A chip name cut to `max` characters with an ellipsis; the full name is the tooltip.
@@ -837,9 +833,9 @@ mod tests {
     }
 
     #[test]
-    fn a_big_attachment_list_collapses_to_three_and_a_count() {
+    fn every_attachment_remains_visible_without_an_overflow_count() {
         assert_eq!(visible_attachments(4), (4, 0));
-        assert_eq!(visible_attachments(6), (3, 3));
+        assert_eq!(visible_attachments(8), (8, 0));
     }
 
     #[test]
