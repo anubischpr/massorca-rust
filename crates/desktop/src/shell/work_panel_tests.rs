@@ -2700,8 +2700,12 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     .expect("a first question with attachments starts the chat with them");
     assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
     assert!(
-        start_params.wire_prompt.is_some(),
-        "the context still travels with an attachment-only question"
+        start_params
+            .wire_prompt
+            .as_deref()
+            .is_some_and(|wire| wire.ends_with("User question:\n(See the attached files.)")),
+        "the context still travels with an attachment-only question: {:?}",
+        start_params.wire_prompt
     );
     assert_eq!(staged.len(), 1);
     assert!(staged[0].contains("first"), "staged {staged:?}");

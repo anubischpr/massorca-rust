@@ -1202,7 +1202,13 @@ impl Shell {
                 return;
             }
             let wire_prompt = sq.pending_context.as_deref().map(|context| {
-                let suffix = format!("\n\nUser question:\n{question}");
+                // A question that is only its attachments still needs words after the label.
+                let asked = if question.trim().is_empty() {
+                    "(See the attached files.)"
+                } else {
+                    question.as_str()
+                };
+                let suffix = format!("\n\nUser question:\n{asked}");
                 let max_context = massorca_protocol::methods::agents::MAX_PROMPT_BYTES
                     .saturating_sub(suffix.len());
                 let bounded_context = if context.len() > max_context {
@@ -1466,8 +1472,18 @@ impl Shell {
         // A file dialog opened on a composer that was rebuilt since returns its files to the bucket only:
         // show them on the composer the tab holds now.
         for sq in &self.side_questions.sessions {
-            let picked = sq.attachments.borrow().items().len();
-            if picked != sq.composer.read(cx).attachments().len() {
+            let in_sync = {
+                let bucket = sq.attachments.borrow();
+                let picked = bucket.items().iter().map(|item| item.id);
+                let shown = sq
+                    .composer
+                    .read(cx)
+                    .attachments()
+                    .iter()
+                    .map(|chip| chip.id);
+                picked.eq(shown)
+            };
+            if !in_sync {
                 sq.attachments.borrow().sync_to_composer(&sq.composer, cx);
             }
         }
