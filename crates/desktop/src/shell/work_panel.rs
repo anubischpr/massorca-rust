@@ -169,6 +169,14 @@ impl SideQuestionsState {
             .map(|sq| sq.attachments.clone())
     }
 
+    /// The workspace of the side-question tab whose chat session is `session_id`.
+    pub(super) fn workspace_of_session(&self, session_id: &str) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .map(|sq| sq.workspace_id.as_str())
+    }
+
     pub(super) fn find(&self, tab_id: &str) -> Option<&SideQuestionSession> {
         self.sessions.iter().find(|sq| sq.tab_id == tab_id)
     }
@@ -1145,7 +1153,12 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        if question.trim().is_empty() {
+        // A question may be only its attachments, as in a session composer.
+        let has_attachments = self
+            .side_questions
+            .find(tab_id)
+            .is_some_and(|sq| !sq.attachments.borrow().is_empty());
+        if question.trim().is_empty() && !has_attachments {
             return;
         }
         let Some(service) = self.service.clone() else {
@@ -1347,22 +1360,13 @@ impl Shell {
                     Shell::remove_bucket_attachment(&attachments, *attachment_id, &composer, cx);
                 }
                 ComposerEvent::MentionQuery(query) => {
-                    // Before the first question there is no session yet: files come from the tab's workspace.
-                    let Some(target) =
-                        shell
-                            .side_questions
-                            .find(&id)
-                            .map(|sq| match sq.session_id.clone() {
-                                Some(session_id) => {
-                                    super::composer_mentions::ComposerMentionTarget::Session(
-                                        session_id,
-                                    )
-                                }
-                                None => super::composer_mentions::ComposerMentionTarget::Workspace(
-                                    sq.workspace_id.clone(),
-                                ),
-                            })
-                    else {
+                    // The tab's workspace is the authority for files: the store can drop the unlisted
+                    // side-question session for a while (a resync lists listed sessions only).
+                    let Some(target) = shell.side_questions.find(&id).map(|sq| {
+                        super::composer_mentions::ComposerMentionTarget::Workspace(
+                            sq.workspace_id.clone(),
+                        )
+                    }) else {
                         return;
                     };
                     shell.handle_composer_mention_query(
@@ -1457,6 +1461,14 @@ impl Shell {
                 sq.queueing = queueing;
                 sq._events = events;
                 sq._dock_events = dock_events;
+            }
+        }
+        // A file dialog opened on a composer that was rebuilt since returns its files to the bucket only:
+        // show them on the composer the tab holds now.
+        for sq in &self.side_questions.sessions {
+            let picked = sq.attachments.borrow().items().len();
+            if picked != sq.composer.read(cx).attachments().len() {
+                sq.attachments.borrow().sync_to_composer(&sq.composer, cx);
             }
         }
         let has_service = self.service.is_some();

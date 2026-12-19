@@ -1491,7 +1491,12 @@ impl Shell {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        let root = self.workspace_root_for_session(session, cx);
+        // A side-question session is unlisted and can be missing from the store after a resync: its tab knows
+        // the workspace.
+        let root = match self.side_questions.workspace_of_session(session) {
+            Some(workspace) => self.workspace_root_for_id(workspace, cx),
+            None => self.workspace_root_for_session(session, cx),
+        };
         let paths = super::composer_attachments::stage_attachments_into_or_fallback(
             &pending,
             root.as_deref(),

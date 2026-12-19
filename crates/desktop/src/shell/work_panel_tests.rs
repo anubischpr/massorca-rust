@@ -2599,6 +2599,13 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     rig.updates
         .send(StoreUpdate::AgentsResync(vec![parent]))
         .expect("store listens");
+    // The workspace lives in a temp folder: sending stages the picked files inside it.
+    let workspace_dir = tempfile::tempdir().expect("workspace temp dir");
+    let mut w1 = crate::service::fixtures::workspace("w1", "p1", "fix-login", 1);
+    w1.path = workspace_dir.path().to_string_lossy().into_owned();
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(w1))
+        .expect("store listens");
     rig.updates
         .send(StoreUpdate::FilesOffered(true))
         .expect("store listens");
@@ -2677,9 +2684,9 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
 
     // The first question starts the chat WITH the staged attachment.
-    sq_composer.update(cx, |composer, cx| {
-        composer.set_draft("What is in this file?", cx);
-        cx.emit(ComposerEvent::Send("What is in this file?".to_owned()));
+    // The question is only its attachment: no text at all.
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::Send(String::new()));
     });
     cx.run_until_parked();
     let (start_params, staged, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
@@ -2692,8 +2699,16 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     })
     .expect("a first question with attachments starts the chat with them");
     assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
+    assert!(
+        start_params.wire_prompt.is_some(),
+        "the context still travels with an attachment-only question"
+    );
     assert_eq!(staged.len(), 1);
     assert!(staged[0].contains("first"), "staged {staged:?}");
+    assert!(
+        workspace_dir.path().join(&staged[0]).is_file(),
+        "staged inside the workspace: {staged:?}"
+    );
     // Until the service answers, the picked file stays on the tab.
     assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
 
@@ -2715,6 +2730,17 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     });
     while rig.script.next().is_some() {}
 
+    // A resync lists listed sessions only, so the side-question session leaves the store: the tab's workspace
+    // still decides where files are staged and searched.
+    let mut listed_parent = crate::service::fixtures::agent("s1", "w1", 10);
+    listed_parent.run = RunType::Chat;
+    listed_parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![listed_parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
     // A follow-up question carries its own attachment over `agent.prompt` and clears it once accepted.
     sq_composer.update(cx, |_, cx| {
         cx.emit(ComposerEvent::DroppedFiles(vec![second.clone()]));
@@ -2734,6 +2760,14 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     assert_eq!(prompt_params.session, "sq-sess-1");
     assert_eq!(prompt_params.attachments.len(), 1);
     assert!(prompt_params.attachments[0].path.contains("second"));
+    assert!(
+        workspace_dir
+            .path()
+            .join(&prompt_params.attachments[0].path)
+            .is_file(),
+        "staged inside the workspace, not in the temp fallback: {}",
+        prompt_params.attachments[0].path
+    );
     let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
     cx.run_until_parked();
     assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 0);
