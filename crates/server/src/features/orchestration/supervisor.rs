@@ -21,12 +21,13 @@ use massorca_core_store::{
     OrchestrationChange, OrchestrationDispatchRow, OrchestrationGateRow, OrchestrationMessageRow,
     OrchestrationMilestoneRow, OrchestrationRunRow, OrchestrationTaskRow, Store, new_id, now_ms,
 };
+use massorca_protocol::methods::agents::ActivityState;
 use massorca_protocol::methods::events::TOPIC_ORCHESTRATION_CHANGED;
 use massorca_protocol::methods::orchestration::{
     self, DispatchParams, DispatchStatus, GateStatus, GateType, MessageKind, MilestoneStatus,
     OrchestrationRole, PauseReason, RunPhase, RunSelector,
 };
-use massorca_protocol::methods::terminals::{ExitReason, TerminalState};
+use massorca_protocol::methods::terminals::{ExitReason, TerminalExit, TerminalState};
 use massorca_protocol::methods::usage::{
     AccountUsage, HOST_ACCOUNT, TOPIC_USAGE_CHANGED, UsageState, UsageWindow, WindowKind,
 };
@@ -47,6 +48,8 @@ use super::{
 };
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(20);
+const AUTO_DISPATCH_FAILURE_BACKOFF_MS: i64 = 3_000;
+const CHAT_WORKING_STALL_MULTIPLIER: i64 = 5;
 const KEPT_MS: i64 = 30 * 60_000;
 const KEPT_LIMITED_MS: i64 = 24 * 60 * 60_000;
 const CONFLICT_TASK_PREFIX: &str = "merge_conflict_task:";
@@ -55,6 +58,27 @@ static SUPERVISOR_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 static STALL_ALERT_COOLDOWN: LazyLock<Mutex<HashMap<String, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static AUTO_DISPATCH_BACKOFF: LazyLock<Mutex<HashMap<String, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn is_clean_exit_success(exit: Option<&TerminalExit>) -> bool {
+    exit.is_some_and(|e| e.reason == ExitReason::Exited && e.code == Some(0))
+}
+
+fn effective_stall_threshold_ms(
+    base_threshold_ms: i64,
+    has_terminal: bool,
+    has_live_chat: bool,
+    activity_state: Option<ActivityState>,
+) -> i64 {
+    let base = base_threshold_ms.max(1);
+    if !has_terminal && has_live_chat && activity_state == Some(ActivityState::Working) {
+        base.saturating_mul(CHAT_WORKING_STALL_MULTIPLIER)
+    } else {
+        base
+    }
+}
 
 fn lock_std<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -428,7 +452,7 @@ async fn startup_reconcile(state: &Arc<AppState>) -> bool {
                                 }
                             }
                         } else if is_terminal_run_phase(&run.phase) {
-                            let status = if exit.is_some_and(|e| e.code == Some(0)) {
+                            let status = if is_clean_exit_success(exit) {
                                 "completed"
                             } else {
                                 "cancelled"
@@ -438,7 +462,7 @@ async fn startup_reconcile(state: &Arc<AppState>) -> bool {
                                 dispatch_id: dispatch.id,
                                 status,
                             });
-                        } else if exit.is_some_and(|e| e.code == Some(0)) {
+                        } else if is_clean_exit_success(exit) {
                             actions.push(StartupAction::SettleSucceeded {
                                 run: run.clone(),
                                 dispatch,
@@ -655,7 +679,7 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                     Ok(session) => {
                         let exit = session.execution.exit.as_ref();
                         if is_terminal_run_phase(&run.phase) {
-                            let status = if exit.is_some_and(|e| e.code == Some(0)) {
+                            let status = if is_clean_exit_success(exit) {
                                 "completed"
                             } else {
                                 "cancelled"
@@ -665,7 +689,7 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                                 dispatch_id: dispatch.id,
                                 status,
                             });
-                        } else if exit.is_some_and(|e| e.code == Some(0)) {
+                        } else if is_clean_exit_success(exit) {
                             out.push(LiveItem::Succeeded {
                                 run: run.clone(),
                                 dispatch,
@@ -2177,11 +2201,19 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
             None => None,
         };
 
+        let now_backoff = now_ms();
+        let backed_off_ids: HashSet<String> = {
+            let mut backoff = lock_std(&AUTO_DISPATCH_BACKOFF);
+            backoff.retain(|_, until| *until > now_backoff);
+            backoff.keys().cloned().collect()
+        };
+
         let mut candidates: Vec<OrchestrationTaskRow> = tasks
             .into_iter()
             .filter(|t| {
                 t.status == "ready"
                     && !t.circuit_broken
+                    && !backed_off_ids.contains(&t.id)
                     && t.role != OrchestrationRole::Orchestrator.as_str()
                     && t.milestone_id
                         .as_deref()
@@ -2270,6 +2302,7 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
         };
         match dispatch::dispatch_with_state(state, &Principal::Owner, params).await {
             Ok(_) => {
+                lock_std(&AUTO_DISPATCH_BACKOFF).remove(&task_id);
                 changed = true;
             }
             Err(err) if err.code == codes::ORCHESTRATION_PATH_OVERLAP => {
@@ -2289,6 +2322,8 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
                 break;
             }
             Err(err) => {
+                lock_std(&AUTO_DISPATCH_BACKOFF)
+                    .insert(task_id.clone(), now_ms() + AUTO_DISPATCH_FAILURE_BACKOFF_MS);
                 tracing::warn!(
                     run_id = %run.id,
                     task_id = %task_id,
@@ -2349,7 +2384,19 @@ async fn check_stall_watchdogs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
     lock_std(&STALL_ALERT_COOLDOWN).retain(|id, _| active_dispatch_ids.contains(id));
 
     for (run_id, stall_threshold_ms, d, session, chat_last_ms) in items {
-        let threshold_ms = stall_threshold_ms.max(1);
+        let has_terminal = session
+            .as_ref()
+            .and_then(|s| s.terminal_id.as_deref())
+            .is_some();
+        let activity_state = session
+            .as_ref()
+            .and_then(|s| s.activity.as_ref().map(|a| a.state));
+        let threshold_ms = effective_stall_threshold_ms(
+            stall_threshold_ms,
+            has_terminal,
+            chat_last_ms.is_some(),
+            activity_state,
+        );
         let pty_last_ms = match session.as_ref().and_then(|s| s.terminal_id.as_deref()) {
             Some(tid) => state
                 .terminals
@@ -2408,8 +2455,18 @@ async fn check_stall_watchdogs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
         }
 
         let secs = silent_ms / 1000;
+        let activity_note = activity_state.map_or_else(String::new, |state| {
+            let label = match state {
+                ActivityState::Working => "working",
+                ActivityState::Waiting => "waiting",
+                ActivityState::Idle => "idle",
+                ActivityState::Done => "done",
+                ActivityState::Unknown => "unknown",
+            };
+            format!(", activity `{label}`")
+        });
         let body = format!(
-            "Worker dispatch `{}` (role `{}`{}) has produced no PTY or agent activity for {secs}s. Inspect session or rotate if needed.",
+            "Worker dispatch `{}` (role `{}`{}{activity_note}) has produced no PTY or agent activity for {secs}s. Inspect session or rotate if needed.",
             d.id,
             d.role,
             d.task_id
@@ -2507,5 +2564,61 @@ mod tests {
             known_utilization_pct(&[fresh], "claude", None, now),
             Some(92.5)
         );
+    }
+
+    #[test]
+    fn is_clean_exit_success_requires_exited_reason_and_zero_code() {
+        let exit = |reason, code| TerminalExit {
+            code,
+            signal: None,
+            reason,
+            at_ms: 1_000,
+        };
+        assert!(is_clean_exit_success(Some(&exit(
+            ExitReason::Exited,
+            Some(0)
+        ))));
+        assert!(!is_clean_exit_success(Some(&exit(
+            ExitReason::Killed,
+            Some(0)
+        ))));
+        assert!(!is_clean_exit_success(Some(&exit(
+            ExitReason::Exited,
+            Some(1)
+        ))));
+        assert!(!is_clean_exit_success(Some(&exit(
+            ExitReason::ServiceStopped,
+            Some(0)
+        ))));
+        assert!(!is_clean_exit_success(Some(&exit(
+            ExitReason::HostLost,
+            Some(0)
+        ))));
+        assert!(!is_clean_exit_success(None));
+    }
+
+    #[test]
+    fn effective_stall_threshold_extends_only_for_live_working_chat() {
+        let base = 180_000;
+        assert_eq!(
+            effective_stall_threshold_ms(base, false, true, Some(ActivityState::Working)),
+            base * CHAT_WORKING_STALL_MULTIPLIER
+        );
+        assert_eq!(
+            effective_stall_threshold_ms(base, true, true, Some(ActivityState::Working)),
+            base
+        );
+        assert_eq!(
+            effective_stall_threshold_ms(base, false, false, Some(ActivityState::Working)),
+            base
+        );
+        for state in [
+            Some(ActivityState::Done),
+            Some(ActivityState::Idle),
+            Some(ActivityState::Waiting),
+            None,
+        ] {
+            assert_eq!(effective_stall_threshold_ms(base, false, true, state), base);
+        }
     }
 }
