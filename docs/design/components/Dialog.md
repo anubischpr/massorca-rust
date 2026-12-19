@@ -56,6 +56,10 @@ Android: a dialog of 280 to 560 dp width, buttons at the bottom right, 48 dp.
 - Overlay layer element with the scrim as a full-window `div` at `scrim` colour (alpha is part of the token).
 - Focus trap is a key handler on the dialog element; focus returns to the stored handle on close.
 - Shadow `shadow.e3`; confirm the blur convention in the pinned GPUI version.
+- Image preview (`ImagePreviewDialog`): the same scrim, panel surface and dialog frame without a footer, for looking at
+  one image such as a file sent with a chat message. The title is the file name; the image fills an area of 80 percent
+  of the window with `ObjectFit::Contain`, and a sentence replaces an image that cannot be decoded. Escape, the close
+  button and a press on the scrim dismiss it. Focus starts on the close button and the owner returns it to the opener.
 
 ## React Native notes
 
