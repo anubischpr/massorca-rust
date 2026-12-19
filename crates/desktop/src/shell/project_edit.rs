@@ -1586,13 +1586,12 @@ mod tests {
         });
     }
 
-    /// The GitHub loads of the next command, answered by `get` and `accounts` replies left out.
+    type Reply<T> = tokio::sync::oneshot::Sender<Result<T, Refusal>>;
+
+    /// The replies of the Edit dialog's two GitHub loads, left unanswered.
     fn edit_github_loads(
         rig: &mut super::super::service_tests::Rig,
-    ) -> (
-        tokio::sync::oneshot::Sender<Result<ProjectGithubAccount, Refusal>>,
-        tokio::sync::oneshot::Sender<Result<GhAccountsStatus, Refusal>>,
-    ) {
+    ) -> (Reply<ProjectGithubAccount>, Reply<GhAccountsStatus>) {
         let (mut get, mut accounts) = (None, None);
         while let Some(command) = rig.script.next() {
             match command {
