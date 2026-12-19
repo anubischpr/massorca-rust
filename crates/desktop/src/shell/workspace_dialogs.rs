@@ -734,6 +734,10 @@ impl Shell {
             dialog.repos_generation += 1;
         }
         dialog.form.set_source(source);
+        // The form dropped the path refusal; the field drops the error it draws for it too.
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_error(None, cx));
         dialog.repo_debounce = None;
         let github = source == AddProjectSource::GitHub;
         let load_accounts = github && dialog.form.needs_accounts_load();

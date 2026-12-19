@@ -997,3 +997,39 @@ fn a_running_clone_locks_the_source_account_repository_and_destination(cx: &mut 
         assert!(dialog.account.read(cx).is_open(), "the picker opens again");
     });
 }
+
+/// SW-10: a path refusal is about the source it was made on; switching source clears it from
+/// the form and from the path field's own error.
+#[gpui::test]
+fn switching_source_clears_the_path_fields_error(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+    rig.shell.update(cx, |shell, cx| {
+        shell
+            .dialogs
+            .add_project
+            .as_mut()
+            .expect("dialog open")
+            .form
+            .begin();
+        shell.finish_add_project(
+            Err(Refusal::PathProblem {
+                message: "The folder does not exist.".into(),
+            }),
+            cx,
+        );
+    });
+    let field_error = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+            format!("{:?}", dialog.path.read(cx)).contains("error: Some(")
+        })
+    };
+    assert!(field_error(&rig, cx), "the refusal shows under the path");
+
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let _ = next_accounts_request(&mut rig);
+    assert_eq!(add_form(&rig, cx, |form| form.path_error.clone()), None);
+    assert!(!field_error(&rig, cx), "the field's error is cleared too");
+}
