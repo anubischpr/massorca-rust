@@ -678,3 +678,358 @@ fn a_stale_query_answer_cannot_win_and_a_late_answer_after_close_is_harmless(
         );
     });
 }
+
+/// Switches the Add a project dialog's source.
+fn set_source(rig: &Rig, cx: &mut VisualTestContext, source: AddProjectSource) {
+    rig.shell
+        .update(cx, |shell, cx| shell.set_add_project_source(source, cx));
+    cx.run_until_parked();
+}
+
+/// The dialog's next account request.
+fn next_accounts_request(
+    rig: &mut Rig,
+) -> tokio::sync::oneshot::Sender<Result<GhAccountsStatus, Refusal>> {
+    match rig.script.next() {
+        Some(Command::HostedServices {
+            command: ServicesCommand::GhAccounts { reply, .. },
+            ..
+        }) => reply,
+        _ => panic!("expected a gh accounts request"),
+    }
+}
+
+/// Reads the open dialog's form.
+fn add_form<R>(
+    rig: &Rig,
+    cx: &mut VisualTestContext,
+    read: impl FnOnce(&crate::model::project_add::AddProjectForm) -> R,
+) -> R {
+    rig.shell.read_with(cx, |shell, _| {
+        read(
+            &shell
+                .dialogs
+                .add_project
+                .as_ref()
+                .expect("dialog open")
+                .form,
+        )
+    })
+}
+
+fn signed_in(logins: &[&str]) -> GhAccountsStatus {
+    github_accounts(
+        logins
+            .iter()
+            .map(|login| github_account(login, HostedReviewSignedIn::Yes))
+            .collect(),
+    )
+}
+
+/// SW-10: leaving GitHub while its account load, its repository search, or a debounced search is
+/// out never leaves the picker stuck on loading copy; coming back starts a fresh load, and the
+/// answers of the abandoned requests are dropped.
+#[gpui::test]
+fn leaving_github_mid_load_never_leaves_it_stuck_and_coming_back_loads_again(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+
+    // The account load is out when the person goes back to Local.
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let abandoned_accounts = next_accounts_request(&mut rig);
+    set_source(&rig, cx, AddProjectSource::Local);
+    assert!(!add_form(&rig, cx, |form| form.accounts_loading));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let accounts = next_accounts_request(&mut rig);
+    let _ = abandoned_accounts.send(Ok(signed_in(&["stale"])));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.accounts_loading
+            && form.accounts.is_empty()),
+        "the abandoned answer is dropped"
+    );
+    let _ = accounts.send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert!(!form.accounts_loading);
+        assert_eq!(
+            form.accounts,
+            vec![github_account("octocat", HostedReviewSignedIn::Yes)]
+        );
+    });
+
+    // The repository search is out when the person goes back to Local.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let abandoned_repos = next_repo_request(&mut rig, "octocat", None);
+    set_source(&rig, cx, AddProjectSource::Local);
+    assert!(!add_form(&rig, cx, |form| form.repos_loading));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let repos = next_repo_request(&mut rig, "octocat", None);
+    assert!(
+        rig.script.next().is_none(),
+        "the accounts are not read again"
+    );
+    let _ = abandoned_repos.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("octocat/stale")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.repos_loading && form.repos.is_empty()),
+        "the abandoned answer is dropped"
+    );
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert!(!form.repos_loading);
+        assert_eq!(form.repos, vec![github_repo()]);
+    });
+
+    // A search still waiting out its debounce is cancelled by Local and sent again on return.
+    type_repo_query(&rig, cx, "rocket");
+    set_source(&rig, cx, AddProjectSource::Local);
+    wait_out_debounce(cx);
+    assert!(rig.script.next().is_none(), "no search goes out on Local");
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let repos = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    assert!(add_form(&rig, cx, |form| form.repos_loading));
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(!add_form(&rig, cx, |form| form.repos_loading));
+}
+
+/// SW-10: while a new search waits out its debounce or is out, the previous list cannot be
+/// chosen from, so "Clone and add" never points at a repository the dialog does not show.
+#[gpui::test]
+fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let reply = next_repo_request(&mut rig, "octocat", None);
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/rocket", window, cx));
+    });
+    cx.run_until_parked();
+
+    // The query changed, its search waits out the debounce: the old row is not a choice.
+    type_repo_query(&rig, cx, "other");
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
+
+    // The search is out: the old row is still not a choice.
+    wait_out_debounce(cx);
+    let reply = next_repo_request(&mut rig, "octocat", Some("other"));
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
+
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("acme/other")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert_eq!(form.repo, None);
+        assert!(
+            !form.can_submit(),
+            "Clone and add waits for a shown repository"
+        );
+    });
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(github_repo_named("acme/other")),
+        "the new list's rows are choices"
+    );
+}
+
+/// SW-10: a request a closed dialog left out answers into nothing, even once the dialog is opened
+/// again and its own requests stand at the same place.
+#[gpui::test]
+fn a_closed_dialogs_late_answers_cannot_reach_the_reopened_one(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let reopen = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell
+            .update(cx, |shell, cx| shell.close_add_project(cx));
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+        set_source(rig, cx, AddProjectSource::GitHub);
+    };
+
+    // The first dialog's account load is out when it closes.
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let closed_accounts = next_accounts_request(&mut rig);
+    reopen(&rig, cx);
+    let accounts = next_accounts_request(&mut rig);
+    let _ = closed_accounts.send(Ok(signed_in(&["stale"])));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.accounts_loading
+            && form.accounts.is_empty()),
+        "the closed dialog's answer is dropped"
+    );
+    let _ = accounts.send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+
+    // The second dialog's repository search is out when it closes.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let closed_repos = next_repo_request(&mut rig, "octocat", None);
+    reopen(&rig, cx);
+    let _ = next_accounts_request(&mut rig).send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let repos = next_repo_request(&mut rig, "octocat", None);
+    let _ = closed_repos.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("octocat/stale")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.repos_loading && form.repos.is_empty()),
+        "the closed dialog's answer is dropped"
+    );
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repos.clone()),
+        vec![github_repo()]
+    );
+}
+
+/// SW-10: while the clone is out, the source switch, the account picker, the repository search
+/// and list, and the destination with its Browse are locked, so the progress and any refusal stay
+/// on the GitHub tab with the choices they were made with.
+#[gpui::test]
+fn a_running_clone_locks_the_source_account_repository_and_destination(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let (asked, picker) = answering(Some("/repos/elsewhere"));
+    rig.shell
+        .update(cx, |shell, _| shell.set_path_picker(picker));
+    github_add_project_dialog(&mut rig, cx, &["octocat", "hubot"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let _ = next_repo_request(&mut rig, "octocat", None).send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    click(cx, "button:add-project-repo-0");
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/rocket", window, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "dialog-action");
+    let reply = match rig.script.next() {
+        Some(Command::CloneProject { reply, .. }) => reply,
+        _ => panic!("expected project clone"),
+    };
+    cx.run_until_parked();
+
+    let fields_disabled = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+            [&dialog.path, &dialog.repo_search]
+                .map(|field| format!("{:?}", field.read(cx)).contains("disabled: true"))
+        })
+    };
+    assert_eq!(fields_disabled(&rig, cx), [true, true]);
+    set_source(&rig, cx, AddProjectSource::Local);
+    choose_add_account(&rig, cx, "github.com/hubot");
+    click(cx, "add-project-github-account");
+    click(cx, "button:add-project-browse");
+    rig.shell.read_with(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        assert_eq!(dialog.form.source, AddProjectSource::GitHub);
+        assert_eq!(
+            dialog
+                .form
+                .account
+                .as_ref()
+                .map(|account| account.login.as_str()),
+            Some("octocat")
+        );
+        assert!(!dialog.account.read(cx).is_open(), "the picker is locked");
+        assert_eq!(dialog.form.path, "/repos/rocket");
+    });
+    assert!(asked.borrow().is_empty(), "Browse is locked");
+    assert!(rig.script.next().is_none(), "no request goes out");
+
+    // A refusal shows on the GitHub tab and unlocks everything.
+    let _ = reply.send(Err(Refusal::Failed {
+        code: "project.clone_failed".into(),
+        message: "Could not clone. Nothing was added.".into(),
+    }));
+    cx.run_until_parked();
+    assert_eq!(fields_disabled(&rig, cx), [false, false]);
+    add_form(&rig, cx, |form| {
+        assert_eq!(form.source, AddProjectSource::GitHub);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Could not clone. Nothing was added.")
+        );
+    });
+    click(cx, "add-project-github-account");
+    rig.shell.read_with(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        assert!(dialog.account.read(cx).is_open(), "the picker opens again");
+    });
+}
+
+/// SW-10: a path refusal is about the source it was made on; switching source clears it from
+/// the form and from the path field's own error.
+#[gpui::test]
+fn switching_source_clears_the_path_fields_error(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+    rig.shell.update(cx, |shell, cx| {
+        shell
+            .dialogs
+            .add_project
+            .as_mut()
+            .expect("dialog open")
+            .form
+            .begin();
+        shell.finish_add_project(
+            Err(Refusal::PathProblem {
+                message: "The folder does not exist.".into(),
+            }),
+            cx,
+        );
+    });
+    let field_error = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+            format!("{:?}", dialog.path.read(cx)).contains("error: Some(")
+        })
+    };
+    assert!(field_error(&rig, cx), "the refusal shows under the path");
+
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let _ = next_accounts_request(&mut rig);
+    assert_eq!(add_form(&rig, cx, |form| form.path_error.clone()), None);
+    assert!(!field_error(&rig, cx), "the field's error is cleared too");
+}

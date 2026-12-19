@@ -6,6 +6,7 @@ use super::path_field::PickKind;
 use super::project_icon::read_icon_file;
 use super::project_mark::project_mark;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::Shell;
@@ -56,6 +57,9 @@ pub(super) struct AddProjectDialog {
     pub account: Entity<PickerView>,
     /// The repository search field of the chosen account.
     pub repo_search: Entity<TextField>,
+    /// Which open of the dialog this is ([`next_dialog_instance`]): an answer to a request of a
+    /// closed dialog never reaches a dialog opened after it, whatever its generations say.
+    instance: u64,
     /// Which account request is current; an older answer is dropped.
     accounts_generation: u64,
     /// Which repository request is current; an older answer is dropped.
@@ -72,6 +76,16 @@ impl std::fmt::Debug for AddProjectDialog {
             .field("form", &self.form)
             .finish_non_exhaustive()
     }
+}
+
+/// The source of [`next_dialog_instance`].
+static DIALOG_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// A token no other dialog open has had: each open of a dialog whose requests can outlive it takes
+/// one, and each request checks it on the way back, so a closed dialog's late answer is dropped
+/// even by a dialog opened after it for the same thing.
+pub(super) fn next_dialog_instance() -> u64 {
+    DIALOG_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
 /// How long the repository search waits after the last keystroke (SW-10).
@@ -672,6 +686,7 @@ impl Shell {
             path,
             account,
             repo_search,
+            instance: next_dialog_instance(),
             accounts_generation: 0,
             repos_generation: 0,
             repo_debounce: None,
@@ -695,7 +710,8 @@ impl Shell {
     }
 
     /// The source switch of the add-project dialog (SW-10): a local folder, or a GitHub repository
-    /// cloned with a signed-in account. The accounts are read once, on the first switch to GitHub.
+    /// cloned with a signed-in account. The accounts are read on the first switch to GitHub, and a
+    /// load or search that leaving GitHub abandoned is started again on the way back.
     pub(super) fn set_add_project_source(
         &mut self,
         source: AddProjectSource,
@@ -704,17 +720,34 @@ impl Shell {
         let Some(dialog) = self.dialogs.add_project.as_mut() else {
             return;
         };
-        if dialog.form.source == source {
+        // A running clone keeps its tab: its progress and any refusal belong to it.
+        if dialog.form.source == source || dialog.form.busy {
             return;
         }
-        let first_github = source == AddProjectSource::GitHub
-            && !dialog.form.accounts_loaded
-            && !dialog.form.accounts_loading;
+        if dialog.form.source == AddProjectSource::GitHub {
+            // Leaving GitHub abandons its requests: a pending search is cancelled, and the answers
+            // still out no longer match any request, so they cannot land after a return.
+            if dialog.repo_debounce.take().is_some() {
+                dialog.form.interrupt_repo_search();
+            }
+            dialog.accounts_generation += 1;
+            dialog.repos_generation += 1;
+        }
         dialog.form.set_source(source);
+        // The form dropped the path refusal; the field drops the error it draws for it too.
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_error(None, cx));
         dialog.repo_debounce = None;
+        let github = source == AddProjectSource::GitHub;
+        let load_accounts = github && dialog.form.needs_accounts_load();
+        let load_repos = github && dialog.form.needs_repos_load();
         cx.notify();
-        if first_github {
+        if load_accounts {
             self.load_add_project_accounts(cx);
+        }
+        if load_repos {
+            self.load_add_project_repos(cx);
         }
     }
 
@@ -730,7 +763,7 @@ impl Shell {
             return;
         }
         dialog.accounts_generation += 1;
-        let generation = dialog.accounts_generation;
+        let (instance, generation) = (dialog.instance, dialog.accounts_generation);
         dialog.form.begin_accounts();
         dialog.account.update(cx, |picker, cx| {
             picker.set_status(PickerStatus::Loading, cx)
@@ -739,11 +772,13 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = handle.gh_accounts(None, false).await;
             this.update(cx, |shell, cx| {
-                // A closed dialog, another source, or a newer request: the answer is not for this view.
+                // A closed or reopened dialog, another source, or a newer request: the answer is
+                // not for this view.
                 let Some(dialog) = shell.dialogs.add_project.as_mut() else {
                     return;
                 };
-                if dialog.form.source != AddProjectSource::GitHub
+                if dialog.instance != instance
+                    || dialog.form.source != AddProjectSource::GitHub
                     || dialog.accounts_generation != generation
                 {
                     return;
@@ -801,7 +836,7 @@ impl Shell {
         let Some(dialog) = self.dialogs.add_project.as_mut() else {
             return;
         };
-        if dialog.form.source != AddProjectSource::GitHub {
+        if dialog.form.source != AddProjectSource::GitHub || dialog.form.busy {
             return;
         }
         // The query belongs to the search, not one account. Keep it visible and use it for the
@@ -825,10 +860,12 @@ impl Shell {
         };
         let query = dialog.repo_search.read(cx).text().to_owned();
         dialog.form.set_repo_query(query);
+        let instance = dialog.instance;
         dialog.repo_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REPO_SEARCH_DEBOUNCE).await;
             this.update(cx, |shell, cx| {
                 if let Some(dialog) = shell.dialogs.add_project.as_mut()
+                    && dialog.instance == instance
                     && dialog.form.source == AddProjectSource::GitHub
                     && dialog.form.account.is_some()
                 {
@@ -872,18 +909,19 @@ impl Shell {
             page: Some(1),
         };
         dialog.repos_generation += 1;
-        let generation = dialog.repos_generation;
+        let (instance, generation) = (dialog.instance, dialog.repos_generation);
         dialog.form.begin_repo_search();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = handle.gh_repos(None, params).await;
             this.update(cx, |shell, cx| {
-                // A closed dialog, another source or account, a newer request, or more typing: the
-                // answer is not the repositories the person should see.
+                // A closed or reopened dialog, another source or account, a newer request, or more
+                // typing: the answer is not the repositories the person should see.
                 let Some(dialog) = shell.dialogs.add_project.as_mut() else {
                     return;
                 };
-                if dialog.form.source != AddProjectSource::GitHub
+                if dialog.instance != instance
+                    || dialog.form.source != AddProjectSource::GitHub
                     || dialog.repos_generation != generation
                     || dialog.form.account.as_ref() != Some(&account)
                     || dialog.form.repo_query.trim() != query
@@ -924,6 +962,7 @@ impl Shell {
                     return;
                 };
                 dialog.form.begin();
+                self.sync_add_project_busy(cx);
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let result = handle.clone_project(params).await;
@@ -937,6 +976,7 @@ impl Shell {
                     return;
                 };
                 dialog.form.begin();
+                self.sync_add_project_busy(cx);
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     match handle.inspect_project(params.path.clone()).await {
@@ -961,11 +1001,31 @@ impl Shell {
         }
     }
 
+    /// Locks the fields the form was sent with while its call is out, and unlocks them once it
+    /// answers (SW-10): the path, the repository search and the account picker. The source switch,
+    /// the repository list and Browse read `form.busy` when drawn.
+    fn sync_add_project_busy(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.add_project.as_ref() else {
+            return;
+        };
+        let busy = dialog.form.busy;
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_disabled(busy, cx));
+        dialog
+            .repo_search
+            .update(cx, |field, cx| field.set_disabled(busy, cx));
+        dialog.account.update(cx, |picker, cx| {
+            picker.set_disabled(busy, busy.then(|| "A project is being added.".into()), cx)
+        });
+    }
+
     /// The folder is not a Git repository: the add waits on the warning, and nothing is added yet (WS-31).
     fn warn_about_plain_folder(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialogs.add_project.as_mut() {
             dialog.form.hold_plain_folder(path);
         }
+        self.sync_add_project_busy(cx);
         cx.notify();
     }
 
@@ -979,6 +1039,7 @@ impl Shell {
         let Some(params) = dialog.form.continue_without_git() else {
             return;
         };
+        self.sync_add_project_busy(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = handle.add_project(params).await;
@@ -1001,6 +1062,7 @@ impl Shell {
         };
         dialog.form.begin();
         let icon = dialog.form.icon.clone();
+        self.sync_add_project_busy(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let folder = handle
@@ -1092,6 +1154,7 @@ impl Shell {
                             .update(cx, |field, cx| field.set_error(Some(message.into()), cx));
                     }
                 }
+                self.sync_add_project_busy(cx);
             }
         }
         cx.notify();

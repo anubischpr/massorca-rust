@@ -34,6 +34,7 @@ use super::path_field::PickKind;
 use super::project_icon::read_icon_file;
 use super::project_mark::project_mark;
 use super::workspace_dialog_views::flow_dialog;
+use super::workspace_dialogs::next_dialog_instance;
 use crate::model::project_edit::{ProjectComponentEntry, ProjectEditForm};
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::workspace_flow::{DialogCopy, DialogKind};
@@ -77,7 +78,17 @@ pub(super) struct ProjectEditDialog {
     /// The GitHub account picker: the signed-in `gh` accounts, the kept account when the host
     /// does not list it, and the clear row.
     pub github_account: Entity<PickerView>,
+    /// Which open of the dialog this is ([`next_dialog_instance`]): a GitHub answer of a closed
+    /// dialog never reaches one opened after it, even for the same project.
+    instance: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+impl ProjectEditDialog {
+    /// Whether a call is out that the dialog must stay open for: the save, or the GitHub account's.
+    fn busy(&self) -> bool {
+        self.form.busy || self.github.busy
+    }
 }
 
 impl Shell {
@@ -212,6 +223,7 @@ impl Shell {
                 ..ProjectGithubState::default()
             },
             github_account,
+            instance: next_dialog_instance(),
             _subscriptions: vec![
                 sub_name,
                 sub_folder_path,
@@ -247,12 +259,16 @@ impl Shell {
 
         let project_for_github = project.id.clone();
         let service_github = service.clone();
+        let instance = self
+            .project_edit
+            .as_ref()
+            .map_or(0, |dialog| dialog.instance);
         cx.spawn(async move |this, cx| {
             let result = service_github
-                .project_github_account_get(project_for_github.clone())
+                .project_github_account_get(project_for_github)
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                shell.finish_load_project_github_account(&project_for_github, result, cx);
+                shell.finish_load_project_github_account(instance, result, cx);
             });
         })
         .detach();
@@ -282,7 +298,7 @@ impl Shell {
         if dialog.github.busy {
             return;
         }
-        let project_id = dialog.form.project_id.clone();
+        let instance = dialog.instance;
         dialog.github.accounts_loading = true;
         dialog.github.accounts_failed = false;
         dialog.github.error = None;
@@ -293,7 +309,7 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = service.gh_accounts(None, false).await;
             let _ = this.update(cx, |shell, cx| {
-                shell.finish_load_edit_github_accounts(&project_id, result, cx);
+                shell.finish_load_edit_github_accounts(instance, result, cx);
             });
         })
         .detach();
@@ -304,18 +320,18 @@ impl Shell {
         self.load_edit_project_github_accounts(cx);
     }
 
-    /// The account the project keeps, once `project.github_account.get` answers (SW-10). A closed
-    /// dialog or another project's answer is dropped.
+    /// The account the project keeps, once `project.github_account.get` answers (SW-10). The
+    /// answer of a closed dialog, or of one opened before this one, is dropped.
     fn finish_load_project_github_account(
         &mut self,
-        project_id: &str,
+        instance: u64,
         result: Result<ProjectGithubAccount, crate::service::Refusal>,
         cx: &mut Context<Self>,
     ) {
         let Some(dialog) = self.project_edit.as_mut() else {
             return;
         };
-        if dialog.form.project_id != project_id {
+        if dialog.instance != instance {
             return;
         }
         match result {
@@ -339,10 +355,11 @@ impl Shell {
     }
 
     /// The signed-in `gh` accounts, once `marketplace.service.gh_accounts` answers (SW-10). Only
-    /// the signed-in ones are kept; a closed dialog or another project's answer is dropped.
+    /// the signed-in ones are kept; the answer of a closed dialog, or of one opened before this
+    /// one, is dropped.
     fn finish_load_edit_github_accounts(
         &mut self,
-        project_id: &str,
+        instance: u64,
         result: Result<GhAccountsStatus, crate::service::Refusal>,
         cx: &mut Context<Self>,
     ) {
@@ -350,7 +367,7 @@ impl Shell {
             let Some(dialog) = self.project_edit.as_mut() else {
                 return;
             };
-            if dialog.form.project_id != project_id {
+            if dialog.instance != instance {
                 return;
             }
             match result {
@@ -401,7 +418,7 @@ impl Shell {
                 login: login.to_owned(),
             })
         };
-        let project_id = dialog.form.project_id.clone();
+        let (project_id, instance) = (dialog.form.project_id.clone(), dialog.instance);
         dialog.github.busy = true;
         dialog.github.error = None;
         dialog.github_account.update(cx, |picker, cx| {
@@ -412,23 +429,23 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = service
                 .project_github_account_set(ProjectGithubAccountSetParams {
-                    project: project_id.clone(),
+                    project: project_id,
                     account,
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                shell.finish_set_edit_project_github_account(&project_id, result, cx);
+                shell.finish_set_edit_project_github_account(instance, result, cx);
             });
         })
         .detach();
     }
 
     /// The answer of `project.github_account.set` (SW-10): `Ok` keeps the saved account, `Err`
-    /// keeps the one before and shows the refusal inline. A closed dialog or another project's
-    /// answer is dropped.
+    /// keeps the one before and shows the refusal inline. The answer of a closed dialog, or of one
+    /// opened before this one, is dropped.
     fn finish_set_edit_project_github_account(
         &mut self,
-        project_id: &str,
+        instance: u64,
         result: Result<ProjectGithubAccount, crate::service::Refusal>,
         cx: &mut Context<Self>,
     ) {
@@ -436,7 +453,7 @@ impl Shell {
             let Some(dialog) = self.project_edit.as_mut() else {
                 return;
             };
-            if dialog.form.project_id != project_id {
+            if dialog.instance != instance {
                 return;
             }
             dialog.github.busy = false;
@@ -760,6 +777,10 @@ impl Shell {
         let Some(dialog) = self.project_edit.as_mut() else {
             return;
         };
+        if dialog.github.busy {
+            // The account's save is out: the dialog stays open for its answer.
+            return;
+        }
         let Some(params) = dialog.form.update_params() else {
             if dialog.form.can_submit() {
                 self.project_edit = None;
@@ -799,7 +820,7 @@ impl Shell {
         if self
             .project_edit
             .as_ref()
-            .is_some_and(|dialog| !dialog.form.busy)
+            .is_some_and(|dialog| !dialog.busy())
         {
             self.project_edit = None;
             cx.notify();
@@ -810,7 +831,7 @@ impl Shell {
         let Some(project_id) = self
             .project_edit
             .as_ref()
-            .filter(|dialog| !dialog.form.busy)
+            .filter(|dialog| !dialog.busy())
             .map(|dialog| dialog.form.project_id.clone())
         else {
             return;
@@ -839,7 +860,7 @@ pub(super) fn edit_project_dialog(
     let delete_button = Button::new("edit-project-delete", "Delete project")
         .variant(ButtonVariant::Ghost)
         .leading_icon(IconName::Trash2)
-        .disabled(dialog.form.busy)
+        .disabled(dialog.busy())
         .on_click(move |_, cx| {
             let _ = on_delete.update(cx, |shell, cx| shell.delete_from_edit_project(cx));
         });
@@ -861,7 +882,7 @@ pub(super) fn edit_project_dialog(
     )
     .width(DialogWidth::Large)
     .closable()
-    .action_disabled(!dialog.form.can_submit())
+    .action_disabled(!dialog.form.can_submit() || dialog.github.busy)
     .field(dialog.name.read(cx).focus_handle(cx))
     .leading(delete_button)
 }
@@ -1563,6 +1584,155 @@ mod tests {
                 "the picker is enabled once its loads have answered"
             );
         });
+    }
+
+    type Reply<T> = tokio::sync::oneshot::Sender<Result<T, Refusal>>;
+
+    /// The replies of the Edit dialog's two GitHub loads, left unanswered.
+    fn edit_github_loads(
+        rig: &mut super::super::service_tests::Rig,
+    ) -> (Reply<ProjectGithubAccount>, Reply<GhAccountsStatus>) {
+        let (mut get, mut accounts) = (None, None);
+        while let Some(command) = rig.script.next() {
+            match command {
+                Command::ProjectGithubAccountGet { reply, .. } => get = Some(reply),
+                Command::HostedServices {
+                    command: ServicesCommand::GhAccounts { reply, .. },
+                    ..
+                } => accounts = Some(reply),
+                _ => {}
+            }
+        }
+        (
+            get.expect("project.github_account.get"),
+            accounts.expect("gh accounts"),
+        )
+    }
+
+    fn edit_accounts(logins: &[&str]) -> GhAccountsStatus {
+        GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: logins
+                .iter()
+                .map(|login| edit_github_account(login))
+                .collect(),
+            diagnostic: String::new(),
+        }
+    }
+
+    /// SW-10: the GitHub loads a closed Edit dialog left out answer into nothing, even when the
+    /// same project's dialog is open again.
+    #[gpui::test]
+    fn a_closed_edit_dialogs_github_answers_cannot_reach_the_reopened_one(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        let (closed_get, closed_accounts) = edit_github_loads(&mut rig);
+        rig.shell
+            .update(cx, |shell, cx| shell.close_edit_project(cx));
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        let (get, accounts) = edit_github_loads(&mut rig);
+
+        let _ = closed_get.send(Ok(ProjectGithubAccount {
+            project: "p1".into(),
+            account: Some(GithubAccountRef {
+                host: "github.com".into(),
+                login: "stale".into(),
+            }),
+        }));
+        let _ = closed_accounts.send(Ok(edit_accounts(&["stale"])));
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(
+                dialog.github.current_loading,
+                "the closed dialog's get is dropped"
+            );
+            assert!(
+                dialog.github.accounts_loading,
+                "the closed dialog's list is dropped"
+            );
+            assert_eq!(dialog.github.current, None);
+            assert!(dialog.github.accounts.is_empty());
+        });
+
+        let _ = get.send(Ok(ProjectGithubAccount {
+            project: "p1".into(),
+            account: None,
+        }));
+        let _ = accounts.send(Ok(edit_accounts(&["octocat"])));
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            assert!(!dialog.github.current_loading && !dialog.github.accounts_loading);
+            assert_eq!(dialog.github.accounts, vec![edit_github_account("octocat")]);
+        });
+    }
+
+    /// SW-10: while `project.github_account.set` is out, the Edit dialog neither closes nor saves,
+    /// so its answer always has a dialog to land in.
+    #[gpui::test]
+    fn the_edit_dialog_stays_open_while_its_github_account_is_saving(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_project_edit("p1", window, cx);
+        });
+        cx.run_until_parked();
+        let (get, accounts) = edit_github_loads(&mut rig);
+        let _ = get.send(Ok(ProjectGithubAccount {
+            project: "p1".into(),
+            account: None,
+        }));
+        let _ = accounts.send(Ok(edit_accounts(&["octocat"])));
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            let dialog = shell.project_edit.as_ref().expect("edit dialog");
+            dialog.github_account.update(cx, |_, cx| {
+                cx.emit(PickerEvent::Chosen("github.com/octocat".into()));
+            });
+        });
+        cx.run_until_parked();
+        let reply = loop {
+            match rig.script.next() {
+                Some(Command::ProjectGithubAccountSet { reply, .. }) => break reply,
+                Some(_) => {}
+                None => panic!("expected project.github_account.set"),
+            }
+        };
+
+        rig.shell
+            .update(cx, |shell, cx| shell.close_edit_project(cx));
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_edit_project(cx));
+        rig.shell
+            .update(cx, |shell, cx| shell.delete_from_edit_project(cx));
+        cx.run_until_parked();
+        rig.shell.read_with(cx, |shell, _| {
+            let dialog = shell.project_edit.as_ref().expect("the dialog stays open");
+            assert!(dialog.github.busy);
+            assert!(shell.project_remove.is_none(), "Delete waits for the save");
+        });
+
+        let _ = reply.send(Ok(ProjectGithubAccount {
+            project: "p1".into(),
+            account: Some(GithubAccountRef {
+                host: "github.com".into(),
+                login: "octocat".into(),
+            }),
+        }));
+        cx.run_until_parked();
+        rig.shell
+            .update(cx, |shell, cx| shell.close_edit_project(cx));
+        rig.shell
+            .read_with(cx, |shell, _| assert!(shell.project_edit.is_none()));
     }
 
     #[gpui::test]
