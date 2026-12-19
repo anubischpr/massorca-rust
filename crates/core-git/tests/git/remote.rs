@@ -660,9 +660,68 @@ fn fetch_as_passes_ephemeral_helper_and_scrubs_errors_only_when_host_matches() {
     assert!(recorded.contains("HAS_TOKEN=0"), "{recorded}");
 }
 
-/// A wrapper around real `git` that delegates read queries and intercepts `fetch`, recording whether
-/// the ephemeral credential helper and token env var were passed and echoing the token to stderr to
-/// verify scrubbing.
+#[test]
+fn fetch_all_as_keeps_configured_helpers_for_remotes_on_other_hosts() {
+    let remotes = Remotes::new();
+    let repo = remotes.repo();
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/app.git",
+        ],
+    );
+    run_git(
+        &repo,
+        &["remote", "add", "mirror", "https://gitlab.com/acme/app.git"],
+    );
+    let log = remotes.fixture.sibling("git-wrapper.log");
+    let wrapper = write_recording_git_wrapper(&remotes.fixture.sibling("wrapper"), &log);
+    let wrapped = Git::with_binary(&wrapper);
+    let fake_token = "gho_FAKE_REMOTE_TOKEN_0000000000";
+
+    // With a stored account, only the remote on the account host runs with the configured helpers
+    // cleared and the token; the other remote is fetched exactly as without an account.
+    let err = wrapped
+        .fetch_as(
+            &repo,
+            FetchTarget::All,
+            TIMEOUT,
+            Some(("github.com", fake_token)),
+        )
+        .expect_err("wrapper fails every fetch");
+    let text = err.to_string();
+    assert!(!text.contains(fake_token), "{text}");
+    assert!(text.contains("could not fetch mirror"), "{text}");
+    assert!(text.contains("could not fetch origin"), "{text}");
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    let mut lines: Vec<&str> = recorded.lines().map(str::trim).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "REMOTE=mirror HAS_CRED_HELPER=0 HAS_TOKEN=0",
+            "REMOTE=origin HAS_CRED_HELPER=1 HAS_TOKEN=1",
+        ],
+        "{recorded}"
+    );
+
+    // With no stored account, `--all` stays a single plain fetch.
+    std::fs::remove_file(&log).expect("clear log");
+    let _ = wrapped.fetch_as(&repo, FetchTarget::All, TIMEOUT, None);
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    assert_eq!(
+        recorded.lines().map(str::trim).collect::<Vec<_>>(),
+        ["REMOTE= HAS_CRED_HELPER=0 HAS_TOKEN=0"],
+        "{recorded}"
+    );
+}
+
+/// A wrapper around real `git` that delegates read queries and intercepts `fetch`, recording one line
+/// per fetch with the remote named after `--` (empty for `--all`) and whether the ephemeral credential
+/// helper and token env var were passed, and echoing the token to stderr to verify scrubbing.
 fn write_recording_git_wrapper(dir: &Path, log: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).expect("wrapper dir");
     if cfg!(windows) {
@@ -672,15 +731,19 @@ fn write_recording_git_wrapper(dir: &Path, log: &Path) -> PathBuf {
             "@echo off\r\n\
             set \"HAS_CRED_HELPER=0\"\r\n\
             set \"IS_FETCH=0\"\r\n\
+            set \"REMOTE=\"\r\n\
             :scan\r\n\
             if \"%~1\"==\"\" goto dispatch\r\n\
             if \"%~1\"==\"credential.helper=\" (\r\n\
               set \"HAS_CRED_HELPER=1\"\r\n\
-              set \"IS_FETCH=1\"\r\n\
-              goto dispatch\r\n\
+              shift\r\n\
+              shift\r\n\
+              shift\r\n\
+              goto scan\r\n\
             )\r\n\
-            if \"%~1\"==\"fetch\" (\r\n\
-              set \"IS_FETCH=1\"\r\n\
+            if \"%~1\"==\"fetch\" set \"IS_FETCH=1\"\r\n\
+            if \"%IS_FETCH%\"==\"1\" if \"%~1\"==\"--\" (\r\n\
+              set \"REMOTE=%~2\"\r\n\
               goto dispatch\r\n\
             )\r\n\
             shift\r\n\
@@ -692,8 +755,7 @@ fn write_recording_git_wrapper(dir: &Path, log: &Path) -> PathBuf {
             )\r\n\
             set \"HAS_TOKEN=0\"\r\n\
             if defined MASSORCA_GIT_ACCOUNT_TOKEN set \"HAS_TOKEN=1\"\r\n\
-            >>\"{log_str}\" echo HAS_CRED_HELPER=%HAS_CRED_HELPER%\r\n\
-            >>\"{log_str}\" echo HAS_TOKEN=%HAS_TOKEN%\r\n\
+            >>\"{log_str}\" echo REMOTE=%REMOTE% HAS_CRED_HELPER=%HAS_CRED_HELPER% HAS_TOKEN=%HAS_TOKEN%\r\n\
             echo simulated fetch failure %MASSORCA_GIT_ACCOUNT_TOKEN% 1>&2\r\n\
             exit /b 1\r\n"
         );
@@ -706,14 +768,18 @@ fn write_recording_git_wrapper(dir: &Path, log: &Path) -> PathBuf {
             "#!/bin/sh\n\
             is_fetch=0\n\
             has_cred=0\n\
+            remote=\n\
+            dashes=0\n\
             for arg in \"$@\"; do\n\
+              if [ \"$dashes\" -eq 1 ]; then remote=$arg; dashes=2; fi\n\
               if [ \"$arg\" = \"fetch\" ]; then is_fetch=1; fi\n\
               if [ \"$arg\" = \"credential.helper=\" ]; then has_cred=1; fi\n\
+              if [ \"$is_fetch\" -eq 1 ] && [ \"$dashes\" -eq 0 ] && [ \"$arg\" = \"--\" ]; then dashes=1; fi\n\
             done\n\
             if [ \"$is_fetch\" -eq 0 ]; then exec git \"$@\"; fi\n\
             has_token=0\n\
             if [ -n \"${{MASSORCA_GIT_ACCOUNT_TOKEN:-}}\" ]; then has_token=1; fi\n\
-            printf 'HAS_CRED_HELPER=%s\\nHAS_TOKEN=%s\\n' \"$has_cred\" \"$has_token\" >> \"{log_str}\"\n\
+            printf 'REMOTE=%s HAS_CRED_HELPER=%s HAS_TOKEN=%s\\n' \"$remote\" \"$has_cred\" \"$has_token\" >> \"{log_str}\"\n\
             printf 'simulated fetch failure %s\\n' \"${{MASSORCA_GIT_ACCOUNT_TOKEN:-}}\" >&2\n\
             exit 1\n"
         );
