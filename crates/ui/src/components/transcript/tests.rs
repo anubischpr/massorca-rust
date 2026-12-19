@@ -116,6 +116,7 @@ fn text_rows_draw_in_timeline_order(cx: &mut TestAppContext) {
     let rows = vec![
         TranscriptRow::UserMessage {
             id: "ask".into(),
+            attachments: Vec::new(),
             text: "Fix the parser.".into(),
             reply_to: None,
             annotations: Vec::new(),
@@ -593,6 +594,7 @@ fn user_message_parses_inline_mention_and_command_pills_with_clean_plain_text(
 
     let rows = vec![TranscriptRow::UserMessage {
         id: "ask".into(),
+        attachments: Vec::new(),
         text: sample.into(),
         reply_to: None,
         annotations: Vec::new(),
@@ -667,6 +669,7 @@ fn user_and_assistant_messages_support_copy_reply_and_floating_selection_pill_ac
     let rows = vec![
         TranscriptRow::UserMessage {
             id: "u1".into(),
+            attachments: Vec::new(),
             text: "First line of user ask\nSecond line of user ask".into(),
             reply_to: None,
             annotations: Vec::new(),
@@ -804,6 +807,7 @@ fn referential_quote_card_clicks_and_external_jump_highlight_target_row(cx: &mut
         prose("a1", "Original assistant explanation"),
         TranscriptRow::UserMessage {
             id: "u2".into(),
+            attachments: Vec::new(),
             text: "Can you double-check that?".into(),
             reply_to: Some(TranscriptReplyRef {
                 item_id: "a1".into(),
@@ -1417,6 +1421,7 @@ fn clicking_file_pills_in_prose_and_user_messages_emits_open_file_without_kind_b
     let rows = vec![
         TranscriptRow::UserMessage {
             id: "u-file".into(),
+            attachments: Vec::new(),
             text: "Inspect @file:src/lib.rs:15".into(),
             reply_to: None,
             annotations: Vec::new(),
@@ -1489,6 +1494,7 @@ fn annotated_user_message_renders_comments_pill_and_floating_popover_with_dismis
         prose("a0", "Make any visual comments you want."),
         TranscriptRow::UserMessage {
             id: "u-ann".into(),
+            attachments: Vec::new(),
             text: "".into(),
             reply_to: None,
             annotations: vec![
@@ -2022,6 +2028,7 @@ fn prepending_older_rows_keeps_selectable_message_keys_and_skips_reparse(cx: &mu
     let tail_rows = vec![
         TranscriptRow::UserMessage {
             id: "u2".into(),
+            attachments: Vec::new(),
             text: "Follow-up question".into(),
             reply_to: None,
             annotations: Vec::new(),
@@ -2034,6 +2041,7 @@ fn prepending_older_rows_keeps_selectable_message_keys_and_skips_reparse(cx: &mu
     let mut prepended = vec![
         TranscriptRow::UserMessage {
             id: "u1".into(),
+            attachments: Vec::new(),
             text: "First question".into(),
             reply_to: None,
             annotations: Vec::new(),
@@ -2129,4 +2137,94 @@ fn underfilled_viewport_auto_backfills_once_per_batch_and_stops_when_full_or_exh
     draw(cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     assert_eq!(view.read_with(cx, |host, _| host.reached.get()), 2);
+}
+
+fn sent_attachment(path: &str, name: &str) -> TranscriptAttachment {
+    TranscriptAttachment {
+        path: path.into(),
+        name: name.into(),
+        thumbnail: None,
+    }
+}
+
+#[gpui::test]
+fn a_user_messages_attachments_draw_as_chips_that_ask_to_open_their_file(cx: &mut TestAppContext) {
+    let rows = vec![
+        TranscriptRow::UserMessage {
+            id: "u-att".into(),
+            text: "What is wrong here?".into(),
+            reply_to: None,
+            annotations: Vec::new(),
+            attachments: vec![
+                sent_attachment(".massorca/attachments/17-0-screen.png", "screen.png"),
+                sent_attachment(".massorca/attachments/17-1-notes.txt", "notes.txt"),
+            ],
+        },
+        TranscriptRow::UserMessage {
+            id: "u-only".into(),
+            text: "".into(),
+            reply_to: None,
+            annotations: Vec::new(),
+            attachments: vec![sent_attachment(
+                ".massorca/attachments/18-0-log.txt",
+                "log.txt",
+            )],
+        },
+    ];
+    let (_view, asked, cx) = open(cx, rows, None);
+
+    assert!(cx.debug_bounds("transcript-attachment-u-att-0").is_some());
+    assert!(cx.debug_bounds("transcript-attachment-u-att-1").is_some());
+    assert!(cx.debug_bounds("transcript-attachment-u-att-2").is_none());
+    // A message sent with only a file still shows its chip, without a text body.
+    assert!(cx.debug_bounds("transcript-attachment-u-only-0").is_some());
+    assert!(cx.debug_bounds("transcript-message-text-u-only").is_none());
+    // The text keeps its own body: the chips are not drawn as inline pills.
+    assert!(cx.debug_bounds("transcript-inline-pill-u-att-0").is_none());
+
+    click(cx, "transcript-attachment-u-att-1");
+    click(cx, "transcript-attachment-u-att-0");
+    assert_eq!(
+        asked.borrow().as_slice(),
+        &[
+            TranscriptAction::OpenAttachment {
+                message_id: "u-att".into(),
+                path: ".massorca/attachments/17-1-notes.txt".into(),
+            },
+            TranscriptAction::OpenAttachment {
+                message_id: "u-att".into(),
+                path: ".massorca/attachments/17-0-screen.png".into(),
+            },
+        ]
+    );
+
+    // The keyboard reaches a chip: Tab moves onto it and Enter opens it as a click does.
+    asked.borrow_mut().clear();
+    for _ in 0..12 {
+        cx.update(|window, cx| window.focus_next(cx));
+        draw(cx);
+        crate::components::button::test_support::press_key(cx, "enter");
+        draw(cx);
+        if asked
+            .borrow()
+            .iter()
+            .any(|action| matches!(action, TranscriptAction::OpenAttachment { .. }))
+        {
+            break;
+        }
+    }
+    let opened: Vec<_> = asked
+        .borrow()
+        .iter()
+        .filter(|action| matches!(action, TranscriptAction::OpenAttachment { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        opened,
+        vec![TranscriptAction::OpenAttachment {
+            message_id: "u-att".into(),
+            path: ".massorca/attachments/17-0-screen.png".into(),
+        }],
+        "the first chip is the first Tab stop of the message"
+    );
 }

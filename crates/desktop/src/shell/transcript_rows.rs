@@ -977,6 +977,7 @@ fn item_row(
                 is_excerpt: reply.is_excerpt,
             }),
             annotations: annotations.iter().map(annotation_comment_to_row).collect(),
+            attachments: Vec::new(),
         },
         wire::ChatItemBody::AssistantMessage { text, .. } => TranscriptRow::Prose {
             id,

@@ -1755,6 +1755,9 @@ impl Shell {
             TranscriptAction::OpenFile { path, line } => {
                 return self.open_transcript_file(session, &path, line, cx);
             }
+            TranscriptAction::OpenAttachment { path, .. } => {
+                return self.open_transcript_file(session, &path, None, cx);
+            }
         };
         let request_id = request_id.to_string();
         let Some(service) = self.service.clone() else {
