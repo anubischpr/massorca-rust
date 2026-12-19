@@ -54,6 +54,9 @@ pub struct AddProjectForm {
     pub repos: Vec<GhRepo>,
     pub repos_loading: bool,
     pub repos_error: Option<String>,
+    /// A changed query whose search has not gone out yet (the debounce): the list shown is the
+    /// previous query's, so it is not a choice.
+    pub repo_query_pending: bool,
     /// An account load that leaving GitHub abandoned: coming back reads the accounts again.
     pub accounts_interrupted: bool,
     /// A repository search (or a debounced one) that leaving GitHub abandoned: coming back
@@ -97,8 +100,9 @@ impl AddProjectForm {
                 self.accounts_loading = false;
                 self.accounts_interrupted = true;
             }
-            if self.repos_loading {
+            if self.repos_loading || self.repo_query_pending {
                 self.repos_loading = false;
+                self.repo_query_pending = false;
                 self.repos_interrupted = true;
             }
         }
@@ -192,6 +196,7 @@ impl AddProjectForm {
         self.repo = None;
         self.repos.clear();
         self.repos_loading = false;
+        self.repo_query_pending = false;
         self.repos_error = None;
         self.error = None;
     }
@@ -199,16 +204,31 @@ impl AddProjectForm {
     pub fn set_repo_query(&mut self, query: String) {
         self.repo_query = query;
         self.repo = None;
+        self.repo_query_pending = true;
         self.repos_error = None;
+    }
+
+    /// Whether the list shown is about to be replaced: a search waits out its debounce or is out.
+    pub fn repo_search_pending(&self) -> bool {
+        self.repo_query_pending || self.repos_loading
     }
 
     pub fn begin_repo_search(&mut self) {
         self.repos_loading = true;
+        self.repo_query_pending = false;
         self.repos_interrupted = false;
         self.repos_error = None;
     }
 
+    /// The answer of a search: the chosen repository stays only while the new list still has it.
     pub fn apply_repos(&mut self, repos: Vec<GhRepo>) {
+        if self
+            .repo
+            .as_ref()
+            .is_some_and(|chosen| !repos.iter().any(|repo| repo.full_name == chosen.full_name))
+        {
+            self.repo = None;
+        }
         self.repos = repos;
         self.repos_loading = false;
         self.repos_error = None;
@@ -219,7 +239,11 @@ impl AddProjectForm {
         self.repos_error = Some(message);
     }
 
+    /// A row of the list is chosen; the list of a search being replaced, or a running clone, is not a choice.
     pub fn choose_repo(&mut self, full_name: &str) {
+        if self.busy || self.repo_search_pending() {
+            return;
+        }
         self.repo = self
             .repos
             .iter()
@@ -444,6 +468,47 @@ mod tests {
         );
         assert!(!form.repos_loading);
         assert_eq!(form.repo_query, "rocket");
+    }
+
+    #[test]
+    fn new_search_results_keep_only_a_repository_they_still_list() {
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            path: "/repos/rocket".into(),
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat")],
+            diagnostic: String::new(),
+        });
+        form.choose_account("github.com/octocat");
+        form.apply_repos(vec![github_repo()]);
+        form.choose_repo("acme/rocket");
+
+        // A search in flight lists nothing to choose from yet: a click on the old list is ignored.
+        form.begin_repo_search();
+        form.choose_repo("acme/rocket");
+        assert_eq!(form.repo, Some(github_repo()), "the choice before stays");
+        form.apply_repos(vec![github_repo()]);
+        assert_eq!(form.repo, Some(github_repo()), "still listed, still chosen");
+
+        let mut other = github_repo();
+        other.full_name = "acme/other".into();
+        form.begin_repo_search();
+        form.apply_repos(vec![other]);
+        assert_eq!(
+            form.repo, None,
+            "a repository the new list lacks is dropped"
+        );
+        assert!(!form.can_submit());
+
+        form.set_repo_query("x".into());
+        form.begin_repo_search();
+        form.choose_repo("acme/other");
+        assert_eq!(form.repo, None, "no choice while the search is out");
     }
 
     #[test]

@@ -806,3 +806,55 @@ fn leaving_github_mid_load_never_leaves_it_stuck_and_coming_back_loads_again(
     cx.run_until_parked();
     assert!(!add_form(&rig, cx, |form| form.repos_loading));
 }
+
+/// SW-10: while a new search waits out its debounce or is out, the previous list cannot be
+/// chosen from, so "Clone and add" never points at a repository the dialog does not show.
+#[gpui::test]
+fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let reply = next_repo_request(&mut rig, "octocat", None);
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/rocket", window, cx));
+    });
+    cx.run_until_parked();
+
+    // The query changed, its search waits out the debounce: the old row is not a choice.
+    type_repo_query(&rig, cx, "other");
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
+
+    // The search is out: the old row is still not a choice.
+    wait_out_debounce(cx);
+    let reply = next_repo_request(&mut rig, "octocat", Some("other"));
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
+
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("acme/other")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert_eq!(form.repo, None);
+        assert!(
+            !form.can_submit(),
+            "Clone and add waits for a shown repository"
+        );
+    });
+    click(cx, "button:add-project-repo-0");
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(github_repo_named("acme/other")),
+        "the new list's rows are choices"
+    );
+}

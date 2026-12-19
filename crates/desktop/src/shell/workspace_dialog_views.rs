@@ -189,7 +189,8 @@ fn add_project_repo_list(
             } else {
                 ButtonVariant::Secondary
             })
-            .disabled(form.busy);
+            // The list of a query being replaced is not a choice until the new answer lands.
+            .disabled(form.busy || form.repo_search_pending());
         if chosen {
             button = button.leading_icon(IconName::Check);
         }
