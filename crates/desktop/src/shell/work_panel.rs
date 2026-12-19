@@ -56,7 +56,9 @@ use tokio::sync::watch;
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
-use super::transcript_rows::{QuestionTracking, transcript_rows_with_question_state};
+use super::transcript_rows::{
+    QuestionTracking, transcript_rows_for_session, transcript_rows_with_question_state,
+};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::webview_host::{
     BROWSER_BRIDGE_INIT_SCRIPT, HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview,
@@ -903,11 +905,15 @@ impl Shell {
                                         .get(session_id)
                                         .or_else(|| state.chat.get(session_id))
                                         .map(|transcript| {
-                                            transcript_rows_with_question_state(
+                                            // The tab's workspace locates sent attachments for their thumbnails.
+                                            transcript_rows_for_session(
                                                 transcript,
                                                 &[],
                                                 session_working,
                                                 tracking,
+                                                state
+                                                    .workspace(&sq.workspace_id)
+                                                    .map(|workspace| workspace.path.as_str()),
                                             )
                                         })
                                         .unwrap_or_else(|| {
