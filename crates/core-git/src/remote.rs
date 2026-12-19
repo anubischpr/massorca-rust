@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::git::remote::{
@@ -15,6 +15,14 @@ use crate::error::GitError;
 use crate::git::{Git, check_account_host};
 
 const BATCH_SSH: &str = "ssh -o BatchMode=yes";
+
+/// `fetch` of every remote when no stored account applies.
+const FETCH_ALL_ARGS: [&str; 4] = ["fetch", "--prune", "--no-recurse-submodules", "--all"];
+
+/// `fetch` of the remote `name`.
+fn fetch_args(name: &str) -> [&str; 5] {
+    ["fetch", "--prune", "--no-recurse-submodules", "--", name]
+}
 
 /// A refusal before any network or repository change, or a git failure.
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +53,9 @@ impl Git {
     }
 
     /// [`Self::fetch`] using `account` (`(host, token)`) through the ephemeral credential helper
-    /// when the target remote's `https://` host matches `host` (decision 0262).
+    /// when the target remote's `https://` host matches `host` (decision 0262). For
+    /// [`FetchTarget::All`] with a matching remote, each remote is fetched on its own so remotes on
+    /// other hosts keep their configured credential helpers.
     pub fn fetch_as(
         &self,
         dir: &Path,
@@ -60,13 +70,15 @@ impl Git {
         };
         let credential = self.matched_account(dir, remote.as_deref(), false, account)?;
         let before = self.remote_refs(dir)?;
-        let mut args = vec!["fetch", "--prune", "--no-recurse-submodules"];
-        match remote.as_deref() {
-            Some(name) => args.extend(["--", name]),
-            None => args.push("--all"),
+        match (remote.as_deref(), credential) {
+            (Some(name), _) => self
+                .network_as(dir, &fetch_args(name), timeout, credential)?
+                .require_success()?,
+            (None, Some(account)) => self.fetch_each_remote_as(dir, timeout, account)?,
+            (None, None) => self
+                .network_as(dir, &FETCH_ALL_ARGS, timeout, None)?
+                .require_success()?,
         }
-        self.network_as(dir, &args, timeout, credential)?
-            .require_success()?;
         let after = self.remote_refs(dir)?;
         Ok(GitFetched {
             updated: changes(&before, &after),
@@ -401,14 +413,83 @@ impl Git {
     }
 
     fn any_remote_matches_host(&self, dir: &Path, host: &str) -> Result<bool, GitError> {
-        let captured = self.run(Some(dir), ["remote"])?;
-        captured.require_success()?;
-        for name in captured.text()?.lines().filter(|line| !line.is_empty()) {
-            if self.remote_matches_host(dir, name, false, host)? {
+        for name in self.remote_names(dir)? {
+            if self.remote_matches_host(dir, &name, false, host)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn remote_names(&self, dir: &Path) -> Result<Vec<String>, GitError> {
+        let captured = self.run(Some(dir), ["remote"])?;
+        captured.require_success()?;
+        Ok(captured
+            .text()?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// `fetch --all` run one remote at a time, so only remotes whose `https://` host is the
+    /// account's get the ephemeral helper (which clears every configured helper) and every other
+    /// remote is fetched exactly as without an account. Like `--all`, remotes with
+    /// `remote.<name>.skipDefaultUpdate` are skipped, a failed remote does not stop the others,
+    /// the whole run shares one `timeout`, and any failure fails the fetch with every failed
+    /// remote's message followed by `error: could not fetch <name>`.
+    fn fetch_each_remote_as(
+        &self,
+        dir: &Path,
+        timeout: Duration,
+        account: (&str, &str),
+    ) -> Result<(), GitError> {
+        let deadline = Instant::now() + timeout;
+        let mut failure: Option<(Vec<String>, Option<i32>)> = None;
+        let mut messages = Vec::new();
+        for name in self.remote_names(dir)? {
+            if self.skips_default_update(dir, &name)? {
+                continue;
+            }
+            let credential = self
+                .remote_matches_host(dir, &name, false, account.0)?
+                .then_some(account);
+            let args = fetch_args(&name);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(GitError::Timeout {
+                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                });
+            }
+            let captured = self.network_as(dir, &args, remaining, credential)?;
+            if captured.succeeded() {
+                continue;
+            }
+            match captured.failure() {
+                GitError::Failed { args, code, stderr } => {
+                    failure.get_or_insert((args, code));
+                    if !stderr.is_empty() {
+                        messages.push(stderr);
+                    }
+                    messages.push(format!("error: could not fetch {name}"));
+                }
+                other => return Err(other),
+            }
+        }
+        match failure {
+            None => Ok(()),
+            Some((args, code)) => Err(GitError::Failed {
+                args,
+                code,
+                stderr: messages.join("\n"),
+            }),
+        }
+    }
+
+    fn skips_default_update(&self, dir: &Path, remote: &str) -> Result<bool, GitError> {
+        let key = format!("remote.{remote}.skipDefaultUpdate");
+        let captured = self.run(Some(dir), ["config", "--bool", "--get", key.as_str()])?;
+        Ok(captured.succeeded() && captured.text()?.trim() == "true")
     }
 
     fn current_branch_name(&self, dir: &Path) -> Result<Option<String>, GitError> {
