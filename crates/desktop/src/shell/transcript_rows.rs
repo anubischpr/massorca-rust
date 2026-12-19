@@ -1,7 +1,9 @@
 //! The rows a chat session's transcript draws, mapped from the items the desktop holds (decision 0101, D3-D6).
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD};
@@ -13,7 +15,8 @@ use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
 use massorca_ui::components::task_list::TaskListData;
 use massorca_ui::components::transcript::{
     ApprovalRow, ApprovalState, NoticeLevel, QuestionOption, QuestionRow, QuestionState, StepRow,
-    StepState, TranscriptAnnotationComment, TranscriptReplyRef, TranscriptRow, TurnState,
+    StepState, TranscriptAnnotationComment, TranscriptAttachment, TranscriptReplyRef,
+    TranscriptRow, TurnState,
 };
 
 use super::session_summary::{TaskListToolKind, normalize_task_list_tool};
@@ -946,6 +949,102 @@ fn annotation_comment_to_row(ann: &wire::ChatAnnotationComment) -> TranscriptAnn
     }
 }
 
+/// The mention a sent file carries at the end of a user message's text (core-agents `with_display_mentions`).
+const FILE_MENTION: &str = "@file:";
+
+/// Image types a chip draws as a thumbnail, by extension.
+const THUMBNAIL_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Splits the files a prompt was sent with off the end of its text. The desktop stages each one under
+/// `.massorca/attachments/` (or the temp `massorca-attachments` folder) and the journal names it with a trailing
+/// `@file:` token, so the trailing run of such tokens becomes chips; a mention elsewhere in the text, or of another
+/// file, stays an inline pill. A local image's file is its chip's thumbnail. This runs only when the rows are rebuilt,
+/// so the one metadata read per image is not on the render path.
+fn peel_sent_attachments(
+    text: &str,
+    workspace_path: Option<&str>,
+) -> (String, Vec<TranscriptAttachment>) {
+    let mut kept = text.trim_end();
+    let mut paths = Vec::new();
+    loop {
+        let start = kept
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map_or(0, |(at, ch)| at + ch.len_utf8());
+        let Some(path) = kept[start..].strip_prefix(FILE_MENTION) else {
+            break;
+        };
+        if !is_staged_attachment(path) {
+            break;
+        }
+        paths.push(path);
+        kept = kept[..start].trim_end();
+    }
+    if paths.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    let attachments = paths
+        .into_iter()
+        .rev()
+        .map(|path| TranscriptAttachment {
+            path: path.to_owned().into(),
+            name: attachment_display_name(path).to_owned().into(),
+            thumbnail: local_image_file(path, workspace_path.map(Path::new)),
+        })
+        .collect();
+    (kept.to_owned(), attachments)
+}
+
+/// Whether `path` is a file the desktop staged for a prompt: under `.massorca/attachments/` of the workspace, or the
+/// absolute temp fallback with a `massorca-attachments` folder in it. Either slash direction.
+fn is_staged_attachment(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+    if name.is_empty() {
+        return false;
+    }
+    if path.starts_with(".massorca/attachments/") {
+        return true;
+    }
+    let absolute = path.starts_with('/')
+        || path
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|head| head[0].is_ascii_alphabetic() && &head[1..] == b":/");
+    absolute && dir.split('/').any(|part| part == "massorca-attachments")
+}
+
+/// The file name a chip shows: the staged name without its `<millis>-<n>-` prefix.
+pub(super) fn attachment_display_name(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let after_digits = |text: &str| -> Option<usize> {
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0 && text.as_bytes().get(digits) == Some(&b'-')).then_some(digits + 1)
+    };
+    after_digits(name)
+        .and_then(|first| after_digits(&name[first..]).map(|second| first + second))
+        .map(|cut| &name[cut..])
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(name)
+}
+
+/// The image file on this machine an attachment names: a png, jpg, jpeg, gif or webp that exists, found under the
+/// workspace root for a relative path. A workspace on a remote host is not found here, so its chips draw the file glyph
+/// and open in the Work panel.
+pub(super) fn local_image_file(path: &str, workspace_root: Option<&Path>) -> Option<Arc<Path>> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    if !THUMBNAIL_EXTENSIONS.contains(&extension.as_str()) {
+        return None;
+    }
+    let local = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        workspace_root?.join(path)
+    };
+    local.is_file().then(|| Arc::from(local.as_path()))
+}
+
 fn item_row(
     item: &wire::ChatItem,
     settle: bool,
@@ -967,17 +1066,21 @@ fn item_row(
             text,
             reply_to,
             annotations,
-        } => TranscriptRow::UserMessage {
-            id,
-            text: text.clone().into(),
-            reply_to: reply_to.as_ref().map(|reply| TranscriptReplyRef {
-                item_id: reply.item_id.clone().into(),
-                speaker: reply.speaker.clone().into(),
-                preview: reply.preview.clone().into(),
-                is_excerpt: reply.is_excerpt,
-            }),
-            annotations: annotations.iter().map(annotation_comment_to_row).collect(),
-        },
+        } => {
+            let (text, attachments) = peel_sent_attachments(text, workspace_path);
+            TranscriptRow::UserMessage {
+                id,
+                text: text.into(),
+                reply_to: reply_to.as_ref().map(|reply| TranscriptReplyRef {
+                    item_id: reply.item_id.clone().into(),
+                    speaker: reply.speaker.clone().into(),
+                    preview: reply.preview.clone().into(),
+                    is_excerpt: reply.is_excerpt,
+                }),
+                annotations: annotations.iter().map(annotation_comment_to_row).collect(),
+                attachments,
+            }
+        }
         wire::ChatItemBody::AssistantMessage { text, .. } => TranscriptRow::Prose {
             id,
             text: text.clone().into(),
@@ -3811,5 +3914,176 @@ mod tests {
             &rows[1],
             TranscriptRow::UserMessage { text, .. } if text.as_ref() == "Continue please"
         ));
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn sent(path: &str, name: &str) -> TranscriptAttachment {
+        TranscriptAttachment {
+            path: path.into(),
+            name: name.into(),
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn the_trailing_staged_tokens_become_chips_named_without_the_staging_prefix() {
+        let (text, attachments) = peel_sent_attachments(
+            "What is wrong here?\n@file:.massorca/attachments/1766150000000-0-screen.png \
+             @file:.massorca\\attachments\\1766150000000-1-notes_v2.txt",
+            None,
+        );
+        assert_eq!(text, "What is wrong here?");
+        assert_eq!(
+            attachments,
+            vec![
+                sent(
+                    ".massorca/attachments/1766150000000-0-screen.png",
+                    "screen.png"
+                ),
+                sent(
+                    ".massorca\\attachments\\1766150000000-1-notes_v2.txt",
+                    "notes_v2.txt"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_temp_fallback_paths_are_attachments_too() {
+        let (text, attachments) = peel_sent_attachments(
+            "Look @file:/tmp/massorca-attachments/.massorca/attachments/17-0-a.png \
+             @file:C:\\Users\\me\\AppData\\Local\\Temp\\massorca-attachments\\.massorca\\attachments\\17-1-b.pdf",
+            None,
+        );
+        assert_eq!(text, "Look");
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["a.png", "b.pdf"]
+        );
+    }
+
+    #[test]
+    fn a_mention_of_another_file_or_one_before_the_text_stays_an_inline_pill() {
+        for text in [
+            "Read @file:src/lib.rs",
+            "@file:.massorca/attachments/17-0-a.png explains it",
+            // An ordinary file mention breaks the trailing run: only the tokens after it are peeled.
+            "@file:/tmp/other/17-0-a.png",
+            "a@file:.massorca/attachments/17-0-a.png",
+        ] {
+            let (kept, attachments) = peel_sent_attachments(text, None);
+            assert_eq!(kept, text);
+            assert!(attachments.is_empty(), "{text}");
+        }
+        let (kept, attachments) = peel_sent_attachments(
+            "See @file:.massorca/attachments/17-0-a.png @file:src/main.rs @file:.massorca/attachments/17-1-b.txt",
+            None,
+        );
+        assert_eq!(
+            kept,
+            "See @file:.massorca/attachments/17-0-a.png @file:src/main.rs"
+        );
+        assert_eq!(
+            attachments,
+            vec![sent(".massorca/attachments/17-1-b.txt", "b.txt")]
+        );
+    }
+
+    #[test]
+    fn a_message_of_only_attachments_has_no_text_left() {
+        let (text, attachments) = peel_sent_attachments(
+            "@file:.massorca/attachments/17-0-a.png @file:.massorca/attachments/17-1-b.png",
+            None,
+        );
+        assert_eq!(text, "");
+        assert_eq!(attachments.len(), 2);
+    }
+
+    #[test]
+    fn the_attached_list_of_paths_with_spaces_is_left_as_written() {
+        let raw = "Check @file:.massorca/attachments/17-0-a.png (attached: /tmp/my files/massorca-attachments/17-1-b.png)";
+        let (text, attachments) = peel_sent_attachments(raw, None);
+        assert_eq!(text, raw);
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn a_local_image_gets_its_file_as_thumbnail_and_anything_else_draws_a_glyph() {
+        let root = tempfile::tempdir().expect("temp workspace");
+        let staged = root.path().join(".massorca").join("attachments");
+        std::fs::create_dir_all(&staged).expect("staging folder");
+        std::fs::write(staged.join("17-0-shot.PNG"), b"png").expect("image");
+        std::fs::write(staged.join("17-1-notes.txt"), b"notes").expect("text");
+        let root_str = root.path().to_string_lossy().into_owned();
+        let (_, attachments) = peel_sent_attachments(
+            "@file:.massorca/attachments/17-0-shot.PNG @file:.massorca/attachments/17-1-notes.txt \
+             @file:.massorca/attachments/17-2-gone.jpg",
+            Some(&root_str),
+        );
+        let thumbs: Vec<Option<Arc<Path>>> = attachments
+            .iter()
+            .map(|attachment| attachment.thumbnail.clone())
+            .collect();
+        assert_eq!(
+            thumbs,
+            vec![
+                Some(Arc::from(staged.join("17-0-shot.PNG").as_path())),
+                None,
+                None,
+            ]
+        );
+        // Without a known workspace a relative path cannot be found here.
+        let (_, unknown) = peel_sent_attachments("@file:.massorca/attachments/17-0-shot.PNG", None);
+        assert_eq!(unknown[0].thumbnail, None);
+    }
+
+    #[test]
+    fn a_user_message_row_carries_its_attachments_apart_from_its_text() {
+        let transcript = {
+            let mut transcript = ChatTranscript::default();
+            transcript.apply(wire::ChatEvent::Snapshot(Box::new(wire::ChatSnapshot {
+                cursor: wire::ChatCursor {
+                    seq: 1,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![wire::ChatItem {
+                    id: "u1".to_owned(),
+                    position: 1,
+                    seq: 1,
+                    body: wire::ChatItemBody::UserMessage {
+                        text: "Why? @file:.massorca/attachments/17-0-shot.png".to_owned(),
+                        reply_to: None,
+                        annotations: Vec::new(),
+                    },
+                    ..crate::service::fixtures::base_chat_item()
+                }],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })));
+            transcript
+        };
+        let rows = transcript_rows_for_activity(&transcript, &[], false);
+        let [
+            TranscriptRow::UserMessage {
+                text, attachments, ..
+            },
+        ] = rows.as_slice()
+        else {
+            panic!("expected one user message row, got {rows:?}");
+        };
+        assert_eq!(text.as_ref(), "Why?");
+        assert_eq!(
+            attachments,
+            &vec![sent(".massorca/attachments/17-0-shot.png", "shot.png")]
+        );
     }
 }

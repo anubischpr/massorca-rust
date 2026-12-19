@@ -4239,7 +4239,8 @@ fn side_question_body(
                     TranscriptAction::Answer { .. }
                     | TranscriptAction::Secret { .. }
                     | TranscriptAction::AnswerQuestion { .. }
-                    | TranscriptAction::OpenFile { .. } => {
+                    | TranscriptAction::OpenFile { .. }
+                    | TranscriptAction::OpenAttachment { .. } => {
                         let _ = answers.update(cx, |shell, cx| {
                             shell.answer_transcript(&for_answers, action, window, cx)
                         });

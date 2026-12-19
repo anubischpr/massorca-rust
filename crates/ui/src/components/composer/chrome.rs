@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
-    Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
-    deferred, div, img, point, px, relative,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, ExternalPaths,
+    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, anchored, deferred, div, img, point, px, relative,
 };
 
 use super::policy::{
@@ -33,9 +33,9 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_2XL, RADIUS_FULL, RADIUS_LG,
-    RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
-    SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, Palette, RADIUS_2XL, RADIUS_FULL,
+    RADIUS_LG, RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
 const CHIP_NAME_MAX: usize = 24;
@@ -326,9 +326,46 @@ struct ChipSpec {
     key: (&'static str, usize),
     group_name: SharedString,
     remove_selector: String,
-    leading: AnyElement,
-    label: String,
+    face: Div,
     remove_label: &'static str,
+}
+
+/// The look of an attachment chip wherever one shows: the image's 18 px thumbnail or the file's glyph, then the name
+/// cut to fit. The composer puts its remove button after it; a sent message's chip in the transcript draws it as is.
+pub fn attachment_chip_face(
+    name: &str,
+    thumbnail: Option<ImageSource>,
+    thumb_selector: impl FnOnce() -> String + 'static,
+    p: &Palette,
+) -> Div {
+    let leading = match thumbnail {
+        Some(source) => div()
+            .debug_selector(thumb_selector)
+            .flex_none()
+            .size(px(18.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.border.subtle)
+            .child(img(source).size(px(18.0)).object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => file_icon::file_glyph(name, p),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(SIZE_CONTROL_COMPACT))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_FULL))
+        .bg(p.surface.sunken)
+        .border_1()
+        .border_color(p.border.subtle)
+        .text_style(TYPE_LABEL)
+        .text_color(p.text.primary)
+        .child(leading)
+        .child(div().min_w_0().child(truncate_name(name, CHIP_NAME_MAX)))
 }
 
 impl Composer {
@@ -642,7 +679,6 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = cx.theme().palette;
         let composer = cx.entity();
         let remove_focus = window
             .use_keyed_state(spec.key, cx, |_, cx| cx.focus_handle())
@@ -651,23 +687,8 @@ impl Composer {
         let remove_focused = remove_focus.is_focused(window);
         let group_name = spec.group_name;
         let remove_selector = spec.remove_selector;
-        let chip = div()
-            .group(group_name.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(SPACE_1))
-            .h(px(SIZE_CONTROL_COMPACT))
-            .pl(px(SPACE_2))
-            .pr(px(SPACE_1))
-            .rounded(px(RADIUS_FULL))
-            .bg(p.surface.sunken)
-            .border_1()
-            .border_color(p.border.subtle)
-            .text_style(TYPE_LABEL)
-            .text_color(p.text.primary)
-            .child(spec.leading)
-            .child(div().min_w_0().child(spec.label));
+        // The remove button brings its own inset, so the chip's end padding is the tighter one.
+        let chip = spec.face.group(group_name.clone()).pr(px(SPACE_1));
         let remove_slot = div()
             .debug_selector(move || remove_selector.clone())
             .when(!remove_focused, |slot| {
@@ -696,30 +717,19 @@ impl Composer {
     ) -> AnyElement {
         let p = cx.theme().palette;
         let id = attachment.id;
-        let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
         let preview = self.attachment_preview(id).cloned();
-        let leading =
-            if let Some(source) = preview.as_ref().and_then(AttachmentPreview::image_source) {
-                div()
-                    .debug_selector(move || format!("composer-attachment-thumb-{id}"))
-                    .flex_none()
-                    .size(px(18.0))
-                    .rounded(px(4.0))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(p.border.subtle)
-                    .child(img(source).size(px(18.0)).object_fit(ObjectFit::Cover))
-                    .into_any_element()
-            } else {
-                file_icon::file_glyph(&attachment.name, &p)
-            };
+        let face = attachment_chip_face(
+            &attachment.name,
+            preview.as_ref().and_then(AttachmentPreview::image_source),
+            move || format!("composer-attachment-thumb-{id}"),
+            &p,
+        );
         let chip = self.removable_chip(
             ChipSpec {
                 key: ("composer-chip-focus", id as usize),
                 group_name: format!("composer-chip-{id}").into(),
                 remove_selector: format!("chip-remove-{id}"),
-                leading,
-                label,
+                face,
                 remove_label: "Remove attachment",
             },
             move |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)),

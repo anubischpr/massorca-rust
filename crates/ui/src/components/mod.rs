@@ -26,6 +26,7 @@ pub mod field_trigger;
 pub mod file_icon;
 pub mod file_tree;
 pub mod icon_button;
+pub mod image_preview_dialog;
 pub mod invocation_banner;
 pub mod kbd;
 pub mod list_row;

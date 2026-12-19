@@ -31,6 +31,7 @@ use crate::icon::IconName;
 use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
+pub use self::chrome::attachment_chip_face;
 pub use self::policy::{
     ElementAnnotation, ElementBounds, ElementPreview, MentionCharacter, MentionChip, MentionItem,
     MentionKind, compose_user_display_with_annotations, serialize_element_annotations,
