@@ -187,18 +187,9 @@ fn transcript_rows_inner(
             {
                 consumed_user_answers[answer.user_index] = true;
             }
-            if !has_question && is_mid_turn_assistant_message(items, index) {
-                rows.extend(assistant_rows.into_iter().map(|row| match row {
-                    TranscriptRow::Prose { id, text } => TranscriptRow::Thinking {
-                        id,
-                        text,
-                        streaming: !settle,
-                    },
-                    other => other,
-                }));
-            } else {
-                rows.extend(assistant_rows);
-            }
+            // What the agent says between two stretches of work stays in view: it is how a long turn reports that a
+            // block is done. Only the reasoning itself (`Thinking` items) and the work steps fold away.
+            rows.extend(assistant_rows);
         } else if let wire::ChatItemBody::ToolUse(tool) = &item.body
             && item.parent.is_none()
             && tool.status != wire::ToolStatus::Failed
@@ -234,46 +225,6 @@ fn transcript_rows_inner(
         rows.extend(item_row(turn, !session_working, workspace_path));
     }
     rows
-}
-
-fn is_mid_turn_work_step(body: &wire::ChatItemBody) -> bool {
-    matches!(
-        body,
-        wire::ChatItemBody::ToolUse(_)
-            | wire::ChatItemBody::Thinking { .. }
-            | wire::ChatItemBody::Diff { .. }
-            | wire::ChatItemBody::Subagent { .. }
-            | wire::ChatItemBody::Plan { .. }
-    )
-}
-
-fn is_mid_turn_continuation(body: &wire::ChatItemBody) -> bool {
-    is_mid_turn_work_step(body) || matches!(body, wire::ChatItemBody::AssistantMessage { .. })
-}
-
-fn is_mid_turn_assistant_message(items: &[wire::ChatItem], index: usize) -> bool {
-    let current_turn = items[index].turn.as_deref();
-    for later in &items[index + 1..] {
-        match current_turn {
-            Some(turn_id) => match &later.body {
-                wire::ChatItemBody::UserMessage { .. } => break,
-                wire::ChatItemBody::Turn(_) if later.id != turn_id => break,
-                _ if later.turn.as_deref().is_some_and(|t| t != turn_id) => break,
-                body if later.turn.as_deref() == Some(turn_id)
-                    && is_mid_turn_continuation(body) =>
-                {
-                    return true;
-                }
-                _ => {}
-            },
-            None => match &later.body {
-                wire::ChatItemBody::UserMessage { .. } | wire::ChatItemBody::Turn(_) => break,
-                body if is_mid_turn_work_step(body) => return true,
-                _ => {}
-            },
-        }
-    }
-    false
 }
 
 fn is_legacy_internal_user_message(body: &wire::ChatItemBody) -> bool {
@@ -3610,7 +3561,7 @@ mod tests {
     }
 
     #[test]
-    fn mid_turn_assistant_narration_folds_into_thinking_while_final_reply_stays_prose() {
+    fn mid_turn_assistant_messages_stay_visible_while_only_reasoning_folds() {
         let mut tool_1 = item(
             "t1",
             1,
@@ -3644,6 +3595,15 @@ mod tests {
             }),
         );
         tool_2.turn = Some("turn-1".into());
+        let mut reasoning = item(
+            "th1",
+            3,
+            wire::ChatItemBody::Thinking {
+                text: "weighing the options".to_owned(),
+                state: wire::MessageState::Completed,
+            },
+        );
+        reasoning.turn = Some("turn-1".into());
         let mut narration_2 = item(
             "a2",
             4,
@@ -3680,6 +3640,7 @@ mod tests {
                 tool_1,
                 narration_1,
                 tool_2,
+                reasoning,
                 narration_2,
                 tool_3,
                 final_reply,
@@ -3698,26 +3659,27 @@ mod tests {
             None,
         );
 
-        assert_eq!(ids(&rows), ["t1", "a1", "t2", "a2", "t3", "a3", "turn-1"]);
+        assert_eq!(
+            ids(&rows),
+            ["t1", "a1", "t2", "th1", "a2", "t3", "a3", "turn-1"]
+        );
+        // What the agent says between stretches of work is prose, so it ends a fold and stays in view.
         assert!(matches!(
             &rows[1],
-            TranscriptRow::Thinking {
-                text,
-                streaming: false,
-                ..
-            } if text.as_ref() == "narration 1"
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "narration 1"
         ));
+        assert!(matches!(
+            &rows[4],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "narration 2"
+        ));
+        assert!(matches!(
+            &rows[6],
+            TranscriptRow::Prose { text, .. } if text.as_ref() == "final answer"
+        ));
+        // The reasoning itself is still a step that folds with the work around it.
         assert!(matches!(
             &rows[3],
-            TranscriptRow::Thinking {
-                text,
-                streaming: false,
-                ..
-            } if text.as_ref() == "narration 2"
-        ));
-        assert!(matches!(
-            &rows[5],
-            TranscriptRow::Prose { text, .. } if text.as_ref() == "final answer"
+            TranscriptRow::Thinking { text, .. } if text.as_ref() == "weighing the options"
         ));
     }
 
