@@ -2913,6 +2913,28 @@ fn side_question_quote_shows_above_its_composer_and_travels_with_the_next_questi
             .is_some()
     );
 
+    // Clicking the card jumps to the quoted message once: the request is not kept for a later frame.
+    let jump = cx
+        .debug_bounds("work-side-question-reply-jump")
+        .expect("the card jumps to its message");
+    cx.simulate_click(jump.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-sq-a1")
+            .is_some(),
+        "clicking the card highlights the quoted message"
+    );
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert!(sq.reply.is_some());
+        assert!(
+            sq.jump_request_for_test().is_none(),
+            "a delivered jump is dropped so re-showing the tab does not scroll again"
+        );
+    });
+
     // Cancel removes it; quoting again brings it back.
     let cancel = cx
         .debug_bounds("icon-button:work-side-question-reply-cancel")

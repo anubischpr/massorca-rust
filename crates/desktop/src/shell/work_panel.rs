@@ -130,11 +130,21 @@ pub(super) struct SideQuestionSession {
     /// A request to scroll the transcript to a message: a counter, so the same message can be asked for twice.
     jump_request: Option<(u64, SharedString)>,
     jump_gen: u64,
+    /// Set once a frame carried `jump_request` to the transcript, so it is dropped rather than replayed when the
+    /// transcript's own state is recreated (the tab was hidden and shown again).
+    jump_delivered: Cell<bool>,
     /// Files and images picked for the next question. They outlive a rebuilt composer and are staged on send.
     pub(super) attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
     queueing: bool,
     _events: Subscription,
     _dock_events: Subscription,
+}
+
+#[cfg(test)]
+impl SideQuestionSession {
+    pub(super) fn jump_request_for_test(&self) -> Option<&(u64, SharedString)> {
+        self.jump_request.as_ref()
+    }
 }
 
 /// Shell-owned ephemeral side-question tabs and active tab override per workspace.
@@ -194,6 +204,7 @@ impl SideQuestionsState {
             .find(|sq| sq.session_id.as_deref() == Some(session_id))
         {
             sq.reply = None;
+            sq.jump_request = None;
         }
     }
 
@@ -948,7 +959,12 @@ impl Shell {
                                 composer: sq.composer.clone(),
                                 queue,
                                 reply: sq.reply.clone(),
-                                jump_request: sq.jump_request.clone(),
+                                jump_request: {
+                                    if sq.jump_request.is_some() {
+                                        sq.jump_delivered.set(true);
+                                    }
+                                    sq.jump_request.clone()
+                                },
                                 host_unreachable: self.service.is_none(),
                                 host_label,
                                 agent_descriptions,
@@ -1165,6 +1181,7 @@ impl Shell {
             reply: None,
             jump_request: None,
             jump_gen: 0,
+            jump_delivered: Cell::new(false),
             attachments,
             queueing,
             _events: events,
@@ -1210,6 +1227,7 @@ impl Shell {
         if let Some(sq) = self.side_questions.find_mut(tab_id)
             && sq.reply.take().is_some()
         {
+            sq.jump_request = None;
             cx.notify();
         }
     }
@@ -1224,6 +1242,7 @@ impl Shell {
         };
         sq.jump_gen = sq.jump_gen.wrapping_add(1);
         sq.jump_request = Some((sq.jump_gen, target.into()));
+        sq.jump_delivered.set(false);
         cx.notify();
     }
 
@@ -1550,6 +1569,12 @@ impl Shell {
                 sq.queueing = queueing;
                 sq._events = events;
                 sq._dock_events = dock_events;
+            }
+        }
+        // A jump the transcript already received is not kept for a later frame.
+        for sq in &mut self.side_questions.sessions {
+            if sq.jump_delivered.replace(false) {
+                sq.jump_request = None;
             }
         }
         // A file dialog opened on a composer that was rebuilt since returns its files to the bucket only:
@@ -4235,7 +4260,7 @@ fn side_question_body(
                             shell.set_side_question_quote(&quote_tab, quote, window, cx)
                         });
                     }
-                    // A side question of a side question is not offered.
+                    // A side question of a side question is ignored: the tab is already one.
                     TranscriptAction::SideQuestion { .. } => {}
                 })
                 .on_reach_top(move |_, cx| {
