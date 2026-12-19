@@ -124,6 +124,8 @@ pub(super) struct SideQuestionSession {
     pub(super) notice: Option<String>,
     pub(super) composer: Entity<Composer>,
     pub(super) dock: Entity<QueuedMessages>,
+    /// Files and images picked for the next question. They outlive a rebuilt composer and are staged on send.
+    pub(super) attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
     queueing: bool,
     _events: Subscription,
     _dock_events: Subscription,
@@ -154,6 +156,17 @@ impl SideQuestionsState {
                 loading: sq.starting,
             })
             .collect()
+    }
+
+    /// The attachments picked in the side-question tab whose chat session is `session_id`.
+    pub(super) fn attachments_of_session(
+        &self,
+        session_id: &str,
+    ) -> Option<Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .map(|sq| sq.attachments.clone())
     }
 
     pub(super) fn find(&self, tab_id: &str) -> Option<&SideQuestionSession> {
@@ -1085,8 +1098,11 @@ impl Shell {
             ),
             None => (parent_label, String::new()),
         };
+        let attachments = Rc::new(RefCell::new(
+            super::composer_attachments::PendingComposerAttachments::default(),
+        ));
         let (composer, dock, events, dock_events) =
-            self.build_side_question_composer(&tab_id, queueing, cx);
+            self.build_side_question_composer(&tab_id, queueing, attachments.clone(), cx);
         let has_service = self.service.is_some();
         let notice = (!has_service).then(|| "The service is not connected.".to_owned());
         self.side_questions.sessions.push(SideQuestionSession {
@@ -1106,6 +1122,7 @@ impl Shell {
             notice,
             composer: composer.clone(),
             dock,
+            attachments,
             queueing,
             _events: events,
             _dock_events: dock_events,
@@ -1136,6 +1153,33 @@ impl Shell {
                 composer.set_error(Some("The service is not connected.".into()), cx);
             });
             return;
+        };
+        // Stage the picked files before anything is marked as starting, so a refusal leaves the tab as it was.
+        let staged = {
+            let Some(sq) = self.side_questions.find(tab_id) else {
+                return;
+            };
+            if sq.starting || sq.session_id.is_some() {
+                return;
+            }
+            let pending = sq.attachments.borrow().items().to_vec();
+            if pending.is_empty() {
+                Vec::new()
+            } else {
+                let root = self.workspace_root_for_id(&sq.workspace_id, cx);
+                match super::composer_attachments::stage_attachments_into_or_fallback(
+                    &pending,
+                    root.as_deref(),
+                ) {
+                    Ok(paths) => paths,
+                    Err(reason) => {
+                        composer.update(cx, |composer, cx| {
+                            composer.set_error(Some(reason.into()), cx);
+                        });
+                        return;
+                    }
+                }
+            }
         };
         let params = {
             let Some(sq) = self.side_questions.find_mut(tab_id) else {
@@ -1186,7 +1230,13 @@ impl Shell {
         let tab_id = tab_id.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let answer = service.agent_chat_start(params).await;
+            let answer = if staged.is_empty() {
+                service.agent_chat_start(params).await
+            } else {
+                service
+                    .agent_chat_start_with_attachments(params, staged)
+                    .await
+            };
             let _ = shell.update(cx, |shell, cx| {
                 shell.finish_start_side_question(&tab_id, answer, cx);
             });
@@ -1199,6 +1249,7 @@ impl Shell {
         &mut self,
         tab_id: &str,
         queueing: bool,
+        attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
         cx: &mut Context<Self>,
     ) -> (
         Entity<Composer>,
@@ -1217,10 +1268,13 @@ impl Shell {
         let composer = cx.new(|cx| {
             Composer::new(picker, Vec::new(), cx)
                 .voice_unavailable(VOICE_LATER)
-                .attach(false)
+                .attach(true)
                 .model_picker(false)
                 .queueing(queueing)
         });
+        if !attachments.borrow().is_empty() {
+            attachments.borrow().sync_to_composer(&composer, cx);
+        }
         let id = tab_id.to_owned();
         let events = cx.subscribe(
             &composer,
@@ -1280,6 +1334,44 @@ impl Shell {
                         shell.stop_session(&session_id, cx);
                     }
                 }
+                ComposerEvent::AttachFiles => {
+                    shell.attach_bucket_files(attachments.clone(), composer.clone(), cx);
+                }
+                ComposerEvent::PasteFromClipboard => {
+                    Shell::attach_bucket_clipboard(&attachments, &composer, cx);
+                }
+                ComposerEvent::DroppedFiles(paths) => {
+                    Shell::attach_bucket_paths(&attachments, paths, &composer, cx);
+                }
+                ComposerEvent::RemoveAttachment(attachment_id) => {
+                    Shell::remove_bucket_attachment(&attachments, *attachment_id, &composer, cx);
+                }
+                ComposerEvent::MentionQuery(query) => {
+                    // Before the first question there is no session yet: files come from the tab's workspace.
+                    let Some(target) =
+                        shell
+                            .side_questions
+                            .find(&id)
+                            .map(|sq| match sq.session_id.clone() {
+                                Some(session_id) => {
+                                    super::composer_mentions::ComposerMentionTarget::Session(
+                                        session_id,
+                                    )
+                                }
+                                None => super::composer_mentions::ComposerMentionTarget::Workspace(
+                                    sq.workspace_id.clone(),
+                                ),
+                            })
+                    else {
+                        return;
+                    };
+                    shell.handle_composer_mention_query(
+                        &target,
+                        composer.clone(),
+                        query.clone(),
+                        cx,
+                    );
+                }
                 _ => {}
             },
         );
@@ -1319,10 +1411,12 @@ impl Shell {
                 sq.session_id = Some(started.id.clone());
                 sq.pending_context = None;
                 sq.notice = None;
+                sq.attachments.borrow_mut().clear();
                 composer.update(cx, |composer, cx| {
                     composer.set_disabled_reason(None, cx);
                     composer.set_error(None, cx);
                     composer.set_draft("", cx);
+                    composer.set_attachments(Vec::new(), cx);
                 });
                 if let Some(service) = &self.service {
                     service.watch_chat(&started.id);
@@ -1353,8 +1447,9 @@ impl Shell {
                     .composer
                     .read(cx)
                     .composed_draft(cx);
+                let attachments = self.side_questions.sessions[index].attachments.clone();
                 let (composer, dock, events, dock_events) =
-                    self.build_side_question_composer(&tab_id, queueing, cx);
+                    self.build_side_question_composer(&tab_id, queueing, attachments, cx);
                 composer.update(cx, |c, cx| c.set_draft(&draft, cx));
                 let sq = &mut self.side_questions.sessions[index];
                 sq.composer = composer;

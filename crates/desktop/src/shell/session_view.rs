@@ -1464,15 +1464,29 @@ impl Shell {
         (display_text, Some(wire_prompt), structured)
     }
 
+    /// The pending attachments of `session`: those of its own composer, else of the side-question tab it runs in.
+    fn session_attachment_bucket(
+        &self,
+        session: &str,
+    ) -> Option<Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>> {
+        // A side-question session is typed into from its tab, never from a session composer.
+        self.side_questions
+            .attachments_of_session(session)
+            .or_else(|| {
+                self.session_composers
+                    .get(session)
+                    .map(|entry| entry.attachments.clone())
+            })
+    }
+
     fn stage_session_attachments(
         &self,
         session: &str,
         cx: &App,
     ) -> Result<Vec<PromptAttachment>, String> {
         let pending = self
-            .session_composers
-            .get(session)
-            .map(|entry| entry.attachments.borrow().items().to_vec())
+            .session_attachment_bucket(session)
+            .map(|bucket| bucket.borrow().items().to_vec())
             .unwrap_or_default();
         if pending.is_empty() {
             return Ok(Vec::new());
@@ -1543,8 +1557,8 @@ impl Shell {
         self.session_calls.remove(session);
         if answer.is_ok() {
             self.clear_session_chat_context(session, cx);
-            if let Some(entry) = self.session_composers.get(session) {
-                entry.attachments.borrow_mut().clear();
+            if let Some(bucket) = self.session_attachment_bucket(session) {
+                bucket.borrow_mut().clear();
             }
         }
         let clear_attachments = answer.is_ok();

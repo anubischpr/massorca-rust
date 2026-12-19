@@ -2578,3 +2578,179 @@ fn browser_control_bridge_publishes_tabs_and_executes_navigate_eval_and_inspect(
     assert_eq!(inspect_reply.request_id, "req-inspect");
     assert!(inspect_reply.ok);
 }
+
+#[gpui::test]
+fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::FilesOffered(true))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::FileSearchOffered(true))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "an excerpt".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    assert!(
+        cx.debug_bounds("composer-attach").is_some(),
+        "the side-question composer offers the attach button"
+    );
+
+    // A mention query before the first question searches the tab's workspace.
+    cx.simulate_input("@notes");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    let searched = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Files(crate::service::FileCommand::Search { params, .. }) => {
+            Some(params.workspace)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        searched.as_deref(),
+        Some("w1"),
+        "a mention in a blank side question searches its workspace"
+    );
+    while rig.script.next().is_some() {}
+    sq_composer.update(cx, |composer, cx| composer.set_draft("", cx));
+    cx.run_until_parked();
+
+    // A dropped file becomes an attachment chip and can be removed again.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    std::fs::write(&first, b"one").expect("write first");
+    std::fs::write(&second, b"two").expect("write second");
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+    });
+    cx.run_until_parked();
+    let chips = sq_composer.read_with(cx, |c, _| {
+        c.attachments().iter().map(|a| a.id).collect::<Vec<_>>()
+    });
+    assert_eq!(chips.len(), 2);
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::RemoveAttachment(chips[1]));
+    });
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+
+    // The first question starts the chat WITH the staged attachment.
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("What is in this file?", cx);
+        cx.emit(ComposerEvent::Send("What is in this file?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (start_params, staged, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::StartWithAttachments {
+            params,
+            attachments,
+            reply,
+        }) => Some((params, attachments, reply)),
+        _ => None,
+    })
+    .expect("a first question with attachments starts the chat with them");
+    assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
+    assert_eq!(staged.len(), 1);
+    assert!(staged[0].contains("first"), "staged {staged:?}");
+    // Until the service answers, the picked file stays on the tab.
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+
+    let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    start_reply.send(Ok(sq_session)).expect("shell waits");
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+    rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert!(sq.attachments.borrow().is_empty());
+    });
+    while rig.script.next().is_some() {}
+
+    // A follow-up question carries its own attachment over `agent.prompt` and clears it once accepted.
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![second.clone()]));
+    });
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("And this one?", cx);
+        cx.emit(ComposerEvent::Send("And this one?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentPrompt { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+    .expect("the follow-up goes over agent.prompt");
+    assert_eq!(prompt_params.session, "sq-sess-1");
+    assert_eq!(prompt_params.attachments.len(), 1);
+    assert!(prompt_params.attachments[0].path.contains("second"));
+    let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+
+    // With a session, a mention query still reaches the workspace's files.
+    while rig.script.next().is_some() {}
+    sq_composer.update_in(cx, |composer, window, cx| composer.focus(window, cx));
+    cx.simulate_input("@notes");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    let searched = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Files(crate::service::FileCommand::Search { params, .. }) => {
+            Some(params.workspace)
+        }
+        _ => None,
+    });
+    assert_eq!(searched.as_deref(), Some("w1"));
+}
