@@ -39,7 +39,8 @@ use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::components::transcript::{
-    TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
+    QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
+    quote_banner_view,
 };
 use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
@@ -124,6 +125,11 @@ pub(super) struct SideQuestionSession {
     pub(super) notice: Option<String>,
     pub(super) composer: Entity<Composer>,
     pub(super) dock: Entity<QueuedMessages>,
+    /// The message or excerpt quoted for the next question, shown above the composer until it is sent or cancelled.
+    pub(super) reply: Option<super::session_view::PendingSessionQuote>,
+    /// A request to scroll the transcript to a message: a counter, so the same message can be asked for twice.
+    jump_request: Option<(u64, SharedString)>,
+    jump_gen: u64,
     /// Files and images picked for the next question. They outlive a rebuilt composer and are staged on send.
     pub(super) attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
     queueing: bool,
@@ -167,6 +173,28 @@ impl SideQuestionsState {
             .iter()
             .find(|sq| sq.session_id.as_deref() == Some(session_id))
             .map(|sq| sq.attachments.clone())
+    }
+
+    /// The quote waiting in the side-question tab whose chat session is `session_id`.
+    pub(super) fn reply_of_session(
+        &self,
+        session_id: &str,
+    ) -> Option<&super::session_view::PendingSessionQuote> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .and_then(|sq| sq.reply.as_ref())
+    }
+
+    /// Drops the quote of the side-question tab whose chat session is `session_id`, once its prompt is accepted.
+    pub(super) fn clear_reply_of_session(&mut self, session_id: &str) {
+        if let Some(sq) = self
+            .sessions
+            .iter_mut()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+        {
+            sq.reply = None;
+        }
     }
 
     /// The workspace of the side-question tab whose chat session is `session_id`.
@@ -570,6 +598,8 @@ struct SideQuestionFrame {
     notice: Option<String>,
     composer: Entity<Composer>,
     queue: Option<Entity<QueuedMessages>>,
+    reply: Option<super::session_view::PendingSessionQuote>,
+    jump_request: Option<(u64, SharedString)>,
     host_unreachable: bool,
     host_label: String,
     agent_descriptions: Vec<(String, String)>,
@@ -917,6 +947,8 @@ impl Shell {
                                 notice,
                                 composer: sq.composer.clone(),
                                 queue,
+                                reply: sq.reply.clone(),
+                                jump_request: sq.jump_request.clone(),
                                 host_unreachable: self.service.is_none(),
                                 host_label,
                                 agent_descriptions,
@@ -1130,6 +1162,9 @@ impl Shell {
             notice,
             composer: composer.clone(),
             dock,
+            reply: None,
+            jump_request: None,
+            jump_gen: 0,
             attachments,
             queueing,
             _events: events,
@@ -1141,6 +1176,54 @@ impl Shell {
             .select_side_question(&workspace_id, &tab_id);
         self.sync_side_questions(cx);
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Quotes a message or a selected excerpt of a side question's own transcript for its next question.
+    pub(super) fn set_side_question_quote(
+        &mut self,
+        tab_id: &str,
+        quote: super::session_view::PendingSessionQuote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = quote.preview.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let preview = clamp_preview(
+            trimmed,
+            super::session_view::SESSION_REPLY_PREVIEW_MAX_LINES,
+            super::session_view::SESSION_REPLY_PREVIEW_MAX_CHARS,
+        );
+        let Some(sq) = self.side_questions.find_mut(tab_id) else {
+            return;
+        };
+        sq.reply = Some(super::session_view::PendingSessionQuote { preview, ..quote });
+        let composer = sq.composer.clone();
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Drops the quote waiting in a side-question tab.
+    pub(super) fn cancel_side_question_quote(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(sq) = self.side_questions.find_mut(tab_id)
+            && sq.reply.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Scrolls a side question's transcript to the message its waiting quote comes from.
+    pub(super) fn jump_to_side_question_quote(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(sq) = self.side_questions.find_mut(tab_id) else {
+            return;
+        };
+        let Some(target) = sq.reply.as_ref().map(|reply| reply.message_id.clone()) else {
+            return;
+        };
+        sq.jump_gen = sq.jump_gen.wrapping_add(1);
+        sq.jump_request = Some((sq.jump_gen, target.into()));
         cx.notify();
     }
 
@@ -4119,11 +4202,13 @@ fn side_question_body(
             TranscriptView::new(format!("work-side-question-transcript-{tab_id}"), sq.rows)
                 .assistant_name(sq.assistant_name)
                 .agent_descriptions(sq.agent_descriptions)
-                .host_unreachable(host);
+                .host_unreachable(host)
+                .jump_to(sq.jump_request);
         if let Some(session_id) = sq.session_id {
             let answers = shell.clone();
             let older = shell.clone();
             let for_answers = session_id.clone();
+            let quote_tab = tab_id.clone();
             view = view
                 .on_action(move |action, window, cx| match action {
                     TranscriptAction::Answer { .. }
@@ -4134,7 +4219,24 @@ fn side_question_body(
                             shell.answer_transcript(&for_answers, action, window, cx)
                         });
                     }
-                    TranscriptAction::Reply { .. } | TranscriptAction::SideQuestion { .. } => {}
+                    TranscriptAction::Reply {
+                        message_id,
+                        speaker,
+                        text,
+                        is_excerpt,
+                    } => {
+                        let quote = super::session_view::PendingSessionQuote {
+                            message_id: message_id.to_string(),
+                            author: speaker.to_string(),
+                            preview: text.to_string(),
+                            is_excerpt,
+                        };
+                        let _ = answers.update(cx, |shell, cx| {
+                            shell.set_side_question_quote(&quote_tab, quote, window, cx)
+                        });
+                    }
+                    // A side question of a side question is not offered.
+                    TranscriptAction::SideQuestion { .. } => {}
                 })
                 .on_reach_top(move |_, cx| {
                     let _ = older.update(cx, |shell, cx| shell.load_older_chat(&session_id, cx));
@@ -4142,6 +4244,39 @@ fn side_question_body(
         }
         div().flex_1().min_h_0().child(view).into_any_element()
     };
+
+    let reply_banner = sq.reply.map(|reply| {
+        let (jump_shell, jump_tab) = (shell.clone(), tab_id.clone());
+        let (cancel_shell, cancel_tab) = (shell.clone(), tab_id.clone());
+        quote_banner_view(
+            QuoteBannerProps {
+                banner_selector: "work-side-question-replying",
+                bar_selector: Some("work-side-question-reply-bar"),
+                jump_id: "work-side-question-reply-jump",
+                jump_selector: Some("work-side-question-reply-jump"),
+                author_selector: Some("work-side-question-reply-author"),
+                preview_selector: Some("work-side-question-reply-preview"),
+                cancel_id: "work-side-question-reply-cancel",
+                cancel_tooltip: "Cancel reply",
+                author: reply.author.into(),
+                preview: reply.preview.into(),
+                badge: None,
+                bar_color: p.accent.default,
+                author_color: p.accent.fg,
+                on_jump: Some(Rc::new(move |_, cx| {
+                    let _ = jump_shell.update(cx, |shell, cx| {
+                        shell.jump_to_side_question_quote(&jump_tab, cx)
+                    });
+                })),
+                on_cancel: Rc::new(move |_, cx| {
+                    let _ = cancel_shell.update(cx, |shell, cx| {
+                        shell.cancel_side_question_quote(&cancel_tab, cx)
+                    });
+                }),
+            },
+            p,
+        )
+    });
 
     div()
         .debug_selector(move || format!("work-side-question-{tab_id}"))
@@ -4172,6 +4307,15 @@ fn side_question_body(
                     .px(px(SPACE_2))
                     .pb(px(SPACE_1))
                     .child(dock),
+            )
+        })
+        .when_some(reply_banner, |col, banner| {
+            col.child(
+                div()
+                    .flex_none()
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_2))
+                    .child(banner),
             )
         })
         .child(

@@ -98,11 +98,11 @@ pub(super) enum SessionCall {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PendingSessionQuote {
-    message_id: String,
-    author: String,
-    preview: String,
-    is_excerpt: bool,
+pub(super) struct PendingSessionQuote {
+    pub(super) message_id: String,
+    pub(super) author: String,
+    pub(super) preview: String,
+    pub(super) is_excerpt: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,8 +158,8 @@ const SENDING: &str = "Sending…";
 const QUEUEING: &str = "Queueing…";
 const RESUMING: &str = "Resuming…";
 const STARTING: &str = "Starting…";
-const SESSION_REPLY_PREVIEW_MAX_LINES: usize = 3;
-const SESSION_REPLY_PREVIEW_MAX_CHARS: usize = 180;
+pub(super) const SESSION_REPLY_PREVIEW_MAX_LINES: usize = 3;
+pub(super) const SESSION_REPLY_PREVIEW_MAX_CHARS: usize = 180;
 
 /// Whether a session runs in its terminal alone, with no composer (owner request 2026-11-24). A session whose `run` is
 /// `chat` opens the transcript view instead; an absent or unknown run is a terminal session (decision 0101, D2).
@@ -1412,6 +1412,15 @@ impl Shell {
     }
 
     fn pending_reply_ref(&self, session: &str, cx: &App) -> Option<ChatReplyRef> {
+        // A side-question session keeps its quote on its tab.
+        if let Some(reply) = self.side_questions.reply_of_session(session) {
+            return Some(ChatReplyRef {
+                item_id: reply.message_id.clone(),
+                speaker: reply.author.clone(),
+                preview: reply.preview.clone(),
+                is_excerpt: reply.is_excerpt,
+            });
+        }
         let slot = self
             .session_composers
             .get(session)
@@ -1428,6 +1437,7 @@ impl Shell {
     }
 
     fn clear_session_chat_context(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.side_questions.clear_reply_of_session(session);
         if let Some(slot) = self
             .session_composers
             .get(session)

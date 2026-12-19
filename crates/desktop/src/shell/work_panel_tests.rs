@@ -2792,3 +2792,165 @@ fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppCo
     });
     assert_eq!(searched.as_deref(), Some("w1"));
 }
+
+#[gpui::test]
+fn side_question_quote_shows_above_its_composer_and_travels_with_the_next_question(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState, RunType,
+    };
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "an excerpt".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("What triggers it?", cx);
+        cx.emit(ComposerEvent::Send("What triggers it?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (_, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
+            Some((params, reply))
+        }
+        _ => None,
+    })
+    .expect("the first question starts the chat");
+    let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    start_reply.send(Ok(sq_session)).expect("shell waits");
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "sq-sess-1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    seq: 2,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![
+                    ChatItem {
+                        id: "sq-u1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: ChatItemBody::UserMessage {
+                            text: "What triggers it?".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    ChatItem {
+                        id: "sq-a1".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "Submitting a prompt triggers it.".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                ],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    while rig.script.next().is_some() {}
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
+
+    // Quoting the answer shows the card above the side-question composer.
+    let reply = cx
+        .debug_bounds("icon-button:transcript-reply-sq-a1")
+        .expect("the answer offers Reply");
+    cx.simulate_click(reply.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_some());
+    assert!(
+        cx.debug_bounds("work-side-question-reply-preview")
+            .is_some()
+    );
+
+    // Cancel removes it; quoting again brings it back.
+    let cancel = cx
+        .debug_bounds("icon-button:work-side-question-reply-cancel")
+        .expect("the card has a cancel button");
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
+    let reply = cx
+        .debug_bounds("icon-button:transcript-reply-sq-a1")
+        .expect("the answer offers Reply");
+    cx.simulate_click(reply.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_some());
+
+    // The next question carries the quote, and the card leaves once the service accepts it.
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("Why?", cx);
+        cx.emit(ComposerEvent::Send("Why?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentPrompt { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+    .expect("the follow-up goes over agent.prompt");
+    assert_eq!(prompt_params.session, "sq-sess-1");
+    let quoted = prompt_params.reply_to.expect("the quote travels");
+    assert_eq!(quoted.item_id, "sq-a1");
+    assert_eq!(quoted.preview, "Submitting a prompt triggers it.");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("work-side-question-replying").is_some(),
+        "the card stays until the prompt is accepted"
+    );
+    let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
+}
