@@ -472,11 +472,11 @@ impl Agents {
         annotations: &[ChatAnnotationComment],
         internal: bool,
     ) -> Result<usize, AgentError> {
-        let typed = attachments::with_mentions(display_text, run.mention.as_deref(), files);
-        let wire_base = match wire_override {
-            Some(wire) => attachments::with_mentions(wire, run.mention.as_deref(), files),
-            None => typed.clone(),
-        };
+        // The journal names every file, images included, so the transcript shows what went with the prompt. The agent
+        // reads the kind's own mentions instead, and takes an image as an image block.
+        let typed = attachments::with_display_mentions(display_text, files);
+        let wire_source = wire_override.unwrap_or(display_text);
+        let wire_base = attachments::with_mentions(wire_source, run.mention.as_deref(), files);
         let wire_text = match reply_to {
             Some(reply) if reply.is_excerpt && !reply.preview.trim().is_empty() => {
                 format!(
@@ -3149,7 +3149,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(user_texts, vec!["(attached: notes.txt)"]);
+        assert_eq!(user_texts, vec!["@file:notes.txt @file:shot.png"]);
 
         agents.stop_chat_run(&session_id, true);
     }
@@ -3347,7 +3347,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(user_texts, vec!["fix this @notes.txt"]);
+        // The transcript names every file, the image included; the agent still reads the kind's own mention.
+        assert_eq!(
+            user_texts,
+            vec!["fix this @file:notes.txt @file:.massorca/attachments/pasted.png"]
+        );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut logged = String::new();

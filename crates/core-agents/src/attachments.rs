@@ -191,6 +191,26 @@ pub fn with_mentions(text: &str, mention: Option<&str>, files: &[Attachment]) ->
     }
 }
 
+/// The prompt text as the transcript shows it: the text, then every file it carries, images included, so the person
+/// sees what went with the prompt. Each is named `@file:<path>`, which the transcript draws as a file pill; a path with
+/// white space cannot be one token, so those are listed as `(attached: a b.txt)`. This is never what the agent reads:
+/// that is [`with_mentions`], and an image goes to it as an image block.
+pub fn with_display_mentions(text: &str, files: &[Attachment]) -> String {
+    let (spaced, plain): (Vec<&str>, Vec<&str>) = files
+        .iter()
+        .map(|file| file.relative.as_str())
+        .partition(|path| path.contains(char::is_whitespace));
+    let mut parts: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        parts.push(text.to_owned());
+    }
+    parts.extend(plain.iter().map(|path| format!("@file:{path}")));
+    if !spaced.is_empty() {
+        parts.push(format!("(attached: {})", spaced.join(", ")));
+    }
+    parts.join(" ")
+}
+
 /// The bytes of an image, base64 encoded for an image block (decision 0172). The file is read when the prompt is sent,
 /// through one handle: it must still be the regular file its check found, at the same canonical path, and no larger than
 /// the image cap, since it may have changed since it was named.
@@ -565,6 +585,37 @@ mod tests {
         assert_eq!(error.code, codes::AGENT_ATTACHMENT_UNSUPPORTED);
         let text = resolve(root.path(), &names(&["notes.txt"])).expect("inside");
         assert!(refuse_images(&text, "a terminal run takes no images").is_ok());
+    }
+
+    #[test]
+    fn the_transcript_text_names_every_file_and_image_as_a_file_pill() {
+        let file = |relative: &str, image: bool| Attachment {
+            relative: relative.to_owned(),
+            path: PathBuf::from(relative),
+            kind: if image {
+                Kind::Image {
+                    media_type: "image/png",
+                }
+            } else {
+                Kind::File
+            },
+        };
+        let files = [
+            file("notes.txt", false),
+            file(".massorca/attachments/shot.png", true),
+        ];
+        assert_eq!(
+            with_display_mentions("look", &files),
+            "look @file:notes.txt @file:.massorca/attachments/shot.png"
+        );
+        assert_eq!(
+            with_display_mentions("", &files[1..]),
+            "@file:.massorca/attachments/shot.png",
+            "an image alone is still shown"
+        );
+        assert_eq!(with_display_mentions("look", &[]), "look");
+        let shown = with_display_mentions("look", &[file("my notes.txt", false)]);
+        assert_eq!(shown, "look (attached: my notes.txt)");
     }
 
     #[test]
