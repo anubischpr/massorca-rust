@@ -678,3 +678,131 @@ fn a_stale_query_answer_cannot_win_and_a_late_answer_after_close_is_harmless(
         );
     });
 }
+
+/// Switches the Add a project dialog's source.
+fn set_source(rig: &Rig, cx: &mut VisualTestContext, source: AddProjectSource) {
+    rig.shell
+        .update(cx, |shell, cx| shell.set_add_project_source(source, cx));
+    cx.run_until_parked();
+}
+
+/// The dialog's next account request.
+fn next_accounts_request(
+    rig: &mut Rig,
+) -> tokio::sync::oneshot::Sender<Result<GhAccountsStatus, Refusal>> {
+    match rig.script.next() {
+        Some(Command::HostedServices {
+            command: ServicesCommand::GhAccounts { reply, .. },
+            ..
+        }) => reply,
+        _ => panic!("expected a gh accounts request"),
+    }
+}
+
+/// Reads the open dialog's form.
+fn add_form<R>(
+    rig: &Rig,
+    cx: &mut VisualTestContext,
+    read: impl FnOnce(&crate::model::project_add::AddProjectForm) -> R,
+) -> R {
+    rig.shell.read_with(cx, |shell, _| {
+        read(
+            &shell
+                .dialogs
+                .add_project
+                .as_ref()
+                .expect("dialog open")
+                .form,
+        )
+    })
+}
+
+fn signed_in(logins: &[&str]) -> GhAccountsStatus {
+    github_accounts(
+        logins
+            .iter()
+            .map(|login| github_account(login, HostedReviewSignedIn::Yes))
+            .collect(),
+    )
+}
+
+/// SW-10: leaving GitHub while its account load, its repository search, or a debounced search is
+/// out never leaves the picker stuck on loading copy; coming back starts a fresh load, and the
+/// answers of the abandoned requests are dropped.
+#[gpui::test]
+fn leaving_github_mid_load_never_leaves_it_stuck_and_coming_back_loads_again(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+
+    // The account load is out when the person goes back to Local.
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let abandoned_accounts = next_accounts_request(&mut rig);
+    set_source(&rig, cx, AddProjectSource::Local);
+    assert!(!add_form(&rig, cx, |form| form.accounts_loading));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let accounts = next_accounts_request(&mut rig);
+    let _ = abandoned_accounts.send(Ok(signed_in(&["stale"])));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.accounts_loading
+            && form.accounts.is_empty()),
+        "the abandoned answer is dropped"
+    );
+    let _ = accounts.send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert!(!form.accounts_loading);
+        assert_eq!(
+            form.accounts,
+            vec![github_account("octocat", HostedReviewSignedIn::Yes)]
+        );
+    });
+
+    // The repository search is out when the person goes back to Local.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let abandoned_repos = next_repo_request(&mut rig, "octocat", None);
+    set_source(&rig, cx, AddProjectSource::Local);
+    assert!(!add_form(&rig, cx, |form| form.repos_loading));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let repos = next_repo_request(&mut rig, "octocat", None);
+    assert!(
+        rig.script.next().is_none(),
+        "the accounts are not read again"
+    );
+    let _ = abandoned_repos.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("octocat/stale")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.repos_loading && form.repos.is_empty()),
+        "the abandoned answer is dropped"
+    );
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    add_form(&rig, cx, |form| {
+        assert!(!form.repos_loading);
+        assert_eq!(form.repos, vec![github_repo()]);
+    });
+
+    // A search still waiting out its debounce is cancelled by Local and sent again on return.
+    type_repo_query(&rig, cx, "rocket");
+    set_source(&rig, cx, AddProjectSource::Local);
+    wait_out_debounce(cx);
+    assert!(rig.script.next().is_none(), "no search goes out on Local");
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let repos = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    assert!(add_form(&rig, cx, |form| form.repos_loading));
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(!add_form(&rig, cx, |form| form.repos_loading));
+}

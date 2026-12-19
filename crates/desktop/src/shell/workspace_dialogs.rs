@@ -695,7 +695,8 @@ impl Shell {
     }
 
     /// The source switch of the add-project dialog (SW-10): a local folder, or a GitHub repository
-    /// cloned with a signed-in account. The accounts are read once, on the first switch to GitHub.
+    /// cloned with a signed-in account. The accounts are read on the first switch to GitHub, and a
+    /// load or search that leaving GitHub abandoned is started again on the way back.
     pub(super) fn set_add_project_source(
         &mut self,
         source: AddProjectSource,
@@ -707,14 +708,26 @@ impl Shell {
         if dialog.form.source == source {
             return;
         }
-        let first_github = source == AddProjectSource::GitHub
-            && !dialog.form.accounts_loaded
-            && !dialog.form.accounts_loading;
+        if dialog.form.source == AddProjectSource::GitHub {
+            // Leaving GitHub abandons its requests: a pending search is cancelled, and the answers
+            // still out no longer match any request, so they cannot land after a return.
+            if dialog.repo_debounce.take().is_some() {
+                dialog.form.interrupt_repo_search();
+            }
+            dialog.accounts_generation += 1;
+            dialog.repos_generation += 1;
+        }
         dialog.form.set_source(source);
         dialog.repo_debounce = None;
+        let github = source == AddProjectSource::GitHub;
+        let load_accounts = github && dialog.form.needs_accounts_load();
+        let load_repos = github && dialog.form.needs_repos_load();
         cx.notify();
-        if first_github {
+        if load_accounts {
             self.load_add_project_accounts(cx);
+        }
+        if load_repos {
+            self.load_add_project_repos(cx);
         }
     }
 

@@ -54,6 +54,11 @@ pub struct AddProjectForm {
     pub repos: Vec<GhRepo>,
     pub repos_loading: bool,
     pub repos_error: Option<String>,
+    /// An account load that leaving GitHub abandoned: coming back reads the accounts again.
+    pub accounts_interrupted: bool,
+    /// A repository search (or a debounced one) that leaving GitHub abandoned: coming back
+    /// searches again.
+    pub repos_interrupted: bool,
     pub repo: Option<GhRepo>,
     pub path: String,
     pub busy: bool,
@@ -86,6 +91,17 @@ impl AddProjectForm {
     }
 
     pub fn set_source(&mut self, source: AddProjectSource) {
+        if self.source == AddProjectSource::GitHub && source != AddProjectSource::GitHub {
+            // The answers of the loads still out are dropped, so nothing would clear their flags.
+            if self.accounts_loading {
+                self.accounts_loading = false;
+                self.accounts_interrupted = true;
+            }
+            if self.repos_loading {
+                self.repos_loading = false;
+                self.repos_interrupted = true;
+            }
+        }
         self.source = source;
         self.error = None;
         self.path_error = None;
@@ -115,8 +131,24 @@ impl AddProjectForm {
         })
     }
 
+    /// A repository search waiting out its debounce was cancelled: coming back searches again.
+    pub fn interrupt_repo_search(&mut self) {
+        self.repos_interrupted = true;
+    }
+
+    /// Whether the GitHub source must read the accounts: never read, or abandoned mid-load.
+    pub fn needs_accounts_load(&self) -> bool {
+        !self.accounts_loading && (!self.accounts_loaded || self.accounts_interrupted)
+    }
+
+    /// Whether the GitHub source must search the chosen account's repositories again.
+    pub fn needs_repos_load(&self) -> bool {
+        self.account.is_some() && !self.repos_loading && self.repos_interrupted
+    }
+
     pub fn begin_accounts(&mut self) {
         self.accounts_loading = true;
+        self.accounts_interrupted = false;
         self.accounts_error = None;
     }
 
@@ -172,6 +204,7 @@ impl AddProjectForm {
 
     pub fn begin_repo_search(&mut self) {
         self.repos_loading = true;
+        self.repos_interrupted = false;
         self.repos_error = None;
     }
 
