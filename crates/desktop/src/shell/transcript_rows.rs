@@ -990,7 +990,7 @@ fn peel_sent_attachments(
         .map(|path| TranscriptAttachment {
             path: path.to_owned().into(),
             name: attachment_display_name(path).to_owned().into(),
-            thumbnail: local_thumbnail(path, workspace_path),
+            thumbnail: local_image_file(path, workspace_path.map(Path::new)),
         })
         .collect();
     (kept.to_owned(), attachments)
@@ -1016,7 +1016,7 @@ fn is_staged_attachment(path: &str) -> bool {
 }
 
 /// The file name a chip shows: the staged name without its `<millis>-<n>-` prefix.
-fn attachment_display_name(path: &str) -> &str {
+pub(super) fn attachment_display_name(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let after_digits = |text: &str| -> Option<usize> {
         let digits = text.bytes().take_while(u8::is_ascii_digit).count();
@@ -1029,9 +1029,10 @@ fn attachment_display_name(path: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// The local file a chip draws as its thumbnail: an image that exists on this machine, found under the workspace
-/// root for a relative path. A workspace on a remote host is not found here, so its chips draw the file glyph.
-fn local_thumbnail(path: &str, workspace_path: Option<&str>) -> Option<Arc<Path>> {
+/// The image file on this machine an attachment names: a png, jpg, jpeg, gif or webp that exists, found under the
+/// workspace root for a relative path. A workspace on a remote host is not found here, so its chips draw the file glyph
+/// and open in the Work panel.
+pub(super) fn local_image_file(path: &str, workspace_root: Option<&Path>) -> Option<Arc<Path>> {
     let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     if !THUMBNAIL_EXTENSIONS.contains(&extension.as_str()) {
         return None;
@@ -1039,7 +1040,7 @@ fn local_thumbnail(path: &str, workspace_path: Option<&str>) -> Option<Arc<Path>
     let local = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        Path::new(workspace_path?).join(path)
+        workspace_root?.join(path)
     };
     local.is_file().then(|| Arc::from(local.as_path()))
 }

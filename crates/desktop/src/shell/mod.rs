@@ -3,6 +3,7 @@
 mod actions;
 mod add_host;
 mod app_theme;
+mod attachment_preview;
 mod automations;
 mod bring_back;
 mod calendar;
@@ -209,6 +210,8 @@ mod status_bar_tests;
 mod tests;
 #[cfg(test)]
 mod title_bar_tests;
+#[cfg(test)]
+mod transcript_attachment_tests;
 #[cfg(test)]
 mod ui_state_tests;
 #[cfg(test)]
@@ -481,6 +484,8 @@ pub struct Shell {
     bring_back: Option<bring_back::BringBackConfirm>,
     /// The confirm before the window closes, with the sessions it names, if one is on screen (PLAT-10).
     close_confirm: Option<CloseRisk>,
+    /// The image sent with a chat message that the floating preview shows, while it is open.
+    attachment_preview: Option<attachment_preview::AttachmentPreviewOpen>,
     /// Set during explicit `Quit MassOrca` / `Mod+Q` so close-to-tray does not intercept quit.
     force_quit_requested: bool,
     /// The delegate form under the open session, if any (X-CH-06).
@@ -971,6 +976,7 @@ impl Shell {
             focus_started_chat: None,
             bring_back: None,
             close_confirm: None,
+            attachment_preview: None,
             force_quit_requested: false,
             delegate: None,
             theme_notice: None,
@@ -1429,6 +1435,7 @@ impl Render for Shell {
         let bring_back_dialog = bring_back::dialog(self, &shell, cx);
         let delegate_dialog = delegate::dialog(self, &shell, cx);
         let close_dialog = close_confirm::dialog(self, &shell, cx);
+        let attachment_preview = attachment_preview::dialog(self, &shell);
         let stop_terminal = self
             .stop_prompt
             .is_some()
@@ -1458,6 +1465,7 @@ impl Render for Shell {
             || bring_back_dialog.is_some()
             || delegate_dialog.is_some()
             || stop_terminal.is_some()
+            || attachment_preview.is_some()
             || close_dialog.is_some();
         let popover_over_page = menu.is_some()
             || team_menu.is_some()
@@ -1813,6 +1821,7 @@ impl Render for Shell {
             .when_some(bring_back_dialog, |el, dialog| el.child(dialog))
             .when_some(delegate_dialog, |el, dialog| el.child(dialog))
             .when_some(stop_terminal, |el, dialog| el.child(dialog))
+            .when_some(attachment_preview, |el, dialog| el.child(dialog))
             .when_some(close_dialog, |el, dialog| el.child(dialog))
     }
 }

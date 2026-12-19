@@ -56,6 +56,10 @@ Density does not change the list; type sizes are fixed. Only the gap tokens abov
 - **Resizing.** The column follows the Conversation width up to 720 px. When the Conversation is narrower than 480 px the user bubble can take the full column and message actions move to the top-right inside the bubble.
 - **Motion.** New rows appear without animation (virtualised lists never animate). The jump button fades in over `duration.base` with `ease.enter`. Reduced motion: no fade, no smooth scroll.
 - **Accessibility.** The list is `role="log"` named "Conversation messages" with `aria-live="off"`; a separate polite live region announces one line when an agent turn finishes ("Claude finished") and when an approval needs the user ("Waiting for you: Run command"). Streaming text is never announced token by token. Each message is `role="article"` with a name made of author and time. The status glyph carries its word ("Running", "Unreachable, last known 5 min ago").
+- **Sent attachments.** The files sent with a user message show inside its bubble as the chips the Composer showed while
+  they were pending (an 18 px thumbnail for an image, the file glyph otherwise, the name cut to fit), without the remove
+  button. Each chip is a tab stop with the full name as tooltip; a click, Enter or Space opens the file: a local image in
+  the image preview (Dialog), anything else in the Work panel.
 - **Extension limits.** A conversation card (contribution point 6) renders as a turn block between messages. It cannot appear as the user or the agent, edit or delete other messages, run an action without a click, or receive secret values. Its height is capped at 320 px with "Show more".
 
 ## GPUI notes

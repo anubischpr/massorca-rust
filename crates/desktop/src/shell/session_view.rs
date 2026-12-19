@@ -1756,7 +1756,7 @@ impl Shell {
                 return self.open_transcript_file(session, &path, line, cx);
             }
             TranscriptAction::OpenAttachment { path, .. } => {
-                return self.open_transcript_file(session, &path, None, cx);
+                return self.open_transcript_attachment(session, &path, window, cx);
             }
         };
         let request_id = request_id.to_string();
@@ -1821,7 +1821,7 @@ impl Shell {
 
     /// Resolves a clicked transcript file reference inside the session's workspace (opening it in the
     /// Work Panel editor and scrolling to `line` when present) or falls back to the OS opener outside it.
-    fn open_transcript_file(
+    pub(super) fn open_transcript_file(
         &mut self,
         session: &str,
         raw_path: &str,
