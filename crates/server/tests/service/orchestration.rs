@@ -2859,3 +2859,399 @@ async fn teamwork_run_config_hidden_unlisted_workers_session_cleanup_and_worker_
     drop(owner);
     stop(running).await;
 }
+
+#[tokio::test]
+async fn teamwork_bypass_auditor_start_failure_circuit_breaker_and_killed_exit() {
+    use massorca_protocol::methods::orchestration::{GateType, RunRef, TeamworkConfig};
+
+    let home = temp_home();
+    let prof = profile(home.path(), "default");
+    let log_dir = prof.dir().join("tw_fix_logs");
+    let gate_file = prof.dir().join("tw_fix_gate.txt");
+    let kinds_dir = prof.dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+
+    let (program, args) = if cfg!(windows) {
+        let ps_log = log_dir.to_string_lossy().replace('\'', "''");
+        let ps_gate = gate_file.to_string_lossy().replace('\'', "''");
+        let script = prof.dir().join("orch-bypass-tw.ps1");
+        std::fs::write(
+            &script,
+            format!(
+                "$sid = $env:MASSORCA_AGENT_SESSION\r\n\
+                 $line = $sid + '|' + $env:MASSORCA_AGENT_TOKEN + '|' + ($args -join ' ')\r\n\
+                 Set-Content -NoNewline -LiteralPath (Join-Path '{ps_log}' ($sid + '.txt')) $line\r\n\
+                 while (-not (Test-Path -LiteralPath '{ps_gate}')) {{ Start-Sleep -Milliseconds 25 }}\r\n"
+            ),
+        )
+        .expect("ps1 script");
+        (
+            json!(["powershell"]),
+            json!(["-NoProfile", "-File", script.to_string_lossy()]),
+        )
+    } else {
+        let script = prof.dir().join("orch-bypass-tw.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s' \"$MASSORCA_AGENT_SESSION\" \"$MASSORCA_AGENT_TOKEN\" \"$*\" > \"{}/$MASSORCA_AGENT_SESSION.txt\"\nwhile [ ! -f \"{}\" ]; do sleep 0.025; done\n",
+                log_dir.to_string_lossy(),
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("sh script");
+        (json!(["sh"]), json!([script.to_string_lossy()]))
+    };
+    std::fs::write(
+        kinds_dir.join("orch-bypass-tw.json"),
+        json!({
+            "id": "orch-bypass-tw",
+            "name": "orch-bypass-tw",
+            "program": program,
+            "args": args,
+            "prompt": { "mode": "argv" },
+            "status": { "mechanism": "none" },
+            "permission_modes": [
+                { "id": "plan", "label": "Plan", "args": ["--mode", "plan"] },
+                { "id": "auto", "label": "Auto", "args": ["--mode", "auto"] },
+                { "id": "bypass-all", "label": "Bypass All", "args": ["--dangerously-skip-permissions"], "bypass": true }
+            ],
+            "default_permission_mode": "auto"
+        })
+        .to_string(),
+    )
+    .expect("bypass kind json");
+
+    // A kind whose executable does not exist forces dispatch startup failures deterministically.
+    std::fs::write(
+        kinds_dir.join("orch-missing-bin.json"),
+        json!({
+            "id": "orch-missing-bin",
+            "name": "orch-missing-bin",
+            "program": [prof.dir().join("definitely-missing-agent-bin").to_string_lossy()],
+            "prompt": { "mode": "argv" },
+            "status": { "mechanism": "none" },
+            "permission_modes": [
+                { "id": "auto", "label": "Auto", "args": ["--mode", "auto"] }
+            ],
+            "default_permission_mode": "auto"
+        })
+        .to_string(),
+    )
+    .expect("missing bin kind json");
+
+    let repo = home.path().join("tw-fix-repo");
+    super::workspaces::git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let owner = connect(home.path(), "default").await;
+
+    let proj = owner
+        .project_add(&ProjectAddParams {
+            path: repo.to_string_lossy().into_owned(),
+            name: Some("tw-fix".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("proj");
+    let ws = owner
+        .workspace_create(&create_params(&proj.id, "ws-fix"))
+        .await
+        .expect("ws");
+
+    // 1. Under an `auto` orchestrator, read-only `auditor` starts in `plan`.
+    let orch_auto: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-bypass-tw", "workspace": ws.id, "permission_mode": "auto" }),
+        )
+        .await
+        .expect("start auto orch");
+    let orch_auto_sid = orch_auto["id"].as_str().expect("auto orch sid").to_owned();
+    let run_auto = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("auto-auditor".to_owned()),
+            workspace: Some(ws.id.clone()),
+            session_id: Some(orch_auto_sid.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Balanced),
+            auto_dispatch: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("run auto")
+        .run
+        .expect("run auto row");
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run_auto.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("run auto running");
+    let task_auto_audit = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run_auto.id.clone()),
+                ..Default::default()
+            },
+            title: "Audit auto".to_owned(),
+            role: Some(OrchestrationRole::Auditor),
+            ..Default::default()
+        })
+        .await
+        .expect("task auto audit")
+        .task
+        .expect("task auto audit row");
+    let disp_auto = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run_auto.id.clone()),
+                ..Default::default()
+            },
+            task: task_auto_audit.id,
+            kind: Some("orch-bypass-tw".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch auto auditor")
+        .dispatch
+        .expect("disp auto");
+    let auto_auditor_sid = disp_auto.session_id.expect("auto auditor sid");
+    let auto_auditor_show: Value = owner
+        .call("agent.show", &json!({ "session": auto_auditor_sid }))
+        .await
+        .expect("show auto auditor");
+    assert_eq!(auto_auditor_show["permission_mode"], json!("plan"));
+
+    // 2. Under a `bypass-all` orchestrator, read-only `auditor` inherits bypass mode with the read-only banner.
+    let ws_bypass = owner
+        .workspace_create(&create_params(&proj.id, "ws-bypass"))
+        .await
+        .expect("ws bypass");
+    let orch_bypass: Value = owner
+        .call(
+            "agent.start",
+            &json!({ "kind": "orch-bypass-tw", "workspace": ws_bypass.id, "permission_mode": "bypass-all" }),
+        )
+        .await
+        .expect("start bypass orch");
+    let orch_bypass_sid = orch_bypass["id"]
+        .as_str()
+        .expect("bypass orch sid")
+        .to_owned();
+    let run_bypass = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("bypass-auditor".to_owned()),
+            workspace: Some(ws_bypass.id.clone()),
+            session_id: Some(orch_bypass_sid.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Balanced),
+            config: Some(TeamworkConfig {
+                auto_dispatch: false,
+                ..Default::default()
+            }),
+            auto_dispatch: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("run bypass")
+        .run
+        .expect("run bypass row");
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("run bypass running");
+    let task_bypass_audit = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            title: "Audit bypass".to_owned(),
+            role: Some(OrchestrationRole::Auditor),
+            ..Default::default()
+        })
+        .await
+        .expect("task bypass audit")
+        .task
+        .expect("task bypass audit row");
+    let disp_bypass = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            task: task_bypass_audit.id,
+            kind: Some("orch-bypass-tw".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch bypass auditor")
+        .dispatch
+        .expect("disp bypass");
+    let bypass_auditor_sid = disp_bypass.session_id.expect("bypass auditor sid");
+    let bypass_auditor_show: Value = owner
+        .call("agent.show", &json!({ "session": bypass_auditor_sid }))
+        .await
+        .expect("show bypass auditor");
+    assert_eq!(bypass_auditor_show["read_only"], json!(true));
+    assert_eq!(bypass_auditor_show["permission_mode"], json!("bypass-all"));
+    let prompt_text =
+        std::fs::read_to_string(&disp_bypass.prompt_path).expect("read auditor PROMPT.md");
+    assert!(
+        prompt_text.contains(massorca_core_agents::sessions::READ_ONLY_DELEGATION_INSTRUCTION),
+        "expected read-only banner in PROMPT.md: {prompt_text}"
+    );
+
+    // 3. Three consecutive startup failures trip the circuit breaker and open an escalation gate.
+    let task_fail = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            title: "Missing bin worker".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/missing.rs".to_owned()],
+            max_attempts: Some(3),
+            ..Default::default()
+        })
+        .await
+        .expect("task fail")
+        .task
+        .expect("task fail row");
+    for expected_attempt in 1..=3_u32 {
+        let _ = owner
+            .orchestration_dispatch(&DispatchParams {
+                selector: RunSelector {
+                    run: Some(run_bypass.id.clone()),
+                    ..Default::default()
+                },
+                task: task_fail.id.clone(),
+                kind: Some("orch-missing-bin".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("missing binary must fail dispatch");
+        let show = owner
+            .orchestration_run_show(&RunRef {
+                run: run_bypass.id.clone(),
+            })
+            .await
+            .expect("show after failure");
+        let row = show
+            .tasks
+            .iter()
+            .find(|t| t.id == task_fail.id)
+            .expect("task fail in show");
+        assert_eq!(row.attempt_count, expected_attempt);
+        if expected_attempt == 3 {
+            assert!(row.circuit_broken);
+            assert_eq!(row.status, RunTaskStatus::Blocked);
+            assert!(
+                show.gates
+                    .iter()
+                    .any(|g| g.gate_type == GateType::Escalation
+                        && g.task_id.as_deref() == Some(task_fail.id.as_str())),
+                "expected escalation gate after 3 startup failures: {:?}",
+                show.gates
+            );
+        }
+    }
+
+    // 4. Stopping/killing a live worker dispatch settles it as `failed`, never `completed`.
+    let task_kill = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            title: "Killed worker".to_owned(),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["src/killed.rs".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .expect("task kill")
+        .task
+        .expect("task kill row");
+    let disp_kill = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run_bypass.id.clone()),
+                ..Default::default()
+            },
+            task: task_kill.id.clone(),
+            kind: Some("orch-bypass-tw".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch kill worker")
+        .dispatch
+        .expect("disp kill");
+    let kill_sid = disp_kill.session_id.expect("kill worker sid");
+    let _ = owner
+        .call::<_, Value>("agent.stop", &json!({ "session": kill_sid, "force": true }))
+        .await
+        .expect("stop worker");
+    let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let show = owner
+            .orchestration_run_show(&RunRef {
+                run: run_bypass.id.clone(),
+            })
+            .await
+            .expect("show after kill");
+        let row = show
+            .dispatches
+            .iter()
+            .find(|d| d.id == disp_kill.id)
+            .expect("disp kill row");
+        if matches!(
+            row.status,
+            DispatchStatus::Failed | DispatchStatus::Completed
+        ) {
+            assert_eq!(
+                row.status,
+                DispatchStatus::Failed,
+                "killed worker must never settle as completed"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < kill_deadline,
+            "supervisor did not settle killed worker dispatch in time: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::write(&gate_file, "done").expect("gate file");
+    for sid in [
+        orch_auto_sid,
+        orch_bypass_sid,
+        auto_auditor_sid,
+        bypass_auditor_sid,
+    ] {
+        let _ = owner
+            .call::<_, Value>("agent.stop", &json!({ "session": sid, "force": true }))
+            .await;
+    }
+    drop(owner);
+    stop(running).await;
+}
