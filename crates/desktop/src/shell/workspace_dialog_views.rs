@@ -56,7 +56,8 @@ pub(super) fn add_project_dialog(
             &dialog.path,
             PickKind::Folder,
             true,
-            true,
+            // Browse stays off while the call is out, like the path field itself.
+            !form.busy,
         ))
         .child(add_project_icon_row(form, shell))
         .field(dialog.path.read(cx).focus_handle(cx))
@@ -95,6 +96,8 @@ fn add_project_source_control(
         AddProjectSource::Local => 0,
         AddProjectSource::GitHub => 1,
     })
+    // A running clone or add keeps its tab, so its progress and any refusal stay in view.
+    .disabled(form.busy)
     .on_change(move |index, _, cx| {
         let source = match index {
             1 => AddProjectSource::GitHub,

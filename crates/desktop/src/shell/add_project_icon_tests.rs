@@ -916,3 +916,84 @@ fn a_closed_dialogs_late_answers_cannot_reach_the_reopened_one(cx: &mut TestAppC
         vec![github_repo()]
     );
 }
+
+/// SW-10: while the clone is out, the source switch, the account picker, the repository search
+/// and list, and the destination with its Browse are locked, so the progress and any refusal stay
+/// on the GitHub tab with the choices they were made with.
+#[gpui::test]
+fn a_running_clone_locks_the_source_account_repository_and_destination(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let (asked, picker) = answering(Some("/repos/elsewhere"));
+    rig.shell
+        .update(cx, |shell, _| shell.set_path_picker(picker));
+    github_add_project_dialog(&mut rig, cx, &["octocat", "hubot"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let _ = next_repo_request(&mut rig, "octocat", None).send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    click(cx, "button:add-project-repo-0");
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/rocket", window, cx));
+    });
+    cx.run_until_parked();
+    click(cx, "dialog-action");
+    let reply = match rig.script.next() {
+        Some(Command::CloneProject { reply, .. }) => reply,
+        _ => panic!("expected project clone"),
+    };
+    cx.run_until_parked();
+
+    let fields_disabled = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell.read_with(cx, |shell, cx| {
+            let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+            [&dialog.path, &dialog.repo_search]
+                .map(|field| format!("{:?}", field.read(cx)).contains("disabled: true"))
+        })
+    };
+    assert_eq!(fields_disabled(&rig, cx), [true, true]);
+    set_source(&rig, cx, AddProjectSource::Local);
+    choose_add_account(&rig, cx, "github.com/hubot");
+    click(cx, "add-project-github-account");
+    click(cx, "button:add-project-browse");
+    rig.shell.read_with(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        assert_eq!(dialog.form.source, AddProjectSource::GitHub);
+        assert_eq!(
+            dialog
+                .form
+                .account
+                .as_ref()
+                .map(|account| account.login.as_str()),
+            Some("octocat")
+        );
+        assert!(!dialog.account.read(cx).is_open(), "the picker is locked");
+        assert_eq!(dialog.form.path, "/repos/rocket");
+    });
+    assert!(asked.borrow().is_empty(), "Browse is locked");
+    assert!(rig.script.next().is_none(), "no request goes out");
+
+    // A refusal shows on the GitHub tab and unlocks everything.
+    let _ = reply.send(Err(Refusal::Failed {
+        code: "project.clone_failed".into(),
+        message: "Could not clone. Nothing was added.".into(),
+    }));
+    cx.run_until_parked();
+    assert_eq!(fields_disabled(&rig, cx), [false, false]);
+    add_form(&rig, cx, |form| {
+        assert_eq!(form.source, AddProjectSource::GitHub);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Could not clone. Nothing was added.")
+        );
+    });
+    click(cx, "add-project-github-account");
+    rig.shell.read_with(cx, |shell, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        assert!(dialog.account.read(cx).is_open(), "the picker opens again");
+    });
+}

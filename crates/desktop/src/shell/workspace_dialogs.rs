@@ -720,7 +720,8 @@ impl Shell {
         let Some(dialog) = self.dialogs.add_project.as_mut() else {
             return;
         };
-        if dialog.form.source == source {
+        // A running clone keeps its tab: its progress and any refusal belong to it.
+        if dialog.form.source == source || dialog.form.busy {
             return;
         }
         if dialog.form.source == AddProjectSource::GitHub {
@@ -831,7 +832,7 @@ impl Shell {
         let Some(dialog) = self.dialogs.add_project.as_mut() else {
             return;
         };
-        if dialog.form.source != AddProjectSource::GitHub {
+        if dialog.form.source != AddProjectSource::GitHub || dialog.form.busy {
             return;
         }
         // The query belongs to the search, not one account. Keep it visible and use it for the
@@ -957,6 +958,7 @@ impl Shell {
                     return;
                 };
                 dialog.form.begin();
+                self.sync_add_project_busy(cx);
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let result = handle.clone_project(params).await;
@@ -970,6 +972,7 @@ impl Shell {
                     return;
                 };
                 dialog.form.begin();
+                self.sync_add_project_busy(cx);
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     match handle.inspect_project(params.path.clone()).await {
@@ -994,11 +997,31 @@ impl Shell {
         }
     }
 
+    /// Locks the fields the form was sent with while its call is out, and unlocks them once it
+    /// answers (SW-10): the path, the repository search and the account picker. The source switch,
+    /// the repository list and Browse read `form.busy` when drawn.
+    fn sync_add_project_busy(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.add_project.as_ref() else {
+            return;
+        };
+        let busy = dialog.form.busy;
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_disabled(busy, cx));
+        dialog
+            .repo_search
+            .update(cx, |field, cx| field.set_disabled(busy, cx));
+        dialog.account.update(cx, |picker, cx| {
+            picker.set_disabled(busy, busy.then(|| "A project is being added.".into()), cx)
+        });
+    }
+
     /// The folder is not a Git repository: the add waits on the warning, and nothing is added yet (WS-31).
     fn warn_about_plain_folder(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialogs.add_project.as_mut() {
             dialog.form.hold_plain_folder(path);
         }
+        self.sync_add_project_busy(cx);
         cx.notify();
     }
 
@@ -1012,6 +1035,7 @@ impl Shell {
         let Some(params) = dialog.form.continue_without_git() else {
             return;
         };
+        self.sync_add_project_busy(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = handle.add_project(params).await;
@@ -1034,6 +1058,7 @@ impl Shell {
         };
         dialog.form.begin();
         let icon = dialog.form.icon.clone();
+        self.sync_add_project_busy(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let folder = handle
@@ -1125,6 +1150,7 @@ impl Shell {
                             .update(cx, |field, cx| field.set_error(Some(message.into()), cx));
                     }
                 }
+                self.sync_add_project_busy(cx);
             }
         }
         cx.notify();
