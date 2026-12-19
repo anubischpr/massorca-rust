@@ -858,3 +858,61 @@ fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut Te
         "the new list's rows are choices"
     );
 }
+
+/// SW-10: a request a closed dialog left out answers into nothing, even once the dialog is opened
+/// again and its own requests stand at the same place.
+#[gpui::test]
+fn a_closed_dialogs_late_answers_cannot_reach_the_reopened_one(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let reopen = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell
+            .update(cx, |shell, cx| shell.close_add_project(cx));
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+        set_source(rig, cx, AddProjectSource::GitHub);
+    };
+
+    // The first dialog's account load is out when it closes.
+    rig.shell
+        .update_in(cx, |shell, window, cx| shell.open_add_project(window, cx));
+    set_source(&rig, cx, AddProjectSource::GitHub);
+    let closed_accounts = next_accounts_request(&mut rig);
+    reopen(&rig, cx);
+    let accounts = next_accounts_request(&mut rig);
+    let _ = closed_accounts.send(Ok(signed_in(&["stale"])));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.accounts_loading
+            && form.accounts.is_empty()),
+        "the closed dialog's answer is dropped"
+    );
+    let _ = accounts.send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+
+    // The second dialog's repository search is out when it closes.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let closed_repos = next_repo_request(&mut rig, "octocat", None);
+    reopen(&rig, cx);
+    let _ = next_accounts_request(&mut rig).send(Ok(signed_in(&["octocat"])));
+    cx.run_until_parked();
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let repos = next_repo_request(&mut rig, "octocat", None);
+    let _ = closed_repos.send(Ok(GhRepoList {
+        repos: vec![github_repo_named("octocat/stale")],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.repos_loading && form.repos.is_empty()),
+        "the closed dialog's answer is dropped"
+    );
+    let _ = repos.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repos.clone()),
+        vec![github_repo()]
+    );
+}
