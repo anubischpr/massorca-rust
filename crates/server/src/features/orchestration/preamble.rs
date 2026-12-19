@@ -166,6 +166,10 @@ pub(super) fn render_dispatch_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str("# Teamwork Dispatch Prompt\n\n");
+    if role.is_read_only() {
+        out.push_str(massorca_core_agents::sessions::READ_ONLY_DELEGATION_INSTRUCTION);
+        out.push_str("\n\n");
+    }
     out.push_str("## Metadata\n");
     out.push_str(&format!("- Run ID: `{}`\n", run.id));
     if !run.title.is_empty() {

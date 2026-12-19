@@ -356,7 +356,7 @@ pub(super) async fn rotate(
 
     let new_session = blocking(&ctx, move |_store, agents| {
         agents
-            .start_teamwork_session(start_params, teamwork_env, grant)
+            .start_teamwork_session(start_params, teamwork_env, grant, false)
             .map_err(ErrorBody::from)
     })
     .await?;

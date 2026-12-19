@@ -82,7 +82,7 @@ use fork::ForkFrom;
 
 pub use delegation::{
     DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
-    DelegableKind, DelegationPool, MergeResult, RepoOps,
+    DelegableKind, DelegationPool, MergeResult, READ_ONLY_DELEGATION_INSTRUCTION, RepoOps,
 };
 
 /// How often the terminals of live runs are checked for an exit (0052).
@@ -545,6 +545,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct SessionStartExtra<'a> {
     attachments: &'a [String],
     teamwork_env: Option<&'a BTreeMap<String, String>>,
+    allow_read_only_bypass: bool,
 }
 
 impl Agents {
@@ -910,6 +911,7 @@ impl Agents {
         params: AgentStartParams,
         teamwork_env: BTreeMap<String, String>,
         grant: SecretGrant,
+        allow_read_only_bypass: bool,
     ) -> Result<AgentSession, AgentError> {
         for key in teamwork_env.keys() {
             if !Self::TEAMWORK_ENV_KEYS.iter().any(|allowed| allowed == key) {
@@ -948,6 +950,7 @@ impl Agents {
             SessionStartExtra {
                 attachments: &[],
                 teamwork_env: Some(&teamwork_env),
+                allow_read_only_bypass,
             },
         )
     }
@@ -994,6 +997,7 @@ impl Agents {
             SessionStartExtra {
                 attachments,
                 teamwork_env: None,
+                allow_read_only_bypass: false,
             },
         )
     }
@@ -1046,8 +1050,9 @@ impl Agents {
         let requested_mode = if parent.is_none() && params.read_only {
             match params.permission_mode.as_deref() {
                 Some(mode) => {
-                    modes::declared(&decl, mode)?;
-                    if !modes::is_read_only_mode(&decl.id, mode, Some(&decl)) {
+                    let declared = modes::declared(&decl, mode)?;
+                    let bypass_allowed = extra.allow_read_only_bypass && declared.bypass;
+                    if !modes::is_read_only_mode(&decl.id, mode, Some(&decl)) && !bypass_allowed {
                         return Err(AgentError::new(
                             codes::AGENT_MODE_UNAVAILABLE,
                             format!("a read-only session cannot start in writing mode {mode}"),
@@ -7837,6 +7842,7 @@ mod extension_runtime_tests {
                 },
                 BTreeMap::new(),
                 SecretGrant::Provide,
+                false,
             )
             .unwrap_err();
         assert_eq!(bad.code, codes::REQUEST_INVALID_PARAMS);
@@ -7872,6 +7878,7 @@ mod extension_runtime_tests {
                 },
                 tw_env,
                 SecretGrant::Provide,
+                false,
             )
             .expect("start_teamwork_session succeeds");
         assert!(started.parent_id.is_none(), "teamwork session must be flat");
@@ -8016,6 +8023,7 @@ mod extension_runtime_tests {
                 },
                 tw_env,
                 SecretGrant::Withhold("test"),
+                false,
             )
             .expect("chat-capable teamwork session starts");
 
@@ -8035,5 +8043,144 @@ mod extension_runtime_tests {
         );
 
         let _ = agents.stop(&started.id, true);
+    }
+
+    #[test]
+    fn start_teamwork_session_read_only_bypass_and_resume_rules() {
+        struct ProfileOnlyKinds;
+        impl crate::KindPackages for ProfileOnlyKinds {
+            fn kinds(&self) -> Vec<crate::PackageKind> {
+                Vec::new()
+            }
+        }
+        let (agents, ws_id, profile) = super::tests::service_searching(
+            std::sync::Arc::new(ProfileOnlyKinds),
+            crate::VendorSearch::fixed(crate::SearchEnv::default()),
+        );
+        let kinds = profile.path().join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds).unwrap();
+        #[cfg(windows)]
+        let prog = {
+            let ps_path = profile.path().join("tw_ro_bypass.ps1");
+            std::fs::write(&ps_path, "Start-Sleep -Seconds 30\r\n").unwrap();
+            let cmd = profile.path().join("tw_ro_bypass.cmd");
+            std::fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_path.display()
+                ),
+            )
+            .unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let prog = {
+            let sh_path = profile.path().join("tw_ro_bypass.sh");
+            std::fs::write(&sh_path, "#!/bin/sh\nsleep 30\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&sh_path, perms).unwrap();
+            sh_path
+        };
+        std::fs::write(
+            kinds.join("tw-ro-bypass.json"),
+            json!({
+                "id": "tw-ro-bypass",
+                "name": "TW Read-Only Bypass",
+                "program": [prog.to_string_lossy()],
+                "prompt": { "mode": "argv" },
+                "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+                "resume": ["--resume", "{ref}"],
+                "status": { "mechanism": "none" },
+                "permission_modes": [
+                    { "id": "plan", "label": "Plan", "args": ["--mode", "plan"] },
+                    { "id": "auto", "label": "Auto", "args": ["--mode", "auto"] },
+                    { "id": "always-proceed", "label": "Always Proceed", "args": ["--dangerously-skip-permissions"], "bypass": true }
+                ],
+                "default_permission_mode": "auto"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let make_params = |mode: &str| AgentStartParams {
+            account: None,
+            workspace: Some(ws_id.clone()),
+            kind: "tw-ro-bypass".to_owned(),
+            prompt: Some("Read PROMPT.md".to_owned()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            read_only: true,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: Some(mode.to_owned()),
+            model: None,
+            effort: None,
+            fast: None,
+            trust_vendor_home: None,
+            unlisted: true,
+            side_question_of: None,
+            wire_prompt: None,
+        };
+
+        let disallowed = agents
+            .start_teamwork_session(
+                make_params("always-proceed"),
+                BTreeMap::new(),
+                SecretGrant::Withhold("test"),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(disallowed.code, codes::AGENT_MODE_UNAVAILABLE);
+
+        let non_bypass_write = agents
+            .start_teamwork_session(
+                make_params("auto"),
+                BTreeMap::new(),
+                SecretGrant::Withhold("test"),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(non_bypass_write.code, codes::AGENT_MODE_UNAVAILABLE);
+
+        let started = agents
+            .start_teamwork_session(
+                make_params("always-proceed"),
+                BTreeMap::new(),
+                SecretGrant::Withhold("test"),
+                true,
+            )
+            .expect("read-only bypass teamwork session starts when explicitly allowed");
+        assert!(started.read_only);
+        assert_eq!(started.permission_mode.as_deref(), Some("always-proceed"));
+
+        let switch_err = agents
+            .set_mode_with_grant(&started.id, "auto", true, SecretGrant::Withhold("test"))
+            .unwrap_err();
+        assert_eq!(switch_err.code, codes::AGENT_MODE_UNAVAILABLE);
+
+        agents.stop(&started.id, true).expect("stop ro bypass");
+        let explicit_write_resume = agents
+            .resume_at(
+                &started.id,
+                Some("auto"),
+                SecretGrant::Withhold("test"),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(explicit_write_resume.code, codes::AGENT_MODE_UNAVAILABLE);
+
+        // Decision 0083: implicit resume never keeps a bypass mode silently, so read-only falls back to `plan`.
+        let resumed = agents
+            .resume_at(&started.id, None, SecretGrant::Withhold("test"), None, None)
+            .expect("implicit resume drops bypass and falls back to plan");
+        assert!(resumed.read_only);
+        assert_eq!(resumed.permission_mode.as_deref(), Some("plan"));
+        let _ = agents.stop(&resumed.id, true);
     }
 }

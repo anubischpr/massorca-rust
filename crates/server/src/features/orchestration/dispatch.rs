@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{
-    OrchestrationChange, OrchestrationDispatchRow, ProjectKind as StoreProjectKind, Store,
-    WorkspaceParentOrigin, new_id, now_ms,
+    OrchestrationChange, OrchestrationDispatchRow, OrchestrationGateRow, OrchestrationMessageRow,
+    OrchestrationOutcome, ProjectKind as StoreProjectKind, Store, WorkspaceParentOrigin, new_id,
+    now_ms,
 };
 use massorca_core_workspace::RemovalWaivers;
 use massorca_protocol::methods::agents::AgentStartParams;
@@ -19,7 +20,7 @@ use massorca_protocol::methods::events::{
 };
 use massorca_protocol::methods::orchestration::{
     self, DispatchList, DispatchListParams, DispatchParams, DispatchPreview, DispatchResult,
-    DispatchStatus, OrchestrationRole,
+    DispatchStatus, GateStatus, GateType, MessageKind, OrchestrationRole,
 };
 use massorca_protocol::methods::workspaces::WorkspaceCreateParams;
 use massorca_protocol::{ErrorBody, codes};
@@ -446,6 +447,7 @@ struct PreparedDispatch {
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<String>,
+    allow_read_only_bypass: bool,
     _reservation: Option<agent_routing::KindReservation>,
     effective_paths: Vec<String>,
     project_kind: Option<StoreProjectKind>,
@@ -787,6 +789,10 @@ pub(super) async fn dispatch_with_state(
         let permission_mode = reference_session_id
             .as_deref()
             .and_then(|sid| agents.inherit_permission_mode_for(sid, &kind, role.is_read_only()));
+        let allow_read_only_bypass = role.is_read_only()
+            && reference_session_id
+                .as_deref()
+                .is_some_and(|sid| agents.session_is_bypass(sid));
 
         let milestone = match &task.milestone_id {
             Some(mid) => store.orchestration_milestone(mid).map_err(store_error)?,
@@ -802,6 +808,7 @@ pub(super) async fn dispatch_with_state(
             model,
             effort,
             permission_mode,
+            allow_read_only_bypass,
             _reservation: reservation,
             effective_paths,
             project_kind,
@@ -1048,15 +1055,15 @@ pub(super) async fn dispatch_with_state(
         request_id: Some(format!("teamwork:dispatch:{dispatch_id}")),
     };
 
+    let allow_read_only_bypass = prepared.allow_read_only_bypass;
     let start_res = blocking_with_principal(state, principal, move |_store, agents| {
         agents
-            .start_teamwork_session(start_params, teamwork_env, grant)
+            .start_teamwork_session(start_params, teamwork_env, grant, allow_read_only_bypass)
             .map_err(ErrorBody::from)
     })
     .await;
 
     let run_id_for_event = prepared.run.id.clone();
-    let restore_task_status = prepared.task.status.clone();
     match start_res {
         Ok(session) => {
             let disp_id = dispatch_id.clone();
@@ -1098,18 +1105,33 @@ pub(super) async fn dispatch_with_state(
                         Ok(())
                     })
                     .await;
-                    rollback_failed_dispatch(
+                    let (tripped, attempt_count) = rollback_failed_dispatch(
                         state,
                         principal,
-                        method,
+                        &run_id_for_event,
+                        prepared.role,
                         &dispatch_id,
                         &prepared.task.id,
-                        &restore_task_status,
                         created_worker_ws_id,
                         err.message.clone(),
                     )
                     .await;
                     publish_run_changed(state, &run_id_for_event);
+                    if tripped {
+                        let attempt_suffix =
+                            attempt_count.map_or_else(String::new, |n| format!(" (attempt {n})"));
+                        let wake_text = format!(
+                            "[Teamwork worker_done (failed{attempt_suffix}) [CIRCUIT BREAKER] for run {run_id_for_event}]: {}",
+                            err.message
+                        );
+                        let _ = super::wake_orchestrator(
+                            state,
+                            &run_id_for_event,
+                            &wake_text,
+                            &format!("dispatch-start-cb:{dispatch_id}"),
+                        )
+                        .await;
+                    }
                     return Err(err);
                 }
             };
@@ -1124,18 +1146,33 @@ pub(super) async fn dispatch_with_state(
             })
         }
         Err(err) => {
-            rollback_failed_dispatch(
+            let (tripped, attempt_count) = rollback_failed_dispatch(
                 state,
                 principal,
-                method,
+                &run_id_for_event,
+                prepared.role,
                 &dispatch_id,
                 &prepared.task.id,
-                &restore_task_status,
                 created_worker_ws_id,
                 err.message.clone(),
             )
             .await;
             publish_run_changed(state, &run_id_for_event);
+            if tripped {
+                let attempt_suffix =
+                    attempt_count.map_or_else(String::new, |n| format!(" (attempt {n})"));
+                let wake_text = format!(
+                    "[Teamwork worker_done (failed{attempt_suffix}) [CIRCUIT BREAKER] for run {run_id_for_event}]: {}",
+                    err.message
+                );
+                let _ = super::wake_orchestrator(
+                    state,
+                    &run_id_for_event,
+                    &wake_text,
+                    &format!("dispatch-start-cb:{dispatch_id}"),
+                )
+                .await;
+            }
             Err(err)
         }
     }
@@ -1143,58 +1180,87 @@ pub(super) async fn dispatch_with_state(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "rolls back failed dispatch, restores task status, and cleans temporary worker worktree"
+    reason = "settles failed dispatch start through circuit breaker and cleans temporary worker worktree"
 )]
 async fn rollback_failed_dispatch(
     state: &AppState,
     principal: &Principal,
-    method: &str,
+    run_id: &str,
+    role: OrchestrationRole,
     dispatch_id: &str,
     task_id: &str,
-    restore_status: &str,
     created_worker_ws_id: Option<String>,
     msg: String,
-) {
+) -> (bool, Option<i64>) {
+    let run_id_owned = run_id.to_owned();
+    let role_str = role.as_str().to_owned();
     let disp_id = dispatch_id.to_owned();
     let tid = task_id.to_owned();
-    let status = restore_status.to_owned();
-    let method_owned = method.to_owned();
-    let _ = blocking_with_principal(state, principal, move |store, _agents| {
+    let outcome = blocking_with_principal(state, principal, move |store, _agents| {
         let ts = now_ms();
-        let _ = apply(
-            store,
-            &format!("teamwork:dispatch-failed:{disp_id}"),
-            &method_owned,
-            &format!("failed:{disp_id}"),
-            OrchestrationChange::UpdateDispatch {
-                dispatch_id: disp_id,
-                status: Some(DispatchStatus::Failed.as_str().to_owned()),
-                session_id: None,
-                workspace_id: None,
-                branch: None,
-                prompt_path: None,
-                summary: None,
-                error: Some(msg),
-                last_activity_at: Some(ts),
-                finished_at: Some(ts),
-            },
-        );
-        let _ = apply(
-            store,
-            &format!("teamwork:dispatch-restore-task:{}", new_id()),
-            orchestration::TASK_UPDATE,
-            &format!("restore:{tid}:{status}:{ts}"),
-            OrchestrationChange::UpdateTaskStatus {
-                task_id: tid,
-                status,
-            },
-        );
-        Ok(())
+        let escalation_gate = OrchestrationGateRow {
+            id: new_id(),
+            run_id: run_id_owned.clone(),
+            milestone_id: None,
+            task_id: Some(tid.clone()),
+            gate_type: GateType::Escalation.as_str().to_owned(),
+            title: String::new(),
+            body: msg.clone(),
+            options_json: serde_json::to_string(&["retry", "skip", "abort"])
+                .unwrap_or_else(|_| "[]".to_owned()),
+            status: GateStatus::Pending.as_str().to_owned(),
+            decision: None,
+            resolved_by: None,
+            created_at: ts,
+            resolved_at: None,
+        };
+        let message = OrchestrationMessageRow {
+            id: new_id(),
+            run_id: run_id_owned,
+            seq: 0,
+            sender_dispatch_id: Some(disp_id.clone()),
+            sender_role: role_str,
+            recipient: "orchestrator".to_owned(),
+            kind: MessageKind::WorkerDone.as_str().to_owned(),
+            task_id: Some(tid),
+            dispatch_id: Some(disp_id.clone()),
+            reply_to_id: None,
+            body: msg.clone(),
+            delivered_at: Some(ts),
+            read_at: None,
+            created_at: ts,
+        };
+        let settled = store
+            .apply_orchestration_change(
+                &format!("teamwork:dispatch-start-fail:{disp_id}"),
+                orchestration::WORKER_DONE,
+                "",
+                OrchestrationChange::WorkerDone {
+                    dispatch_id: disp_id,
+                    expected_session_id: None,
+                    success: false,
+                    summary: None,
+                    error: Some(msg),
+                    escalation_gate: Some(escalation_gate),
+                    message: Some(message),
+                },
+                ts,
+            )
+            .map_err(store_error)?;
+        if let OrchestrationOutcome::Applied(receipt) = settled {
+            let detail: Value = serde_json::from_str(&receipt.detail).unwrap_or(Value::Null);
+            let tripped = detail["gate_id"].as_str().is_some();
+            let attempts = detail["attempt_count"].as_i64();
+            return Ok((tripped, attempts));
+        }
+        Ok((false, None))
     })
-    .await;
+    .await
+    .unwrap_or((false, None));
     if let Some(ws_id) = created_worker_ws_id {
         rollback_remove_workspace(state, ws_id).await;
     }
+    outcome
 }
 
 pub(super) async fn dispatch_list(

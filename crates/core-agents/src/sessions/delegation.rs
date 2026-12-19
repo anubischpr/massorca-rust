@@ -84,7 +84,7 @@ const MAX_QUOTED_RESULT: usize = 4 * 1024;
 const NOT_CARRIED_OVER: &str = "the child starts from the parent branch's last commit; uncommitted changes in the parent's worktree are not carried over";
 /// Instruction prepended to a read-only delegated child running under a bypass permission mode so read-only
 /// discipline is enforced without restricting network or tool execution.
-const READ_ONLY_DELEGATION_INSTRUCTION: &str = "[MassOrca read-only delegation: inspect and analyze only; do not modify, create, or delete workspace files, and do not run git write commands.]";
+pub const READ_ONLY_DELEGATION_INSTRUCTION: &str = "[MassOrca read-only delegation: inspect and analyze only; do not modify, create, or delete workspace files, and do not run git write commands.]";
 
 /// What the start result and the record of a writing child of a plain folder say (decision 0161).
 pub const FOLDER_CHILD_NOTE: &str = "This workspace has no Git, so the child works in this folder.";
@@ -510,6 +510,15 @@ impl Agents {
             None,
             read_only,
         )
+    }
+
+    /// Whether `session_id` currently runs at `PermissionTier::Bypass`.
+    pub fn session_is_bypass(&self, session_id: &str) -> bool {
+        let Some(reference) = self.store().get_agent_session(session_id).ok().flatten() else {
+            return false;
+        };
+        let reference_decl = self.declared_kind(&reference.kind).ok();
+        parent_effective_tier(&reference, reference_decl.as_ref()) == PermissionTier::Bypass
     }
 
     /// Checks whether `kind` is startable and has a usable account for `project_id`; returns `Ok(None)` when ineligible
