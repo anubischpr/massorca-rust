@@ -1372,6 +1372,10 @@ mod tests {
             cx.debug_bounds("model-picker-listing-reason").is_some(),
             "the reason is drawn under the agent whose listing failed"
         );
+        assert!(
+            cx.debug_bounds("model-star-0").is_some(),
+            "cached or declared models stay visible under the warning line"
+        );
     }
 
     #[gpui::test]
