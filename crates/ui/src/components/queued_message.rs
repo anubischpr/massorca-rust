@@ -1,5 +1,6 @@
 //! Queued messages: follow-up messages waiting for the agent or the host, shown as a dock above
-//! the composer (QueuedMessage.md, X-CH-03). Send now asks inline first, Edit swaps the text for
+//! the composer (QueuedMessage.md, X-CH-03). Send now asks inline first, saying what happens to the
+//! message, unless it reaches the running agent without stopping it. Edit swaps the text for
 //! an inline editor, and Remove reports upward so the owner can offer Undo. The queue itself
 //! belongs to the session; the dock only keeps the transient inline steps.
 
@@ -32,11 +33,40 @@ use crate::tokens::{
 /// The rows scroll inside the dock past this height (QueuedMessage.md, Several).
 const LIST_MAX_HEIGHT: f32 = 160.0;
 
+/// What Send now does with a queued message (decision 0263). It decides whether the dock asks first and what the
+/// question says, so the question never promises what does not happen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SendNowPath {
+    /// It reaches the running chat agent at once and the agent keeps working: sent without a question.
+    Live,
+    /// A chat agent that takes no message mid-turn gets it when its current turn ends, before the rest of the queue.
+    AfterTurn,
+    /// It is typed into the agent's terminal at once, while the agent works.
+    #[default]
+    Typed,
+}
+
+impl SendNowPath {
+    /// The question Send now asks, or `None` when it sends at once.
+    pub fn question(self) -> Option<&'static str> {
+        match self {
+            Self::Live => None,
+            Self::AfterTurn => Some(
+                "Send now? The agent reads it when its current turn ends, before the rest of the queue.",
+            ),
+            Self::Typed => {
+                Some("Send now? It is typed into the agent's terminal while the agent works.")
+            }
+        }
+    }
+}
+
 /// The queued-message dock: a list of waiting messages above the composer.
 pub struct QueuedMessages {
     items: Vec<QueuedItem>,
     view: QueueView,
     send_now_enabled: bool,
+    send_now_path: SendNowPath,
     editor: Option<Entity<TextArea>>,
     _editor_events: Option<Subscription>,
 }
@@ -47,6 +77,7 @@ impl fmt::Debug for QueuedMessages {
             .field("items", &self.items)
             .field("view", &self.view)
             .field("send_now_enabled", &self.send_now_enabled)
+            .field("send_now_path", &self.send_now_path)
             .finish_non_exhaustive()
     }
 }
@@ -65,6 +96,7 @@ impl QueuedMessages {
             items: Vec::new(),
             view: QueueView::default(),
             send_now_enabled: true,
+            send_now_path: SendNowPath::default(),
             editor: None,
             _editor_events: None,
         }
@@ -94,6 +126,27 @@ impl QueuedMessages {
     pub fn set_send_now_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.send_now_enabled = enabled;
         cx.notify();
+    }
+
+    /// What Send now does with a message of this session now; see [`SendNowPath`].
+    pub fn set_send_now_path(&mut self, path: SendNowPath, cx: &mut Context<Self>) {
+        if self.send_now_path != path {
+            self.send_now_path = path;
+            cx.notify();
+        }
+    }
+
+    pub fn send_now_path(&self) -> SendNowPath {
+        self.send_now_path
+    }
+
+    /// Send now on a row: sent at once when the message reaches the agent live, else the inline question first.
+    pub fn request_send_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.send_now_path.question().is_none() {
+            self.confirm_send_now(id, cx);
+        } else {
+            self.begin_confirm(id, cx);
+        }
     }
 
     fn send_now_allowed(&self, item: &QueuedItem) -> bool {
@@ -291,7 +344,7 @@ impl QueuedMessages {
                 "The session cannot run right now"
             })
             .on_click(move |_, cx| {
-                send_dock.update(cx, |this, cx| this.begin_confirm(id, cx));
+                send_dock.update(cx, |this, cx| this.request_send_now(id, cx));
             });
         let edit = IconButton::new(("queued-edit", id as usize), IconName::Pencil, "Edit")
             .size(ButtonSize::Compact)
@@ -302,9 +355,13 @@ impl QueuedMessages {
         actions.child(send).child(edit).child(remove)
     }
 
-    /// "Send now?" with Cancel (focused first) and Send now.
+    /// "Send now?", saying what happens to the message, with Cancel (focused first) and Send now.
     fn confirm(&self, id: u64, dock: Entity<Self>, cx: &mut Context<Self>) -> gpui::Div {
         let p = cx.theme().palette;
+        let question = self
+            .send_now_path
+            .question()
+            .unwrap_or("Send now? The agent gets it at once and keeps working.");
         let cancel_dock = dock.clone();
         let send_dock = dock;
         div()
@@ -317,7 +374,8 @@ impl QueuedMessages {
                 div()
                     .text_style(TYPE_BODY_SM)
                     .text_color(p.text.secondary)
-                    .child("Send now? The agent will stop what it is doing and read this."),
+                    .debug_selector(|| "queued-confirm-question".to_owned())
+                    .child(question),
             )
             .child(
                 div()
@@ -558,6 +616,54 @@ mod tests {
         assert!(events.borrow().is_empty(), "the first click only asks");
         dock.update(cx, |dock, cx| dock.confirm_send_now(7, cx));
         assert_eq!(*events.borrow(), vec![QueuedMessagesEvent::SendNow(7)]);
+    }
+
+    #[gpui::test]
+    fn send_now_sends_at_once_when_the_message_reaches_the_agent_live(cx: &mut TestAppContext) {
+        let (dock, cx) = cx.add_window_view(|_, _| QueuedMessages::new());
+        dock.update_in(cx, |dock, _, cx| {
+            dock.set_items(vec![busy(7)], cx);
+            dock.set_send_now_path(SendNowPath::Live, cx);
+        });
+        let events = record(&dock, cx);
+        dock.update(cx, |dock, cx| dock.request_send_now(7, cx));
+        assert_eq!(*events.borrow(), vec![QueuedMessagesEvent::SendNow(7)]);
+        assert!(
+            dock.read_with(cx, |dock, _| dock.view().step().is_none()),
+            "no question"
+        );
+    }
+
+    #[gpui::test]
+    fn send_now_asks_with_what_happens_on_paths_that_are_not_live(cx: &mut TestAppContext) {
+        assert!(
+            SendNowPath::AfterTurn
+                .question()
+                .is_some_and(|text| text.contains("current turn ends"))
+        );
+        assert!(
+            SendNowPath::Typed
+                .question()
+                .is_some_and(|text| text.contains("terminal"))
+        );
+        for path in [SendNowPath::AfterTurn, SendNowPath::Typed] {
+            assert!(
+                !path.question().unwrap_or_default().contains("stop"),
+                "no path stops the agent: {path:?}"
+            );
+        }
+        let (dock, cx) = cx.add_window_view(|_, _| QueuedMessages::new());
+        dock.update_in(cx, |dock, _, cx| {
+            dock.set_items(vec![busy(4)], cx);
+            dock.set_send_now_path(SendNowPath::AfterTurn, cx);
+        });
+        let events = record(&dock, cx);
+        dock.update(cx, |dock, cx| dock.request_send_now(4, cx));
+        assert!(events.borrow().is_empty(), "the first click only asks");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("queued-confirm-question").is_some());
+        dock.update(cx, |dock, cx| dock.confirm_send_now(4, cx));
+        assert_eq!(*events.borrow(), vec![QueuedMessagesEvent::SendNow(4)]);
     }
 
     #[gpui::test]
