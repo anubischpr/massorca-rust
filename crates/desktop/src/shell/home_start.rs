@@ -2,27 +2,32 @@
 //! the host, project and branch, and the start composer with its agent pick and access chip. Send creates a
 //! workspace in the project, named from the prompt, then starts the agent in it.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, Subscription, WeakEntity, Window, div, px};
+use gpui::{
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Pixels, Point,
+    Role, Subscription, WeakEntity, Window, div, point, px, size,
+};
 use massorca_protocol::codes;
 use massorca_protocol::methods::git::branch::GitBranch;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_ui::components::composer::Composer;
-use massorca_ui::components::menu::{MenuEntry, MenuItem};
+use massorca_ui::components::menu::{MenuEntry, MenuItem, SUBMENU_HOVER_DELAY_MS};
 use massorca_ui::components::popover::{
-    OverlayLayer, Popover, PopoverPlacement, PopoverVariant, PopoverWidth,
+    BODY_MAX_HEIGHT, OverlayLayer, Popover, PopoverPlacement, PopoverVariant, PopoverWidth,
 };
 use massorca_ui::components::rose_logo::rose_logo;
 use massorca_ui::components::switch::Switch;
-use massorca_ui::components::text_field::{TextField, TextFieldEvent};
+use massorca_ui::components::text_field::{self, TextField, TextFieldEvent};
 use massorca_ui::components::tooltip::TooltipTrigger;
-use massorca_ui::style::{StateFill, Surface};
+use massorca_ui::style::{FocusRing, StateFill, Surface};
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_2, SPACE_3, SPACE_6,
-    TYPE_BODY, TYPE_CAPTION, TYPE_HEADING,
+    LAYOUT_CONVERSATION_READING, RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_6, TYPE_BODY, TYPE_CAPTION, TYPE_HEADING, TYPE_LABEL, TYPE_OVERLINE,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
@@ -31,9 +36,10 @@ use super::start_page::{profile_banner, project_title_link, refuse_send, startin
 use super::start_placement::{host_pill, off_pill, pill, pill_focus, pill_with, placement_card};
 use super::workspace_dialogs::{MenuTarget, ProjectMenuChoice, project_menu};
 use crate::model::home_start::{
-    BranchPill, CHOOSE_A_PROJECT, FOLDER_NO_GIT_REASON, HOME_START, IN_PLACE_NOTE,
-    NEW_WORKTREE_REASON, NO_PROJECT_NEEDS_SERVICE, NO_WORKTREE_REASON, NameOffers,
-    WorkspaceDetails, branch_pill, create_params, folder_start_workspace, home_choice,
+    ADDITIONAL_SETTINGS_TITLE, BRANCHES_SECTION_LABEL, BranchPill, CHOOSE_A_PROJECT,
+    FOLDER_NO_GIT_REASON, HOME_START, IN_PLACE_NOTE, NEW_WORKTREE_REASON, NO_PROJECT_NEEDS_SERVICE,
+    NO_WORKTREE_REASON, NameOffers, WorkspaceDetails, branch_pill, branch_row_value,
+    branch_search_placeholder, create_params, folder_start_workspace, home_choice,
     home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
     no_project_start_params, worktree_location_hint,
 };
@@ -45,11 +51,52 @@ use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
 use crate::service::create_for_start;
 use crate::service::{Refusal, StoreUpdate};
 
-/// One local branch shown in the Home start branch popover.
+/// One local branch shown in the Home start branch submenu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BranchOption {
     pub name: String,
     pub in_use: bool,
+    pub secondary: Option<String>,
+}
+
+/// Painted bounds of the branch submenu's pinned header and scrolling body, so clicks inside the
+/// submenu are not treated as outside clicks by the first-level settings popover.
+#[derive(Clone, Debug, Default)]
+struct SubmenuBounds {
+    pinned: Rc<Cell<Option<Bounds<Pixels>>>>,
+    body: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl SubmenuBounds {
+    fn clear(&self) {
+        self.pinned.set(None);
+        self.body.set(None);
+    }
+
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        submenu_panel_bounds(self.pinned.get(), self.body.get())
+            .is_some_and(|bounds| bounds.contains(&position))
+    }
+}
+
+/// Outer bounds of the submenu popover panel reconstructed from its pinned header and body.
+fn submenu_panel_bounds(
+    pinned: Option<Bounds<Pixels>>,
+    body: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let pinned = pinned?;
+    let pad = px(SPACE_3 + 1.0);
+    let body_height = body
+        .map(|bounds| bounds.size.height.min(px(BODY_MAX_HEIGHT)))
+        .unwrap_or_else(|| px(0.));
+    let left = pinned.origin.x - pad;
+    let top = pinned.origin.y - pad;
+    let width = pinned.size.width + pad * 2.0;
+    let height = pinned.size.height + px(SPACE_2) + body_height + pad * 2.0;
+    Some(Bounds {
+        origin: point(left, top),
+        size: size(width, height),
+    })
 }
 
 /// What the page draws, gathered by the shell for one frame.
@@ -81,11 +128,14 @@ pub(super) struct HomeFrame {
     pub in_place_offered: bool,
 }
 
-/// The branch popover of the start page with no workspace (D-AG-01): whether it is open, the base the person picked,
-/// and the search over the project's branches. Kept on the shell so a search survives redraws.
+/// The branch settings menu and its branch submenu on the start page with no workspace (D-AG-01):
+/// whether each panel is open, the branch picked, and the search over the project's branches. Kept
+/// on the shell so choices and search survive redraws.
 #[derive(Clone, Debug)]
 pub(super) struct HomeDetails {
     pub branch_menu: bool,
+    /// Whether the Branch submenu beside the first-level settings menu is open.
+    pub branch_submenu: bool,
     /// The branch the new worktree starts from, once picked; `None` takes the project's base.
     pub base: Option<String>,
     /// The existing local branch to check out (`existing_branch: true`), once picked.
@@ -97,28 +147,68 @@ pub(super) struct HomeDetails {
     /// The branches a workspace of the project listed, with the project they belong to.
     pub listed: Option<(String, Vec<GitBranch>)>,
     pub search: Entity<TextField>,
-    /// Redraws the popover as the search changes.
+    /// The placeholder currently installed on `search`.
+    search_placeholder: String,
+    /// Set when the project changed so `search` is rebuilt empty for the new project.
+    search_dirty: bool,
+    /// Focus handle of the branch pill in the placement card; Escape returns focus here.
+    pub pill_focus: FocusHandle,
+    /// Focus handle of the first-level menu panel (used when `New worktree` is off).
+    pub menu_focus: FocusHandle,
+    /// Focus handle of the Branch row inside the first-level menu; submenu Escape/Left return here.
+    pub branch_row_focus: FocusHandle,
+    /// Cancels a pending hover-open timer on the Branch row when the pointer leaves or closes.
+    hover_token: Rc<Cell<u64>>,
+    /// Painted bounds of the submenu panel so clicks inside it never dismiss the outer menu.
+    submenu_bounds: SubmenuBounds,
+    /// Redraws the submenu as the search changes.
     _search_events: Rc<Subscription>,
 }
 
+fn build_branch_search(
+    placeholder: String,
+    initial_text: &str,
+    cx: &mut Context<Shell>,
+) -> (Entity<TextField>, Rc<Subscription>) {
+    let search = cx.new(|cx| {
+        TextField::new(cx)
+            .placeholder(placeholder)
+            .leading_icon(IconName::Search)
+            .clearable()
+            .clear_when_filled()
+            .search()
+            .with_text(initial_text)
+    });
+    let events = cx.subscribe(&search, |_, _, event: &TextFieldEvent, cx| {
+        if matches!(event, TextFieldEvent::Changed) {
+            cx.notify();
+        }
+    });
+    (search, Rc::new(events))
+}
+
 impl HomeDetails {
-    /// The popover starts closed, with no base picked and an empty search.
+    /// Both panels start closed, with no base picked and an empty search.
     pub(super) fn new(cx: &mut Context<Shell>) -> Self {
-        let search = cx.new(|cx| TextField::new(cx).placeholder("Search branches").pill());
-        let events = cx.subscribe(&search, |_, _, event: &TextFieldEvent, cx| {
-            if matches!(event, TextFieldEvent::Changed) {
-                cx.notify();
-            }
-        });
+        let placeholder = branch_search_placeholder(None);
+        let (search, events) = build_branch_search(placeholder.clone(), "", cx);
         Self {
             branch_menu: false,
+            branch_submenu: false,
             base: None,
             existing: None,
             existing_branch: false,
             new_worktree: true,
             listed: None,
             search,
-            _search_events: Rc::new(events),
+            search_placeholder: placeholder,
+            search_dirty: false,
+            pill_focus: cx.focus_handle().tab_stop(true),
+            menu_focus: cx.focus_handle(),
+            branch_row_focus: cx.focus_handle().tab_stop(true),
+            hover_token: Rc::new(Cell::new(0)),
+            submenu_bounds: SubmenuBounds::default(),
+            _search_events: events,
         }
     }
 
@@ -127,10 +217,55 @@ impl HomeDetails {
         self.base = None;
         self.existing = None;
         self.existing_branch = false;
+        self.branch_submenu = false;
+        self.search_dirty = true;
+        self.cancel_hover();
+        self.submenu_bounds.clear();
+    }
+
+    /// Keeps the submenu search placeholder aligned with the active project name.
+    pub(super) fn sync_search(
+        &mut self,
+        project_name: Option<&str>,
+        no_project: bool,
+        cx: &mut Context<Shell>,
+    ) {
+        let wanted = branch_search_placeholder((!no_project).then_some(project_name).flatten());
+        if !self.search_dirty && self.search_placeholder == wanted {
+            return;
+        }
+        let preserved = if self.search_dirty {
+            String::new()
+        } else {
+            self.search.read(cx).text().to_owned()
+        };
+        let (search, events) = build_branch_search(wanted.clone(), &preserved, cx);
+        self.search = search;
+        self._search_events = events;
+        self.search_placeholder = wanted;
+        self.search_dirty = false;
+    }
+
+    /// The placeholder currently configured on the branch search field.
+    #[cfg(test)]
+    pub(super) fn search_placeholder(&self) -> &str {
+        &self.search_placeholder
+    }
+
+    /// Advances the hover token so any pending submenu hover-open timer is ignored.
+    fn cancel_hover(&self) {
+        self.hover_token.set(self.hover_token.get().wrapping_add(1));
+    }
+
+    /// Starts a new hover intent and returns its token.
+    fn next_hover_token(&self) -> u64 {
+        let next = self.hover_token.get().wrapping_add(1);
+        self.hover_token.set(next);
+        next
     }
 
     /// What Send reads from the popover: the base or existing branch picked. The name comes from the prompt.
-    fn values(&self) -> WorkspaceDetails {
+    pub(super) fn values(&self) -> WorkspaceDetails {
         let base = if self.existing_branch {
             self.existing.clone()
         } else {
@@ -254,8 +389,9 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
     };
     let branch = {
         let shell = frame.shell.clone();
+        let key_shell = frame.shell.clone();
         let off = frame.no_project || frame.folder;
-        let focus = pill_focus("home-start-branch", window, cx);
+        let focus = frame.details.pill_focus.clone();
         let trigger = if off {
             // Off with "No project" or a folder: the pill names why on hover and on keyboard focus.
             let reason = if frame.folder {
@@ -270,7 +406,7 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
                 Some(labels.detail),
                 reason,
                 &theme,
-                focus,
+                focus.clone(),
             )
             .into_any_element()
         } else {
@@ -281,25 +417,38 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
                 Some(labels.detail),
                 true,
                 &theme,
-                focus,
+                focus.clone(),
             )
             .on_click(move |_, _, cx| {
                 let _ = shell.update(cx, |shell, cx| shell.toggle_branch_menu(cx));
             })
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    let _ = key_shell.update(cx, |shell, cx| shell.toggle_branch_menu(cx));
+                }
+            })
             .into_any_element()
         };
-        let (pinned, body) = branch_popover(&frame, &theme, cx);
+        let initial_focus = if frame.details.new_worktree {
+            frame.details.branch_row_focus.clone()
+        } else {
+            frame.details.menu_focus.clone()
+        };
+        let menu = branch_settings_menu(&frame, &theme, cx);
         let dismiss = frame.shell.clone();
         Popover::new("home-start-branch-menu", trigger)
             .open(frame.details.branch_menu && !off)
             .variant(PopoverVariant::Form)
-            .width(PopoverWidth::Medium)
+            .width(PopoverWidth::Small)
             .placement(PopoverPlacement::Below)
             .layer(OverlayLayer::Dialog)
-            .pinned(pinned)
-            .child(body)
-            .on_dismiss(move |_, cx| {
-                let _ = dismiss.update(cx, |shell, cx| shell.close_branch_menu(cx));
+            .trigger_focus(focus)
+            .initial_focus(initial_focus)
+            .child(menu)
+            .on_dismiss(move |window, cx| {
+                let pointer = window.mouse_position();
+                let _ = dismiss.update(cx, |shell, cx| shell.dismiss_branch_menu(pointer, cx));
             })
     };
     let placement = placement_card(host, project, branch, &theme);
@@ -343,40 +492,20 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
         .into_any_element()
 }
 
-/// The branch popover (D-AG-01): its switches, captions and search stay pinned while only the branch list scrolls.
-fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> (AnyElement, AnyElement) {
-    let (details, branches) = (&frame.details, frame.branches.as_slice());
-    let project_base = frame.project_base.as_deref();
+/// The first-level "Additional settings" menu (D-AG-01): compact switches, secondary worktree note,
+/// and the "Branch" row that anchors the searchable branch submenu beside it.
+fn branch_settings_menu(frame: &HomeFrame, theme: &Theme, cx: &App) -> AnyElement {
+    let details = &frame.details;
     let (shell, in_place_offered) = (frame.shell.clone(), frame.in_place_offered);
     let location = frame
         .workspaces_root
         .as_deref()
         .and_then(worktree_location_hint);
     let p = &theme.palette;
-    let query = details.search.read(cx).text().to_lowercase();
     let existing_mode = details.existing_branch;
-    let picked = if existing_mode {
-        details.existing.clone()
-    } else {
-        details
-            .base
-            .clone()
-            .or_else(|| project_base.map(str::to_owned))
-    };
-    let current = if existing_mode {
-        picked
-            .as_deref()
-            .map(|branch| format!("Branch: {branch}"))
-            .unwrap_or_else(|| "Choose an existing local branch.".to_owned())
-    } else {
-        format!(
-            "Branch: {}",
-            picked
-                .clone()
-                .unwrap_or_else(|| "the default branch".to_owned())
-        )
-    };
     let in_place = !details.new_worktree;
+    let submenu_open = details.branch_menu && details.branch_submenu && !in_place;
+
     let switch_shell = shell.clone();
     let switch = Switch::new("home-start-new-worktree", details.new_worktree)
         .label("New worktree")
@@ -395,80 +524,53 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> (AnyElement, An
         )
         .into_any_element()
     };
+
     let existing_shell = shell.clone();
     let existing_switch = Switch::new("home-start-existing-branch", existing_mode)
         .label("Use existing branch")
         .on_change(move |on, _, cx| {
             let _ = existing_shell.update(cx, |shell, cx| shell.set_home_existing_mode(on, cx));
         });
-    let filtered: Vec<&BranchOption> = branches
-        .iter()
-        .filter(|branch| query.is_empty() || branch.name.to_lowercase().contains(&query))
-        .collect();
-    let rows = filtered.iter().enumerate().map(|(index, option)| {
-        let shell = shell.clone();
-        let value = option.name.clone();
-        let chosen = picked.as_deref() == Some(option.name.as_str());
-        let row = format!("home-start-branch-row-{index}");
-        let base_row = div()
-            .id(row.clone())
-            .debug_selector(move || row.clone())
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(SIZE_CONTROL_DEFAULT))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_MD))
-            .text_style(TYPE_BODY);
-        if option.in_use {
-            base_row
-                .text_color(p.text.disabled)
-                .child(option.name.clone())
-                .child(
-                    div()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.tertiary)
-                        .child("checked out"),
-                )
-        } else {
-            base_row
-                .text_color(p.text.primary)
-                .state_fills(theme, Surface::Overlay)
-                .child(option.name.clone())
-                .when(chosen, |row| {
-                    row.child(
-                        Icon::new(IconName::Check)
-                            .size(IconSize::Small)
-                            .color(p.accent.fg),
-                    )
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = shell.update(cx, |shell, cx| {
-                        if existing_mode {
-                            shell.set_home_existing_branch(Some(value.clone()), cx);
-                        } else {
-                            shell.set_home_base(Some(value.clone()), cx);
-                        }
-                    });
-                })
-        }
-    });
-    let empty_existing = existing_mode && filtered.is_empty();
-    let pinned = div()
+
+    let branch_item = branch_submenu_trigger(frame, submenu_open, theme, cx);
+
+    let key_shell = shell.clone();
+    let branch_row_focus = details.branch_row_focus.clone();
+    div()
         .debug_selector(|| "home-start-branch-popover".to_owned())
+        .track_focus(&details.menu_focus)
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(SPACE_3))
+        .gap(px(SPACE_2))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !submenu_open {
+                return;
+            }
+            if matches!(event.keystroke.key.as_str(), "escape" | "left") {
+                cx.stop_propagation();
+                window.focus(&branch_row_focus, cx);
+                let _ = key_shell.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+            }
+        })
+        .child(
+            div()
+                .debug_selector(|| "home-start-branch-menu-title".to_owned())
+                .px(px(SPACE_1))
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.secondary)
+                .child(ADDITIONAL_SETTINGS_TITLE),
+        )
         .child(
             div()
                 .debug_selector(|| "home-start-new-worktree".to_owned())
+                .px(px(SPACE_1))
                 .child(switch),
         )
         .when(in_place, |column| {
             column.child(
                 div()
+                    .px(px(SPACE_1))
                     .text_style(TYPE_CAPTION)
                     .text_color(p.text.secondary)
                     .child(IN_PLACE_NOTE),
@@ -479,44 +581,350 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> (AnyElement, An
                 .child(
                     div()
                         .debug_selector(|| "home-start-existing-branch".to_owned())
+                        .px(px(SPACE_1))
                         .child(existing_switch),
                 )
-                .child(
-                    div()
-                        .text_style(TYPE_CAPTION)
-                        .text_color(p.text.secondary)
-                        .child(current),
-                )
+                .child(branch_item)
                 .when_some(location, |column, hint| {
                     column.child(
                         div()
+                            .px(px(SPACE_1))
                             .text_style(TYPE_CAPTION)
                             .text_color(p.text.secondary)
                             .child(hint),
                     )
                 })
-                .child(details.search.clone())
         })
-        .into_any_element();
-    let body = if in_place {
-        div().into_any_element()
+        .into_any_element()
+}
+
+/// The "Branch" row inside the first-level settings menu, anchored to the searchable branch submenu
+/// beside it. Hovering, clicking, or pressing Right or Enter opens the submenu.
+fn branch_submenu_trigger(
+    frame: &HomeFrame,
+    submenu_open: bool,
+    theme: &Theme,
+    cx: &App,
+) -> AnyElement {
+    let details = &frame.details;
+    let p = &theme.palette;
+    let value = branch_row_value(&details.values(), frame.project_base.as_deref());
+    let branch_focus = details.branch_row_focus.clone();
+    let click_shell = frame.shell.clone();
+    let key_shell = frame.shell.clone();
+    let hover_shell = frame.shell.clone();
+    let hover_details = details.clone();
+    let fills = Surface::Overlay.fills(theme);
+
+    let mut row = div()
+        .id("home-start-branch-item")
+        .debug_selector(|| "home-start-branch-item".to_owned())
+        .role(Role::MenuItem)
+        .aria_label(format!("Branch {value}"))
+        .aria_expanded(submenu_open)
+        .track_focus(&branch_focus)
+        .focus_ring(theme)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_2))
+        .w_full()
+        .h(px(SIZE_CONTROL_DEFAULT))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .child(
+            Icon::new(IconName::GitBranch)
+                .size(IconSize::Small)
+                .color(p.text.secondary),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_style(TYPE_BODY)
+                .text_color(p.text.primary)
+                .child("Branch"),
+        )
+        .child(
+            div()
+                .debug_selector(|| "home-start-branch-item-value".to_owned())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_style(TYPE_CAPTION)
+                .text_color(p.text.secondary)
+                .child(value),
+        )
+        .child(
+            Icon::new(IconName::ChevronRight)
+                .size(IconSize::XSmall)
+                .color(p.text.secondary),
+        )
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = click_shell.update(cx, |shell, cx| shell.open_branch_submenu(cx));
+        })
+        .on_hover(move |hovered: &bool, _, cx| {
+            if *hovered {
+                let token = hover_details.next_hover_token();
+                let check = hover_details.hover_token.clone();
+                let shell = hover_shell.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(SUBMENU_HOVER_DELAY_MS))
+                        .await;
+                    if check.get() != token {
+                        return;
+                    }
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.home_details.branch_menu && !shell.home_details.branch_submenu {
+                            shell.open_branch_submenu(cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                hover_details.cancel_hover();
+            }
+        })
+        .on_key_down(
+            move |event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
+                "right" | "enter" | "space" => {
+                    cx.stop_propagation();
+                    let _ = key_shell.update(cx, |shell, cx| shell.open_branch_submenu(cx));
+                }
+                "left" if submenu_open => {
+                    cx.stop_propagation();
+                    let _ = key_shell.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+                }
+                _ => {}
+            },
+        );
+    row = if submenu_open {
+        row.bg(fills.selected)
     } else {
-        div()
-            .debug_selector(|| "home-start-branch-list".to_owned())
+        row.state_fills(theme, Surface::Overlay)
+    };
+
+    let (pinned, body) = branch_submenu_content(frame, theme, cx);
+    let search_focus = details.search.read(cx).focus_handle(cx);
+    let dismiss = frame.shell.clone();
+    Popover::new("home-start-branch-submenu", row)
+        .open(submenu_open)
+        .variant(PopoverVariant::Picker)
+        .width(PopoverWidth::Medium)
+        .placement(PopoverPlacement::Right)
+        .layer(OverlayLayer::Dialog)
+        .trigger_focus(branch_focus)
+        .initial_focus(search_focus)
+        .pinned(pinned)
+        .child(body)
+        .on_dismiss(move |_, cx| {
+            let _ = dismiss.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+        })
+        .into_any_element()
+}
+
+/// The searchable branch submenu: its search field and "Branches" heading stay pinned while only
+/// the branch list scrolls.
+fn branch_submenu_content(frame: &HomeFrame, theme: &Theme, cx: &App) -> (AnyElement, AnyElement) {
+    let (details, branches) = (&frame.details, frame.branches.as_slice());
+    let project_base = frame.project_base.as_deref();
+    let shell = frame.shell.clone();
+    let p = &theme.palette;
+    let query = details.search.read(cx).text().to_lowercase();
+    let existing_mode = details.existing_branch;
+    let picked = if existing_mode {
+        details.existing.clone()
+    } else {
+        details
+            .base
+            .clone()
+            .or_else(|| project_base.map(str::to_owned))
+    };
+    let filtered: Vec<&BranchOption> = branches
+        .iter()
+        .filter(|branch| query.is_empty() || branch.name.to_lowercase().contains(&query))
+        .collect();
+    let rows = filtered.iter().enumerate().map(|(index, option)| {
+        let shell = shell.clone();
+        let branch_focus = details.branch_row_focus.clone();
+        let value = option.name.clone();
+        let chosen = picked.as_deref() == Some(option.name.as_str());
+        let row = format!("home-start-branch-row-{index}");
+        let icon_color = if option.in_use {
+            p.text.disabled
+        } else {
+            p.text.secondary
+        };
+        let name_color = if option.in_use {
+            p.text.disabled
+        } else {
+            p.text.primary
+        };
+        let label = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .when(empty_existing, |list| {
-                list.child(
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_style(TYPE_BODY)
+                    .text_color(name_color)
+                    .child(option.name.clone()),
+            )
+            .when_some(option.secondary.clone(), |col, secondary| {
+                col.child(
                     div()
-                        .px(px(SPACE_2))
+                        .min_w_0()
+                        .truncate()
                         .text_style(TYPE_CAPTION)
                         .text_color(p.text.tertiary)
-                        .child("No local branches found."),
+                        .child(secondary),
                 )
-            })
-            .children(rows)
-            .into_any_element()
+            });
+        let base_row = div()
+            .id(row.clone())
+            .debug_selector(move || row.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(SPACE_2))
+            .w_full()
+            .min_h(px(SIZE_CONTROL_DEFAULT))
+            .px(px(SPACE_2))
+            .py(px(SPACE_1))
+            .rounded(px(RADIUS_MD))
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size(IconSize::Small)
+                    .color(icon_color),
+            )
+            .child(label);
+        if option.in_use {
+            base_row
+        } else {
+            base_row
+                .cursor_pointer()
+                .state_fills(theme, Surface::Overlay)
+                .when(chosen, |row| {
+                    row.child(
+                        Icon::new(IconName::Check)
+                            .size(IconSize::Small)
+                            .color(p.accent.fg),
+                    )
+                })
+                .on_click(move |_, window, cx| {
+                    window.focus(&branch_focus, cx);
+                    let _ = shell.update(cx, |shell, cx| {
+                        if existing_mode {
+                            shell.set_home_existing_branch(Some(value.clone()), cx);
+                        } else {
+                            shell.set_home_base(Some(value.clone()), cx);
+                        }
+                    });
+                })
+        }
+    });
+
+    let empty_list = filtered.is_empty();
+    let empty_message = if query.is_empty() {
+        "No local branches found."
+    } else {
+        "No matching branches."
     };
+
+    let pinned_cell = details.submenu_bounds.pinned.clone();
+    let left_search = details.search.clone();
+    let left_shell = shell.clone();
+    let left_focus = details.branch_row_focus.clone();
+    let action_search = details.search.clone();
+    let action_shell = shell.clone();
+    let action_focus = details.branch_row_focus.clone();
+    let pinned = div()
+        .w_full()
+        .on_children_prepainted(move |children, _, _| {
+            pinned_cell.set(children.first().copied());
+        })
+        .child(
+            div()
+                .debug_selector(|| "home-start-branch-submenu".to_owned())
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .capture_action(move |_: &text_field::MoveLeft, window, cx| {
+                    if action_search.read(cx).text().is_empty() {
+                        cx.stop_propagation();
+                        window.focus(&action_focus, cx);
+                        let _ = action_shell.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+                    }
+                })
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "left"
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.platform
+                        && !mods.shift
+                        && left_search.read(cx).text().is_empty()
+                    {
+                        cx.stop_propagation();
+                        window.focus(&left_focus, cx);
+                        let _ = left_shell.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+                    }
+                })
+                .child(details.search.clone())
+                .child(
+                    div()
+                        .debug_selector(|| "home-start-branch-submenu-label".to_owned())
+                        .px(px(SPACE_2))
+                        .text_style(TYPE_OVERLINE)
+                        .text_color(p.text.tertiary)
+                        .child(BRANCHES_SECTION_LABEL),
+                ),
+        )
+        .into_any_element();
+
+    let body_cell = details.submenu_bounds.body.clone();
+    let body_left_shell = shell.clone();
+    let body_left_focus = details.branch_row_focus.clone();
+    let body = div()
+        .w_full()
+        .on_children_prepainted(move |children, _, _| {
+            body_cell.set(children.first().copied());
+        })
+        .child(
+            div()
+                .debug_selector(|| "home-start-branch-list".to_owned())
+                .w_full()
+                .flex()
+                .flex_col()
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "left" {
+                        cx.stop_propagation();
+                        window.focus(&body_left_focus, cx);
+                        let _ =
+                            body_left_shell.update(cx, |shell, cx| shell.close_branch_submenu(cx));
+                    }
+                })
+                .when(empty_list, |list| {
+                    list.child(
+                        div()
+                            .px(px(SPACE_2))
+                            .py(px(SPACE_1))
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(empty_message),
+                    )
+                })
+                .children(rows),
+        )
+        .into_any_element();
+
     (pinned, body)
 }
 
@@ -545,6 +953,9 @@ impl Shell {
         }
         self.home_project = Some(next);
         self.home_details.branch_menu = false;
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
         self.open_create_start(window, cx);
     }
 
@@ -572,18 +983,52 @@ impl Shell {
         }
     }
 
-    /// Opens or closes the branch pill's menu. It starts closed.
+    /// Opens or closes the branch pill's first-level settings menu. It starts closed.
     pub(super) fn toggle_branch_menu(&mut self, cx: &mut Context<Self>) {
         self.home_details.branch_menu = !self.home_details.branch_menu;
-        if self.home_details.branch_menu {
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
+        cx.notify();
+    }
+
+    /// Closes the branch pill's menu on outside click or Escape, ignoring clicks that landed inside
+    /// the open Branch submenu beside it.
+    pub(super) fn dismiss_branch_menu(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.home_details.branch_submenu && self.home_details.submenu_bounds.contains(pointer) {
+            return;
+        }
+        self.close_branch_menu(cx);
+    }
+
+    /// Closes both the branch settings menu and its submenu.
+    pub(super) fn close_branch_menu(&mut self, cx: &mut Context<Self>) {
+        self.home_details.branch_menu = false;
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
+        cx.notify();
+    }
+
+    /// Opens the searchable Branch submenu beside the first-level settings menu and loads branches.
+    pub(super) fn open_branch_submenu(&mut self, cx: &mut Context<Self>) {
+        if !self.home_details.branch_menu || !self.home_details.new_worktree {
+            return;
+        }
+        self.home_details.cancel_hover();
+        let was_open = self.home_details.branch_submenu;
+        self.home_details.branch_submenu = true;
+        if !was_open {
             self.list_home_branches(cx);
         }
         cx.notify();
     }
 
-    /// Closes the branch pill's menu on a click outside it or Escape.
-    pub(super) fn close_branch_menu(&mut self, cx: &mut Context<Self>) {
-        self.home_details.branch_menu = false;
+    /// Closes only the Branch submenu, leaving the first-level settings menu open.
+    pub(super) fn close_branch_submenu(&mut self, cx: &mut Context<Self>) {
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
         cx.notify();
     }
 
@@ -643,9 +1088,18 @@ impl Shell {
         if self.home_details.existing_branch {
             return listed
                 .iter()
-                .map(|branch| BranchOption {
-                    name: branch.name.clone(),
-                    in_use: branch.current || branch.checked_out_elsewhere,
+                .map(|branch| {
+                    let in_use = branch.current || branch.checked_out_elsewhere;
+                    let secondary = if in_use {
+                        Some("checked out".to_owned())
+                    } else {
+                        branch.upstream.clone()
+                    };
+                    BranchOption {
+                        name: branch.name.clone(),
+                        in_use,
+                        secondary,
+                    }
                 })
                 .collect();
         }
@@ -653,6 +1107,7 @@ impl Shell {
             .map(|name| BranchOption {
                 name: name.to_owned(),
                 in_use: false,
+                secondary: Some("default".to_owned()),
             })
             .into_iter()
             .collect();
@@ -661,21 +1116,24 @@ impl Shell {
                 branches.push(BranchOption {
                     name: branch.name.clone(),
                     in_use: false,
+                    secondary: branch.upstream.clone(),
                 });
             }
         }
         branches
     }
 
-    /// Picks the branch the new worktree starts from and closes the popover; `None` takes the project's base.
+    /// Picks the branch the new worktree starts from and closes only the submenu; `None` takes the project's base.
     pub(super) fn set_home_base(&mut self, base: Option<String>, cx: &mut Context<Self>) {
         self.home_details.base = base;
         self.home_details.existing_branch = false;
-        self.home_details.branch_menu = false;
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
         cx.notify();
     }
 
-    /// Picks an existing local branch to check out in a new worktree and closes the popover.
+    /// Picks an existing local branch to check out in a new worktree and closes only the submenu.
     pub(super) fn set_home_existing_branch(
         &mut self,
         branch: Option<String>,
@@ -683,11 +1141,13 @@ impl Shell {
     ) {
         self.home_details.existing = branch;
         self.home_details.existing_branch = true;
-        self.home_details.branch_menu = false;
+        self.home_details.branch_submenu = false;
+        self.home_details.cancel_hover();
+        self.home_details.submenu_bounds.clear();
         cx.notify();
     }
 
-    /// Toggles "Use existing branch" inside the popover and refreshes local branches when opening existing mode.
+    /// Toggles "Use existing branch" inside the settings menu and refreshes local branches when opening existing mode.
     pub(super) fn set_home_existing_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.home_details.existing_branch = on;
         if on {
@@ -696,9 +1156,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// Turns the "New worktree" switch on or off, and keeps the popover open: off, Send registers the project's checkout.
+    /// Turns the "New worktree" switch on or off, keeping the settings menu open; off, Send registers the project's checkout.
     pub(super) fn set_new_worktree(&mut self, on: bool, cx: &mut Context<Self>) {
         self.home_details.new_worktree = on;
+        if !on {
+            self.home_details.branch_submenu = false;
+            self.home_details.cancel_hover();
+            self.home_details.submenu_bounds.clear();
+        }
         cx.notify();
     }
 
@@ -731,6 +1196,8 @@ impl Shell {
                 None => (None, None, None, None, false, false),
             }
         };
+        self.home_details
+            .sync_search(project.as_deref(), no_project, cx);
         let branches = self.home_branch_list(project_base.as_deref(), cx);
         let starting = self
             .start_pending
