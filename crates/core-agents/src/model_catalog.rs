@@ -1610,10 +1610,12 @@ impl Agents {
         Ok(Some((id, home)))
     }
 
-    /// How long the listing of `discover` may run: an on-demand `pi-table` listing gets the longer limit (decision 0166,
-    /// amendment), every other listing the normal one.
+    /// How long the listing of `discover` may run: a kind's own `timeout_ms` when declared, else the longer on-demand
+    /// limit for `pi-table` (decision 0166, amendment), else the normal listing limit.
     fn timeout_for(&self, discover: &DiscoverDecl) -> Duration {
-        if discover.format == ListingFormat::PiTable {
+        if let Some(timeout_ms) = discover.timeout_ms {
+            Duration::from_millis(timeout_ms)
+        } else if discover.format == ListingFormat::PiTable {
             self.on_demand_listing_timeout()
         } else {
             self.listing_timeout()
@@ -3440,5 +3442,257 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["override-model"]
         );
+    }
+
+    fn write_delayed_listing_script(
+        dir: &Path,
+        stem: &str,
+        delay_secs: u64,
+        model_id: &str,
+        model_label: &str,
+    ) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.cmd"));
+            let delay = if delay_secs > 0 {
+                format!("ping -n {} 127.0.0.1 >nul\r\n", delay_secs + 1)
+            } else {
+                String::new()
+            };
+            let body = format!("@echo off\r\n{delay}echo {model_id}\t{model_label}\r\n");
+            std::fs::write(&path, body).expect("write delayed listing script");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(stem);
+            let delay = if delay_secs > 0 {
+                format!("sleep {delay_secs}\n")
+            } else {
+                String::new()
+            };
+            let body =
+                format!("#!/bin/sh\n{delay}printf '%s\\t%s\\n' '{model_id}' '{model_label}'\n");
+            std::fs::write(&path, body).expect("write delayed listing script");
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    fn test_search_env(bin_dir: &Path) -> crate::resolve::SearchEnv {
+        crate::resolve::SearchEnv {
+            path: Some(bin_dir.as_os_str().to_os_string()),
+            pathext: cfg!(windows).then(|| ".COM;.EXE;.BAT;.CMD".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_slow_listing_within_the_kind_timeout_budget_succeeds() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct TimedKinds;
+        impl KindPackages for TimedKinds {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![
+                    PackageKind {
+                        kind_id: "slow-allowed".to_owned(),
+                        package_id: "ext.slow-allowed".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "slow-allowed",
+                            "name": "Slow Allowed",
+                            "program": ["slow-listing-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 5000
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                    PackageKind {
+                        kind_id: "tight-budget".to_owned(),
+                        package_id: "ext.tight-budget".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "tight-budget",
+                            "name": "Tight Budget",
+                            "program": ["slow-listing-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 200
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                ]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _script = write_delayed_listing_script(
+            dir.path(),
+            "slow-listing-cli",
+            1,
+            "gemini-4-neon",
+            "Gemini Neon",
+        );
+        let (agents, _, _profile) = service_searching(
+            Arc::new(TimedKinds),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let tight = agents
+            .agent_models("tight-budget", None, false)
+            .expect("returns timeout status");
+        assert_eq!(
+            tight.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut),
+            "a kind with a 200ms budget times out on a 1s CLI"
+        );
+        assert!(tight.models.is_empty());
+
+        let allowed = agents
+            .agent_models("slow-allowed", None, false)
+            .expect("succeeds within per-kind budget");
+        assert_eq!(allowed.error, None);
+        assert_eq!(
+            allowed
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"],
+            "the same 1s CLI succeeds for a kind with a 5000ms budget"
+        );
+    }
+
+    #[test]
+    fn one_kind_timing_out_does_not_affect_another_kind() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct TwoKinds;
+        impl KindPackages for TwoKinds {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![
+                    PackageKind {
+                        kind_id: "hanging-kind".to_owned(),
+                        package_id: "ext.hanging-kind".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "hanging-kind",
+                            "name": "Hanging Kind",
+                            "program": ["hanging-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 1500
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                    PackageKind {
+                        kind_id: "fast-kind".to_owned(),
+                        package_id: "ext.fast-kind".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "fast-kind",
+                            "name": "Fast Kind",
+                            "program": ["fast-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 5000
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                ]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _hang =
+            write_delayed_listing_script(dir.path(), "hanging-cli", 15, "never-seen", "Never");
+        let _fast =
+            write_delayed_listing_script(dir.path(), "fast-cli", 0, "fast-model", "Fast Model");
+        let (agents, _, _profile) = service_searching(
+            Arc::new(TwoKinds),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let (hang_res, (fast_res, fast_elapsed)) = thread::scope(|scope| {
+            let hang_agents = agents.clone();
+            let hang = scope.spawn(move || hang_agents.agent_models("hanging-kind", None, false));
+            // Give the hanging listing a head start so it is actively running while the fast kind lists.
+            thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            let fast = agents.agent_models("fast-kind", None, false);
+            let elapsed = started.elapsed();
+            (hang.join().expect("hang thread"), (fast, elapsed))
+        });
+
+        let fast = fast_res.expect("fast kind returns");
+        assert_eq!(fast.error, None);
+        assert_eq!(
+            fast.models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fast-model"]
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(1200),
+            "fast kind completed in {fast_elapsed:?} without waiting for hanging kind's 1500ms timeout"
+        );
+
+        let hang = hang_res.expect("hanging kind returns");
+        assert_eq!(
+            hang.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+        assert!(hang.models.is_empty());
     }
 }
