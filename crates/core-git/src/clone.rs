@@ -372,9 +372,9 @@ mod tests {
     /// returns what git answers. The user's own helpers stay configured; the account's must win over them.
     fn credential_fill(host: &str) -> String {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         let neutral = tempfile::tempdir().expect("temp dir");
-        let mut child = Command::new("git")
+        let mut child = massorca_process::command("git")
             .args(credential_args("github.com"))
             .args(["credential", "fill"])
             .current_dir(neutral.path())
@@ -473,11 +473,11 @@ mod tests {
     #[test]
     fn the_account_helper_does_not_leak_under_xtrace_and_handles_dash_tokens_with_printf() {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let neutral = tempfile::tempdir().expect("temp dir");
         let fake_token = "-n_FAKE_XTRACE_TOKEN_00000000000000";
-        let mut child = Command::new("git")
+        let mut child = massorca_process::command("git")
             .args(credential_args("github.com"))
             .args(["credential", "fill"])
             .current_dir(neutral.path())
@@ -514,7 +514,6 @@ mod tests {
     #[test]
     fn a_failing_clone_with_shellopts_xtrace_never_leaks_the_token_in_the_error() {
         use std::net::TcpListener;
-        use std::process::Command;
 
         const CHILD_FLAG: &str = "MASSORCA_TEST_XTRACE_CLONE_CHILD";
         const FAKE_TOKEN: &str = "gho_FAKE_XTRACE_CLONE_TOKEN_00000000";
@@ -524,7 +523,7 @@ mod tests {
             let temp = tempfile::tempdir().expect("temp dir");
             let decoy = temp.path().join("decoy.sh");
             std::fs::write(&decoy, "echo LEAKED_STARTUP >&2\n").expect("write decoy");
-            let output = Command::new(exe)
+            let output = massorca_process::command(exe)
                 .args([
                     "--exact",
                     "clone::tests::a_failing_clone_with_shellopts_xtrace_never_leaks_the_token_in_the_error",

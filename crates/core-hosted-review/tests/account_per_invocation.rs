@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use massorca_core_git::Git;
 use massorca_core_hosted_review::{HostedReviews, ReviewError};
@@ -262,7 +261,7 @@ fn a_refused_token_is_the_account_being_unavailable() {
 }
 
 fn git_in(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = massorca_process::command("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Test")
