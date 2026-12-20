@@ -206,6 +206,32 @@ pub fn branch_pill(details: &WorkspaceDetails, project_base: Option<&str>) -> Br
     }
 }
 
+/// The first-level branch settings menu's title.
+pub const ADDITIONAL_SETTINGS_TITLE: &str = "Additional settings";
+
+/// The section heading above the scrollable branch list in the branch submenu.
+pub const BRANCHES_SECTION_LABEL: &str = "Branches";
+
+/// The branch row's secondary value inside the first-level menu: the picked branch, the project's base, or
+/// `"default branch"` (or `"choose a branch"` in existing-branch mode before one is picked).
+pub fn branch_row_value(details: &WorkspaceDetails, project_base: Option<&str>) -> String {
+    if details.existing_branch {
+        non_empty(&details.base).unwrap_or_else(|| "choose a branch".to_owned())
+    } else {
+        non_empty(&details.base)
+            .or_else(|| project_base.and_then(non_empty))
+            .unwrap_or_else(|| "default branch".to_owned())
+    }
+}
+
+/// The search field's placeholder inside the branch submenu.
+pub fn branch_search_placeholder(project_name: Option<&str>) -> String {
+    match project_name.and_then(non_empty) {
+        Some(name) => format!("Search branches of {name}"),
+        None => "Search branches".to_owned(),
+    }
+}
+
 /// The popover's note with the switch off: the project's own checkout is used, so no branch is picked here.
 pub const IN_PLACE_NOTE: &str = "The project's own checkout is used. Its branch is read from the checkout, which the service never switches.";
 
@@ -623,6 +649,38 @@ mod tests {
         assert_eq!(branch_pill(&details, Some("main")).detail, "from main");
         details.base = " develop ".into();
         assert_eq!(branch_pill(&details, Some("main")).detail, "from develop");
+    }
+
+    #[test]
+    fn the_branch_row_value_shows_the_picked_branch_or_default_branch() {
+        let mut details = WorkspaceDetails::default();
+        assert_eq!(branch_row_value(&details, None), "default branch");
+        assert_eq!(branch_row_value(&details, Some("  ")), "default branch");
+        assert_eq!(branch_row_value(&details, Some("main")), "main");
+        details.base = " release ".into();
+        assert_eq!(branch_row_value(&details, Some("main")), "release");
+
+        let mut existing = WorkspaceDetails {
+            existing_branch: true,
+            ..WorkspaceDetails::default()
+        };
+        assert_eq!(branch_row_value(&existing, Some("main")), "choose a branch");
+        existing.base = " feat/existing ".into();
+        assert_eq!(branch_row_value(&existing, Some("main")), "feat/existing");
+    }
+
+    #[test]
+    fn the_branch_search_placeholder_names_the_project_when_present() {
+        assert_eq!(
+            branch_search_placeholder(Some("alpha")),
+            "Search branches of alpha"
+        );
+        assert_eq!(
+            branch_search_placeholder(Some("  beta  ")),
+            "Search branches of beta"
+        );
+        assert_eq!(branch_search_placeholder(Some("   ")), "Search branches");
+        assert_eq!(branch_search_placeholder(None), "Search branches");
     }
 
     #[test]

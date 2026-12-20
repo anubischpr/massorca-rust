@@ -7,7 +7,7 @@ use super::home_start::home_project_menu;
 use super::service_tests::{Rig, click, draw, inspection, rig};
 use super::workspace_dialogs::ProjectMenuChoice;
 use super::*;
-use crate::model::home_start::{HOME_START, NO_PROJECT_NEEDS_SERVICE};
+use crate::model::home_start::{HOME_START, NO_PROJECT_NEEDS_SERVICE, branch_row_value};
 use crate::model::start_page::StartMode;
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
 use crate::service::fixtures::{agent, agent_kind, project, workspace};
@@ -491,15 +491,236 @@ fn the_branch_popover_starts_closed_and_opens_with_the_new_worktree_switch(
     draw(cx);
     assert!(cx.debug_bounds("home-start-branch-popover").is_some());
     assert!(
-        cx.debug_bounds("home-start-new-worktree").is_some(),
-        "the New worktree switch is in the popover"
+        cx.debug_bounds("home-start-branch-menu-title").is_some(),
+        "the Additional settings title is drawn"
     );
-    rig.shell
-        .read_with(cx, |shell, _| assert!(shell.home_details.branch_menu));
+    assert!(
+        cx.debug_bounds("home-start-new-worktree").is_some(),
+        "the New worktree switch is in the first-level menu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-existing-branch").is_some(),
+        "the Use existing branch switch is in the first-level menu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-item").is_some(),
+        "the Branch row is in the first-level menu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-submenu").is_none(),
+        "the first-level menu does not show the branch submenu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-list").is_none(),
+        "the first-level menu does not show the branch list"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.home_details.branch_menu);
+        assert!(!shell.home_details.branch_submenu);
+    });
     click(cx, "home-start-branch");
     draw(cx);
-    rig.shell
-        .read_with(cx, |shell, _| assert!(!shell.home_details.branch_menu));
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.home_details.branch_menu);
+        assert!(!shell.home_details.branch_submenu);
+    });
+}
+
+#[gpui::test]
+fn opening_the_branch_row_opens_the_submenu_by_click_keyboard_and_hover(cx: &mut TestAppContext) {
+    use massorca_ui::components::menu::SUBMENU_HOVER_DELAY_MS;
+    use std::time::Duration;
+
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    click(cx, "home-start-branch");
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.home_details.search_placeholder(),
+            "Search branches of alpha"
+        );
+    });
+
+    // Opening via Right on the focused Branch row opens the submenu and focuses the search box.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
+        .expect("the shell waits for branches");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_some());
+    assert!(cx.debug_bounds("home-start-branch-submenu-label").is_some());
+    assert!(cx.debug_bounds("home-start-branch-list").is_some());
+    assert!(cx.debug_bounds("home-start-branch-row-0").is_some());
+    let search_focus = rig.shell.read_with(cx, |shell, app| {
+        shell.home_details.search.read(app).focus_handle(app)
+    });
+    cx.update(|window, _| {
+        assert!(
+            search_focus.is_focused(window),
+            "opening the submenu moves focus into the search field"
+        );
+    });
+
+    // Close submenu with Left, then reopen via Enter on the Branch row.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![branch("main", true, false)]))
+        .expect("the shell waits for branches");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_some());
+
+    // Close submenu with Left, then open via hover over the Branch row after the hover delay.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_none());
+    let center = cx
+        .debug_bounds("home-start-branch-item")
+        .expect("Branch row is drawn")
+        .center();
+    cx.simulate_mouse_move(center, None, Modifiers::none());
+    cx.executor()
+        .advance_clock(Duration::from_millis(SUBMENU_HOVER_DELAY_MS));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-submenu").is_some(),
+        "hovering the Branch row opens the submenu"
+    );
+}
+
+#[gpui::test]
+fn escape_closes_the_submenu_then_the_menu_and_returns_focus_to_the_pill(cx: &mut TestAppContext) {
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    click(cx, "home-start-branch");
+    draw(cx);
+    click(cx, "home-start-branch-item");
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
+        .expect("the shell waits for branches");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("home-start-branch-submenu").is_some());
+
+    let (pill_focus, branch_row_focus) = rig.shell.read_with(cx, |shell, _| {
+        (
+            shell.home_details.pill_focus.clone(),
+            shell.home_details.branch_row_focus.clone(),
+        )
+    });
+
+    // First Escape closes only the submenu and returns focus to the Branch row.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-submenu").is_none(),
+        "first Escape closes the submenu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_some(),
+        "first Escape keeps the first-level menu open"
+    );
+    cx.update(|window, _| {
+        assert!(
+            branch_row_focus.is_focused(window),
+            "closing the submenu returns focus to the Branch row"
+        );
+    });
+
+    // Second Escape closes the first-level menu and returns focus to the branch pill.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_none(),
+        "second Escape closes the first-level menu"
+    );
+    cx.update(|window, _| {
+        assert!(
+            pill_focus.is_focused(window),
+            "closing the first-level menu returns focus to the branch pill"
+        );
+    });
+}
+
+#[gpui::test]
+fn left_with_search_text_keeps_submenu_open_and_outside_click_closes_both_panels(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    click(cx, "home-start-branch");
+    draw(cx);
+    click(cx, "home-start-branch-item");
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
+        .expect("the shell waits for branches");
+    cx.run_until_parked();
+    draw(cx);
+
+    let search = rig
+        .shell
+        .read_with(cx, |shell, _| shell.home_details.search.clone());
+    type_into(cx, &search, "rel");
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-submenu").is_some(),
+        "Left moves the caret when the search field has text instead of closing the submenu"
+    );
+
+    click(cx, "home-start-title");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-submenu").is_none(),
+        "clicking outside closes the submenu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_none(),
+        "clicking outside closes the first-level menu"
+    );
 }
 
 #[gpui::test]
@@ -518,6 +739,8 @@ fn the_branch_popover_lists_the_projects_branches_and_the_search_filters_them(
         .expect("the store listens");
     cx.run_until_parked();
     click(cx, "home-start-branch");
+    draw(cx);
+    click(cx, "home-start-branch-item");
     draw(cx);
     let (workspace_id, reply) = expect_git_branches(&mut rig.script);
     assert_eq!(workspace_id, "w1");
@@ -558,6 +781,8 @@ fn scrolling_many_branches_leaves_the_new_worktree_switch_in_place(cx: &mut Test
     cx.run_until_parked();
     click(cx, "home-start-branch");
     draw(cx);
+    click(cx, "home-start-branch-item");
+    draw(cx);
     let (_, reply) = expect_git_project_branches(&mut rig.script);
     reply
         .send(Ok((0..40)
@@ -569,7 +794,10 @@ fn scrolling_many_branches_leaves_the_new_worktree_switch_in_place(cx: &mut Test
 
     let switch_before = cx
         .debug_bounds("home-start-new-worktree")
-        .expect("the switch is pinned above the branch list");
+        .expect("the switch is in the first-level menu");
+    let header_before = cx
+        .debug_bounds("home-start-branch-submenu")
+        .expect("the search and Branches heading are pinned above the branch list");
     let first_row_before = cx
         .debug_bounds("home-start-branch-row-0")
         .expect("the first branch row is drawn");
@@ -589,12 +817,20 @@ fn scrolling_many_branches_leaves_the_new_worktree_switch_in_place(cx: &mut Test
         "the 40-branch list scrolls"
     );
     assert_eq!(
+        cx.debug_bounds("home-start-branch-submenu")
+            .expect("the submenu header remains drawn")
+            .origin
+            .y,
+        header_before.origin.y,
+        "scrolling the 40-branch list does not move the pinned search or Branches label"
+    );
+    assert_eq!(
         cx.debug_bounds("home-start-new-worktree")
             .expect("the switch remains drawn")
             .origin
             .y,
         switch_before.origin.y,
-        "scrolling the list does not move the switch"
+        "scrolling the list does not move the first-level menu"
     );
 }
 
@@ -612,6 +848,8 @@ fn picking_a_branch_starts_the_new_worktree_from_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "home-start-branch");
     draw(cx);
+    click(cx, "home-start-branch-item");
+    draw(cx);
     let (_, reply) = expect_git_branches(&mut rig.script);
     reply
         .send(Ok(vec![
@@ -624,9 +862,29 @@ fn picking_a_branch_starts_the_new_worktree_from_it(cx: &mut TestAppContext) {
     click(cx, "home-start-branch-row-1");
     draw(cx);
     assert!(
-        cx.debug_bounds("home-start-branch-popover").is_none(),
-        "picking a branch closes the popover"
+        cx.debug_bounds("home-start-branch-submenu").is_none(),
+        "picking a branch closes the submenu"
     );
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_some(),
+        "picking a branch keeps the first-level menu open"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            branch_row_value(&shell.home_details.values(), Some("main")),
+            "release",
+            "the Branch row updates to the chosen branch"
+        );
+    });
+    let branch_row_focus = rig
+        .shell
+        .read_with(cx, |shell, _| shell.home_details.branch_row_focus.clone());
+    cx.update(|window, _| {
+        assert!(
+            branch_row_focus.is_focused(window),
+            "picking a branch returns focus to the Branch row"
+        );
+    });
     offer_chat(&rig);
     type_and_send(&rig, cx, "Fix the login bug");
     let (create, _reply) = expect_create(&mut rig.script);
@@ -637,6 +895,51 @@ fn picking_a_branch_starts_the_new_worktree_from_it(cx: &mut TestAppContext) {
     );
     assert_eq!(create.branch, None);
     assert!(!create.existing_branch);
+}
+
+#[gpui::test]
+fn changing_project_resets_branch_selection_closes_submenu_and_updates_search_placeholder(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    click(cx, "home-start-branch");
+    draw(cx);
+    click(cx, "home-start-branch-item");
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
+        .expect("the shell waits for branches");
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "home-start-branch-row-1");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.home_details.base.as_deref(), Some("release"));
+    });
+
+    // Switch project to beta (row 1 in the project menu).
+    click(cx, "home-start-project");
+    click(cx, "menu-item-1");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.home_details.base, None);
+        assert_eq!(shell.home_details.existing, None);
+        assert!(!shell.home_details.existing_branch);
+        assert!(!shell.home_details.branch_submenu);
+        assert_eq!(
+            shell.home_details.search_placeholder(),
+            "Search branches of beta"
+        );
+    });
 }
 
 /// Takes the `git.branches` call the popover sends for a project's own checkout, answering with the project it named.
@@ -660,6 +963,8 @@ fn the_branch_list_asks_for_the_project_when_the_service_offers_it(cx: &mut Test
         .expect("the store listens");
     cx.run_until_parked();
     click(cx, "home-start-branch");
+    draw(cx);
+    click(cx, "home-start-branch-item");
     draw(cx);
     let (project, reply) = expect_git_project_branches(&mut rig.script);
     assert_eq!(
@@ -710,15 +1015,6 @@ fn picking_an_existing_branch_sends_existing_branch_true_and_skips_checked_out_r
     cx.run_until_parked();
     click(cx, "home-start-branch");
     draw(cx);
-    let (_, reply) = expect_git_project_branches(&mut rig.script);
-    reply
-        .send(Ok(vec![
-            branch("main", true, false),
-            branch("busy-elsewhere", false, true),
-            branch("feat/existing", false, false),
-        ]))
-        .expect("the shell waits for the branches");
-    cx.run_until_parked();
     click_branch_switch("home-start-existing-branch", cx);
     let (_, refresh_reply) = expect_git_project_branches(&mut rig.script);
     refresh_reply
@@ -729,25 +1025,40 @@ fn picking_an_existing_branch_sends_existing_branch_true_and_skips_checked_out_r
         ]))
         .expect("the shell waits for the refreshed branches");
     cx.run_until_parked();
+    click(cx, "home-start-branch-item");
+    draw(cx);
+    let (_, submenu_reply) = expect_git_project_branches(&mut rig.script);
+    submenu_reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("busy-elsewhere", false, true),
+            branch("feat/existing", false, false),
+        ]))
+        .expect("the shell waits for the branches");
+    cx.run_until_parked();
     draw(cx);
     // Rows already checked out (current or elsewhere) are not selectable in existing-branch mode.
     click(cx, "home-start-branch-row-0");
     draw(cx);
     assert!(
-        cx.debug_bounds("home-start-branch-popover").is_some(),
-        "clicking a checked-out branch keeps the popover open"
+        cx.debug_bounds("home-start-branch-submenu").is_some(),
+        "clicking a checked-out branch keeps the submenu open"
     );
     click(cx, "home-start-branch-row-1");
     draw(cx);
     assert!(
-        cx.debug_bounds("home-start-branch-popover").is_some(),
-        "clicking a branch checked out elsewhere keeps the popover open"
+        cx.debug_bounds("home-start-branch-submenu").is_some(),
+        "clicking a branch checked out elsewhere keeps the submenu open"
     );
     click(cx, "home-start-branch-row-2");
     draw(cx);
     assert!(
-        cx.debug_bounds("home-start-branch-popover").is_none(),
-        "picking a free existing branch closes the popover"
+        cx.debug_bounds("home-start-branch-submenu").is_none(),
+        "picking a free existing branch closes the submenu"
+    );
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_some(),
+        "picking a free existing branch keeps the first-level menu open"
     );
     offer_chat(&rig);
     type_and_send(&rig, cx, "Fix the login bug");
@@ -786,6 +1097,11 @@ fn turning_the_new_worktree_switch_off_registers_the_projects_checkout_in_place(
     click(cx, "home-start-branch");
     draw(cx);
     click_new_worktree_track(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-item").is_none(),
+        "in-place mode hides the Branch submenu row"
+    );
     offer_chat(&rig);
     type_and_send(&rig, cx, "Fix the login bug");
     let (create, _reply) = expect_create(&mut rig.script);
