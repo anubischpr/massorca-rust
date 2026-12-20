@@ -2985,4 +2985,34 @@ mod tests {
         assert_eq!(mention_menu_row_radius(), RADIUS_XL);
         assert!(mention_menu_row_radius() >= RADIUS_MD);
     }
+
+    #[test]
+    fn composer_surface_has_no_resting_border_and_reserves_width_for_state_borders() {
+        use super::chrome::composer_surface;
+        use crate::theme::Theme;
+        use crate::tokens::{Appearance, RADIUS_2XL};
+        use gpui::{AbsoluteLength, Styled};
+
+        let expected_radius = Some(AbsoluteLength::Pixels(gpui::px(RADIUS_2XL)));
+        let one_px = Some(AbsoluteLength::Pixels(gpui::px(1.0)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut surface = composer_surface(&theme);
+            let style = surface.style();
+            assert_eq!(style.corner_radii.top_left, expected_radius);
+            assert_eq!(style.corner_radii.top_right, expected_radius);
+            assert_eq!(style.corner_radii.bottom_right, expected_radius);
+            assert_eq!(style.corner_radii.bottom_left, expected_radius);
+            assert_eq!(style.border_widths.top, one_px);
+            assert_eq!(style.border_widths.right, one_px);
+            assert_eq!(style.border_widths.bottom, one_px);
+            assert_eq!(style.border_widths.left, one_px);
+            assert!(
+                style
+                    .border_color
+                    .is_some_and(|color| color.is_transparent()),
+                "resting composer draws no border ({appearance:?})"
+            );
+        }
+    }
 }

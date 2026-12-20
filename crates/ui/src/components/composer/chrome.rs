@@ -9,7 +9,7 @@ use gpui::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, ExternalPaths,
     ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
     ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Window, anchored, deferred, div, img, point, px, relative,
+    Window, anchored, deferred, div, img, point, px, relative, transparent_black,
 };
 
 use super::policy::{
@@ -62,6 +62,29 @@ pub(super) fn mention_menu_surface(theme: &Theme) -> Div {
         .max_h(px(MENTION_MENU_MAX_H))
         .p(px(SPACE_1))
         .overflow_hidden()
+}
+
+/// The composer's main surface: `surface.raised`, 16 px corners, `shadow.e1`, and a
+/// transparent 1 px border at rest so no resting border is drawn while reserving 1 px
+/// for state borders (such as file drag-over) without shifting layout.
+pub(super) fn composer_surface(theme: &Theme) -> Div {
+    let p = theme.palette;
+    div()
+        .debug_selector(|| "composer-column".to_owned())
+        .w_full()
+        .min_w_0()
+        .max_w(px(LAYOUT_CONVERSATION_READING))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .p(px(SPACE_3))
+        .rounded(px(RADIUS_2XL))
+        .bg(p.surface.raised)
+        .border_1()
+        .border_color(transparent_black())
+        .shadow(box_shadows(theme.shadows.e1))
+        .text_style(TYPE_CHAT)
+        .text_color(p.text.primary)
 }
 
 /// Renders either the captured visual thumbnail of a picked web element or a clean visual preview
@@ -1402,23 +1425,7 @@ impl Render for Composer {
         }
         bottom = bottom.child(self.primary_button(action, cx));
 
-        let mut column = div()
-            .debug_selector(|| "composer-column".to_owned())
-            .w_full()
-            .min_w_0()
-            .max_w(px(LAYOUT_CONVERSATION_READING))
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
-            .rounded(px(RADIUS_2XL))
-            .bg(p.surface.raised)
-            .border_1()
-            .border_color(p.border.default)
-            .shadow(box_shadows(theme.shadows.e1))
-            .text_style(TYPE_CHAT)
-            .text_color(p.text.primary)
-            .text_color(p.text.primary);
+        let mut column = composer_surface(&theme);
         if self.attach_offered {
             column = column
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(p.accent.fg))

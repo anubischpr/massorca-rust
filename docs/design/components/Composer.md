@@ -13,7 +13,7 @@ Inventory IDs: D-AG-03 (Conversation composer), D-AG-01 (start page composer), M
 
 **Approved session body (owner, v47; agreements A29, A32, A33).** Every desktop composer uses the same body: placeholder "Ask anything, @ to mention, / for commands"; bottom row `+`, access chip ▾ (for example "Workspace write"), then a flexible gap, the Model picker chip with the agent icon, microphone and a round Send; 12 px corners and a light shadow. Never a "Message Claude" field or a rectangular Send.
 
-- Container: `surface.raised`, `border.default`, `radius.xl` (12 px), `shadow.e1`, padding `space.3`. Width follows the message column (maximum `layout.conversation.reading`), centred, with `space.4` gutters. It sits at the bottom of the Conversation, above the Status bar; QueuedMessage docks directly above it.
+- Container: `surface.raised`, no resting border (a transparent 1 px border reserves space so state borders never shift layout), `radius.2xl` (16 px), `shadow.e1`, padding `space.3`. Width follows the message column (maximum `layout.conversation.reading`), centred, with `space.4` gutters. It sits at the bottom of the Conversation, above the Status bar; QueuedMessage docks directly above it.
 - Chip row (only when there is something): attachment chips, `size.control.compact` high, pill shape (`radius.full`), `surface.sunken` with `border.subtle`, icon 16 px, name in `label`, a remove x on hover and focus. Images show a 20 px thumbnail instead of the icon. Overflow beyond one line wraps; past two lines it collapses to "+N". Mention chips are not here: they sit inline in the text (A107).
 - Text area: `chat` text, `text.primary`; placeholder "Ask anything, @ to mention, / for commands" in `text.tertiary`. Minimum height 2 lines (`size.composer.min-height`, 44 px), grows to 8 lines (`size.composer.max-height`, 176 px), then scrolls. The caret is `text.primary`; selection `selection.bg`.
 - Bottom row (height `size.control.default`, gap `space.2`):
@@ -37,7 +37,7 @@ Inventory IDs: D-AG-03 (Conversation composer), D-AG-01 (start page composer), M
 
 | State | Visual | Tokens |
 |---|---|---|
-| default | Placeholder, Send disabled | `surface.raised`, `border.default`, `text.tertiary` |
+| default | Placeholder, Send disabled, no resting border | `surface.raised`, `text.tertiary` |
 | hover | Border steps up | `border.strong` |
 | pressed | Not applicable to the container; buttons use their own pressed fills | `fill.pressed.raised` |
 | focus-visible | Container border becomes the focus ring (always shown when the text area has focus) | `border.focus`, 2 px |
