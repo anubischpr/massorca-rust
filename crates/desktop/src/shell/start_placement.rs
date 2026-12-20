@@ -210,9 +210,10 @@ pub(super) fn placement_card(
         .px(px(SPACE_1))
         .py(px(SPACE_1))
         .rounded_t(px(RADIUS_2XL))
+        // No resting border, like the composer it joins: a border here would stop at the seam between the two.
         .border_1()
         .border_b_0()
-        .border_color(theme.palette.border.default)
+        .border_color(gpui::transparent_black())
         .bg(theme.palette.surface.raised)
         .child(host)
         .child(project)

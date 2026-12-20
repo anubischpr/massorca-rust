@@ -989,6 +989,12 @@ impl Shell {
         self.home_details.branch_submenu = false;
         self.home_details.cancel_hover();
         self.home_details.submenu_bounds.clear();
+        // Each opening of the menu starts from an unfiltered list.
+        self.home_details.search_dirty = true;
+        if self.home_details.branch_menu {
+            // The branches are read once per opening of the menu, not each time the submenu shows.
+            self.list_home_branches(cx);
+        }
         cx.notify();
     }
 
@@ -1007,20 +1013,18 @@ impl Shell {
         self.home_details.branch_submenu = false;
         self.home_details.cancel_hover();
         self.home_details.submenu_bounds.clear();
+        self.home_details.search_dirty = true;
         cx.notify();
     }
 
-    /// Opens the searchable Branch submenu beside the first-level settings menu and loads branches.
+    /// Opens the searchable Branch submenu beside the first-level settings menu. The menu read the branches when it
+    /// opened.
     pub(super) fn open_branch_submenu(&mut self, cx: &mut Context<Self>) {
         if !self.home_details.branch_menu || !self.home_details.new_worktree {
             return;
         }
         self.home_details.cancel_hover();
-        let was_open = self.home_details.branch_submenu;
         self.home_details.branch_submenu = true;
-        if !was_open {
-            self.list_home_branches(cx);
-        }
         cx.notify();
     }
 

@@ -958,9 +958,19 @@ impl Shell {
     /// page of a hundred, with the query only when it is not empty. An answer that no longer
     /// matches the account or the query the person sees is dropped.
     fn load_add_project_repos(&mut self, cx: &mut Context<Self>) {
-        let (Some(handle), Some(dialog)) =
-            (self.service.clone(), self.dialogs.add_project.as_mut())
-        else {
+        let Some(handle) = self.service.clone() else {
+            // Without the service the search cannot run: say so rather than leave it searching for good.
+            if let Some(dialog) = self.dialogs.add_project.as_mut()
+                && dialog.form.source == AddProjectSource::GitHub
+            {
+                dialog
+                    .form
+                    .refuse_repos("The service is not connected.".to_owned());
+                cx.notify();
+            }
+            return;
+        };
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
             return;
         };
         if dialog.form.source != AddProjectSource::GitHub || dialog.form.busy {

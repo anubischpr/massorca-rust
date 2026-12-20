@@ -582,13 +582,17 @@ fn opening_the_branch_row_opens_the_submenu_by_click_keyboard_and_hover(cx: &mut
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     draw(cx);
-    let (_, reply) = expect_git_project_branches(&mut rig.script);
-    reply
-        .send(Ok(vec![branch("main", true, false)]))
-        .expect("the shell waits for branches");
-    cx.run_until_parked();
-    draw(cx);
     assert!(cx.debug_bounds("home-start-branch-submenu").is_some());
+    assert!(
+        cx.debug_bounds("home-start-branch-row-1").is_some(),
+        "the list the menu read when it opened is still there"
+    );
+    while let Some(command) = rig.script.next() {
+        assert!(
+            !matches!(command, Command::GitProjectBranches { .. }),
+            "the branches are read once per opening of the menu, not each time the submenu shows"
+        );
+    }
 
     // Close submenu with Left, then open via hover over the Branch row after the hover delay.
     cx.simulate_keystrokes("left");
