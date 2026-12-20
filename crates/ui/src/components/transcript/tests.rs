@@ -952,6 +952,7 @@ fn adjacent_explicit_at_file_mentions_render_pills_in_user_and_prose_while_ignor
         text: sample.into(),
         reply_to: None,
         annotations: Vec::new(),
+        attachments: Vec::new(),
     }];
     let (_view, _asked, cx) = open(cx, rows, None);
     assert!(
