@@ -1294,6 +1294,7 @@ mod tests {
             notes: Vec::new(),
             fast: None,
             shared_folder_with: Vec::new(),
+            live_input: false,
             meta: SessionMeta::default(),
         }
     }

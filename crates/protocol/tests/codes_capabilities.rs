@@ -340,6 +340,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::SKILLS_PLACE_SCOPES, "skills-place/2");
     assert_eq!(capabilities::AGENT_FAST, "agent-fast/1");
     assert_eq!(capabilities::AGENT_CHAT, "agent-chat/1");
+    assert_eq!(capabilities::AGENT_LIVE_INPUT, "agent-live-input/1");
     assert_eq!(capabilities::AGENT_IMPORT_DETECT, "agent-import-detect/1");
     assert_eq!(capabilities::AGENT_FORK, "agent-fork/1");
     assert_eq!(

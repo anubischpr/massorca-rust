@@ -4390,6 +4390,7 @@ fn record(
         notes: placement.notes,
         fast,
         shared_folder_with: Vec::new(),
+        live_input: false,
         meta: Default::default(),
     }
 }

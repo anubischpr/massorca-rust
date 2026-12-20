@@ -1344,6 +1344,13 @@ pub struct AgentSession {
     /// shows that another session also writes in the folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_folder_with: Vec<String>,
+    /// Whether a message sent now while a turn runs reaches the agent at once without interrupting its turn
+    /// (capability `agent-live-input/1`, decision 0263): a live chat run whose dialect takes a message mid-turn, while
+    /// no request waits for the person. A client sends such a message with `agent.prompt` `force` instead of queueing
+    /// it. False (absent) for a terminal run, an exited session, a dialect that cannot, while the agent waits, and from
+    /// an older peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_input: bool,
     /// Start options, lineage, branch and preview (decision 0168), flat on the wire.
     #[serde(flatten)]
     pub meta: SessionMeta,

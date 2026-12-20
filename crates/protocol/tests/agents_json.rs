@@ -1598,6 +1598,29 @@ fn shared_folder_with_lists_the_other_writers_and_is_absent_when_empty() {
 }
 
 #[test]
+fn live_input_is_named_only_when_true_and_an_older_peer_decodes_without_it() {
+    let live = AgentSession {
+        run: RunType::Chat,
+        terminal_id: None,
+        live_input: true,
+        ..live_session()
+    };
+    let value = serde_json::to_value(live.clone()).expect("serializes");
+    assert_eq!(value["live_input"], json!(true));
+    let decoded: AgentSession = serde_json::from_value(value).expect("deserializes");
+    assert_eq!(decoded, live);
+
+    let terminal = serde_json::to_value(live_session()).expect("serializes");
+    assert!(terminal.get("live_input").is_none(), "{terminal}");
+    let older: AgentSession = serde_json::from_value(json!({
+        "id": "s-1", "kind": "claude", "workspace_id": "w-1", "read_only": false, "run": "chat",
+        "created_at_ms": 1, "execution": { "state": "live" }
+    }))
+    .expect("a session from an older peer decodes");
+    assert!(!older.live_input);
+}
+
+#[test]
 fn set_options_names_only_the_options_it_changes() {
     let fast = AgentSetOptionsParams {
         session: "s-1".to_owned(),
