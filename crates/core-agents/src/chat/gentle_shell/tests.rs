@@ -515,3 +515,37 @@ fn gentle_shell_flags_background_tools_from_args_shell_command_and_output() {
         "background output phrase must set background: true on tool_execution_end"
     );
 }
+
+#[test]
+fn a_prompt_sent_while_the_agent_runs_is_a_follow_up_at_once_and_ends_nothing() {
+    let mut adapter = GentleShellAdapter::new();
+    assert!(
+        adapter.live_input(),
+        "Gentle Shell takes a message mid-turn"
+    );
+    let first = parse_line(adapter.encode_prompt("check build"));
+    assert!(first.get("streamingBehavior").is_none(), "{first}");
+    adapter.translate(&json!({ "type": "agent_start" }).to_string());
+
+    let mid = parse_line(adapter.encode_prompt("also run the tests"));
+    assert_eq!(mid["type"], "prompt");
+    assert_eq!(mid["message"], "also run the tests");
+    assert_eq!(mid["streamingBehavior"], "followUp", "{mid}");
+    // Pi's answer, even a refusal, leaves the running turn open.
+    let accepted = adapter.translate(
+        &json!({ "type": "response", "command": "prompt", "id": mid["id"], "success": true })
+            .to_string(),
+    );
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let refused = adapter.translate(
+        &json!({ "type": "response", "command": "prompt", "id": mid["id"], "success": false,
+                 "error": "busy" })
+        .to_string(),
+    );
+    assert!(
+        !refused
+            .iter()
+            .any(|op| matches!(op, JournalOp::EndTurn { .. })),
+        "{refused:?}"
+    );
+}

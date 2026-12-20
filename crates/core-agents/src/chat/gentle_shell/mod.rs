@@ -258,6 +258,12 @@ impl ChatAdapter for GentleShellAdapter {
         true
     }
 
+    /// A prompt sent while the agent runs goes out at once with `streamingBehavior: followUp`, which Pi keeps for when
+    /// the running work is done; the run is not stopped (decision 0263).
+    fn live_input(&self) -> bool {
+        true
+    }
+
     fn translate(&mut self, line: &str) -> Vec<JournalOp> {
         if line.trim().is_empty() {
             return Vec::new();

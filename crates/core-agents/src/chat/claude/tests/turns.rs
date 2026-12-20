@@ -186,3 +186,34 @@ fn set_mode_emits_control_request_and_error_response_warns() {
         })
     );
 }
+
+#[test]
+fn a_message_sent_mid_turn_is_written_at_once_and_ends_nothing() {
+    let mut adapter = adapter();
+    assert!(
+        adapter.live_input(),
+        "Claude's dialect takes a message mid-turn"
+    );
+    let first = line(&adapter.encode_prompt("go"));
+    assert_eq!(first["type"], "user");
+    // The turn runs: a message has started streaming.
+    adapter.translate(&stream(
+        json!({ "type": "message_start", "message": { "id": "msg-1" } }),
+    ));
+    let mid = line(&adapter.encode_prompt("also check the docs"));
+    assert_eq!(mid["type"], "user");
+    assert_eq!(
+        mid["message"]["content"][0]["text"], "also check the docs",
+        "written at once, not held"
+    );
+    // Only the CLI's own result ends the turn.
+    assert_eq!(
+        adapter.translate(&frame(json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "Done.", "session_id": "s-1"
+        }))),
+        [JournalOp::EndTurn {
+            state: TurnState::Completed,
+            outcome: Some(Outcome::Success)
+        }]
+    );
+}

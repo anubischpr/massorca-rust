@@ -491,6 +491,13 @@ impl ChatAdapter for AntigravityAdapter {
         true
     }
 
+    /// ACP serves one `session/prompt` at a time and offers no call that adds input to a running one: this adapter holds
+    /// a prompt sent mid-turn until the running prompt answers, so such messages wait in MassOrca's queue instead
+    /// (decision 0263).
+    fn live_input(&self) -> bool {
+        false
+    }
+
     fn translate(&mut self, line: &str) -> Vec<JournalOp> {
         if line.trim().is_empty() {
             return Vec::new();

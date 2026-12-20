@@ -237,6 +237,12 @@ impl ChatAdapter for ClaudeAdapter {
         true
     }
 
+    /// A user message is written whenever it is sent: the CLI holds one written mid-turn for its next turn or folds it
+    /// into the running one, and the turn goes on (decision 0101, D7; decision 0263).
+    fn live_input(&self) -> bool {
+        true
+    }
+
     fn translate(&mut self, line: &str) -> Vec<JournalOp> {
         if line.trim().is_empty() {
             return Vec::new();
