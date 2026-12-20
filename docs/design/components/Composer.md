@@ -73,7 +73,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 
 **Trigger.** `@` at the start of the text or after a space or a line break opens the menu; an `@` inside a word (an email address) does not. The text typed after `@` filters the menu; there is no separate search field. The menu is a Popover anchored to the `@`, above the line when there is room (the Composer sits at the bottom of the window), else below, aligned to the `@`'s left edge and kept inside the window.
 
-**Panel.** `surface.overlay`, `border.default`, `radius.lg`, `shadow.e2`, width `layout.picker.width` (320 px), padding `space.1`. The list scrolls after 10 rows; section headers scroll with their rows.
+**Panel.** `surface.overlay`, `border.default`, `radius.2xl` (16 px), `shadow.e2`, width `layout.picker.width` (320 px), padding `space.1`, overflow clipped to the panel bounds. The list scrolls after 10 rows; section headers scroll with their rows.
 
 **Sections, in this order.** Only sections with rows show.
 
@@ -92,7 +92,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 
 **Section header.** Overline in `caption` (uppercase, letter spacing as Picker group headers) `text.tertiary`, height 24 px, padding `space.2` horizontal: "AGENTS", "FILES", "SESSIONS", "BOTS", "TEAMS". A `space.1` gap above every header but the first.
 
-**Row.** One line, height `size.control.default` (28 px), padding `space.2` horizontal, `radius.md`, gap `space.2`: icon 16 px (`size.icon.sm`), the name in `body-sm` `text.primary`, then the secondary text in `caption` `text.tertiary` after a `space.2` gap, truncated with an ellipsis. Matched characters use `match.bg`.
+**Row.** One line, height `size.control.default` (28 px), padding `space.2` horizontal, `radius.xl` (12 px, nested inside `space.1` padding), gap `space.2`: icon 16 px (`size.icon.sm`), the name in `body-sm` `text.primary`, then the secondary text in `caption` `text.tertiary` after a `space.2` gap, truncated with an ellipsis. Matched characters use `match.bg`.
 
 | Section | Icon | Name | Secondary text |
 |---|---|---|---|

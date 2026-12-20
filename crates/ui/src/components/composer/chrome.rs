@@ -26,7 +26,9 @@ use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::file_icon;
 use crate::components::icon_button::IconButton;
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
-use crate::components::popover::{OverlayLayer, overlay_surface};
+use crate::components::popover::{
+    OVERLAY_PANEL_RADIUS, OverlayLayer, nested_overlay_radius, overlay_surface,
+};
 use crate::components::team_character::TeamCharacterMark;
 use crate::components::tooltip::{Tooltip, TooltipTrigger, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
@@ -43,6 +45,24 @@ const TOOLTIP_PREVIEW_MAX_W: f32 = 264.0;
 const TOOLTIP_PREVIEW_MAX_H: f32 = 132.0;
 const EDITOR_PREVIEW_MAX_W: f32 = 240.0;
 const EDITOR_PREVIEW_MAX_H: f32 = 104.0;
+const MENTION_MENU_MAX_H: f32 = 240.0;
+
+/// Concentric radius for rows inside the mention / slash command menu (`space.1` padding).
+pub(super) fn mention_menu_row_radius() -> f32 {
+    nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1)
+}
+
+/// Outer overlay surface for the `@` / `/` mention menu: 16 px corners, `shadow.e2`,
+/// `space.1` padding, and clipped overflow so scrolled rows stay inside the rounded corners.
+pub(super) fn mention_menu_surface(theme: &Theme) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .flex()
+        .flex_col()
+        .w(px(360.0))
+        .max_h(px(MENTION_MENU_MAX_H))
+        .p(px(SPACE_1))
+        .overflow_hidden()
+}
 
 /// Renders either the captured visual thumbnail of a picked web element or a clean visual preview
 /// card (never raw CSS selector code).
@@ -1024,19 +1044,12 @@ impl Composer {
         let p = theme.palette;
         let composer = cx.entity();
 
-        let mut panel = overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
-            .id("composer-mention-menu")
-            .debug_selector(|| "composer-mention-menu".to_owned())
-            .role(Role::ListBox)
-            .aria_label(self.mention_aria_label.clone())
+        let mut list = div()
+            .id("composer-mention-menu-list")
             .flex()
             .flex_col()
-            .w(px(360.0))
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .p(px(SPACE_1))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .max_h(px(MENTION_MENU_MAX_H - SPACE_1 * 2.0))
+            .overflow_y_scroll();
 
         if self.mention_suggestions.is_empty() {
             let empty_text = if self.mention_loading {
@@ -1044,7 +1057,7 @@ impl Composer {
             } else {
                 self.mention_empty_label.clone()
             };
-            panel = panel.child(
+            list = list.child(
                 div()
                     .debug_selector(|| "composer-mention-empty".to_owned())
                     .px(px(SPACE_2))
@@ -1056,9 +1069,18 @@ impl Composer {
         } else {
             for (index, item) in self.mention_suggestions.iter().enumerate() {
                 let active = index == self.mention_active;
-                panel = panel.child(mention_menu_row(index, item, active, &composer, &theme));
+                list = list.child(mention_menu_row(index, item, active, &composer, &theme));
             }
         }
+
+        let panel = mention_menu_surface(&theme)
+            .id("composer-mention-menu")
+            .debug_selector(|| "composer-mention-menu".to_owned())
+            .role(Role::ListBox)
+            .aria_label(self.mention_aria_label.clone())
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(list);
 
         let layer = anchored()
             .attach(bounds, Anchor::TopLeft)
@@ -1540,7 +1562,7 @@ fn mention_menu_row(
         .gap(px(SPACE_2))
         .px(px(SPACE_2))
         .py(px(SPACE_1))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(mention_menu_row_radius()))
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             pick.update(cx, |this, cx| {

@@ -22,6 +22,7 @@ use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameToo
 use crate::components::button::ButtonSize;
 use crate::components::icon_button::IconButton;
 use crate::components::kbd::Kbd;
+use crate::components::popover::{OVERLAY_PANEL_RADIUS, nested_overlay_radius};
 use crate::components::segmented_control::{
     Segment, SegmentedControl, SegmentedSize, SegmentedStyle,
 };
@@ -172,7 +173,7 @@ impl ModelPicker {
             .items_center()
             .justify_center()
             .size(px(SIZE_CONTROL_COMFORTABLE + 4.))
-            .rounded(px(RADIUS_MD))
+            .rounded(px(rail_button_radius()))
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill.hover_overlay))
             .when(active, |button| button.bg(p.fill.selected_overlay))
@@ -774,10 +775,16 @@ impl ModelPicker {
 /// Visual style of the Standard / Fast toggle in the picker footer.
 const SPEED_TOGGLE_STYLE: SegmentedStyle = SegmentedStyle::Pill;
 
+/// Concentric radius for rail buttons inside the 16 px model picker panel (`space.1` padding).
+fn rail_button_radius() -> f32 {
+    nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SPEED_TOGGLE_STYLE, unset_mark};
+    use super::{SPEED_TOGGLE_STYLE, rail_button_radius, unset_mark};
     use crate::components::segmented_control::SegmentedStyle;
+    use crate::tokens::{RADIUS_MD, RADIUS_XL};
 
     #[test]
     fn the_unset_row_is_marked_with_the_wand_sparkles_icon() {
@@ -787,5 +794,11 @@ mod tests {
     #[test]
     fn the_speed_toggle_uses_the_pill_style() {
         assert_eq!(SPEED_TOGGLE_STYLE, SegmentedStyle::Pill);
+    }
+
+    #[test]
+    fn rail_buttons_nest_concentrically_inside_the_16px_panel() {
+        assert_eq!(rail_button_radius(), RADIUS_XL);
+        assert!(rail_button_radius() >= RADIUS_MD);
     }
 }

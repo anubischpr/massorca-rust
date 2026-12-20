@@ -2962,4 +2962,27 @@ mod tests {
                 .contains(&ComposerEvent::RemoveAttachment(7))
         );
     }
+
+    #[test]
+    fn mention_menu_uses_16px_panel_corners_clips_overflow_and_nests_row_radius() {
+        use super::chrome::{mention_menu_row_radius, mention_menu_surface};
+        use crate::theme::Theme;
+        use crate::tokens::{Appearance, RADIUS_2XL, RADIUS_MD, RADIUS_XL};
+        use gpui::{AbsoluteLength, Overflow, Styled};
+
+        let expected = Some(AbsoluteLength::Pixels(gpui::px(RADIUS_2XL)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut panel = mention_menu_surface(&theme);
+            let style = panel.style();
+            assert_eq!(style.corner_radii.top_left, expected);
+            assert_eq!(style.corner_radii.top_right, expected);
+            assert_eq!(style.corner_radii.bottom_right, expected);
+            assert_eq!(style.corner_radii.bottom_left, expected);
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        }
+        assert_eq!(mention_menu_row_radius(), RADIUS_XL);
+        assert!(mention_menu_row_radius() >= RADIUS_MD);
+    }
 }
