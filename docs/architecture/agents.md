@@ -863,6 +863,14 @@ the stream sends an `append` with the byte offset it starts at; a replay sends t
   (a held turn). The next `result` closes the running turn and every held turn (the CLI may fold held messages into its
   turn), an interrupt ends them all `interrupted`, and the run's end ends them. A service restart reads every running
   turn back, so the next end closes them.
+- Live input (decision 0263). Each adapter says whether a message written mid-turn reaches the CLI at once and leaves
+  the turn running (`ChatAdapter::live_input`): Claude (a `user` message the CLI holds or folds), Codex (a `turn/start`
+  the app-server steers into the running turn) and Gentle Shell (a `prompt` with `streamingBehavior: followUp`) do.
+  Antigravity does not: its adapter holds the message until the running `session/prompt` answers. The session view
+  carries this as `live_input` (capability `agent-live-input/1`) for a running chat run whose adapter takes it, and
+  never while the agent waits for the person or for a terminal run. A client then sends a message written while the
+  agent works with `agent.prompt` `force` instead of `agent.queue`; the desktop falls back to the queue on
+  `agent.busy`.
 - The service records a chat session's activity from its journal (source `output`): `working` while a turn runs,
   `waiting` while a permission request is pending, `done` with the CLI's outcome when a turn completed, `idle` after an
   interrupted or unverifiable turn. A change is announced as for a hook report, travels as the batch's `activity`, and
