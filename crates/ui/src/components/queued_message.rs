@@ -67,6 +67,8 @@ pub struct QueuedMessages {
     view: QueueView,
     send_now_enabled: bool,
     send_now_path: SendNowPath,
+    /// Edit hands the message to the owner's composer (`EditInComposer`) instead of opening the inline editor.
+    edit_in_composer: bool,
     editor: Option<Entity<TextArea>>,
     _editor_events: Option<Subscription>,
 }
@@ -97,6 +99,7 @@ impl QueuedMessages {
             view: QueueView::default(),
             send_now_enabled: true,
             send_now_path: SendNowPath::default(),
+            edit_in_composer: false,
             editor: None,
             _editor_events: None,
         }
@@ -183,6 +186,38 @@ impl QueuedMessages {
         cx.emit(QueuedMessagesEvent::Removed(id));
     }
 
+    /// Edit hands a message to the owner's composer instead of the inline editor (default off): the dock emits
+    /// [`QueuedMessagesEvent::EditInComposer`] and the owner takes the message out of the queue into its composer.
+    pub fn edit_in_composer(mut self, on: bool) -> Self {
+        self.edit_in_composer = on;
+        self
+    }
+
+    /// [`Self::edit_in_composer`] for a dock already built.
+    pub fn set_edit_in_composer(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.edit_in_composer != on {
+            self.edit_in_composer = on;
+            cx.notify();
+        }
+    }
+
+    pub fn edits_in_composer(&self) -> bool {
+        self.edit_in_composer
+    }
+
+    /// Edit on a row: in edit-in-composer mode the owner gets [`QueuedMessagesEvent::EditInComposer`]; otherwise the
+    /// row's text becomes the inline editor.
+    pub fn request_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_in_composer {
+            self.begin_edit(id, window, cx);
+            return;
+        }
+        if self.view.step().is_some() {
+            self.cancel_step(cx);
+        }
+        cx.emit(QueuedMessagesEvent::EditInComposer(id));
+    }
+
     /// Starts editing a row: its text becomes an inline editor with focus.
     pub fn begin_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = self
@@ -249,10 +284,14 @@ impl QueuedMessages {
             .map(|(_, step)| step);
         let row = div()
             .id(SharedString::from(format!("queued-row-{id}")))
+            .debug_selector(move || format!("queued-row-{id}"))
             .role(Role::ListItem)
             .aria_label(item.text.clone())
             .aria_description(reason.clone())
             .flex()
+            // A row keeps the height of what it holds: an explicit minimum height would let the scrolling list shrink
+            // it, and an inline editor would then paint over the rows below it.
+            .flex_none()
             .items_center()
             .gap(px(SPACE_2))
             .min_h(px(SIZE_CONTROL_COMFORTABLE))
@@ -350,7 +389,7 @@ impl QueuedMessages {
             .size(ButtonSize::Compact)
             .disabled(sending)
             .on_click(move |window, cx| {
-                edit_dock.update(cx, |this, cx| this.begin_edit(id, window, cx));
+                edit_dock.update(cx, |this, cx| this.request_edit(id, window, cx));
             });
         actions.child(send).child(edit).child(remove)
     }
@@ -421,6 +460,7 @@ impl QueuedMessages {
         }
         column.child(
             div()
+                .debug_selector(move || format!("queued-edit-actions-{id}"))
                 .flex()
                 .justify_end()
                 .gap(px(SPACE_2))
@@ -523,11 +563,18 @@ impl Render for QueuedMessages {
             );
         }
         let visible = self.view.visible(len);
+        // An inline editor may be as tall as the composer: the list makes room for it and its buttons.
+        let editing = matches!(self.view.step(), Some((_, RowStep::Edit)));
+        let max_height = if editing {
+            LIST_MAX_HEIGHT + SIZE_COMPOSER_MAX_HEIGHT
+        } else {
+            LIST_MAX_HEIGHT
+        };
         let mut list = div()
             .id("queued-list")
             .flex()
             .flex_col()
-            .max_h(px(LIST_MAX_HEIGHT))
+            .max_h(px(max_height))
             .overflow_y_scroll();
         for (index, item) in self.items.iter().take(visible).enumerate() {
             list = list.child(self.row(index, item, cx));
@@ -664,6 +711,83 @@ mod tests {
         assert!(cx.debug_bounds("queued-confirm-question").is_some());
         dock.update(cx, |dock, cx| dock.confirm_send_now(4, cx));
         assert_eq!(*events.borrow(), vec![QueuedMessagesEvent::SendNow(4)]);
+    }
+
+    #[gpui::test]
+    fn edit_in_composer_mode_hands_the_message_to_the_owner_without_an_inline_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (dock, cx) = cx.add_window_view(|_, _| QueuedMessages::new().edit_in_composer(true));
+        dock.update_in(cx, |dock, _, cx| dock.set_items(vec![busy(3), busy(4)], cx));
+        let events = record(&dock, cx);
+        dock.update_in(cx, |dock, window, cx| dock.request_edit(3, window, cx));
+        assert_eq!(
+            *events.borrow(),
+            vec![QueuedMessagesEvent::EditInComposer(3)]
+        );
+        assert!(
+            dock.read_with(cx, |dock, _| dock.view().step().is_none()
+                && dock.editor.is_none()),
+            "no inline editor"
+        );
+    }
+
+    #[gpui::test]
+    fn by_default_edit_opens_the_inline_editor_and_emits_nothing(cx: &mut TestAppContext) {
+        let (dock, cx) = cx.add_window_view(|_, _| QueuedMessages::new());
+        assert!(!dock.read_with(cx, |dock, _| dock.edits_in_composer()));
+        dock.update_in(cx, |dock, _, cx| dock.set_items(vec![busy(3)], cx));
+        let events = record(&dock, cx);
+        dock.update_in(cx, |dock, window, cx| dock.request_edit(3, window, cx));
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            dock.read_with(cx, |dock, _| dock.view().step()),
+            Some((3, RowStep::Edit))
+        );
+    }
+
+    #[gpui::test]
+    fn the_inline_editor_row_holds_its_editor_and_buttons_above_the_next_row(
+        cx: &mut TestAppContext,
+    ) {
+        let long =
+            "a long queued message that wraps over many lines in the inline editor ".repeat(12);
+        let (dock, cx) = cx.add_window_view(|_, _| QueuedMessages::new());
+        dock.update_in(cx, |dock, _, cx| {
+            dock.set_items(
+                vec![
+                    QueuedItem {
+                        text: long.clone().into(),
+                        ..busy(1)
+                    },
+                    busy(2),
+                ],
+                cx,
+            );
+        });
+        dock.update_in(cx, |dock, window, cx| dock.begin_edit(1, window, cx));
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("queued-row-1")
+            .expect("the edited row is drawn");
+        let actions = cx
+            .debug_bounds("queued-edit-actions-1")
+            .expect("Cancel and Save are drawn");
+        let next = cx
+            .debug_bounds("queued-row-2")
+            .expect("the next row is drawn");
+        assert!(
+            actions.bottom() <= row.bottom(),
+            "the row grows to hold its buttons: row {row:?}, buttons {actions:?}"
+        );
+        assert!(
+            next.top() >= row.bottom(),
+            "the next row starts below the edited one: row {row:?}, next {next:?}"
+        );
+        assert!(
+            next.top() >= actions.bottom(),
+            "nothing of the editor paints over the next row: buttons {actions:?}, next {next:?}"
+        );
     }
 
     #[gpui::test]

@@ -1718,6 +1718,8 @@ impl Shell {
                 prompt(*id).map(QueueCall::SendNow)
             }
             QueuedMessagesEvent::Resume => Some(QueueCall::Resume(session.to_owned())),
+            // Only a dock in edit-in-composer mode emits it.
+            QueuedMessagesEvent::EditInComposer(_) => None,
         };
         let Some(call) = call else {
             return;
