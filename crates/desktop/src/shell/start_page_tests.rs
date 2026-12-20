@@ -2404,4 +2404,80 @@ fn an_on_demand_listing_being_read_is_loading_under_its_agent() {
         ModelList::Loaded,
         "a listing that runs in the background shows no progress row"
     );
+
+    let reasons = BTreeMap::from([(
+        "claude".to_owned(),
+        "Could not list models: the vendor CLI did not list its models in time".to_owned(),
+    )]);
+    let retrying = {
+        let kinds = [with_listing(ModelListing::Background)];
+        let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+        picker_agents(
+            &kinds,
+            &installed,
+            &BTreeMap::new(),
+            false,
+            &reasons,
+            &reading,
+            &BTreeMap::from([("claude".to_owned(), 0)]),
+        )
+    };
+    assert_eq!(
+        retrying[0].list,
+        ModelList::Loading,
+        "a background-listed kind retrying or refreshing after a failure shows its loading state"
+    );
+    assert_eq!(
+        retrying[0].featured_rows, None,
+        "a zero featured count is ignored so models are never hidden behind More models"
+    );
+}
+
+#[test]
+fn cached_models_stay_offered_alongside_a_stale_listing_warning() {
+    use massorca_protocol::methods::agents::{
+        KindModel, KindModelChoice, ModelListing, PackageState,
+    };
+    let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.model = Some(KindModel {
+        listing: Some(ModelListing::Background),
+        choices: vec![KindModelChoice {
+            id: "gemini-4-neon".into(),
+            label: "Gemini Neon".into(),
+            default: false,
+            efforts: Some(vec!["high".into()]),
+            fast: false,
+            default_effort: Some("high".into()),
+            variants: Vec::new(),
+        }],
+    });
+    let kinds = [kind];
+    let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+    let reasons = BTreeMap::from([(
+        "antigravity".to_owned(),
+        "Could not list models: the vendor CLI did not list its models in time".to_owned(),
+    )]);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &BTreeMap::new(),
+        false,
+        &reasons,
+        &std::collections::BTreeSet::new(),
+        &BTreeMap::from([("antigravity".to_owned(), 1)]),
+    );
+    assert_eq!(
+        agents[0].listing_reason.as_deref(),
+        Some("Could not list models: the vendor CLI did not list its models in time")
+    );
+    assert_eq!(
+        agents[0]
+            .models
+            .iter()
+            .map(|m| m.id.as_ref())
+            .collect::<Vec<_>>(),
+        vec!["gemini-4-neon"],
+        "cached models remain selectable under the warning line"
+    );
+    assert_eq!(agents[0].featured_rows, Some(1));
 }

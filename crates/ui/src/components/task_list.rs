@@ -10,10 +10,11 @@ use gpui::{
     px, radians, svg,
 };
 
+use crate::components::button::spinner;
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Palette, RADIUS_MD, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM,
+    Palette, RADIUS_2XL, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM,
     TYPE_CAPTION, TYPE_LABEL,
 };
 
@@ -206,6 +207,7 @@ pub struct TaskList {
     previous: Option<Rc<TaskListData>>,
     presentation: TaskListPresentation,
     default_expanded: bool,
+    working: bool,
 }
 
 impl TaskList {
@@ -216,6 +218,7 @@ impl TaskList {
             previous: None,
             presentation: TaskListPresentation::Inline,
             default_expanded: false,
+            working: false,
         }
     }
 
@@ -226,6 +229,13 @@ impl TaskList {
 
     pub fn with_previous(mut self, previous: Option<Rc<TaskListData>>) -> Self {
         self.previous = previous;
+        self
+    }
+
+    /// Whether the agent is at work now. While it is, a task in progress draws a turning spinner in place of its
+    /// dot, so the list shows where the work is; the list of a settled session keeps the still dot.
+    pub fn working(mut self, working: bool) -> Self {
+        self.working = working;
         self
     }
 
@@ -252,7 +262,9 @@ impl RenderOnce for TaskList {
         let expanded = *state.read(cx);
 
         match self.presentation {
-            TaskListPresentation::Composer => render_composer(&key, &self.list, expanded, state, p),
+            TaskListPresentation::Composer => {
+                render_composer(&key, &self.list, expanded, state, self.working, p)
+            }
             TaskListPresentation::Inline => render_inline(
                 &key,
                 &self.list,
@@ -284,6 +296,7 @@ fn task_row(
     row_key: String,
     task: &TaskItem,
     override_label: Option<String>,
+    working: bool,
     p: Palette,
 ) -> AnyElement {
     let (icon, icon_color) = match task.status {
@@ -291,6 +304,7 @@ fn task_row(
         TaskStatus::InProgress => (IconName::CircleDot, p.accent.fg),
         TaskStatus::Pending => (IconName::Circle, p.text.tertiary),
     };
+    let spinner_key = format!("{row_key}-working");
     let is_diff = override_label.is_some();
     let label = override_label.unwrap_or_else(|| task.label().to_owned());
     let text_color = if task.status == TaskStatus::InProgress {
@@ -316,17 +330,24 @@ fn task_row(
         .flex()
         .items_start()
         .gap(px(SPACE_1 + SPACE_HALF))
-        .child(
-            div()
-                .pt(px(SPACE_HALF))
-                .flex_none()
-                .child(Icon::new(icon).size(IconSize::XSmall).color(icon_color)),
-        )
+        .child(div().pt(px(SPACE_HALF)).flex_none().child(
+            if working && task.status == TaskStatus::InProgress {
+                div()
+                    .debug_selector(move || spinner_key.clone())
+                    .child(spinner(SIZE_ICON_XS, p.accent.fg))
+                    .into_any_element()
+            } else {
+                Icon::new(icon)
+                    .size(IconSize::XSmall)
+                    .color(icon_color)
+                    .into_any_element()
+            },
+        ))
         .child(text)
         .into_any_element()
 }
 
-fn checklist(key: &str, list: &TaskListData, p: Palette) -> AnyElement {
+fn checklist(key: &str, list: &TaskListData, working: bool, p: Palette) -> AnyElement {
     if list.tasks.is_empty() {
         let empty_key = format!("{key}-empty");
         return div()
@@ -342,10 +363,9 @@ fn checklist(key: &str, list: &TaskListData, p: Palette) -> AnyElement {
         .gap(px(SPACE_1))
         .py(px(SPACE_1))
         .children(
-            list.tasks
-                .iter()
-                .enumerate()
-                .map(|(index, task)| task_row(format!("{key}-row-{index}"), task, None, p)),
+            list.tasks.iter().enumerate().map(|(index, task)| {
+                task_row(format!("{key}-row-{index}"), task, None, working, p)
+            }),
         )
         .into_any_element()
 }
@@ -371,6 +391,7 @@ fn render_composer(
     list: &TaskListData,
     expanded: bool,
     state: gpui::Entity<bool>,
+    working: bool,
     p: Palette,
 ) -> AnyElement {
     let completed = list.completed_count();
@@ -389,7 +410,9 @@ fn render_composer(
         .gap(px(SPACE_1 + SPACE_HALF))
         .px(px(SPACE_3))
         .py(px(SPACE_2))
-        .rounded(px(RADIUS_MD))
+        // Inset by the card's 1 px border; square at the bottom while the list is open below it.
+        .rounded_t(px(RADIUS_2XL - 1.0))
+        .when(!expanded, |el| el.rounded_b(px(RADIUS_2XL - 1.0)))
         .cursor_pointer()
         .hover(move |style| style.bg(p.fill.hover_raised))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -430,14 +453,14 @@ fn render_composer(
             .overflow_y_scroll()
             .px(px(SPACE_3))
             .pb(px(SPACE_2))
-            .child(checklist(key, list, p))
+            .child(checklist(key, list, working, p))
             .children(explanation_block(key, list.explanation.as_deref(), p))
     });
 
     div()
         .debug_selector(move || root_key.clone())
         .w_full()
-        .rounded(px(RADIUS_MD))
+        .rounded(px(RADIUS_2XL))
         .border_1()
         .border_color(p.border.r#default)
         .bg(p.surface.raised)
@@ -504,6 +527,7 @@ fn render_inline(
                         format!("{key}-change-{index}"),
                         &change.task,
                         Some(change.label()),
+                        false,
                         p,
                     )
                 }))
@@ -543,12 +567,12 @@ fn render_inline(
                 col.child(
                     div()
                         .debug_selector(move || full_list_key.clone())
-                        .child(checklist(key, list, p)),
+                        .child(checklist(key, list, false, p)),
                 )
             })
             .into_any_element()
     } else {
-        checklist(key, list, p)
+        checklist(key, list, false, p)
     };
 
     div()
@@ -645,6 +669,7 @@ mod tests {
         list: Rc<TaskListData>,
         previous: Option<Rc<TaskListData>>,
         presentation: TaskListPresentation,
+        working: bool,
     }
 
     impl gpui::Render for Host {
@@ -652,6 +677,7 @@ mod tests {
             div().size_full().child(
                 TaskList::new("tl", self.list.clone())
                     .with_previous(self.previous.clone())
+                    .working(self.working)
                     .presentation(self.presentation),
             )
         }
@@ -681,6 +707,7 @@ mod tests {
             list: Rc::new(list),
             previous: previous.map(Rc::new),
             presentation,
+            working: false,
         });
         draw(cx);
         (view, cx)
@@ -711,6 +738,36 @@ mod tests {
 
         click(cx, "tl-toggle");
         assert!(cx.debug_bounds("tl-scroll").is_none());
+    }
+
+    #[gpui::test]
+    fn a_task_in_progress_turns_a_spinner_only_while_the_agent_works(cx: &mut TestAppContext) {
+        let list = TaskListData::new(vec![
+            task("Done", TaskStatus::Completed),
+            task("Doing", TaskStatus::InProgress),
+            task("Later", TaskStatus::Pending),
+        ]);
+        let (view, cx) = mount(cx, list, None, TaskListPresentation::Composer);
+        click(cx, "tl-toggle");
+        assert!(
+            cx.debug_bounds("tl-row-1-working").is_none(),
+            "a settled list keeps the still dot"
+        );
+
+        view.update(cx, |host, cx| {
+            host.working = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("tl-row-1-working").is_some());
+        assert!(
+            cx.debug_bounds("tl-row-0-working").is_none(),
+            "a done task has no spinner"
+        );
+        assert!(
+            cx.debug_bounds("tl-row-2-working").is_none(),
+            "a pending task has no spinner"
+        );
     }
 
     #[gpui::test]

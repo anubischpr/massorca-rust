@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use massorca_core_vault::{SecretValue, ServiceConnection, Vault, VaultError};
 use massorca_protocol::methods::hosted_services::{
-    self as wire, GhAccountsParams, GhAccountsStatus, GhSwitchParams, SERVICE_IDS, ServiceConnect,
-    ServiceList, ServiceName, ServiceSource, ServiceState, ServiceStatus, ServiceStatusParams,
+    self as wire, GhAccountsParams, GhAccountsStatus, GhRepoList, GhReposParams, GhSwitchParams,
+    SERVICE_IDS, ServiceConnect, ServiceList, ServiceName, ServiceSource, ServiceState,
+    ServiceStatus, ServiceStatusParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -62,7 +63,22 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::HostAdmin,
             gh_switch,
         )?,
+        registries
+            .capabilities
+            .register(capabilities::GH_REPOS, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            wire::GH_REPOS,
+            capabilities::GH_REPOS,
+            Permission::Read,
+            gh_repos,
+        )?,
     ])
+}
+
+/// The repositories of one host `gh` account (decision 0262). Never a token.
+async fn gh_repos(_ctx: RequestCtx, params: GhReposParams) -> Result<GhRepoList, ErrorBody> {
+    super::hosted_review::gh_repos(params).await
 }
 
 async fn gh_accounts(

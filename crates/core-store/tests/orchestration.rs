@@ -192,6 +192,7 @@ fn the_step_applies_on_a_store_that_already_has_a_later_step() {
             "_orchestration_runs.sql",
             "_orchestration_scope_and_sessions.sql",
             "_teamwork_orchestration.sql",
+            "_orchestration_run_origin.sql",
         ] {
             connection
                 .execute(
@@ -253,6 +254,7 @@ fn migration_0252_preserves_legacy_runs_and_migrates_terminal_bindings() {
         for suffix in [
             "_orchestration_scope_and_sessions.sql",
             "_teamwork_orchestration.sql",
+            "_orchestration_run_origin.sql",
         ] {
             connection
                 .execute(
@@ -269,6 +271,7 @@ fn migration_0252_preserves_legacy_runs_and_migrates_terminal_bindings() {
         .expect("query")
         .expect("legacy run exists");
     assert_eq!(run.title, "wire");
+    assert_eq!(run.origin_session_id, None);
     assert_eq!(run.project_id, None);
     assert_eq!(run.base_workspace_id, None);
     assert_eq!(
@@ -654,6 +657,7 @@ fn cross_run_and_missing_foreign_keys_return_typed_not_found_outcomes() {
     let store = Store::open_in_memory().expect("store");
     let run_a = OrchestrationRunRow {
         id: "run-fk-a".to_owned(),
+        origin_session_id: None,
         title: "A".to_owned(),
         project_id: None,
         base_workspace_id: None,
@@ -1433,6 +1437,11 @@ fn rotate_orchestrator_replaces_old_bindings_without_accumulation() {
         None
     );
     assert_eq!(store.orchestration_bound_run("orch-term-2").unwrap(), None);
+    let rotated = store
+        .orchestration_bound_run_by_session("orch-sess-3")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rotated.origin_session_id.as_deref(), Some("orch-sess-1"));
     let bindings = store.orchestration_run_bindings("run-rot").unwrap();
     // Only term-human + orch-sess-3 + orch-term-3 remain (no stale orch-1 or orch-2 bindings).
     assert_eq!(bindings.len(), 3, "{bindings:?}");

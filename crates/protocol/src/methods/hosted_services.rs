@@ -19,6 +19,10 @@ pub const GH_ACCOUNTS: &str = "marketplace.service.gh_accounts";
 /// Params: [`GhSwitchParams`]. Result: [`GhAccountsStatus`].
 pub const GH_SWITCH: &str = "marketplace.service.gh_switch";
 
+/// Params: [`GhReposParams`]. Result: [`GhRepoList`]. Capability `gh-repos/1` (decision 0262): the repositories one
+/// host `gh` account can reach, without switching the active account.
+pub const GH_REPOS: &str = "marketplace.service.gh_repos";
+
 /// Every service id, in the order `status` lists them.
 pub const SERVICE_IDS: [&str; 6] = [
     "gitlab",
@@ -152,4 +156,52 @@ pub struct GhAccountsStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<GhAccount>,
     pub diagnostic: String,
+}
+
+/// Params of `marketplace.service.gh_repos`: one account's repositories, newest push first. With `query`, only those whose
+/// `owner/name` or description holds it, case-insensitively. `limit` is at most 100 per page; `page` starts at 1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhReposParams {
+    pub host: String,
+    pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+/// One repository an account can reach. Never a token or a URL with credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhRepo {
+    /// `owner/name`.
+    pub full_name: String,
+    pub owner: String,
+    pub name: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub fork: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// The https clone URL.
+    pub clone_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_url: Option<String>,
+    /// When the repository was last pushed to, as the provider writes it (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<String>,
+}
+
+/// Result of `marketplace.service.gh_repos`. `next_page` is set when the provider may have more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhRepoList {
+    pub repos: Vec<GhRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<u32>,
 }

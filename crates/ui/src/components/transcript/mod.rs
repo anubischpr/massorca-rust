@@ -4,7 +4,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -85,6 +87,18 @@ pub struct TranscriptAnnotationComment {
     pub preview: Option<ElementPreview>,
 }
 
+/// A file or image sent with a user message, drawn as a chip in the message's bubble.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptAttachment {
+    /// The path as the prompt sent it: workspace-relative, or absolute when it was staged outside a workspace.
+    pub path: SharedString,
+    /// The name the chip shows and its tooltip spells out.
+    pub name: SharedString,
+    /// A local image file the chip draws as its thumbnail. GPUI loads it off the main thread; `None` draws the
+    /// file's glyph.
+    pub thumbnail: Option<Arc<Path>>,
+}
+
 /// One row of a transcript, as the view draws it.
 #[derive(Clone, Debug)]
 pub enum TranscriptRow {
@@ -93,6 +107,8 @@ pub enum TranscriptRow {
         text: SharedString,
         reply_to: Option<TranscriptReplyRef>,
         annotations: Vec<TranscriptAnnotationComment>,
+        /// The files sent with the message, in the order they were attached.
+        attachments: Vec<TranscriptAttachment>,
     },
     Prose {
         id: SharedString,
@@ -161,14 +177,22 @@ impl PartialEq for TranscriptRow {
                     text: text_a,
                     reply_to: reply_a,
                     annotations: ann_a,
+                    attachments: att_a,
                 },
                 Self::UserMessage {
                     id: id_b,
                     text: text_b,
                     reply_to: reply_b,
                     annotations: ann_b,
+                    attachments: att_b,
                 },
-            ) => id_a == id_b && text_a == text_b && reply_a == reply_b && ann_a == ann_b,
+            ) => {
+                id_a == id_b
+                    && text_a == text_b
+                    && reply_a == reply_b
+                    && ann_a == ann_b
+                    && att_a == att_b
+            }
             (
                 Self::Prose {
                     id: id_a,
@@ -447,6 +471,11 @@ pub enum TranscriptAction {
     OpenFile {
         path: SharedString,
         line: Option<u32>,
+    },
+    /// Open a file sent with a user message, from its chip; `path` is the path as the prompt sent it.
+    OpenAttachment {
+        message_id: SharedString,
+        path: SharedString,
     },
 }
 
@@ -1447,6 +1476,7 @@ fn render_row(
             text,
             reply_to,
             annotations,
+            attachments,
         } => {
             let (view_key, active_selection, actions_bounds, active_comment_bounds) = {
                 let ui_ref = ui.read(cx);
@@ -1529,6 +1559,9 @@ fn render_row(
                 });
                 entity
             });
+            let attachment_chips = (!attachments.is_empty()).then(|| {
+                cards::attachment_chips(&view_key, id, attachments, on_action.clone(), window, cx)
+            });
             let reply_handler = on_action.clone();
             let jump_ui = ui.downgrade();
             let comments_ui = ui.downgrade();
@@ -1539,6 +1572,7 @@ fn render_row(
                 text,
                 reply_to.as_ref(),
                 annotations,
+                attachment_chips,
                 active_comment_bounds,
                 move |trigger_bounds, window, cx| {
                     let _ = comments_ui.update(cx, |ui, cx| {

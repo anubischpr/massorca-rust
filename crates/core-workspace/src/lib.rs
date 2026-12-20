@@ -34,7 +34,7 @@ mod workspaces;
 mod worktree_state;
 
 pub use branch_prefix::BranchPrefix;
-pub use create::Created;
+pub use create::{Created, TokenResolver};
 pub use error::DomainError;
 pub use layout::WorkspaceLayout;
 pub use paths::{ContainedFile, FileRefusal, regular_file_inside};

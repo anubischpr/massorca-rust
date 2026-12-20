@@ -22,6 +22,7 @@ use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameToo
 use crate::components::button::ButtonSize;
 use crate::components::icon_button::IconButton;
 use crate::components::kbd::Kbd;
+use crate::components::popover::{OVERLAY_PANEL_RADIUS, nested_overlay_radius};
 use crate::components::segmented_control::{
     Segment, SegmentedControl, SegmentedSize, SegmentedStyle,
 };
@@ -172,7 +173,7 @@ impl ModelPicker {
             .items_center()
             .justify_center()
             .size(px(SIZE_CONTROL_COMFORTABLE + 4.))
-            .rounded(px(RADIUS_MD))
+            .rounded(px(rail_button_radius()))
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill.hover_overlay))
             .when(active, |button| button.bg(p.fill.selected_overlay))
@@ -216,14 +217,21 @@ impl ModelPicker {
         )
     }
 
-    /// "Listing models..." under the search while the open agent's on-demand listing runs; the declared rows are below.
+    /// Progress under the search while the open agent's listing runs (on-demand load or retry after failure);
+    /// the declared or cached rows stay below.
     fn listing_progress_line(&self, p: &Palette) -> Option<Stateful<Div>> {
         let PickerView::Agent(agent) = self.state.view() else {
             return None;
         };
-        if self.state.agents().get(agent)?.list != ModelList::Loading {
+        let option = self.state.agents().get(agent)?;
+        if option.list != ModelList::Loading {
             return None;
         }
+        let label = if option.listing_reason.is_some() {
+            "Retrying model listing..."
+        } else {
+            "Listing models..."
+        };
         Some(
             div()
                 .id("model-picker-listing-progress")
@@ -233,7 +241,7 @@ impl ModelPicker {
                 .px(px(SPACE_2))
                 .text_style(TYPE_BODY)
                 .text_color(p.text.secondary)
-                .child("Listing models..."),
+                .child(label),
         )
     }
 
@@ -269,7 +277,16 @@ impl ModelPicker {
                     .child(self.unset_row(label.clone(), agent, cx)),
             );
         }
-        if rows.is_empty() {
+        let is_loading = matches!(
+            self.state.view(),
+            PickerView::Agent(agent)
+                if self
+                    .state
+                    .agents()
+                    .get(agent)
+                    .is_some_and(|option| option.list == ModelList::Loading)
+        );
+        if rows.is_empty() && !is_loading {
             list = list.child(self.empty_line(&p, self.empty_copy()));
         }
         for (position, row) in rows.iter().copied().enumerate() {
@@ -774,10 +791,16 @@ impl ModelPicker {
 /// Visual style of the Standard / Fast toggle in the picker footer.
 const SPEED_TOGGLE_STYLE: SegmentedStyle = SegmentedStyle::Pill;
 
+/// Concentric radius for rail buttons inside the 16 px model picker panel (`space.1` padding).
+fn rail_button_radius() -> f32 {
+    nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SPEED_TOGGLE_STYLE, unset_mark};
+    use super::{SPEED_TOGGLE_STYLE, rail_button_radius, unset_mark};
     use crate::components::segmented_control::SegmentedStyle;
+    use crate::tokens::{RADIUS_MD, RADIUS_XL};
 
     #[test]
     fn the_unset_row_is_marked_with_the_wand_sparkles_icon() {
@@ -787,5 +810,11 @@ mod tests {
     #[test]
     fn the_speed_toggle_uses_the_pill_style() {
         assert_eq!(SPEED_TOGGLE_STYLE, SegmentedStyle::Pill);
+    }
+
+    #[test]
+    fn rail_buttons_nest_concentrically_inside_the_16px_panel() {
+        assert_eq!(rail_button_radius(), RADIUS_XL);
+        assert!(rail_button_radius() >= RADIUS_MD);
     }
 }

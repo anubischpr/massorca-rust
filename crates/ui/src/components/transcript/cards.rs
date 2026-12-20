@@ -8,27 +8,30 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Entity, FocusHandle, KeyDownEvent, MouseButton, ObjectFit,
-    Pixels, SharedString, WeakEntity, Window, anchored, canvas, deferred, div, img, px,
+    Anchor, AnyElement, App, Bounds, Div, ElementId, Entity, FocusHandle, ImageSource,
+    KeyDownEvent, MouseButton, ObjectFit, Pixels, Role, SharedString, WeakEntity, Window, anchored,
+    canvas, deferred, div, img, px,
 };
 
 use crate::components::agent_icon::AgentKind;
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::button::ButtonSize;
+use crate::components::composer::attachment_chip_face;
 use crate::components::diff_view::{DiffModel, DiffView};
 use crate::components::icon_button::IconButton;
 use crate::components::plan_view::{Plan, PlanStatus, PlanView};
-use crate::components::popover::OverlayLayer;
+use crate::components::popover::{OVERLAY_PANEL_RADIUS, OverlayLayer, overlay_surface};
 use crate::components::text_editing::layout::{
     InlinePillIcon, InlinePillSpec, InlinePillTarget, InlinePillTone,
 };
+use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
-use crate::style::Surface;
-use crate::theme::{ActiveTheme, TextStyled, box_shadows};
+use crate::style::{FocusRing, Surface};
+use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
-    LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1,
-    SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
-    TYPE_TITLE_SM,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, Palette, RADIUS_FULL, RADIUS_LG,
+    RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
+    TYPE_CHAT, TYPE_MONO_SM, TYPE_TITLE_SM,
 };
 
 use super::fold::Fold;
@@ -37,7 +40,8 @@ use super::selectable::{
     message_copy_reply_actions,
 };
 use super::{
-    NoticeLevel, StepRow, StepState, TranscriptAnnotationComment, TranscriptReplyRef, TurnState,
+    NoticeLevel, StepRow, StepState, TranscriptAction, TranscriptActionHandler,
+    TranscriptAnnotationComment, TranscriptAttachment, TranscriptReplyRef, TurnState,
 };
 
 /// A diff in a transcript is a snippet; the Work panel opens the whole file.
@@ -1410,20 +1414,11 @@ pub(super) fn comments_popover(
     let close_out_cb = on_close;
     let outside_trigger_bounds = trigger_bounds.clone();
 
-    let panel = div()
+    let panel = comments_popover_surface(&theme)
         .id("transcript-comments-popover")
         .debug_selector(|| "transcript-comments-popover".to_owned())
         .occlude()
         .track_focus(focus_handle)
-        .w(px(360.0))
-        .max_h(px(460.0))
-        .flex()
-        .flex_col()
-        .rounded(px(RADIUS_LG))
-        .bg(p.surface.overlay)
-        .border_1()
-        .border_color(p.border.default)
-        .shadow(box_shadows(theme.shadows.e2))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(move |event, window, cx| {
             let inside_trigger = outside_trigger_bounds
@@ -1511,6 +1506,7 @@ pub(super) fn user_message_bubble(
     text: &SharedString,
     reply_to: Option<&TranscriptReplyRef>,
     annotations: &[TranscriptAnnotationComment],
+    attachment_chips: Option<AnyElement>,
     comment_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     on_open_comments: impl Fn(Rc<Cell<Option<Bounds<Pixels>>>>, &mut Window, &mut App) + 'static,
     highlight: Option<AnyElement>,
@@ -1569,6 +1565,7 @@ pub(super) fn user_message_bubble(
         .text_color(p.text.primary)
         .when_some(quote, |bubble, card| bubble.child(card))
         .when_some(comments_pill, |bubble, pill| bubble.child(pill))
+        .when_some(attachment_chips, |bubble, chips| bubble.child(chips))
         .when_some(selectable, |bubble, msg| bubble.child(msg))
         .when_some(highlight, |bubble, overlay| bubble.child(overlay));
 
@@ -1580,6 +1577,79 @@ pub(super) fn user_message_bubble(
         .child(bubble)
         .when(!action_icons_empty(text), |col| col.child(actions))
         .into_any_element()
+}
+
+/// The files sent with a user message, as the composer showed them before the send: one chip each, wrapping. A chip
+/// is a button: a click, Enter or Space asks the owner to open the file with [`TranscriptAction::OpenAttachment`].
+pub(super) fn attachment_chips(
+    view_key: &SharedString,
+    msg_id: &SharedString,
+    attachments: &[TranscriptAttachment],
+    on_action: Option<TranscriptActionHandler>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let p = theme.palette;
+    let mut row = div()
+        .debug_selector({
+            let selector = format!("transcript-attachments-{msg_id}");
+            move || selector
+        })
+        .flex()
+        .flex_wrap()
+        .gap(px(SPACE_1));
+    for (ix, attachment) in attachments.iter().enumerate() {
+        let selector = format!("transcript-attachment-{msg_id}-{ix}");
+        let thumb_selector = format!("transcript-attachment-thumb-{msg_id}-{ix}");
+        // The chip keeps its focus across frames, so Tab lands on it and Enter or Space opens it.
+        let focus = window
+            .use_keyed_state(
+                ElementId::Name(format!("{view_key}-attachment-focus:{msg_id}:{ix}").into()),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone()
+            .tab_stop(true);
+        let face = attachment_chip_face(
+            &attachment.name,
+            attachment.thumbnail.clone().map(ImageSource::from),
+            move || thumb_selector,
+            &p,
+        )
+        .hover(move |style| style.border_color(p.border.strong));
+        let handler = on_action.clone();
+        let (message_id, path) = (msg_id.clone(), attachment.path.clone());
+        let chip = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(format!("Open {}", attachment.name))
+            .track_focus(&focus)
+            .focus_ring(&theme)
+            .rounded(px(RADIUS_FULL))
+            .cursor_pointer()
+            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+            .tooltip(tooltip_view(Tooltip::new(attachment.name.clone())))
+            // A press on a chip opens it; it does not start a text selection in the bubble.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                if let Some(handler) = &handler {
+                    handler(
+                        TranscriptAction::OpenAttachment {
+                            message_id: message_id.clone(),
+                            path: path.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .child(face);
+        row = row.child(chip);
+    }
+    row.into_any_element()
 }
 
 /// The assistant's selectable Markdown prose with always-visible Copy & Reply icon buttons.
@@ -2014,4 +2084,39 @@ pub(super) fn caption(text: impl Into<SharedString>, p: Palette) -> AnyElement {
         .text_color(p.text.tertiary)
         .child(text.into())
         .into_any_element()
+}
+
+/// Outer overlay surface for the floating `Comments` popover: 16 px corners, `shadow.e2`,
+/// and clipped overflow so its header and scroll body stay inside the rounded corners.
+fn comments_popover_surface(theme: &Theme) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .w(px(360.0))
+        .max_h(px(460.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::comments_popover_surface;
+    use crate::theme::Theme;
+    use crate::tokens::{Appearance, RADIUS_2XL};
+    use gpui::{AbsoluteLength, Overflow, Styled, px};
+
+    #[test]
+    fn comments_popover_uses_16px_corners_and_clips_overflow() {
+        let expected = Some(AbsoluteLength::Pixels(px(RADIUS_2XL)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut panel = comments_popover_surface(&theme);
+            let style = panel.style();
+            assert_eq!(style.corner_radii.top_left, expected);
+            assert_eq!(style.corner_radii.top_right, expected);
+            assert_eq!(style.corner_radii.bottom_right, expected);
+            assert_eq!(style.corner_radii.bottom_left, expected);
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        }
+    }
 }

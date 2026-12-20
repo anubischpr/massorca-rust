@@ -51,7 +51,7 @@ use massorca_ui::components::transcript::{
 };
 use massorca_ui::components::work_panel_tabs::WorkTabKind;
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_MD, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
+    LAYOUT_CONVERSATION_READING, RADIUS_2XL, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
     TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled};
@@ -98,11 +98,11 @@ pub(super) enum SessionCall {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PendingSessionQuote {
-    message_id: String,
-    author: String,
-    preview: String,
-    is_excerpt: bool,
+pub(super) struct PendingSessionQuote {
+    pub(super) message_id: String,
+    pub(super) author: String,
+    pub(super) preview: String,
+    pub(super) is_excerpt: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,8 +158,8 @@ const SENDING: &str = "Sending…";
 const QUEUEING: &str = "Queueing…";
 const RESUMING: &str = "Resuming…";
 const STARTING: &str = "Starting…";
-const SESSION_REPLY_PREVIEW_MAX_LINES: usize = 3;
-const SESSION_REPLY_PREVIEW_MAX_CHARS: usize = 180;
+pub(super) const SESSION_REPLY_PREVIEW_MAX_LINES: usize = 3;
+pub(super) const SESSION_REPLY_PREVIEW_MAX_CHARS: usize = 180;
 
 /// Whether a session runs in its terminal alone, with no composer (owner request 2026-11-24). A session whose `run` is
 /// `chat` opens the transcript view instead; an absent or unknown run is a terminal session (decision 0101, D2).
@@ -228,6 +228,16 @@ pub(super) struct SessionSwarmLink {
     pub status_tone: BadgeTone,
 }
 
+/// The newest Teamwork Run invoked from this session, even after Orchestrator rotation.
+pub(super) struct SessionTeamworkLink {
+    workspace_id: String,
+    run_id: String,
+    title: String,
+    status_label: String,
+    status_tone: BadgeTone,
+    pending_gates: usize,
+}
+
 /// What the session view draws: the header's facts, the terminal's pane or the refusal of its attach, the refusal of
 /// the last stop or resume, and the composer.
 pub(super) struct SessionFrame {
@@ -268,8 +278,11 @@ pub(super) struct SessionFrame {
     pub transcript: Option<Rc<Vec<TranscriptRow>>>,
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
+    pub teamwork_link: Option<SessionTeamworkLink>,
     /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
     pub task_list: Option<TaskListData>,
+    /// The agent is at work: a task in progress turns a spinner in the task list.
+    pub working: bool,
     /// Agent descriptions `(kind_id, description)` passed through to inline mention pills.
     pub agent_descriptions: Vec<(String, String)>,
     /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
@@ -341,6 +354,77 @@ struct SessionPageView {
 pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
     install_frame_interval_log(cx);
     SessionPageView { frame }.into_any_element()
+}
+
+fn session_work_strip(
+    kind: WorkTabKind,
+    title: String,
+    status: Badge,
+    pending_gates: usize,
+    cx: &App,
+    open: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    let p = cx.theme().palette;
+    let label = kind.label();
+    let key = label.to_ascii_lowercase();
+    let title = if title.trim().is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} · {title}")
+    };
+    let strip = div()
+        .id(SharedString::from(format!("session-open-{key}")))
+        .debug_selector(move || format!("session-{key}-link"))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(6.0))
+        .rounded(px(RADIUS_2XL))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.fill.hover_raised))
+        .on_click(move |_, _, cx| open(cx))
+        .child(
+            Icon::new(kind.icon())
+                .size(IconSize::Small)
+                .color(p.accent.fg),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.primary)
+                .child(title),
+        )
+        .child(status)
+        .when(pending_gates > 0, |strip| {
+            let gates = if pending_gates == 1 { "gate" } else { "gates" };
+            strip.child(
+                Badge::tag(format!("{pending_gates} pending {gates}")).tone(BadgeTone::Warning),
+            )
+        })
+        .child(
+            Icon::new(IconName::ChevronRight)
+                .size(IconSize::Small)
+                .color(p.text.tertiary),
+        );
+    div()
+        .flex_none()
+        .px(px(SPACE_4))
+        .pb(px(SPACE_2))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(LAYOUT_CONVERSATION_READING))
+                .mx_auto()
+                .child(strip),
+        )
+        .into_any_element()
 }
 
 impl RenderOnce for SessionPageView {
@@ -559,66 +643,37 @@ impl RenderOnce for SessionPageView {
             })
             .when_some(frame.swarm_link, |page, link| {
                 let open_shell = context_shell.clone();
-                let workspace_id = link.workspace_id;
-                let mission_id = link.mission_id;
-                let title = if link.title.trim().is_empty() {
-                    "Swarm".to_owned()
-                } else {
-                    format!("Swarm · {}", link.title)
-                };
-                page.child(
-                    div().flex_none().px(px(SPACE_4)).pb(px(SPACE_2)).child(
-                        div()
-                            .w_full()
-                            .max_w(px(LAYOUT_CONVERSATION_READING))
-                            .mx_auto()
-                            .child(
-                                div()
-                                    .id("session-open-swarm")
-                                    .debug_selector(|| "session-swarm-link".to_owned())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(SPACE_2))
-                                    .px(px(SPACE_3))
-                                    .py(px(6.0))
-                                    .rounded(px(RADIUS_MD))
-                                    .border_1()
-                                    .border_color(p.border.subtle)
-                                    .bg(p.surface.sunken)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.fill.hover_raised))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = open_shell.update(cx, |shell, cx| {
-                                            shell.open_workspace_swarm_panel(
-                                                &workspace_id,
-                                                &mission_id,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(WorkTabKind::Swarm.icon())
-                                            .size(IconSize::Small)
-                                            .color(p.accent.fg),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_style(TYPE_BODY_SM)
-                                            .text_color(p.text.primary)
-                                            .child(title),
-                                    )
-                                    .child(Badge::tag(link.status_label).tone(link.status_tone))
-                                    .child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .size(IconSize::Small)
-                                            .color(p.text.tertiary),
-                                    ),
-                            ),
-                    ),
-                )
+                page.child(session_work_strip(
+                    WorkTabKind::Swarm,
+                    link.title,
+                    Badge::tag(link.status_label).tone(link.status_tone),
+                    0,
+                    cx,
+                    move |cx| {
+                        let _ = open_shell.update(cx, |shell, cx| {
+                            shell.open_workspace_swarm_panel(
+                                &link.workspace_id,
+                                &link.mission_id,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            })
+            .when_some(frame.teamwork_link, |page, link| {
+                let open_shell = context_shell.clone();
+                page.child(session_work_strip(
+                    WorkTabKind::Teamwork,
+                    link.title,
+                    Badge::tag(link.status_label).tone(link.status_tone),
+                    link.pending_gates,
+                    cx,
+                    move |cx| {
+                        let _ = open_shell.update(cx, |shell, cx| {
+                            shell.open_teamwork_work_panel(&link.workspace_id, &link.run_id, cx);
+                        });
+                    },
+                ))
             })
             .when(!frame.terminal_arm, |page| {
                 let task_list_banner = frame.task_list.map(|list| {
@@ -630,6 +685,7 @@ impl RenderOnce for SessionPageView {
                             .mx_auto()
                             .child(
                                 TaskList::new(task_list_id, Rc::new(list))
+                                    .working(frame.working)
                                     .presentation(TaskListPresentation::Composer),
                             ),
                     )
@@ -777,7 +833,16 @@ impl Shell {
             return None;
         }
         let id = self.model.snapshot().active_session.clone()?;
-        let (session, kinds, queue, waiting, swarm_snapshot, swarm_link, workspace_path) = {
+        let (
+            session,
+            kinds,
+            queue,
+            waiting,
+            swarm_snapshot,
+            swarm_link,
+            teamwork_link,
+            workspace_path,
+        ) = {
             let state = self.store.read(cx).state();
             let session = state
                 .agents
@@ -793,6 +858,24 @@ impl Shell {
             let workspace_path = state
                 .workspace(&session.workspace_id)
                 .map(|ws| ws.path.clone());
+            let teamwork_link = state.newest_teamwork_for_session(&id).map(|snapshot| {
+                let run = &snapshot.run;
+                let (status_label, status_tone) = super::work_panel_teamwork::phase_badge(
+                    run.phase.unwrap_or_default(),
+                    run.pause_reason,
+                );
+                SessionTeamworkLink {
+                    workspace_id: run
+                        .base_workspace_id
+                        .clone()
+                        .unwrap_or_else(|| session.workspace_id.clone()),
+                    run_id: run.id.clone(),
+                    title: run.title.clone(),
+                    status_label,
+                    status_tone,
+                    pending_gates: snapshot.pending_gates_count(),
+                }
+            });
             let swarm_link = swarm_snapshot.as_ref().map(|snap| {
                 let (status_label, status_tone) = match snap.mission.status {
                     WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
@@ -816,6 +899,7 @@ impl Shell {
                 waiting,
                 swarm_snapshot,
                 swarm_link,
+                teamwork_link,
                 workspace_path,
             )
         };
@@ -1043,7 +1127,9 @@ impl Shell {
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
             swarm_link,
+            teamwork_link,
             task_list,
+            working: session_working,
             agent_descriptions: kinds
                 .iter()
                 .filter_map(|kind| {
@@ -1330,6 +1416,15 @@ impl Shell {
     }
 
     fn pending_reply_ref(&self, session: &str, cx: &App) -> Option<ChatReplyRef> {
+        // A side-question session keeps its quote on its tab.
+        if let Some(reply) = self.side_questions.reply_of_session(session) {
+            return Some(ChatReplyRef {
+                item_id: reply.message_id.clone(),
+                speaker: reply.author.clone(),
+                preview: reply.preview.clone(),
+                is_excerpt: reply.is_excerpt,
+            });
+        }
         let slot = self
             .session_composers
             .get(session)
@@ -1346,6 +1441,7 @@ impl Shell {
     }
 
     fn clear_session_chat_context(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.side_questions.clear_reply_of_session(session);
         if let Some(slot) = self
             .session_composers
             .get(session)
@@ -1382,20 +1478,39 @@ impl Shell {
         (display_text, Some(wire_prompt), structured)
     }
 
+    /// The pending attachments of `session`: those of its own composer, else of the side-question tab it runs in.
+    fn session_attachment_bucket(
+        &self,
+        session: &str,
+    ) -> Option<Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>> {
+        // A side-question session is typed into from its tab, never from a session composer.
+        self.side_questions
+            .attachments_of_session(session)
+            .or_else(|| {
+                self.session_composers
+                    .get(session)
+                    .map(|entry| entry.attachments.clone())
+            })
+    }
+
     fn stage_session_attachments(
         &self,
         session: &str,
         cx: &App,
     ) -> Result<Vec<PromptAttachment>, String> {
         let pending = self
-            .session_composers
-            .get(session)
-            .map(|entry| entry.attachments.borrow().items().to_vec())
+            .session_attachment_bucket(session)
+            .map(|bucket| bucket.borrow().items().to_vec())
             .unwrap_or_default();
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        let root = self.workspace_root_for_session(session, cx);
+        // A side-question session is unlisted and can be missing from the store after a resync: its tab knows
+        // the workspace.
+        let root = match self.side_questions.workspace_of_session(session) {
+            Some(workspace) => self.workspace_root_for_id(workspace, cx),
+            None => self.workspace_root_for_session(session, cx),
+        };
         let paths = super::composer_attachments::stage_attachments_into_or_fallback(
             &pending,
             root.as_deref(),
@@ -1461,8 +1576,8 @@ impl Shell {
         self.session_calls.remove(session);
         if answer.is_ok() {
             self.clear_session_chat_context(session, cx);
-            if let Some(entry) = self.session_composers.get(session) {
-                entry.attachments.borrow_mut().clear();
+            if let Some(bucket) = self.session_attachment_bucket(session) {
+                bucket.borrow_mut().clear();
             }
         }
         let clear_attachments = answer.is_ok();
@@ -1644,6 +1759,9 @@ impl Shell {
             TranscriptAction::OpenFile { path, line } => {
                 return self.open_transcript_file(session, &path, line, cx);
             }
+            TranscriptAction::OpenAttachment { path, .. } => {
+                return self.open_transcript_attachment(session, &path, window, cx);
+            }
         };
         let request_id = request_id.to_string();
         let Some(service) = self.service.clone() else {
@@ -1707,7 +1825,7 @@ impl Shell {
 
     /// Resolves a clicked transcript file reference inside the session's workspace (opening it in the
     /// Work Panel editor and scrolling to `line` when present) or falls back to the OS opener outside it.
-    fn open_transcript_file(
+    pub(super) fn open_transcript_file(
         &mut self,
         session: &str,
         raw_path: &str,

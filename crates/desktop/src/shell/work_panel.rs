@@ -39,7 +39,8 @@ use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::components::transcript::{
-    TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
+    QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView, clamp_preview,
+    quote_banner_view,
 };
 use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
@@ -55,7 +56,9 @@ use tokio::sync::watch;
 use super::Shell;
 use super::session_grid::pane_grid;
 use super::session_view::{SessionCall, composer_terms, kind_name};
-use super::transcript_rows::{QuestionTracking, transcript_rows_with_question_state};
+use super::transcript_rows::{
+    QuestionTracking, transcript_rows_for_session, transcript_rows_with_question_state,
+};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::webview_host::{
     BROWSER_BRIDGE_INIT_SCRIPT, HostWindowHandle, MAX_RECYCLED_WEBVIEWS, defer_drop_webview,
@@ -124,9 +127,26 @@ pub(super) struct SideQuestionSession {
     pub(super) notice: Option<String>,
     pub(super) composer: Entity<Composer>,
     pub(super) dock: Entity<QueuedMessages>,
+    /// The message or excerpt quoted for the next question, shown above the composer until it is sent or cancelled.
+    pub(super) reply: Option<super::session_view::PendingSessionQuote>,
+    /// A request to scroll the transcript to a message: a counter, so the same message can be asked for twice.
+    jump_request: Option<(u64, SharedString)>,
+    jump_gen: u64,
+    /// Set once a frame carried `jump_request` to the transcript, so it is dropped rather than replayed when the
+    /// transcript's own state is recreated (the tab was hidden and shown again).
+    jump_delivered: Cell<bool>,
+    /// Files and images picked for the next question. They outlive a rebuilt composer and are staged on send.
+    pub(super) attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
     queueing: bool,
     _events: Subscription,
     _dock_events: Subscription,
+}
+
+#[cfg(test)]
+impl SideQuestionSession {
+    pub(super) fn jump_request_for_test(&self) -> Option<&(u64, SharedString)> {
+        self.jump_request.as_ref()
+    }
 }
 
 /// Shell-owned ephemeral side-question tabs and active tab override per workspace.
@@ -154,6 +174,48 @@ impl SideQuestionsState {
                 loading: sq.starting,
             })
             .collect()
+    }
+
+    /// The attachments picked in the side-question tab whose chat session is `session_id`.
+    pub(super) fn attachments_of_session(
+        &self,
+        session_id: &str,
+    ) -> Option<Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .map(|sq| sq.attachments.clone())
+    }
+
+    /// The quote waiting in the side-question tab whose chat session is `session_id`.
+    pub(super) fn reply_of_session(
+        &self,
+        session_id: &str,
+    ) -> Option<&super::session_view::PendingSessionQuote> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .and_then(|sq| sq.reply.as_ref())
+    }
+
+    /// Drops the quote of the side-question tab whose chat session is `session_id`, once its prompt is accepted.
+    pub(super) fn clear_reply_of_session(&mut self, session_id: &str) {
+        if let Some(sq) = self
+            .sessions
+            .iter_mut()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+        {
+            sq.reply = None;
+            sq.jump_request = None;
+        }
+    }
+
+    /// The workspace of the side-question tab whose chat session is `session_id`.
+    pub(super) fn workspace_of_session(&self, session_id: &str) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session_id))
+            .map(|sq| sq.workspace_id.as_str())
     }
 
     pub(super) fn find(&self, tab_id: &str) -> Option<&SideQuestionSession> {
@@ -549,6 +611,8 @@ struct SideQuestionFrame {
     notice: Option<String>,
     composer: Entity<Composer>,
     queue: Option<Entity<QueuedMessages>>,
+    reply: Option<super::session_view::PendingSessionQuote>,
+    jump_request: Option<(u64, SharedString)>,
     host_unreachable: bool,
     host_label: String,
     agent_descriptions: Vec<(String, String)>,
@@ -841,11 +905,15 @@ impl Shell {
                                         .get(session_id)
                                         .or_else(|| state.chat.get(session_id))
                                         .map(|transcript| {
-                                            transcript_rows_with_question_state(
+                                            // The tab's workspace locates sent attachments for their thumbnails.
+                                            transcript_rows_for_session(
                                                 transcript,
                                                 &[],
                                                 session_working,
                                                 tracking,
+                                                state
+                                                    .workspace(&sq.workspace_id)
+                                                    .map(|workspace| workspace.path.as_str()),
                                             )
                                         })
                                         .unwrap_or_else(|| {
@@ -896,6 +964,13 @@ impl Shell {
                                 notice,
                                 composer: sq.composer.clone(),
                                 queue,
+                                reply: sq.reply.clone(),
+                                jump_request: {
+                                    if sq.jump_request.is_some() {
+                                        sq.jump_delivered.set(true);
+                                    }
+                                    sq.jump_request.clone()
+                                },
                                 host_unreachable: self.service.is_none(),
                                 host_label,
                                 agent_descriptions,
@@ -1085,8 +1160,11 @@ impl Shell {
             ),
             None => (parent_label, String::new()),
         };
+        let attachments = Rc::new(RefCell::new(
+            super::composer_attachments::PendingComposerAttachments::default(),
+        ));
         let (composer, dock, events, dock_events) =
-            self.build_side_question_composer(&tab_id, queueing, cx);
+            self.build_side_question_composer(&tab_id, queueing, attachments.clone(), cx);
         let has_service = self.service.is_some();
         let notice = (!has_service).then(|| "The service is not connected.".to_owned());
         self.side_questions.sessions.push(SideQuestionSession {
@@ -1106,6 +1184,11 @@ impl Shell {
             notice,
             composer: composer.clone(),
             dock,
+            reply: None,
+            jump_request: None,
+            jump_gen: 0,
+            jump_delivered: Cell::new(false),
+            attachments,
             queueing,
             _events: events,
             _dock_events: dock_events,
@@ -1119,6 +1202,56 @@ impl Shell {
         cx.notify();
     }
 
+    /// Quotes a message or a selected excerpt of a side question's own transcript for its next question.
+    pub(super) fn set_side_question_quote(
+        &mut self,
+        tab_id: &str,
+        quote: super::session_view::PendingSessionQuote,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = quote.preview.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let preview = clamp_preview(
+            trimmed,
+            super::session_view::SESSION_REPLY_PREVIEW_MAX_LINES,
+            super::session_view::SESSION_REPLY_PREVIEW_MAX_CHARS,
+        );
+        let Some(sq) = self.side_questions.find_mut(tab_id) else {
+            return;
+        };
+        sq.reply = Some(super::session_view::PendingSessionQuote { preview, ..quote });
+        let composer = sq.composer.clone();
+        composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Drops the quote waiting in a side-question tab.
+    pub(super) fn cancel_side_question_quote(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(sq) = self.side_questions.find_mut(tab_id)
+            && sq.reply.take().is_some()
+        {
+            sq.jump_request = None;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls a side question's transcript to the message its waiting quote comes from.
+    pub(super) fn jump_to_side_question_quote(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(sq) = self.side_questions.find_mut(tab_id) else {
+            return;
+        };
+        let Some(target) = sq.reply.as_ref().map(|reply| reply.message_id.clone()) else {
+            return;
+        };
+        sq.jump_gen = sq.jump_gen.wrapping_add(1);
+        sq.jump_request = Some((sq.jump_gen, target.into()));
+        sq.jump_delivered.set(false);
+        cx.notify();
+    }
+
     /// Starts the lazy side-question chat session on the user's first question, keeping only the user's clean
     /// question in the transcript while sending `pending_context` + question over `wire_prompt`.
     fn start_side_question_with_question(
@@ -1128,7 +1261,12 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        if question.trim().is_empty() {
+        // A question may be only its attachments, as in a session composer.
+        let has_attachments = self
+            .side_questions
+            .find(tab_id)
+            .is_some_and(|sq| !sq.attachments.borrow().is_empty());
+        if question.trim().is_empty() && !has_attachments {
             return;
         }
         let Some(service) = self.service.clone() else {
@@ -1136,6 +1274,33 @@ impl Shell {
                 composer.set_error(Some("The service is not connected.".into()), cx);
             });
             return;
+        };
+        // Stage the picked files before anything is marked as starting, so a refusal leaves the tab as it was.
+        let staged = {
+            let Some(sq) = self.side_questions.find(tab_id) else {
+                return;
+            };
+            if sq.starting || sq.session_id.is_some() {
+                return;
+            }
+            let pending = sq.attachments.borrow().items().to_vec();
+            if pending.is_empty() {
+                Vec::new()
+            } else {
+                let root = self.workspace_root_for_id(&sq.workspace_id, cx);
+                match super::composer_attachments::stage_attachments_into_or_fallback(
+                    &pending,
+                    root.as_deref(),
+                ) {
+                    Ok(paths) => paths,
+                    Err(reason) => {
+                        composer.update(cx, |composer, cx| {
+                            composer.set_error(Some(reason.into()), cx);
+                        });
+                        return;
+                    }
+                }
+            }
         };
         let params = {
             let Some(sq) = self.side_questions.find_mut(tab_id) else {
@@ -1145,7 +1310,13 @@ impl Shell {
                 return;
             }
             let wire_prompt = sq.pending_context.as_deref().map(|context| {
-                let suffix = format!("\n\nUser question:\n{question}");
+                // A question that is only its attachments still needs words after the label.
+                let asked = if question.trim().is_empty() {
+                    "(See the attached files.)"
+                } else {
+                    question.as_str()
+                };
+                let suffix = format!("\n\nUser question:\n{asked}");
                 let max_context = massorca_protocol::methods::agents::MAX_PROMPT_BYTES
                     .saturating_sub(suffix.len());
                 let bounded_context = if context.len() > max_context {
@@ -1186,7 +1357,13 @@ impl Shell {
         let tab_id = tab_id.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let answer = service.agent_chat_start(params).await;
+            let answer = if staged.is_empty() {
+                service.agent_chat_start(params).await
+            } else {
+                service
+                    .agent_chat_start_with_attachments(params, staged)
+                    .await
+            };
             let _ = shell.update(cx, |shell, cx| {
                 shell.finish_start_side_question(&tab_id, answer, cx);
             });
@@ -1199,6 +1376,7 @@ impl Shell {
         &mut self,
         tab_id: &str,
         queueing: bool,
+        attachments: Rc<RefCell<super::composer_attachments::PendingComposerAttachments>>,
         cx: &mut Context<Self>,
     ) -> (
         Entity<Composer>,
@@ -1217,10 +1395,13 @@ impl Shell {
         let composer = cx.new(|cx| {
             Composer::new(picker, Vec::new(), cx)
                 .voice_unavailable(VOICE_LATER)
-                .attach(false)
+                .attach(true)
                 .model_picker(false)
                 .queueing(queueing)
         });
+        if !attachments.borrow().is_empty() {
+            attachments.borrow().sync_to_composer(&composer, cx);
+        }
         let id = tab_id.to_owned();
         let events = cx.subscribe(
             &composer,
@@ -1280,6 +1461,35 @@ impl Shell {
                         shell.stop_session(&session_id, cx);
                     }
                 }
+                ComposerEvent::AttachFiles => {
+                    shell.attach_bucket_files(attachments.clone(), composer.clone(), cx);
+                }
+                ComposerEvent::PasteFromClipboard => {
+                    Shell::attach_bucket_clipboard(&attachments, &composer, cx);
+                }
+                ComposerEvent::DroppedFiles(paths) => {
+                    Shell::attach_bucket_paths(&attachments, paths, &composer, cx);
+                }
+                ComposerEvent::RemoveAttachment(attachment_id) => {
+                    Shell::remove_bucket_attachment(&attachments, *attachment_id, &composer, cx);
+                }
+                ComposerEvent::MentionQuery(query) => {
+                    // The tab's workspace is the authority for files: the store can drop the unlisted
+                    // side-question session for a while (a resync lists listed sessions only).
+                    let Some(target) = shell.side_questions.find(&id).map(|sq| {
+                        super::composer_mentions::ComposerMentionTarget::Workspace(
+                            sq.workspace_id.clone(),
+                        )
+                    }) else {
+                        return;
+                    };
+                    shell.handle_composer_mention_query(
+                        &target,
+                        composer.clone(),
+                        query.clone(),
+                        cx,
+                    );
+                }
                 _ => {}
             },
         );
@@ -1319,10 +1529,12 @@ impl Shell {
                 sq.session_id = Some(started.id.clone());
                 sq.pending_context = None;
                 sq.notice = None;
+                sq.attachments.borrow_mut().clear();
                 composer.update(cx, |composer, cx| {
                     composer.set_disabled_reason(None, cx);
                     composer.set_error(None, cx);
                     composer.set_draft("", cx);
+                    composer.set_attachments(Vec::new(), cx);
                 });
                 if let Some(service) = &self.service {
                     service.watch_chat(&started.id);
@@ -1353,8 +1565,9 @@ impl Shell {
                     .composer
                     .read(cx)
                     .composed_draft(cx);
+                let attachments = self.side_questions.sessions[index].attachments.clone();
                 let (composer, dock, events, dock_events) =
-                    self.build_side_question_composer(&tab_id, queueing, cx);
+                    self.build_side_question_composer(&tab_id, queueing, attachments, cx);
                 composer.update(cx, |c, cx| c.set_draft(&draft, cx));
                 let sq = &mut self.side_questions.sessions[index];
                 sq.composer = composer;
@@ -1362,6 +1575,30 @@ impl Shell {
                 sq.queueing = queueing;
                 sq._events = events;
                 sq._dock_events = dock_events;
+            }
+        }
+        // A jump the transcript already received is not kept for a later frame.
+        for sq in &mut self.side_questions.sessions {
+            if sq.jump_delivered.replace(false) {
+                sq.jump_request = None;
+            }
+        }
+        // A file dialog opened on a composer that was rebuilt since returns its files to the bucket only:
+        // show them on the composer the tab holds now.
+        for sq in &self.side_questions.sessions {
+            let in_sync = {
+                let bucket = sq.attachments.borrow();
+                let picked = bucket.items().iter().map(|item| item.id);
+                let shown = sq
+                    .composer
+                    .read(cx)
+                    .attachments()
+                    .iter()
+                    .map(|chip| chip.id);
+                picked.eq(shown)
+            };
+            if !in_sync {
+                sq.attachments.borrow().sync_to_composer(&sq.composer, cx);
             }
         }
         let has_service = self.service.is_some();
@@ -3996,22 +4233,42 @@ fn side_question_body(
             TranscriptView::new(format!("work-side-question-transcript-{tab_id}"), sq.rows)
                 .assistant_name(sq.assistant_name)
                 .agent_descriptions(sq.agent_descriptions)
-                .host_unreachable(host);
+                .host_unreachable(host)
+                .jump_to(sq.jump_request);
         if let Some(session_id) = sq.session_id {
             let answers = shell.clone();
             let older = shell.clone();
             let for_answers = session_id.clone();
+            let quote_tab = tab_id.clone();
             view = view
                 .on_action(move |action, window, cx| match action {
                     TranscriptAction::Answer { .. }
                     | TranscriptAction::Secret { .. }
                     | TranscriptAction::AnswerQuestion { .. }
-                    | TranscriptAction::OpenFile { .. } => {
+                    | TranscriptAction::OpenFile { .. }
+                    | TranscriptAction::OpenAttachment { .. } => {
                         let _ = answers.update(cx, |shell, cx| {
                             shell.answer_transcript(&for_answers, action, window, cx)
                         });
                     }
-                    TranscriptAction::Reply { .. } | TranscriptAction::SideQuestion { .. } => {}
+                    TranscriptAction::Reply {
+                        message_id,
+                        speaker,
+                        text,
+                        is_excerpt,
+                    } => {
+                        let quote = super::session_view::PendingSessionQuote {
+                            message_id: message_id.to_string(),
+                            author: speaker.to_string(),
+                            preview: text.to_string(),
+                            is_excerpt,
+                        };
+                        let _ = answers.update(cx, |shell, cx| {
+                            shell.set_side_question_quote(&quote_tab, quote, window, cx)
+                        });
+                    }
+                    // A side question of a side question is ignored: the tab is already one.
+                    TranscriptAction::SideQuestion { .. } => {}
                 })
                 .on_reach_top(move |_, cx| {
                     let _ = older.update(cx, |shell, cx| shell.load_older_chat(&session_id, cx));
@@ -4019,6 +4276,39 @@ fn side_question_body(
         }
         div().flex_1().min_h_0().child(view).into_any_element()
     };
+
+    let reply_banner = sq.reply.map(|reply| {
+        let (jump_shell, jump_tab) = (shell.clone(), tab_id.clone());
+        let (cancel_shell, cancel_tab) = (shell.clone(), tab_id.clone());
+        quote_banner_view(
+            QuoteBannerProps {
+                banner_selector: "work-side-question-replying",
+                bar_selector: Some("work-side-question-reply-bar"),
+                jump_id: "work-side-question-reply-jump",
+                jump_selector: Some("work-side-question-reply-jump"),
+                author_selector: Some("work-side-question-reply-author"),
+                preview_selector: Some("work-side-question-reply-preview"),
+                cancel_id: "work-side-question-reply-cancel",
+                cancel_tooltip: "Cancel reply",
+                author: reply.author.into(),
+                preview: reply.preview.into(),
+                badge: None,
+                bar_color: p.accent.default,
+                author_color: p.accent.fg,
+                on_jump: Some(Rc::new(move |_, cx| {
+                    let _ = jump_shell.update(cx, |shell, cx| {
+                        shell.jump_to_side_question_quote(&jump_tab, cx)
+                    });
+                })),
+                on_cancel: Rc::new(move |_, cx| {
+                    let _ = cancel_shell.update(cx, |shell, cx| {
+                        shell.cancel_side_question_quote(&cancel_tab, cx)
+                    });
+                }),
+            },
+            p,
+        )
+    });
 
     div()
         .debug_selector(move || format!("work-side-question-{tab_id}"))
@@ -4049,6 +4339,15 @@ fn side_question_body(
                     .px(px(SPACE_2))
                     .pb(px(SPACE_1))
                     .child(dock),
+            )
+        })
+        .when_some(reply_banner, |col, banner| {
+            col.child(
+                div()
+                    .flex_none()
+                    .px(px(SPACE_2))
+                    .pb(px(SPACE_2))
+                    .child(banner),
             )
         })
         .child(

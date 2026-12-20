@@ -1226,6 +1226,7 @@ mod tests {
             StoreUpdate::TeamworkRunsResync(vec![crate::service::TeamworkSnapshot {
                 run: OrchestrationRun {
                     id: "run-1".to_owned(),
+                    origin_session_id: None,
                     title: "Identia Teamwork".to_owned(),
                     project_id: Some("p1".to_owned()),
                     base_workspace_id: Some("w-base".to_owned()),

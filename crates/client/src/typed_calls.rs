@@ -27,7 +27,8 @@ use massorca_protocol::methods::history::{
 };
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectCloneParams, ProjectList, ProjectRef,
+    self, Project, ProjectAddParams, ProjectCloneParams, ProjectGithubAccount,
+    ProjectGithubAccountSetParams, ProjectList, ProjectRef,
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::skill_delete::{
@@ -241,7 +242,58 @@ impl Client {
             capabilities::PROJECT_CLONE,
             "project.clone",
         )?;
+        // An older host would ignore the account and clone as its active `gh` account (decision 0262).
+        if params.account.is_some() {
+            require_offered(
+                self.has_capability(capabilities::PROJECT_GITHUB_ACCOUNT),
+                capabilities::PROJECT_GITHUB_ACCOUNT,
+                "project.clone with an account",
+            )?;
+        }
         self.call(projects::CLONE, params).await
+    }
+
+    /// `project.github_account.get`: the host `gh` account a project uses, when it chose one (decision 0262).
+    pub async fn project_github_account_get(
+        &self,
+        params: &ProjectRef,
+    ) -> Result<ProjectGithubAccount, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::PROJECT_GITHUB_ACCOUNT),
+            capabilities::PROJECT_GITHUB_ACCOUNT,
+            projects::GITHUB_ACCOUNT_GET,
+        )?;
+        self.call(projects::GITHUB_ACCOUNT_GET, params).await
+    }
+
+    /// `project.github_account.set`: sets, or with no account clears, a project's host `gh` account (decision 0262).
+    pub async fn project_github_account_set(
+        &self,
+        params: &ProjectGithubAccountSetParams,
+    ) -> Result<ProjectGithubAccount, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::PROJECT_GITHUB_ACCOUNT),
+            capabilities::PROJECT_GITHUB_ACCOUNT,
+            projects::GITHUB_ACCOUNT_SET,
+        )?;
+        self.call(projects::GITHUB_ACCOUNT_SET, params).await
+    }
+
+    /// `marketplace.service.gh_repos`: the repositories one host `gh` account can reach (decision 0262). Never a token.
+    pub async fn gh_repos(
+        &self,
+        params: &massorca_protocol::methods::hosted_services::GhReposParams,
+    ) -> Result<massorca_protocol::methods::hosted_services::GhRepoList, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::GH_REPOS),
+            capabilities::GH_REPOS,
+            massorca_protocol::methods::hosted_services::GH_REPOS,
+        )?;
+        self.call(
+            massorca_protocol::methods::hosted_services::GH_REPOS,
+            params,
+        )
+        .await
     }
 
     /// `project.list`: every registered project, ordered by name.

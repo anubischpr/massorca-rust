@@ -1,16 +1,18 @@
-//! `massorca project add|clone|list|show|inspect|rm|set-base|update|init-git|trust-scripts`: registering, cloning, unregistering, inspecting and setting the base of projects, initialising git in folder projects, and trusting their `massorca.yaml` scripts, through the service.
+//! `massorca project add|clone|list|show|inspect|rm|set-base|update|init-git|trust-scripts|github-account|github-repos`: registering, cloning, unregistering, inspecting and setting the base of projects, initialising git in folder projects, trusting their `massorca.yaml` scripts, and choosing the GitHub CLI account a project uses (decision 0262), through the service.
 
+use massorca_protocol::methods::hosted_services::{GhRepoList, GhReposParams};
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectCloneParams, ProjectInspectParams, ProjectInspection,
-    ProjectKind, ProjectRef, ProjectRemoveParams, ProjectScript, ProjectScripts,
-    ProjectScriptsParams, ProjectSetBaseParams, ProjectTrustScriptParams, ProjectUpdateParams,
+    self, GithubAccountRef, Project, ProjectAddParams, ProjectCloneParams, ProjectGithubAccount,
+    ProjectGithubAccountSetParams, ProjectInspectParams, ProjectInspection, ProjectKind,
+    ProjectRef, ProjectRemoveParams, ProjectScript, ProjectScripts, ProjectScriptsParams,
+    ProjectSetBaseParams, ProjectTrustScriptParams, ProjectUpdateParams,
 };
 use massorca_protocol::methods::workspaces::WorkspaceListParams;
 use massorca_protocol::{capabilities, codes};
 
 use std::path::PathBuf;
 
-use crate::args::{ProjectAddArgs, ProjectCloneArgs, ProjectCommand};
+use crate::args::{ProjectAddArgs, ProjectCloneArgs, ProjectCommand, ProjectGithubAccountCommand};
 use crate::connect::connect;
 use crate::cwd_path::PathRules;
 use crate::error::{CliError, exit};
@@ -50,6 +52,48 @@ pub async fn execute(
                 lines.push(workspace_text::project_icon_line(&project));
             }
             output.success(&project, &lines);
+        }
+        ProjectCommand::GithubAccount { command } => {
+            let shown = match command {
+                ProjectGithubAccountCommand::Show { project } => {
+                    let project = paths.selector(&project)?;
+                    client
+                        .project_github_account_get(&ProjectRef { project })
+                        .await?
+                }
+                ProjectGithubAccountCommand::Set { project, account } => {
+                    let params = ProjectGithubAccountSetParams {
+                        project: paths.selector(&project)?,
+                        account: Some(parse_account(&account)?),
+                    };
+                    client.project_github_account_set(&params).await?
+                }
+                ProjectGithubAccountCommand::Clear { project } => {
+                    let params = ProjectGithubAccountSetParams {
+                        project: paths.selector(&project)?,
+                        account: None,
+                    };
+                    client.project_github_account_set(&params).await?
+                }
+            };
+            output.success(&shown, &[account_line(&shown)]);
+        }
+        ProjectCommand::GithubRepos {
+            account,
+            query,
+            limit,
+            page,
+        } => {
+            let account = parse_account(&account)?;
+            let params = GhReposParams {
+                host: account.host,
+                login: account.login,
+                query,
+                limit,
+                page,
+            };
+            let list = client.gh_repos(&params).await?;
+            output.success(&list, &repo_lines(&list));
         }
         ProjectCommand::List => {
             let list = client.project_list().await?;
@@ -346,7 +390,58 @@ fn clone_params(args: ProjectCloneArgs, paths: PathRules) -> Result<ProjectClone
         name: args.name,
         workspaces_root,
         icon,
+        account: args.account.as_deref().map(parse_account).transpose()?,
     })
+}
+
+/// `host/login`, or a bare login on `github.com` (decision 0262). The service checks the names; this only splits them.
+fn parse_account(text: &str) -> Result<GithubAccountRef, CliError> {
+    let text = text.trim();
+    let (host, login) = text.split_once('/').unwrap_or(("github.com", text));
+    if host.is_empty() || login.is_empty() || login.contains('/') {
+        return Err(CliError::new(
+            "usage.invalid_account",
+            format!(
+                "{text:?} is not an account; give it as host/login, such as github.com/octo-user"
+            ),
+            exit::USAGE,
+        ));
+    }
+    Ok(GithubAccountRef {
+        host: host.to_owned(),
+        login: login.to_owned(),
+    })
+}
+
+fn account_line(shown: &ProjectGithubAccount) -> String {
+    match &shown.account {
+        Some(account) => format!(
+            "project {} uses the GitHub account {}/{}",
+            shown.project, account.host, account.login
+        ),
+        None => format!(
+            "project {} has no GitHub account of its own; it uses the host's active gh account",
+            shown.project
+        ),
+    }
+}
+
+fn repo_lines(list: &GhRepoList) -> Vec<String> {
+    if list.repos.is_empty() {
+        return vec!["no repositories".to_owned()];
+    }
+    let mut lines: Vec<String> = list
+        .repos
+        .iter()
+        .map(|repo| {
+            let visibility = if repo.private { "private" } else { "public" };
+            format!("{}  {visibility}  {}", repo.full_name, repo.clone_url)
+        })
+        .collect();
+    if let Some(next) = list.next_page {
+        lines.push(format!("more: --page {next}"));
+    }
+    lines
 }
 
 /// The URL's last path segment without `.git`, as `git clone` names its folder; `None` when there is none.
@@ -359,7 +454,24 @@ fn repository_folder(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::repository_folder;
+    use super::{parse_account, repository_folder};
+
+    #[test]
+    fn an_account_is_host_slash_login_or_a_bare_login_on_github() {
+        let account = parse_account("ghe.example.invalid/octo-user").expect("host/login");
+        assert_eq!(
+            (account.host.as_str(), account.login.as_str()),
+            ("ghe.example.invalid", "octo-user")
+        );
+        let bare = parse_account(" octo-user ").expect("a bare login");
+        assert_eq!(
+            (bare.host.as_str(), bare.login.as_str()),
+            ("github.com", "octo-user")
+        );
+        for text in ["", "/u", "github.com/", "a/b/c"] {
+            assert!(parse_account(text).is_err(), "{text:?}");
+        }
+    }
 
     #[test]
     fn the_folder_is_the_last_segment_of_the_url_without_git() {

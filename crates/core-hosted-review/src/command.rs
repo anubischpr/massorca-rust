@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::account::GhAccountToken;
 use crate::error::ReviewError;
 
 /// A provider's answer is a list or a URL; anything longer is cut rather than held in memory.
@@ -137,7 +138,15 @@ pub(crate) fn run_status(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Run, StatusFailure> {
-    let child = status_command(program, args)
+    run_status_command(status_command(program, args), timeout)
+}
+
+/// Runs a prepared sign-in status command, such as one that also carries an account's token (decision 0262).
+pub(crate) fn run_status_command(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<Run, StatusFailure> {
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -151,11 +160,20 @@ pub(crate) fn run_status(
 /// The command for `args` in `dir`. The tokens and the variables that redirect the tool are removed from its
 /// environment, so the host's own login answers and nothing points it elsewhere; prompts and update checks are off.
 /// `GH_CONFIG_DIR` and `GLAB_CONFIG_DIR` stay, because the tools need them to find the user's login.
-pub(crate) fn command(program: &Path, dir: &Path, args: &[&str]) -> Command {
+pub(crate) fn command(
+    program: &Path,
+    dir: &Path,
+    args: &[&str],
+    account: Option<&GhAccountToken>,
+) -> Command {
     let mut command = massorca_process::command(program);
     command.args(args).current_dir(dir);
     for name in REMOVED_VARIABLES {
         command.env_remove(name);
+    }
+    // A project's own account (decision 0262) is set after the removal, so it alone answers.
+    if let Some(account) = account {
+        account.apply_to_gh(&mut command);
     }
     command
         .env("GH_PROMPT_DISABLED", "1")
@@ -171,8 +189,9 @@ pub(crate) fn run(
     dir: &Path,
     args: &[&str],
     timeout: Duration,
+    account: Option<&GhAccountToken>,
 ) -> Result<Run, ReviewError> {
-    let child = command(program, dir, args)
+    let child = command(program, dir, args, account)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -257,7 +276,7 @@ mod tests {
 
     #[test]
     fn the_provider_tokens_are_removed_from_the_child_environment_and_never_set() {
-        let command = command(Path::new("gh"), Path::new("."), &["pr", "list"]);
+        let command = command(Path::new("gh"), Path::new("."), &["pr", "list"], None);
         let envs: Vec<(OsString, Option<OsString>)> = command
             .get_envs()
             .map(|(name, value)| (name.to_owned(), value.map(OsString::from)))
@@ -300,6 +319,7 @@ mod tests {
             Path::new("gh"),
             Path::new("."),
             &["pr", "list", "--head", "a b"],
+            None,
         );
         let args: Vec<&OsStr> = command.get_args().collect();
         assert_eq!(args, ["pr", "list", "--head", "a b"]);
@@ -367,7 +387,7 @@ mod tests {
 
     #[test]
     fn the_review_runner_also_removes_the_new_names() {
-        let command = command(Path::new("gh"), Path::new("."), &["pr", "list"]);
+        let command = command(Path::new("gh"), Path::new("."), &["pr", "list"], None);
         for name in [
             "CI_JOB_TOKEN",
             "GLAB_ENABLE_CI_AUTOLOGIN",

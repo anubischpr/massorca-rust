@@ -22,6 +22,12 @@ pub const INIT_GIT: &str = "project.init_git";
 /// Params: [`ProjectCloneParams`]. Result: [`Project`]. Capability `project-clone/1` (decision 0201): clones a git URL
 /// into a new folder on the host, then registers it as `project.add` does.
 pub const CLONE: &str = "project.clone";
+/// Params: [`ProjectRef`]. Result: [`ProjectGithubAccount`]. Capability `project-github-account/1` (decision 0262): the
+/// GitHub CLI account a project's clone, git and `gh` operations use.
+pub const GITHUB_ACCOUNT_GET: &str = "project.github_account.get";
+/// Params: [`ProjectGithubAccountSetParams`]. Result: [`ProjectGithubAccount`]. Capability `project-github-account/1`
+/// (decision 0262): sets or, with no account, clears the project's GitHub CLI account.
+pub const GITHUB_ACCOUNT_SET: &str = "project.github_account.set";
 /// Params: [`ProjectScriptsParams`]. Result: [`ProjectScripts`]. Capability `script-trust/1` (decision 0095).
 pub const SCRIPTS: &str = "project.scripts";
 /// Params: [`ProjectTrustScriptParams`]. Result: [`ProjectScript`]. Capability `script-trust/1` (decision 0095).
@@ -75,6 +81,36 @@ pub struct ProjectCloneParams {
     pub workspaces_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<ProjectIcon>,
+    /// The host's `gh` account to clone with and to keep as the project's account (capability `project-github-account/1`,
+    /// decision 0262). Unset, the clone uses whatever git and `gh` would use, and the project keeps no account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<GithubAccountRef>,
+}
+
+/// A GitHub CLI account on the host, by its host and login, as `marketplace.service.gh_accounts` lists it. Never a
+/// token: the service asks the host's `gh` for one per invocation (decision 0262).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubAccountRef {
+    /// Such as `github.com`.
+    pub host: String,
+    pub login: String,
+}
+
+/// Result of `project.github_account.get` and `.set`: the project's id and its account, when it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGithubAccount {
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<GithubAccountRef>,
+}
+
+/// Params of `project.github_account.set`. A missing or `null` account clears the project's account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectGithubAccountSetParams {
+    /// Selected as `project.show` selects: id, then exact name, then path.
+    pub project: String,
+    #[serde(default)]
+    pub account: Option<GithubAccountRef>,
 }
 
 /// Selector for `project.show`: id, then exact name, then path.

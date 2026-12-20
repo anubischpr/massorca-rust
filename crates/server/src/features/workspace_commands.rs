@@ -114,7 +114,7 @@ Operating rules:\n\
 3. Dedicated verifier lane: whenever any code/config edits occur or 3+ workers run, spawn a dedicated read-only `verifier` (`massorca swarm add verifier --role verifier --read-only --brief \"...\"`) to independently audit diffs, formatting, lints, and tests before final sign-off.\n\
 4. Swarm Board & waiting (NO polling loops, NO chained PowerShell calls): coordinate peer handoffs and completion signals (`[done]`, `[blocked]`, `[ready-for-review]`, `[changes-requested]`) on the Swarm Board (`massorca swarm post`, `massorca swarm wait --all`). Rely on automatic internal board wakeups or passively block with `massorca swarm wait --all` (or `massorca agent status <CHILD> --until done --timeout <SECS>`). NEVER run `massorca swarm read` in a polling loop, NEVER chain `massorca swarm` with repository/test commands in PowerShell (`;`, `&&`, `||`) — run each `massorca swarm` command in its own standalone invocation — and NEVER use `--until exited` (chat/ACP child sessions stay live between turns).\n\
 5. Model failover & cleanup: switch a stalled/quota-limited worker's model with `massorca swarm model <member> <model>`, stop unneeded workers with `massorca swarm kill <member>`, integrate completed writer worktrees via `massorca agent bring-back <CHILD>`, close the mission with `massorca swarm close --summary \"...\"` (after resolving any verifier `[changes-requested]` and completing/cancelling pending/running tasks), and deliver one concise final synthesis.\n\
-6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) as waves complete so Session summary stays accurate.\n\
+6. Progress visibility: maintain a clear `Plan` and keep an up-to-date ```massorca-checklist``` fenced block (`- [ ]` pending / `- [~]` in progress / `- [x]` done items; mark every item you or a worker is on right now `[~]`) as waves complete so Session summary stays accurate.\n\
 7. Continuous Monitor: MassOrca's Monitor (`Awake`/`Sleeping`, 0 cost at rest) stays awake across waves until `massorca swarm close` or Coordinator exit, posting `[stall]` with `#seq` to the Swarm Board (never polluting main chat) and never editing code or killing processes."
         ),
         WorkspaceCommandKind::Boost => format!(
@@ -132,7 +132,7 @@ Phase 1 — Mode Classification:\n\
 Operating rules:\n\
 1. Waiting & completion: wait via automatic completion notices or `massorca agent status <CHILD> --until done --timeout <SECS>` — NEVER use `--until exited`.\n\
 2. Evidence & discipline: ground every claim in observed code (`path:line`), diffs, and real test/lint output.\n\
-3. Progress visibility: include a concise ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
+3. Progress visibility: include a concise ```massorca-checklist``` fenced block (`- [ ]` pending / `- [~]` in progress / `- [x]` done items; mark every item you or a worker is on right now `[~]`) tracking phases/challenger rounds; MassOrca's shared Monitor watches active Boost waves automatically."
         ),
         WorkspaceCommandKind::Plan => format!(
             "[MassOrca Read-Only Planning Mode]\n\
@@ -195,7 +195,7 @@ Phase 2 — Orchestrator (Execution, Supervision & Rotation):\n\
 1. Flat role dispatches: once approved, MassOrca's durable `follow_teamwork` supervisor advances the DAG, enforces `max_parallel`, integrates Git worker branches sequentially into `teamwork/<run_slug>`, creates milestone checkpoints, and handles quota pause/auto-resume. Dispatch or inspect roles (`explorer`, `worker`, `critic`, `challenger`, `auditor`, `success_auditor`) via `massorca orchestration dispatch` / `dispatch-list`.\n\
 2. Inbox & escalation: monitor unread worker updates and 3-strike/conflict gates via `massorca orchestration message-list --unread-only` and `massorca teamwork gates <run_id>`.\n\
 3. Proactive rotation: call `massorca teamwork rotate <run_id> --summary \"...\" --next-steps \"...\"` before context exhaustion; rotation persists a durable `handoff` artifact and retires only the old Orchestrator while live workers continue uninterrupted.\n\
-4. Progress visibility: maintain a concise ```massorca-checklist``` fenced block (`- [ ]` / `- [x]` items) as milestones and verification gates complete."
+4. Progress visibility: maintain a concise ```massorca-checklist``` fenced block (`- [ ]` pending / `- [~]` in progress / `- [x]` done items; mark every item you or a worker is on right now `[~]`) as milestones and verification gates complete."
         ),
     }
 }

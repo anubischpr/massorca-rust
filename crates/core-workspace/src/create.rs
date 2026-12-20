@@ -39,6 +39,9 @@ pub struct Created {
     pub repeated: bool,
 }
 
+/// Resolves an ephemeral credential token for `(host, login)` or returns `(protocol_code, message)`.
+pub type TokenResolver<'a> = &'a dyn Fn(&str, &str) -> Result<String, (&'static str, String)>;
+
 impl Workspaces {
     /// Creates a worktree (git project) or registers a folder (folder project). A repeated
     /// `request_id` returns the workspace the first call stored, whatever its other fields.
@@ -46,7 +49,7 @@ impl Workspaces {
         &self,
         params: WorkspaceCreateParams,
     ) -> Result<Workspace, DomainError> {
-        self.create(params, Naming::Typed)
+        self.create(params, Naming::Typed, None)
             .map(|created| created.workspace)
     }
 
@@ -55,7 +58,7 @@ impl Workspaces {
         &self,
         params: WorkspaceCreateParams,
     ) -> Result<Workspace, DomainError> {
-        self.create(params, Naming::Generated)
+        self.create(params, Naming::Generated, None)
             .map(|created| created.workspace)
     }
 
@@ -70,13 +73,56 @@ impl Workspaces {
         } else {
             Naming::Typed
         };
-        self.create(params, naming)
+        self.create(params, naming, None)
+    }
+
+    /// [`Self::create_workspace_once`] resolving a stored per-project GitHub account token through
+    /// `resolve_token` when `params.refresh_base` fetches from a matching remote (decision 0262).
+    pub fn create_workspace_once_with_token_resolver(
+        &self,
+        params: WorkspaceCreateParams,
+        resolve_token: TokenResolver<'_>,
+    ) -> Result<Created, DomainError> {
+        let naming = if params.name.trim().is_empty() {
+            Naming::Generated
+        } else {
+            Naming::Typed
+        };
+        self.create(params, naming, Some(resolve_token))
+    }
+
+    /// Resolves `(host, token)` for `project_id` when it has a stored GitHub account whose host
+    /// matches `base_revision`'s remote. Returns `Ok(None)` when the project has no stored account
+    /// or the remote is on another host; refuses when a matching stored account cannot be resolved.
+    pub(crate) fn tracking_base_account(
+        &self,
+        project_id: &str,
+        repo: &Path,
+        base_revision: &str,
+        resolve_token: Option<TokenResolver<'_>>,
+    ) -> Result<Option<(String, String)>, DomainError> {
+        let Some(resolve_token) = resolve_token else {
+            return Ok(None);
+        };
+        let Some((host, login)) = self.store.get_project_github_account(project_id)? else {
+            return Ok(None);
+        };
+        if !self
+            .git
+            .tracking_base_matches_host(repo, base_revision, &host)?
+        {
+            return Ok(None);
+        }
+        let token =
+            resolve_token(&host, &login).map_err(|(code, msg)| DomainError::new(code, msg))?;
+        Ok(Some((host, token)))
     }
 
     fn create(
         &self,
         params: WorkspaceCreateParams,
         naming: Naming,
+        resolve_token: Option<TokenResolver<'_>>,
     ) -> Result<Created, DomainError> {
         let _guard = self.lock_mutations();
         if let Some(request_id) = params.request_id.as_deref() {
@@ -118,7 +164,9 @@ impl Workspaces {
             ));
         }
         let workspace = match project.kind {
-            StoreKind::Git => self.create_worktree(&project, &params, name_generated),
+            StoreKind::Git => {
+                self.create_worktree(&project, &params, name_generated, resolve_token)
+            }
             StoreKind::Folder => self.create_folder(&project, &params, name_generated),
         }?;
         Ok(Created {
@@ -175,6 +223,7 @@ impl Workspaces {
         project: &ProjectRow,
         params: &WorkspaceCreateParams,
         name_generated: bool,
+        resolve_token: Option<TokenResolver<'_>>,
     ) -> Result<Workspace, DomainError> {
         let repo = Path::new(&project.path);
         // Why: a named or existing branch is used as given; only a new one takes the prefix.
@@ -245,20 +294,34 @@ impl Workspaces {
             }
             if params.refresh_base {
                 // A failed refresh does not fail the create: it goes on from the local copy, and the reply says so.
-                refresh = Some(
-                    match self
-                        .git
-                        .fetch_tracking_base(repo, &base.revision, BASE_REFRESH_TIMEOUT)
-                    {
-                        Ok(Some(fetched)) => BaseRefresh::Fetched {
-                            moved: !fetched.updated.is_empty(),
-                        },
-                        Ok(None) => BaseRefresh::NotRemote,
-                        Err(error) => BaseRefresh::Failed {
-                            reason: error.to_string(),
-                        },
+                let fetched = match self.tracking_base_account(
+                    &project.id,
+                    repo,
+                    &base.revision,
+                    resolve_token,
+                ) {
+                    Ok(account) => {
+                        let credential = account
+                            .as_ref()
+                            .map(|(host, token)| (host.as_str(), token.as_str()));
+                        self.git
+                            .fetch_tracking_base_as(
+                                repo,
+                                &base.revision,
+                                BASE_REFRESH_TIMEOUT,
+                                credential,
+                            )
+                            .map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.message().to_owned()),
+                };
+                refresh = Some(match fetched {
+                    Ok(Some(fetched)) => BaseRefresh::Fetched {
+                        moved: !fetched.updated.is_empty(),
                     },
-                );
+                    Ok(None) => BaseRefresh::NotRemote,
+                    Err(reason) => BaseRefresh::Failed { reason },
+                });
             }
             if !self.git.ref_exists(repo, &base.revision)? {
                 return Err(DomainError::new(

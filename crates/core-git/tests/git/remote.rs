@@ -502,3 +502,288 @@ fn a_failed_base_fetch_is_an_error_and_keeps_the_local_copy() {
     );
     assert_eq!(rev(&repo, "refs/remotes/origin/main"), local);
 }
+
+#[test]
+fn fetch_pull_push_and_tracking_base_match_https_host_and_reuse_account_helper() {
+    let remotes = Remotes::new();
+    let repo = remotes.repo();
+    let https_origin = "https://github.com/acme/app.git";
+    let bare_slash = remotes.remote.to_string_lossy().replace('\\', "/");
+    let bare_file_url = if bare_slash.starts_with('/') {
+        format!("file://{bare_slash}")
+    } else {
+        format!("file:///{bare_slash}")
+    };
+    run_git(&repo, &["remote", "set-url", "origin", https_origin]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            &format!("url.{bare_file_url}.insteadOf"),
+            https_origin,
+        ],
+    );
+
+    let g = git();
+    assert!(
+        g.fetch_matches_host(&repo, FetchTarget::Default, "github.com")
+            .expect("fetch match")
+    );
+    assert!(
+        !g.fetch_matches_host(&repo, FetchTarget::Default, "gitlab.com")
+            .expect("fetch mismatch")
+    );
+    assert!(
+        g.pull_matches_host(&repo, "github.com")
+            .expect("pull match")
+    );
+    assert!(
+        g.push_matches_host(&repo, None, "github.com")
+            .expect("push match")
+    );
+    assert!(
+        g.tracking_base_matches_host(&repo, "refs/remotes/origin/main", "github.com")
+            .expect("base match")
+    );
+
+    // Push URL override takes precedence over fetch URL for push host matching.
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://gitlab.com/acme/app.git",
+        ],
+    );
+    assert!(
+        !g.push_matches_host(&repo, None, "github.com")
+            .expect("pushurl overrides fetch url")
+    );
+    assert!(
+        g.push_matches_host(&repo, None, "gitlab.com")
+            .expect("pushurl matches gitlab")
+    );
+    run_git(&repo, &["config", "--unset", "remote.origin.pushurl"]);
+
+    let account = Some(("github.com", "placeholder-token-0000"));
+    remotes.advance_remote("from-remote.txt", "remote\n");
+    let fetched = g
+        .fetch_as(&repo, FetchTarget::Default, TIMEOUT, account)
+        .expect("fetch_as succeeds");
+    assert!(!fetched.updated.is_empty());
+
+    remotes.advance_remote("for-pull.txt", "pull\n");
+    let pulled = g
+        .pull_as(&repo, PullMode::FfOnly, TIMEOUT, account)
+        .expect("pull_as succeeds");
+    assert!(
+        matches!(pulled, GitPulled::FastForwarded { .. }),
+        "{pulled:?}"
+    );
+
+    commit_file(&repo, "local.txt", "local\n", "local commit");
+    let pushed = g
+        .push_as(&repo, None, None, TIMEOUT, account)
+        .expect("push_as succeeds");
+    assert_eq!(pushed.outcome, PushOutcome::FastForward);
+
+    run_git(&remotes.other, &["pull", "-q", "origin", "main"]);
+    remotes.advance_remote("for-base.txt", "base\n");
+    let base_fetched = g
+        .fetch_tracking_base_as(&repo, "refs/remotes/origin/main", TIMEOUT, account)
+        .expect("fetch_tracking_base_as succeeds")
+        .expect("tracking base fetched");
+    assert_eq!(base_fetched.updated.len(), 1);
+
+    let config = std::fs::read_to_string(repo.join(".git").join("config")).expect("config");
+    assert!(!config.contains("placeholder-token-0000"), "{config}");
+}
+
+#[test]
+fn fetch_as_passes_ephemeral_helper_and_scrubs_errors_only_when_host_matches() {
+    let remotes = Remotes::new();
+    let repo = remotes.repo();
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/app.git",
+        ],
+    );
+    let log = remotes.fixture.sibling("git-wrapper.log");
+    let wrapper = write_recording_git_wrapper(&remotes.fixture.sibling("wrapper"), &log);
+    let wrapped = Git::with_binary(&wrapper);
+    let fake_token = "gho_FAKE_REMOTE_TOKEN_0000000000";
+
+    // Matching host: helper args and token env are passed, and any token in stderr is scrubbed.
+    let err = wrapped
+        .fetch_as(
+            &repo,
+            FetchTarget::Default,
+            TIMEOUT,
+            Some(("github.com", fake_token)),
+        )
+        .expect_err("wrapper fails fetch");
+    let text = err.to_string();
+    assert!(!text.contains(fake_token), "{text}");
+    assert!(text.contains("***"), "{text}");
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    assert!(recorded.contains("HAS_CRED_HELPER=1"), "{recorded}");
+    assert!(recorded.contains("HAS_TOKEN=1"), "{recorded}");
+
+    // Non-matching host: credential helper and token are NOT passed at all.
+    std::fs::remove_file(&log).expect("clear log");
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/acme/app.git",
+        ],
+    );
+    let _ = wrapped.fetch_as(
+        &repo,
+        FetchTarget::Default,
+        TIMEOUT,
+        Some(("github.com", fake_token)),
+    );
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    assert!(
+        recorded.contains("HAS_CRED_HELPER=0"),
+        "non-matching host must not strip credential helpers: {recorded}"
+    );
+    assert!(recorded.contains("HAS_TOKEN=0"), "{recorded}");
+}
+
+#[test]
+fn fetch_all_as_keeps_configured_helpers_for_remotes_on_other_hosts() {
+    let remotes = Remotes::new();
+    let repo = remotes.repo();
+    run_git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/app.git",
+        ],
+    );
+    run_git(
+        &repo,
+        &["remote", "add", "mirror", "https://gitlab.com/acme/app.git"],
+    );
+    let log = remotes.fixture.sibling("git-wrapper.log");
+    let wrapper = write_recording_git_wrapper(&remotes.fixture.sibling("wrapper"), &log);
+    let wrapped = Git::with_binary(&wrapper);
+    let fake_token = "gho_FAKE_REMOTE_TOKEN_0000000000";
+
+    // With a stored account, only the remote on the account host runs with the configured helpers
+    // cleared and the token; the other remote is fetched exactly as without an account.
+    let err = wrapped
+        .fetch_as(
+            &repo,
+            FetchTarget::All,
+            TIMEOUT,
+            Some(("github.com", fake_token)),
+        )
+        .expect_err("wrapper fails every fetch");
+    let text = err.to_string();
+    assert!(!text.contains(fake_token), "{text}");
+    assert!(text.contains("could not fetch mirror"), "{text}");
+    assert!(text.contains("could not fetch origin"), "{text}");
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    let mut lines: Vec<&str> = recorded.lines().map(str::trim).collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "REMOTE=mirror HAS_CRED_HELPER=0 HAS_TOKEN=0",
+            "REMOTE=origin HAS_CRED_HELPER=1 HAS_TOKEN=1",
+        ],
+        "{recorded}"
+    );
+
+    // With no stored account, `--all` stays a single plain fetch.
+    std::fs::remove_file(&log).expect("clear log");
+    let _ = wrapped.fetch_as(&repo, FetchTarget::All, TIMEOUT, None);
+    let recorded = std::fs::read_to_string(&log).expect("wrapper log");
+    assert_eq!(
+        recorded.lines().map(str::trim).collect::<Vec<_>>(),
+        ["REMOTE= HAS_CRED_HELPER=0 HAS_TOKEN=0"],
+        "{recorded}"
+    );
+}
+
+/// A wrapper around real `git` that delegates read queries and intercepts `fetch`, recording one line
+/// per fetch with the remote named after `--` (empty for `--all`) and whether the ephemeral credential
+/// helper and token env var were passed, and echoing the token to stderr to verify scrubbing.
+fn write_recording_git_wrapper(dir: &Path, log: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("wrapper dir");
+    if cfg!(windows) {
+        let path = dir.join("git-wrapper.cmd");
+        let log_str = log.to_str().expect("utf-8 log");
+        let script = format!(
+            "@echo off\r\n\
+            set \"HAS_CRED_HELPER=0\"\r\n\
+            set \"IS_FETCH=0\"\r\n\
+            set \"REMOTE=\"\r\n\
+            :scan\r\n\
+            if \"%~1\"==\"\" goto dispatch\r\n\
+            if \"%~1\"==\"credential.helper=\" (\r\n\
+              set \"HAS_CRED_HELPER=1\"\r\n\
+              shift\r\n\
+              shift\r\n\
+              shift\r\n\
+              goto scan\r\n\
+            )\r\n\
+            if \"%~1\"==\"fetch\" set \"IS_FETCH=1\"\r\n\
+            if \"%IS_FETCH%\"==\"1\" if \"%~1\"==\"--\" (\r\n\
+              set \"REMOTE=%~2\"\r\n\
+              goto dispatch\r\n\
+            )\r\n\
+            shift\r\n\
+            goto scan\r\n\
+            :dispatch\r\n\
+            if \"%IS_FETCH%\"==\"0\" (\r\n\
+              git.exe %*\r\n\
+              exit /b %ERRORLEVEL%\r\n\
+            )\r\n\
+            set \"HAS_TOKEN=0\"\r\n\
+            if defined MASSORCA_GIT_ACCOUNT_TOKEN set \"HAS_TOKEN=1\"\r\n\
+            >>\"{log_str}\" echo REMOTE=%REMOTE% HAS_CRED_HELPER=%HAS_CRED_HELPER% HAS_TOKEN=%HAS_TOKEN%\r\n\
+            echo simulated fetch failure %MASSORCA_GIT_ACCOUNT_TOKEN% 1>&2\r\n\
+            exit /b 1\r\n"
+        );
+        std::fs::write(&path, script).expect("write wrapper");
+        path
+    } else {
+        let path = dir.join("git-wrapper");
+        let log_str = log.to_str().expect("utf-8 log");
+        let script = format!(
+            "#!/bin/sh\n\
+            is_fetch=0\n\
+            has_cred=0\n\
+            remote=\n\
+            dashes=0\n\
+            for arg in \"$@\"; do\n\
+              if [ \"$dashes\" -eq 1 ]; then remote=$arg; dashes=2; fi\n\
+              if [ \"$arg\" = \"fetch\" ]; then is_fetch=1; fi\n\
+              if [ \"$arg\" = \"credential.helper=\" ]; then has_cred=1; fi\n\
+              if [ \"$is_fetch\" -eq 1 ] && [ \"$dashes\" -eq 0 ] && [ \"$arg\" = \"--\" ]; then dashes=1; fi\n\
+            done\n\
+            if [ \"$is_fetch\" -eq 0 ]; then exec git \"$@\"; fi\n\
+            has_token=0\n\
+            if [ -n \"${{MASSORCA_GIT_ACCOUNT_TOKEN:-}}\" ]; then has_token=1; fi\n\
+            printf 'REMOTE=%s HAS_CRED_HELPER=%s HAS_TOKEN=%s\\n' \"$remote\" \"$has_cred\" \"$has_token\" >> \"{log_str}\"\n\
+            printf 'simulated fetch failure %s\\n' \"${{MASSORCA_GIT_ACCOUNT_TOKEN:-}}\" >&2\n\
+            exit 1\n"
+        );
+        massorca_process::test_executable::write_executable(&path, &script);
+        path
+    }
+}

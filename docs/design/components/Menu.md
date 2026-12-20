@@ -8,8 +8,8 @@ Inventory IDs: none of its own. Used by D-WS-02 (workspace row menu), D-SH-03 (t
 
 ## Anatomy
 
-- Container: `surface.overlay`, `border.default` 1 px, radius `radius.lg` (8 px), `shadow.e2`, padding `space.1` (4 px). Width by content, from `layout.menu.min-width` (180 px) to `layout.menu.max-width` (280 px).
-- Item: height `size.control.default` (28 px), padding `space.2` (8 px) horizontal, radius `radius.md`. Gap between icon and label `space.2`. Android: 48 dp.
+- Container: `surface.overlay`, `border.default` 1 px, radius `radius.2xl` (16 px), `shadow.e2`, padding `space.1` (4 px). Width by content, from `layout.menu.min-width` (180 px) to `layout.menu.max-width` (280 px).
+- Item: height `size.control.default` (28 px), padding `space.2` (8 px) horizontal, radius `radius.xl` (12 px, nested inside the container's `space.1` padding). Gap between icon and label `space.2`. Android: 48 dp.
 - Icon: 16 px, `text.secondary` at rest, `text.primary` on hover or focus. Optional.
 - Label: `body` (13 / 20 / 400), `text.primary`.
 - Shortcut hint: right-aligned Kbd (mono-sm, `text.tertiary`). Shown only when the command has a shortcut.

@@ -3,11 +3,11 @@
 //! composer has no chip, as before.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use gpui::{App, Context, Entity};
 use massorca_protocol::methods::agents::{
-    AgentKind, AgentOptionsSet, AgentSession, KindModelChoice,
+    AgentKind, AgentModels, AgentOptionsSet, AgentSession, KindModelChoice, ModelListingFailure,
 };
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::model_picker::Choice;
@@ -18,10 +18,37 @@ use crate::model::agent_kinds::session_kind_choices;
 use crate::model::live_options::{options_to_set, session_choice};
 use crate::service::Refusal;
 
-/// The option changes in flight, by session.
+/// The option changes in flight, by session, and the kinds whose timed-out empty model listing has already had its
+/// automatic background retry.
 #[derive(Debug, Default)]
 pub(super) struct LiveOptions {
     calls: HashSet<String>,
+    auto_retried_listings: HashSet<String>,
+}
+
+/// Kinds whose model listing timed out with no previously cached models and have not yet had their one automatic
+/// background retry. Clears the retry mark once a kind succeeds with models so a later failure may retry once again.
+pub(super) fn kinds_needing_timeout_retry(
+    listings: &BTreeMap<String, AgentModels>,
+    reading: &BTreeSet<String>,
+    retried: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut to_retry = Vec::new();
+    for (kind, listing) in listings {
+        if listing.error.is_none() && !listing.models.is_empty() {
+            retried.remove(kind);
+        } else if listing.models.is_empty()
+            && listing
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == ModelListingFailure::TimedOut)
+            && !reading.contains(kind)
+            && retried.insert(kind.clone())
+        {
+            to_retry.push(kind.clone());
+        }
+    }
+    to_retry
 }
 
 fn kind_with_session_model<'a>(kind: &'a AgentKind, record: &AgentSession) -> Cow<'a, AgentKind> {
@@ -221,13 +248,14 @@ impl Shell {
     }
 
     /// Asks for an agent kind's models when the picker opens on it, if the kind lists them on demand (decision 0166,
-    /// amendment). It sends the same request as the picker's refresh: a `pi-table` listing answers it from the cache of
-    /// its program version, so a request that finds the listing ready runs nothing.
+    /// amendment), and starts the one-time background retry for any kind whose initial listing timed out with no cached
+    /// models.
     pub(super) fn open_agent_listing(
         &mut self,
         agent: massorca_ui::components::agent_icon::AgentKind,
         cx: &mut Context<Self>,
     ) {
+        self.retry_timed_out_model_listings(cx);
         let on_demand = self.store.read(cx).state().agent_kinds.iter().any(|kind| {
             super::rail::agent_kind(crate::model::agent_sessions::agent_of_kind(&kind.id)) == agent
                 && crate::model::agent_models::is_on_demand(kind)
@@ -235,5 +263,107 @@ impl Shell {
         if on_demand {
             self.refresh_agent_models(agent, cx);
         }
+    }
+
+    /// Retries once in the background any kind whose listing timed out with no previous models, so the picker shows a
+    /// retry state instead of a dead end.
+    pub(super) fn retry_timed_out_model_listings(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let to_retry = {
+            let state = self.store.read(cx).state();
+            kinds_needing_timeout_retry(
+                &state.agent_model_listings,
+                &state.agent_model_reading,
+                &mut self.session_live_options.auto_retried_listings,
+            )
+        };
+        for kind in to_retry {
+            let service = service.clone();
+            cx.spawn(async move |_, _| {
+                let _ = service.refresh_agent_models(kind).await;
+            })
+            .detach();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use massorca_protocol::methods::agents::{AgentModel, ModelListingError, ModelSource};
+
+    fn timed_out(models: Vec<AgentModel>) -> AgentModels {
+        AgentModels {
+            fetched_at_ms: (!models.is_empty()).then_some(1_000),
+            models,
+            error: Some(ModelListingError {
+                code: ModelListingFailure::TimedOut,
+                message: "the vendor CLI did not list its models in time".to_owned(),
+            }),
+            featured: None,
+        }
+    }
+
+    fn loaded_model() -> AgentModel {
+        AgentModel {
+            id: "gemini-4-neon".to_owned(),
+            label: "Gemini Neon".to_owned(),
+            default: false,
+            efforts: None,
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        }
+    }
+
+    #[test]
+    fn empty_timeout_retries_once_and_resets_after_success() {
+        let mut retried = HashSet::new();
+        let reading = BTreeSet::new();
+        let mut listings = BTreeMap::from([("antigravity".to_owned(), timed_out(Vec::new()))]);
+
+        assert_eq!(
+            kinds_needing_timeout_retry(&listings, &reading, &mut retried),
+            vec!["antigravity".to_owned()],
+            "first empty timeout schedules one background retry"
+        );
+        assert!(
+            kinds_needing_timeout_retry(&listings, &reading, &mut retried).is_empty(),
+            "a repeated timeout does not loop automatically"
+        );
+
+        listings.insert(
+            "antigravity".to_owned(),
+            AgentModels {
+                models: vec![loaded_model()],
+                fetched_at_ms: Some(2_000),
+                error: None,
+                featured: Some(1),
+            },
+        );
+        assert!(kinds_needing_timeout_retry(&listings, &reading, &mut retried).is_empty());
+
+        listings.insert("antigravity".to_owned(), timed_out(Vec::new()));
+        assert_eq!(
+            kinds_needing_timeout_retry(&listings, &reading, &mut retried),
+            vec!["antigravity".to_owned()],
+            "after a success, a later empty timeout may retry once again"
+        );
+    }
+
+    #[test]
+    fn timeout_with_cached_models_or_in_flight_read_does_not_auto_retry() {
+        let mut retried = HashSet::new();
+        let listings = BTreeMap::from([
+            ("cached".to_owned(), timed_out(vec![loaded_model()])),
+            ("reading".to_owned(), timed_out(Vec::new())),
+        ]);
+        let reading = BTreeSet::from(["reading".to_owned()]);
+        assert!(
+            kinds_needing_timeout_retry(&listings, &reading, &mut retried).is_empty(),
+            "stale cached models are already served, and an in-flight read is not duplicated"
+        );
     }
 }

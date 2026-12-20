@@ -7,14 +7,17 @@
 use crate::a11y::{self, framed};
 use crate::components::badge::Badge;
 use crate::components::kbd::Kbd;
-use crate::components::popover::{OverlayLayer, fade_in, overlay_surface};
+use crate::components::popover::{
+    OVERLAY_PANEL_RADIUS, OverlayLayer, fade_in, nested_overlay_radius, overlay_surface,
+};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{StateFill, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
-    LAYOUT_MENU_MAX_WIDTH, LAYOUT_MENU_MIN_WIDTH, RADIUS_LG, RADIUS_MD, SIZE_CONTROL_DEFAULT,
-    SIZE_ICON_SM, SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_OVERLINE,
+    LAYOUT_MENU_MAX_WIDTH, LAYOUT_MENU_MIN_WIDTH, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SPACE_1,
+    SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_OVERLINE,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::relative;
 use gpui::{
     Anchor, AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, EventEmitter,
@@ -28,6 +31,36 @@ use std::time::Duration;
 
 /// Pointer rest time before a submenu opens or closes on hover (handoff 2.7).
 pub const SUBMENU_HOVER_DELAY_MS: u64 = 150;
+
+/// Corner radius of a row inside a menu or submenu panel (16 px panel minus 4 px padding = 12 px).
+pub(crate) fn menu_row_radius() -> f32 {
+    nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1)
+}
+
+/// Root menu panel container with 16 px corners and `space.1` padding.
+fn menu_panel_surface(theme: &Theme, min_width: f32) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .flex()
+        .flex_col()
+        .min_w(px(min_width))
+        .max_w(px(LAYOUT_MENU_MAX_WIDTH))
+        .p(px(SPACE_1))
+}
+
+/// Submenu panel container with 16 px corners, `space.1` padding, and clipped overflow.
+fn submenu_panel_surface(theme: &Theme) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .absolute()
+        .top(px(-SPACE_1))
+        .left(relative(1.))
+        .ml(px(SPACE_2))
+        .flex()
+        .flex_col()
+        .min_w(px(LAYOUT_MENU_MIN_WIDTH))
+        .max_w(px(LAYOUT_MENU_MAX_WIDTH))
+        .p(px(SPACE_1))
+        .overflow_hidden()
+}
 
 /// One row of a menu.
 #[derive(Clone, Debug)]
@@ -668,13 +701,9 @@ fn selectable_at(entries: &[MenuEntry], index: usize) -> bool {
 impl Render for MenuView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let panel = overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
+        let panel = menu_panel_surface(&theme, self.min_width)
+            .when(!self.submenu_open(), |panel| panel.overflow_hidden())
             .track_focus(&self.focus)
-            .flex()
-            .flex_col()
-            .min_w(px(self.min_width))
-            .max_w(px(LAYOUT_MENU_MAX_WIDTH))
-            .p(px(SPACE_1))
             .debug_selector(|| "menu-panel".into())
             .occlude()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -754,16 +783,7 @@ impl MenuView {
                             .relative()
                             .child(row)
                             .child(
-                                overlay_surface(theme, RADIUS_LG, theme.shadows.e2)
-                                    .absolute()
-                                    .top(px(-SPACE_1))
-                                    .left(relative(1.))
-                                    .ml(px(SPACE_2))
-                                    .flex()
-                                    .flex_col()
-                                    .min_w(px(LAYOUT_MENU_MIN_WIDTH))
-                                    .max_w(px(LAYOUT_MENU_MAX_WIDTH))
-                                    .p(px(SPACE_1))
+                                submenu_panel_surface(theme)
                                     .debug_selector(|| "menu-submenu".into())
                                     .children(child_rows),
                             )
@@ -826,7 +846,7 @@ impl MenuView {
             .min_h(px(SIZE_CONTROL_DEFAULT))
             .px(px(SPACE_2))
             .py(px(SPACE_1))
-            .rounded(px(RADIUS_MD))
+            .rounded(px(menu_row_radius()))
             .border_2()
             .border_color(if highlighted && !disabled {
                 Hsla::from(p.border.focus)
@@ -1082,6 +1102,33 @@ mod tests {
         let auto = MenuItem::new("Auto").tag("Default");
         assert_eq!(auto.tag_text().map(|tag| tag.as_ref()), Some("Default"));
         assert!(MenuItem::new("Bypass permissions").warning().is_warning());
+    }
+
+    #[test]
+    fn menu_and_submenu_panels_use_16px_corners_and_nested_row_radius() {
+        use crate::tokens::{Appearance, RADIUS_2XL, RADIUS_MD, RADIUS_XL};
+        use gpui::{AbsoluteLength, Overflow};
+
+        let expected_panel = Some(AbsoluteLength::Pixels(px(RADIUS_2XL)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut root = menu_panel_surface(&theme, LAYOUT_MENU_MIN_WIDTH);
+            assert_eq!(root.style().corner_radii.top_left, expected_panel);
+            assert_eq!(root.style().corner_radii.top_right, expected_panel);
+            assert_eq!(root.style().corner_radii.bottom_right, expected_panel);
+            assert_eq!(root.style().corner_radii.bottom_left, expected_panel);
+
+            let mut submenu = submenu_panel_surface(&theme);
+            let sub_style = submenu.style();
+            assert_eq!(sub_style.corner_radii.top_left, expected_panel);
+            assert_eq!(sub_style.corner_radii.top_right, expected_panel);
+            assert_eq!(sub_style.corner_radii.bottom_right, expected_panel);
+            assert_eq!(sub_style.corner_radii.bottom_left, expected_panel);
+            assert_eq!(sub_style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(sub_style.overflow.y, Some(Overflow::Hidden));
+        }
+        assert_eq!(menu_row_radius(), RADIUS_XL);
+        assert!(menu_row_radius() >= RADIUS_MD);
     }
 
     #[test]

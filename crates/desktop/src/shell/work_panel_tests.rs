@@ -21,6 +21,7 @@ use super::service_tests::{Rig, click, connected, draw, rig};
 use super::work_panel::{
     BrowserEngineEvent, BrowserEventSink, PANE_WAIT_FRAMES, should_keep_recycled_webview,
 };
+use super::work_panel_swarm::tests::sample_snapshot;
 use super::*;
 use crate::model::work_panel::{
     LogicalRect, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS, WorkTabId, rects_overlap,
@@ -110,6 +111,46 @@ fn start_page(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
     cx.run_until_parked();
     draw(cx);
     (rig, cx)
+}
+
+#[gpui::test]
+fn swarm_running_header_hides_rows_but_keeps_the_count_and_reopens(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut coordinator = crate::service::fixtures::agent("s-coord", "w1", 1);
+    coordinator.run = massorca_protocol::methods::chat::RunType::Chat;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![coordinator]))
+        .expect("agents");
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmOffered(true))
+        .expect("swarm capability");
+    rig.updates
+        .send(StoreUpdate::WorkspaceSwarmRead {
+            coordinator_session_id: "s-coord".to_owned(),
+            swarm: Some(sample_snapshot(2)),
+        })
+        .expect("swarm snapshot");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s-coord", cx);
+        shell.open_workspace_swarm_panel("w1", "m1", cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let row = "workspace-swarm-running-row-mem-w2";
+    let header = "workspace-swarm-running-header";
+    assert!(cx.debug_bounds(row).is_some());
+
+    click(cx, header);
+    draw(cx);
+    assert!(cx.debug_bounds(row).is_none());
+    assert!(cx.debug_bounds("workspace-swarm-running-count-1").is_some());
+
+    click(cx, header);
+    draw(cx);
+    assert!(cx.debug_bounds(row).is_some());
 }
 
 /// "Open terminal" on the start page, answered with the live terminal t1 the store then lists.
@@ -2536,4 +2577,402 @@ fn browser_control_bridge_publishes_tabs_and_executes_navigate_eval_and_inspect(
         .expect("inspect reply received");
     assert_eq!(inspect_reply.request_id, "req-inspect");
     assert!(inspect_reply.ok);
+}
+
+#[gpui::test]
+fn side_question_composer_attaches_files_and_answers_mentions(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::RunType;
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    // The workspace lives in a temp folder: sending stages the picked files inside it.
+    let workspace_dir = tempfile::tempdir().expect("workspace temp dir");
+    let mut w1 = crate::service::fixtures::workspace("w1", "p1", "fix-login", 1);
+    w1.path = workspace_dir.path().to_string_lossy().into_owned();
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(w1))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::FilesOffered(true))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::FileSearchOffered(true))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "an excerpt".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    assert!(
+        cx.debug_bounds("composer-attach").is_some(),
+        "the side-question composer offers the attach button"
+    );
+
+    // A mention query before the first question searches the tab's workspace.
+    cx.simulate_input("@notes");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    let searched = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Files(crate::service::FileCommand::Search { params, .. }) => {
+            Some(params.workspace)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        searched.as_deref(),
+        Some("w1"),
+        "a mention in a blank side question searches its workspace"
+    );
+    while rig.script.next().is_some() {}
+    sq_composer.update(cx, |composer, cx| composer.set_draft("", cx));
+    cx.run_until_parked();
+
+    // A dropped file becomes an attachment chip and can be removed again.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    std::fs::write(&first, b"one").expect("write first");
+    std::fs::write(&second, b"two").expect("write second");
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+    });
+    cx.run_until_parked();
+    let chips = sq_composer.read_with(cx, |c, _| {
+        c.attachments().iter().map(|a| a.id).collect::<Vec<_>>()
+    });
+    assert_eq!(chips.len(), 2);
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::RemoveAttachment(chips[1]));
+    });
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+
+    // The first question starts the chat WITH the staged attachment.
+    // The question is only its attachment: no text at all.
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::Send(String::new()));
+    });
+    cx.run_until_parked();
+    let (start_params, staged, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::StartWithAttachments {
+            params,
+            attachments,
+            reply,
+        }) => Some((params, attachments, reply)),
+        _ => None,
+    })
+    .expect("a first question with attachments starts the chat with them");
+    assert_eq!(start_params.side_question_of.as_deref(), Some("s1"));
+    assert!(
+        start_params
+            .wire_prompt
+            .as_deref()
+            .is_some_and(|wire| wire.ends_with("User question:\n(See the attached files.)")),
+        "the context still travels with an attachment-only question: {:?}",
+        start_params.wire_prompt
+    );
+    assert_eq!(staged.len(), 1);
+    assert!(staged[0].contains("first"), "staged {staged:?}");
+    assert!(
+        workspace_dir.path().join(&staged[0]).is_file(),
+        "staged inside the workspace: {staged:?}"
+    );
+    // Until the service answers, the picked file stays on the tab.
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+
+    let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    start_reply.send(Ok(sq_session)).expect("shell waits");
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+    rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert!(sq.attachments.borrow().is_empty());
+    });
+    while rig.script.next().is_some() {}
+
+    // A resync lists listed sessions only, so the side-question session leaves the store: the tab's workspace
+    // still decides where files are staged and searched.
+    let mut listed_parent = crate::service::fixtures::agent("s1", "w1", 10);
+    listed_parent.run = RunType::Chat;
+    listed_parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![listed_parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    // A follow-up question carries its own attachment over `agent.prompt` and clears it once accepted.
+    sq_composer.update(cx, |_, cx| {
+        cx.emit(ComposerEvent::DroppedFiles(vec![second.clone()]));
+    });
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 1);
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("And this one?", cx);
+        cx.emit(ComposerEvent::Send("And this one?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentPrompt { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+    .expect("the follow-up goes over agent.prompt");
+    assert_eq!(prompt_params.session, "sq-sess-1");
+    assert_eq!(prompt_params.attachments.len(), 1);
+    assert!(prompt_params.attachments[0].path.contains("second"));
+    assert!(
+        workspace_dir
+            .path()
+            .join(&prompt_params.attachments[0].path)
+            .is_file(),
+        "staged inside the workspace, not in the temp fallback: {}",
+        prompt_params.attachments[0].path
+    );
+    let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    assert_eq!(sq_composer.read_with(cx, |c, _| c.attachments().len()), 0);
+
+    // With a session, a mention query still reaches the workspace's files.
+    while rig.script.next().is_some() {}
+    sq_composer.update_in(cx, |composer, window, cx| composer.focus(window, cx));
+    cx.simulate_input("@notes");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    let searched = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Files(crate::service::FileCommand::Search { params, .. }) => {
+            Some(params.workspace)
+        }
+        _ => None,
+    });
+    assert_eq!(searched.as_deref(), Some("w1"));
+}
+
+#[gpui::test]
+fn side_question_quote_shows_above_its_composer_and_travels_with_the_next_question(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::PackageState;
+    use massorca_protocol::methods::chat::{
+        ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState, RunType,
+    };
+    use massorca_ui::components::composer::ComposerEvent;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![
+            crate::service::fixtures::agent_kind("claude", "Claude Code", PackageState::Enabled),
+        ]))
+        .expect("store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![parent]))
+        .expect("store listens");
+    cx.run_until_parked();
+    while rig.script.next().is_some() {}
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "an excerpt".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let sq_composer = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .side_questions
+            .find("sq-1")
+            .expect("sq-1 exists")
+            .composer
+            .clone()
+    });
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("What triggers it?", cx);
+        cx.emit(ComposerEvent::Send("What triggers it?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (_, start_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::Chat(crate::service::ChatCommand::Start { params, reply }) => {
+            Some((params, reply))
+        }
+        _ => None,
+    })
+    .expect("the first question starts the chat");
+    let mut sq_session = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    sq_session.run = RunType::Chat;
+    sq_session.terminal_id = None;
+    sq_session.read_only = true;
+    sq_session.unlisted = true;
+    sq_session.side_question_of = Some("s1".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(sq_session.clone())))
+        .expect("store listens");
+    start_reply.send(Ok(sq_session)).expect("shell waits");
+    rig.updates
+        .send(StoreUpdate::Chat {
+            session: "sq-sess-1".to_owned(),
+            event: ChatEvent::Snapshot(Box::new(ChatSnapshot {
+                cursor: ChatCursor {
+                    seq: 2,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![
+                    ChatItem {
+                        id: "sq-u1".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: ChatItemBody::UserMessage {
+                            text: "What triggers it?".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    ChatItem {
+                        id: "sq-a1".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: ChatItemBody::AssistantMessage {
+                            text: "Submitting a prompt triggers it.".to_owned(),
+                            state: MessageState::Completed,
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                ],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })),
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    while rig.script.next().is_some() {}
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
+
+    // Quoting the answer shows the card above the side-question composer.
+    let reply = cx
+        .debug_bounds("icon-button:transcript-reply-sq-a1")
+        .expect("the answer offers Reply");
+    cx.simulate_click(reply.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_some());
+    assert!(
+        cx.debug_bounds("work-side-question-reply-preview")
+            .is_some()
+    );
+
+    // Clicking the card jumps to the quoted message once: the request is not kept for a later frame.
+    let jump = cx
+        .debug_bounds("work-side-question-reply-jump")
+        .expect("the card jumps to its message");
+    cx.simulate_click(jump.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("transcript-row-highlighted-sq-a1")
+            .is_some(),
+        "clicking the card highlights the quoted message"
+    );
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert!(sq.reply.is_some());
+        assert!(
+            sq.jump_request_for_test().is_none(),
+            "a delivered jump is dropped so re-showing the tab does not scroll again"
+        );
+    });
+
+    // Cancel removes it; quoting again brings it back.
+    let cancel = cx
+        .debug_bounds("icon-button:work-side-question-reply-cancel")
+        .expect("the card has a cancel button");
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
+    let reply = cx
+        .debug_bounds("icon-button:transcript-reply-sq-a1")
+        .expect("the answer offers Reply");
+    cx.simulate_click(reply.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_some());
+
+    // The next question carries the quote, and the card leaves once the service accepts it.
+    sq_composer.update(cx, |composer, cx| {
+        composer.set_draft("Why?", cx);
+        cx.emit(ComposerEvent::Send("Why?".to_owned()));
+    });
+    cx.run_until_parked();
+    let (prompt_params, prompt_reply) = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentPrompt { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+    .expect("the follow-up goes over agent.prompt");
+    assert_eq!(prompt_params.session, "sq-sess-1");
+    let quoted = prompt_params.reply_to.expect("the quote travels");
+    assert_eq!(quoted.item_id, "sq-a1");
+    assert_eq!(quoted.preview, "Submitting a prompt triggers it.");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("work-side-question-replying").is_some(),
+        "the card stays until the prompt is accepted"
+    );
+    let _ = prompt_reply.send(Ok(crate::service::fixtures::base_prompt_receipt()));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-side-question-replying").is_none());
 }

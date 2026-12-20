@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
-    Role, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
-    deferred, div, img, point, px, relative,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, ExternalPaths,
+    ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, anchored, deferred, div, img, point, px, relative, transparent_black,
 };
 
 use super::policy::{
@@ -26,16 +26,18 @@ use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::file_icon;
 use crate::components::icon_button::IconButton;
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
-use crate::components::popover::{OverlayLayer, overlay_surface};
+use crate::components::popover::{
+    OVERLAY_PANEL_RADIUS, OverlayLayer, nested_overlay_radius, overlay_surface,
+};
 use crate::components::team_character::TeamCharacterMark;
 use crate::components::tooltip::{Tooltip, TooltipTrigger, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, RADIUS_MD,
-    RADIUS_XL, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS, SPACE_1,
-    SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, Palette, RADIUS_2XL, RADIUS_FULL,
+    RADIUS_LG, RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_SM, SIZE_ICON_XS,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
 const CHIP_NAME_MAX: usize = 24;
@@ -43,6 +45,47 @@ const TOOLTIP_PREVIEW_MAX_W: f32 = 264.0;
 const TOOLTIP_PREVIEW_MAX_H: f32 = 132.0;
 const EDITOR_PREVIEW_MAX_W: f32 = 240.0;
 const EDITOR_PREVIEW_MAX_H: f32 = 104.0;
+const MENTION_MENU_MAX_H: f32 = 240.0;
+
+/// Concentric radius for rows inside the mention / slash command menu (`space.1` padding).
+pub(super) fn mention_menu_row_radius() -> f32 {
+    nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1)
+}
+
+/// Outer overlay surface for the `@` / `/` mention menu: 16 px corners, `shadow.e2`,
+/// `space.1` padding, and clipped overflow so scrolled rows stay inside the rounded corners.
+pub(super) fn mention_menu_surface(theme: &Theme) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .flex()
+        .flex_col()
+        .w(px(360.0))
+        .max_h(px(MENTION_MENU_MAX_H))
+        .p(px(SPACE_1))
+        .overflow_hidden()
+}
+
+/// The composer's main surface: `surface.raised`, 16 px corners, `shadow.e1`, and a
+/// transparent 1 px border at rest so no resting border is drawn while reserving 1 px
+/// for state borders (such as file drag-over) without shifting layout.
+pub(super) fn composer_surface(theme: &Theme) -> Div {
+    let p = theme.palette;
+    div()
+        .debug_selector(|| "composer-column".to_owned())
+        .w_full()
+        .min_w_0()
+        .max_w(px(LAYOUT_CONVERSATION_READING))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .p(px(SPACE_3))
+        .rounded(px(RADIUS_2XL))
+        .bg(p.surface.raised)
+        .border_1()
+        .border_color(transparent_black())
+        .shadow(box_shadows(theme.shadows.e1))
+        .text_style(TYPE_CHAT)
+        .text_color(p.text.primary)
+}
 
 /// Renders either the captured visual thumbnail of a picked web element or a clean visual preview
 /// card (never raw CSS selector code).
@@ -326,9 +369,46 @@ struct ChipSpec {
     key: (&'static str, usize),
     group_name: SharedString,
     remove_selector: String,
-    leading: AnyElement,
-    label: String,
+    face: Div,
     remove_label: &'static str,
+}
+
+/// The look of an attachment chip wherever one shows: the image's 18 px thumbnail or the file's glyph, then the name
+/// cut to fit. The composer puts its remove button after it; a sent message's chip in the transcript draws it as is.
+pub fn attachment_chip_face(
+    name: &str,
+    thumbnail: Option<ImageSource>,
+    thumb_selector: impl FnOnce() -> String + 'static,
+    p: &Palette,
+) -> Div {
+    let leading = match thumbnail {
+        Some(source) => div()
+            .debug_selector(thumb_selector)
+            .flex_none()
+            .size(px(18.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.border.subtle)
+            .child(img(source).size(px(18.0)).object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => file_icon::file_glyph(name, p),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(SIZE_CONTROL_COMPACT))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_FULL))
+        .bg(p.surface.sunken)
+        .border_1()
+        .border_color(p.border.subtle)
+        .text_style(TYPE_LABEL)
+        .text_color(p.text.primary)
+        .child(leading)
+        .child(div().min_w_0().child(truncate_name(name, CHIP_NAME_MAX)))
 }
 
 impl Composer {
@@ -642,7 +722,6 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = cx.theme().palette;
         let composer = cx.entity();
         let remove_focus = window
             .use_keyed_state(spec.key, cx, |_, cx| cx.focus_handle())
@@ -651,23 +730,8 @@ impl Composer {
         let remove_focused = remove_focus.is_focused(window);
         let group_name = spec.group_name;
         let remove_selector = spec.remove_selector;
-        let chip = div()
-            .group(group_name.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(SPACE_1))
-            .h(px(SIZE_CONTROL_COMPACT))
-            .pl(px(SPACE_2))
-            .pr(px(SPACE_1))
-            .rounded(px(RADIUS_FULL))
-            .bg(p.surface.sunken)
-            .border_1()
-            .border_color(p.border.subtle)
-            .text_style(TYPE_LABEL)
-            .text_color(p.text.primary)
-            .child(spec.leading)
-            .child(div().min_w_0().child(spec.label));
+        // The remove button brings its own inset, so the chip's end padding is the tighter one.
+        let chip = spec.face.group(group_name.clone()).pr(px(SPACE_1));
         let remove_slot = div()
             .debug_selector(move || remove_selector.clone())
             .when(!remove_focused, |slot| {
@@ -696,30 +760,19 @@ impl Composer {
     ) -> AnyElement {
         let p = cx.theme().palette;
         let id = attachment.id;
-        let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
         let preview = self.attachment_preview(id).cloned();
-        let leading =
-            if let Some(source) = preview.as_ref().and_then(AttachmentPreview::image_source) {
-                div()
-                    .debug_selector(move || format!("composer-attachment-thumb-{id}"))
-                    .flex_none()
-                    .size(px(18.0))
-                    .rounded(px(4.0))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(p.border.subtle)
-                    .child(img(source).size(px(18.0)).object_fit(ObjectFit::Cover))
-                    .into_any_element()
-            } else {
-                file_icon::file_glyph(&attachment.name, &p)
-            };
+        let face = attachment_chip_face(
+            &attachment.name,
+            preview.as_ref().and_then(AttachmentPreview::image_source),
+            move || format!("composer-attachment-thumb-{id}"),
+            &p,
+        );
         let chip = self.removable_chip(
             ChipSpec {
                 key: ("composer-chip-focus", id as usize),
                 group_name: format!("composer-chip-{id}").into(),
                 remove_selector: format!("chip-remove-{id}"),
-                leading,
-                label,
+                face,
                 remove_label: "Remove attachment",
             },
             move |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)),
@@ -969,32 +1022,31 @@ impl Composer {
         )
     }
 
-    /// The attachment and browser-annotation chip row; collapses file attachments past four.
+    /// The scrollable attachment and browser-annotation chip row, capped at three chip rows.
     /// Inline `@` mentions render directly inside `TextArea`.
-    fn chips(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn chips(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         if self.attachments.is_empty() && self.annotations.is_empty() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap(px(SPACE_1));
+        let mut row = div()
+            .id("composer-chips")
+            .debug_selector(|| "composer-chips".to_owned())
+            .w_full()
+            .max_h(px(SIZE_CONTROL_COMPACT * 3.0 + SPACE_1 * 2.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap(px(SPACE_1));
         for annotation in &self.annotations {
             row = row.child(self.annotation_chip(annotation, window, cx));
         }
-        let (shown, hidden) = visible_attachments(self.attachments.len());
+        let (shown, _) = visible_attachments(self.attachments.len());
         for attachment in self.attachments.iter().take(shown) {
             row = row.child(self.attachment_chip(attachment, window, cx));
-        }
-        if hidden > 0 {
-            let p = cx.theme().palette;
-            row = row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(SIZE_CONTROL_COMPACT))
-                    .px(px(SPACE_2))
-                    .text_style(TYPE_LABEL)
-                    .text_color(p.text.secondary)
-                    .child(format!("+{hidden}")),
-            );
         }
         Some(row)
     }
@@ -1015,19 +1067,12 @@ impl Composer {
         let p = theme.palette;
         let composer = cx.entity();
 
-        let mut panel = overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
-            .id("composer-mention-menu")
-            .debug_selector(|| "composer-mention-menu".to_owned())
-            .role(Role::ListBox)
-            .aria_label(self.mention_aria_label.clone())
+        let mut list = div()
+            .id("composer-mention-menu-list")
             .flex()
             .flex_col()
-            .w(px(360.0))
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .p(px(SPACE_1))
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .max_h(px(MENTION_MENU_MAX_H - SPACE_1 * 2.0))
+            .overflow_y_scroll();
 
         if self.mention_suggestions.is_empty() {
             let empty_text = if self.mention_loading {
@@ -1035,7 +1080,7 @@ impl Composer {
             } else {
                 self.mention_empty_label.clone()
             };
-            panel = panel.child(
+            list = list.child(
                 div()
                     .debug_selector(|| "composer-mention-empty".to_owned())
                     .px(px(SPACE_2))
@@ -1047,9 +1092,18 @@ impl Composer {
         } else {
             for (index, item) in self.mention_suggestions.iter().enumerate() {
                 let active = index == self.mention_active;
-                panel = panel.child(mention_menu_row(index, item, active, &composer, &theme));
+                list = list.child(mention_menu_row(index, item, active, &composer, &theme));
             }
         }
+
+        let panel = mention_menu_surface(&theme)
+            .id("composer-mention-menu")
+            .debug_selector(|| "composer-mention-menu".to_owned())
+            .role(Role::ListBox)
+            .aria_label(self.mention_aria_label.clone())
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(list);
 
         let layer = anchored()
             .attach(bounds, Anchor::TopLeft)
@@ -1371,23 +1425,7 @@ impl Render for Composer {
         }
         bottom = bottom.child(self.primary_button(action, cx));
 
-        let mut column = div()
-            .debug_selector(|| "composer-column".to_owned())
-            .w_full()
-            .min_w_0()
-            .max_w(px(LAYOUT_CONVERSATION_READING))
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
-            .rounded(px(RADIUS_XL))
-            .bg(p.surface.raised)
-            .border_1()
-            .border_color(p.border.default)
-            .shadow(box_shadows(theme.shadows.e1))
-            .text_style(TYPE_CHAT)
-            .text_color(p.text.primary)
-            .text_color(p.text.primary);
+        let mut column = composer_surface(&theme);
         if self.attach_offered {
             column = column
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(p.accent.fg))
@@ -1531,7 +1569,7 @@ fn mention_menu_row(
         .gap(px(SPACE_2))
         .px(px(SPACE_2))
         .py(px(SPACE_1))
-        .rounded(px(RADIUS_MD))
+        .rounded(px(mention_menu_row_radius()))
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             pick.update(cx, |this, cx| {

@@ -4,8 +4,8 @@
 
 use massorca_client::Client;
 use massorca_protocol::methods::hosted_services::{
-    GhAccountsParams, GhAccountsStatus, GhSwitchParams, ServiceConnect, ServiceList, ServiceName,
-    ServiceStatus, ServiceStatusParams,
+    GhAccountsParams, GhAccountsStatus, GhRepoList, GhReposParams, GhSwitchParams, ServiceConnect,
+    ServiceList, ServiceName, ServiceStatus, ServiceStatusParams,
 };
 use tokio::sync::oneshot;
 
@@ -34,6 +34,10 @@ pub(crate) enum ServicesCommand {
     GhSwitch {
         params: GhSwitchParams,
         reply: oneshot::Sender<Result<GhAccountsStatus, Refusal>>,
+    },
+    GhRepos {
+        params: GhReposParams,
+        reply: oneshot::Sender<Result<GhRepoList, Refusal>>,
     },
 }
 
@@ -85,6 +89,19 @@ impl ServiceHandle {
         self.ask(|reply| Command::HostedServices {
             host,
             command: ServicesCommand::GhAccounts { refresh, reply },
+        })
+        .await
+    }
+
+    /// `marketplace.service.gh_repos` for one signed-in account on `host`.
+    pub async fn gh_repos(
+        &self,
+        host: Option<String>,
+        params: GhReposParams,
+    ) -> Result<GhRepoList, Refusal> {
+        self.ask(|reply| Command::HostedServices {
+            host,
+            command: ServicesCommand::GhRepos { params, reply },
         })
         .await
     }
@@ -146,6 +163,10 @@ async fn answer(client: &Client, command: ServicesCommand) {
             let result = client.hosted_service_gh_switch(&params).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
+        ServicesCommand::GhRepos { params, reply } => {
+            let result = client.gh_repos(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
     }
 }
 
@@ -158,6 +179,9 @@ pub(super) fn refuse_while_down(command: ServicesCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ServicesCommand::GhAccounts { reply, .. } | ServicesCommand::GhSwitch { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ServicesCommand::GhRepos { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }

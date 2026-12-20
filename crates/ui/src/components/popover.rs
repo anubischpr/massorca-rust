@@ -10,8 +10,8 @@ use crate::icon::IconName;
 use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
     DURATION_BASE, EASE_ENTER, LAYOUT_POPOVER_WIDTH_LG, LAYOUT_POPOVER_WIDTH_MD,
-    LAYOUT_POPOVER_WIDTH_SM, RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, TYPE_TITLE_SM, Z_DIALOG,
-    Z_POPOVER,
+    LAYOUT_POPOVER_WIDTH_SM, RADIUS_2XL, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, TYPE_TITLE_SM,
+    Z_DIALOG, Z_POPOVER,
 };
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, App, Bounds, Div, ElementId, FocusHandle,
@@ -22,6 +22,15 @@ use gpui::{
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
+
+/// Corner radius shared by menu, submenu, and popover overlay panels (16 px).
+pub(crate) const OVERLAY_PANEL_RADIUS: f32 = RADIUS_2XL;
+
+/// Concentric corner radius for rows inset by `padding` inside a rounded overlay panel,
+/// floored at `RADIUS_MD` so rows stay visibly rounded inside deeper padding.
+pub(crate) fn nested_overlay_radius(panel_radius: f32, padding: f32) -> f32 {
+    (panel_radius - padding).max(RADIUS_MD)
+}
 
 /// Gap between the trigger edge and the panel (Popover.md: space.2).
 const ANCHOR_GAP: f32 = SPACE_2;
@@ -386,12 +395,7 @@ impl RenderOnce for Popover {
         let outside = bounds.clone();
         let on_outside = self.on_dismiss.clone();
         let name = self.title.clone();
-        let mut panel = overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
-            .w(px(self.width.px()))
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .p(px(SPACE_3))
+        let mut panel = popover_panel(&theme, self.width)
             .debug_selector(|| "popover-panel".into())
             .id((self.id.clone(), "panel"))
             .occlude()
@@ -496,6 +500,18 @@ fn dismiss_with_focus(
     })
 }
 
+/// The popover panel's outer container: 16 px corners, `shadow.e2`, standard padding, and
+/// clipped overflow so scroll bodies and pinned headers stay inside the rounded corners.
+fn popover_panel(theme: &Theme, width: PopoverWidth) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .w(px(width.px()))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .p(px(SPACE_3))
+        .overflow_hidden()
+}
+
 /// The fill, border, radius and shadow every overlay panel shares (Popover, Menu, Select,
 /// Dialog, Tooltip), with the caller's radius and shadow tier.
 pub(crate) fn overlay_surface(
@@ -564,6 +580,38 @@ mod tests {
             OverlayLayer::Dialog.priority() > Z_DIALOG as usize,
             "above the dialog's scrim and panel"
         );
+    }
+
+    #[test]
+    fn popover_panel_uses_16px_radius_and_clips_overflow() {
+        use crate::tokens::Appearance;
+        use gpui::{AbsoluteLength, Overflow};
+
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut panel = popover_panel(&theme, PopoverWidth::Medium);
+            let style = panel.style();
+            let expected = Some(AbsoluteLength::Pixels(px(RADIUS_2XL)));
+            assert_eq!(style.corner_radii.top_left, expected);
+            assert_eq!(style.corner_radii.top_right, expected);
+            assert_eq!(style.corner_radii.bottom_right, expected);
+            assert_eq!(style.corner_radii.bottom_left, expected);
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        }
+    }
+
+    #[test]
+    fn nested_overlay_radius_subtracts_padding_with_md_floor() {
+        assert_eq!(
+            nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_1),
+            crate::tokens::RADIUS_XL
+        );
+        assert_eq!(
+            nested_overlay_radius(OVERLAY_PANEL_RADIUS, SPACE_3),
+            RADIUS_MD
+        );
+        assert_eq!(nested_overlay_radius(OVERLAY_PANEL_RADIUS, 20.0), RADIUS_MD);
     }
 
     #[test]

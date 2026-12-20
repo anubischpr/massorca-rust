@@ -13,6 +13,7 @@ use massorca_protocol::methods::hosted_review::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::account::GhAccountToken;
 use crate::command::{Run, run};
 use crate::error::ReviewError;
 use crate::pacing::parse_rate_limit;
@@ -28,11 +29,21 @@ static BODY_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub(crate) struct GitHub {
     program: PathBuf,
+    /// The project's own account (decision 0262); `None` runs as the host's active `gh` account.
+    account: Option<GhAccountToken>,
 }
 
 impl GitHub {
     pub(crate) fn new(program: PathBuf) -> Self {
-        Self { program }
+        Self {
+            program,
+            account: None,
+        }
+    }
+
+    pub(crate) fn with_account(mut self, account: Option<GhAccountToken>) -> Self {
+        self.account = account;
+        self
     }
 
     /// The request budget of the host's `gh` identity: `gh api rate_limit`, which GitHub does not count against any
@@ -43,6 +54,7 @@ impl GitHub {
             &std::env::temp_dir(),
             &["api", "rate_limit"],
             LOOKUP_TIMEOUT,
+            None,
         )?;
         if !run.succeeded() {
             return Err(if is_unauthenticated(&run) {
@@ -97,6 +109,7 @@ impl ReviewProvider for GitHub {
                 LIST_FIELDS,
             ],
             LOOKUP_TIMEOUT,
+            self.account.as_ref(),
         )?;
         if !run.succeeded() {
             return Err(refusal(&run));
@@ -127,7 +140,13 @@ impl ReviewProvider for GitHub {
         if request.draft {
             args.push("--draft");
         }
-        let run = run(&self.program, target.dir, &args, CREATE_TIMEOUT)?;
+        let run = run(
+            &self.program,
+            target.dir,
+            &args,
+            CREATE_TIMEOUT,
+            self.account.as_ref(),
+        )?;
         if !run.succeeded() {
             return Err(create_refusal(&run));
         }

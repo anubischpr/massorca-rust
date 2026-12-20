@@ -302,7 +302,7 @@ impl Dialog {
 
 /// The dialog panel, framed so that it carries the dialog's role, title and state. The panel
 /// fades in over `duration.moderate`; reduced motion shows it at once.
-fn dialog_frame(
+pub(crate) fn dialog_frame(
     id: ElementId,
     panel: Div,
     variant: DialogVariant,

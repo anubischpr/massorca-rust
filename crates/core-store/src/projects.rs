@@ -239,6 +239,43 @@ impl Store {
         )
     }
 
+    /// Makes `host`/`login` the GitHub CLI account a project uses (decision 0262), replacing an earlier one. A missing
+    /// project is `StoreError::Constraint`.
+    pub fn set_project_github_account(
+        &self,
+        project_id: &str,
+        host: &str,
+        login: &str,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        self.lock().execute(
+            "INSERT INTO project_github_accounts (project_id, host, login, updated_at) VALUES (?1, ?2, ?3, ?4)              ON CONFLICT(project_id) DO UPDATE SET host = excluded.host, login = excluded.login, updated_at = excluded.updated_at",
+            params![project_id, host, login, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// The `(host, login)` of the GitHub CLI account a project uses, when it chose one.
+    pub fn get_project_github_account(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.query_optional(
+            "SELECT host, login FROM project_github_accounts WHERE project_id = ?1",
+            [project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Forgets a project's GitHub CLI account; whether one was set.
+    pub fn clear_project_github_account(&self, project_id: &str) -> Result<bool, StoreError> {
+        let removed = self.lock().execute(
+            "DELETE FROM project_github_accounts WHERE project_id = ?1",
+            [project_id],
+        )?;
+        Ok(removed > 0)
+    }
+
     /// Returns whether a row was removed. Fails with `StoreError::Constraint` while workspaces reference the project.
     pub fn delete_project(&self, id: &str) -> Result<bool, StoreError> {
         let removed = self

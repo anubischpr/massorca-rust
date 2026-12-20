@@ -668,7 +668,9 @@ fn build_mention_suggestions_with_origin(
         let mut session_list: Vec<&AgentSession> = sessions
             .iter()
             .filter(|session| {
-                !session.archived && exclude_session.is_none_or(|excluded| session.id != excluded)
+                !session.archived
+                    && !session.unlisted
+                    && exclude_session.is_none_or(|excluded| session.id != excluded)
             })
             .collect();
         session_list.sort_by(|a, b| {
@@ -777,6 +779,15 @@ mod tests {
         );
         assert!(!all.iter().any(|item| item.id == "s-current"));
         assert!(!all.iter().any(|item| item.id == "s-arch"));
+
+        // Unlisted sessions (side questions, swarm and teamwork workers) are never offered.
+        let mut hidden = agent("s-hidden", "w1", 9_500);
+        hidden.unlisted = true;
+        hidden.title = Some("Side question".to_owned());
+        let with_hidden =
+            build_mention_suggestions(&kinds, &[s1.clone(), hidden], None, &files, None, "");
+        assert!(with_hidden.iter().any(|item| item.id == "s-auth"));
+        assert!(!with_hidden.iter().any(|item| item.id == "s-hidden"));
 
         let filtered = build_mention_suggestions(
             &kinds,

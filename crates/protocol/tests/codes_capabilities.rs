@@ -360,3 +360,13 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::ORCHESTRATION_V2, "orchestration/2");
     assert_eq!(capabilities::TEAMWORK, "teamwork/1");
 }
+
+// SW-04 (decision 0262).
+#[test]
+fn project_github_account_and_gh_repos_capabilities_match_the_contract() {
+    assert_eq!(
+        capabilities::PROJECT_GITHUB_ACCOUNT,
+        "project-github-account/1"
+    );
+    assert_eq!(capabilities::GH_REPOS, "gh-repos/1");
+}

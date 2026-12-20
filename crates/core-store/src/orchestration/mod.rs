@@ -666,7 +666,10 @@ mod tests {
             store
                 .orchestration_bound_run_by_session("sess-1")
                 .expect("by session"),
-            Some(run_one)
+            Some(OrchestrationRunRow {
+                origin_session_id: Some("sess-1".to_owned()),
+                ..run_one
+            })
         );
         assert_eq!(
             store

@@ -13,9 +13,9 @@ use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    Color, DURATION_TOOLTIP_DELAY, Palette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2,
-    SPACE_HALF, TYPE_BODY, TYPE_LABEL, TextStyleToken,
+    Color, DURATION_TOOLTIP_DELAY, Palette, RADIUS_FULL, SIZE_CONTROL_COMFORTABLE,
+    SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_HALF, TYPE_BODY,
+    TYPE_LABEL, TextStyleToken,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -176,19 +176,12 @@ fn track_fill(p: &Palette, style: SegmentedStyle, disabled: bool) -> Color {
     }
 }
 
-fn track_radius(style: SegmentedStyle) -> f32 {
-    match style {
-        SegmentedStyle::Outlined => RADIUS_MD,
-        SegmentedStyle::Sunken => RADIUS_LG,
-        SegmentedStyle::Pill => RADIUS_FULL,
-    }
+fn track_radius(_style: SegmentedStyle) -> f32 {
+    RADIUS_FULL
 }
 
-fn item_radius(style: SegmentedStyle) -> f32 {
-    match style {
-        SegmentedStyle::Outlined | SegmentedStyle::Sunken => RADIUS_SM,
-        SegmentedStyle::Pill => RADIUS_FULL,
-    }
+fn item_radius(_style: SegmentedStyle) -> f32 {
+    RADIUS_FULL
 }
 
 /// One option: its name, which is its accessible name and tooltip, and what it shows.
@@ -668,12 +661,15 @@ mod tests {
     }
 
     #[test]
-    fn pill_style_uses_full_radius_and_subtle_accent_highlight_with_accessible_contrast() {
-        assert_eq!(track_radius(SegmentedStyle::Pill), RADIUS_FULL);
-        assert_eq!(item_radius(SegmentedStyle::Pill), RADIUS_FULL);
-        assert_eq!(track_radius(SegmentedStyle::Outlined), RADIUS_MD);
-        assert_eq!(track_radius(SegmentedStyle::Sunken), RADIUS_LG);
-        assert_eq!(item_radius(SegmentedStyle::Sunken), RADIUS_SM);
+    fn all_styles_use_full_radius_and_pill_keeps_accessible_accent_contrast() {
+        for style in [
+            SegmentedStyle::Outlined,
+            SegmentedStyle::Sunken,
+            SegmentedStyle::Pill,
+        ] {
+            assert_eq!(track_radius(style), RADIUS_FULL);
+            assert_eq!(item_radius(style), RADIUS_FULL);
+        }
 
         for (label, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
             assert_eq!(

@@ -10,8 +10,7 @@ use massorca_protocol::methods::agents::{ActivityState, AgentKind, AgentSession,
 use massorca_protocol::methods::chat as wire;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
-    WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot, WorkspaceSwarmTask,
-    WorkspaceSwarmTaskStatus,
+    WorkspaceSwarmSnapshot, WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::components::task_list::{TaskItem, TaskListData, TaskStatus};
@@ -680,15 +679,9 @@ pub fn resolve_session_checklist(
     swarm_snapshot: Option<&WorkspaceSwarmSnapshot>,
     chat_items: &[wire::ChatItem],
 ) -> Option<TaskListData> {
-    let swarm_checklist = swarm_snapshot.and_then(swarm_snapshot_task_list);
-    let chat_checklist = latest_chat_checklist(chat_items);
-    if swarm_snapshot.is_some_and(|snap| snap.mission.status == WorkspaceSwarmMissionStatus::Active)
-        && swarm_checklist.is_some()
-    {
-        swarm_checklist
-    } else {
-        chat_checklist.or(swarm_checklist)
-    }
+    // The session's own list comes first: the Swarm tab already shows a mission's tasks, so repeating them here
+    // would hide what the session itself is tracking. They stand in only while the session has no list.
+    latest_chat_checklist(chat_items).or_else(|| swarm_snapshot.and_then(swarm_snapshot_task_list))
 }
 
 /// An ended run keeps how its last turn ended. A turn the end of the run cut short is done, not running.

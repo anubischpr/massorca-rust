@@ -38,6 +38,7 @@ fn transcript(_: &mut Window, _: &mut App) -> AnyElement {
     let rows = vec![
         TranscriptRow::UserMessage {
             id: "ask".into(),
+            attachments: Vec::new(),
             text: "Fix the cursor in the parser.".into(),
             reply_to: None,
             annotations: Vec::new(),

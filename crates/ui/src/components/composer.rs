@@ -31,6 +31,7 @@ use crate::icon::IconName;
 use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
+pub use self::chrome::attachment_chip_face;
 pub use self::policy::{
     ElementAnnotation, ElementBounds, ElementPreview, MentionCharacter, MentionChip, MentionItem,
     MentionKind, compose_user_display_with_annotations, serialize_element_annotations,
@@ -2838,6 +2839,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn eight_attachment_chips_are_all_reachable_and_removable(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        composer.update(cx, |composer, cx| {
+            composer.set_attachments(
+                (0..8)
+                    .map(|id| Attachment {
+                        id,
+                        name: format!("attachment-{id}.png").into(),
+                    })
+                    .collect(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        for (id, chip_selector, remove_selector) in [
+            (0, "composer-attachment-chip-0", "chip-remove-0"),
+            (1, "composer-attachment-chip-1", "chip-remove-1"),
+            (2, "composer-attachment-chip-2", "chip-remove-2"),
+            (3, "composer-attachment-chip-3", "chip-remove-3"),
+            (4, "composer-attachment-chip-4", "chip-remove-4"),
+            (5, "composer-attachment-chip-5", "chip-remove-5"),
+            (6, "composer-attachment-chip-6", "chip-remove-6"),
+            (7, "composer-attachment-chip-7", "chip-remove-7"),
+        ] {
+            assert!(
+                cx.debug_bounds(chip_selector).is_some(),
+                "attachment chip {id} is drawn"
+            );
+            let remove = cx
+                .debug_bounds(remove_selector)
+                .unwrap_or_else(|| panic!("remove button {id} is reachable"))
+                .center();
+            cx.simulate_click(remove, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                events
+                    .borrow()
+                    .contains(&ComposerEvent::RemoveAttachment(id)),
+                "remove button {id} emits its attachment id"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn paste_image_and_external_paths_forward_to_composer_events_and_render_preview_chips(
         cx: &mut TestAppContext,
     ) {
@@ -2912,5 +2961,58 @@ mod tests {
                 .borrow()
                 .contains(&ComposerEvent::RemoveAttachment(7))
         );
+    }
+
+    #[test]
+    fn mention_menu_uses_16px_panel_corners_clips_overflow_and_nests_row_radius() {
+        use super::chrome::{mention_menu_row_radius, mention_menu_surface};
+        use crate::theme::Theme;
+        use crate::tokens::{Appearance, RADIUS_2XL, RADIUS_MD, RADIUS_XL};
+        use gpui::{AbsoluteLength, Overflow, Styled};
+
+        let expected = Some(AbsoluteLength::Pixels(gpui::px(RADIUS_2XL)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut panel = mention_menu_surface(&theme);
+            let style = panel.style();
+            assert_eq!(style.corner_radii.top_left, expected);
+            assert_eq!(style.corner_radii.top_right, expected);
+            assert_eq!(style.corner_radii.bottom_right, expected);
+            assert_eq!(style.corner_radii.bottom_left, expected);
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        }
+        assert_eq!(mention_menu_row_radius(), RADIUS_XL);
+        assert!(mention_menu_row_radius() >= RADIUS_MD);
+    }
+
+    #[test]
+    fn composer_surface_has_no_resting_border_and_reserves_width_for_state_borders() {
+        use super::chrome::composer_surface;
+        use crate::theme::Theme;
+        use crate::tokens::{Appearance, RADIUS_2XL};
+        use gpui::{AbsoluteLength, Styled};
+
+        let expected_radius = Some(AbsoluteLength::Pixels(gpui::px(RADIUS_2XL)));
+        let one_px = Some(AbsoluteLength::Pixels(gpui::px(1.0)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut surface = composer_surface(&theme);
+            let style = surface.style();
+            assert_eq!(style.corner_radii.top_left, expected_radius);
+            assert_eq!(style.corner_radii.top_right, expected_radius);
+            assert_eq!(style.corner_radii.bottom_right, expected_radius);
+            assert_eq!(style.corner_radii.bottom_left, expected_radius);
+            assert_eq!(style.border_widths.top, one_px);
+            assert_eq!(style.border_widths.right, one_px);
+            assert_eq!(style.border_widths.bottom, one_px);
+            assert_eq!(style.border_widths.left, one_px);
+            assert!(
+                style
+                    .border_color
+                    .is_some_and(|color| color.is_transparent()),
+                "resting composer draws no border ({appearance:?})"
+            );
+        }
     }
 }
