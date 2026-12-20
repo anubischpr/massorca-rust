@@ -1,7 +1,7 @@
 //! The Add a project dialog's icon: the grid chooses a bundled icon, Reset leaves the icon to the service, and an upload
 //! is kept as the icon or refused with its reason under the grid. A fake picker answers in place of the system's dialog.
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Focusable, TestAppContext, VisualTestContext};
 use massorca_protocol::methods::hosted_review::{HostedReviewProgram, HostedReviewSignedIn};
 use massorca_protocol::methods::hosted_services::{
     GhAccount, GhAccountsStatus, GhRepo, GhRepoList, GhReposParams,
@@ -302,7 +302,7 @@ fn clone_waits_for_choices_reports_progress_and_errors_then_adds(cx: &mut TestAp
     }
     cx.run_until_parked();
     draw(cx);
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     click(cx, "dialog-action");
     assert!(
         rig.script.next().is_none(),
@@ -830,13 +830,13 @@ fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut Te
 
     // The query changed, its search waits out the debounce: the old row is not a choice.
     type_repo_query(&rig, cx, "other");
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
 
     // The search is out: the old row is still not a choice.
     wait_out_debounce(cx);
     let reply = next_repo_request(&mut rig, "octocat", Some("other"));
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
 
     let _ = reply.send(Ok(GhRepoList {
@@ -851,7 +851,7 @@ fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut Te
             "Clone and add waits for a shown repository"
         );
     });
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(
         add_form(&rig, cx, |form| form.repo.clone()),
         Some(github_repo_named("acme/other")),
@@ -933,7 +933,7 @@ fn a_running_clone_locks_the_source_account_repository_and_destination(cx: &mut 
         next_page: None,
     }));
     cx.run_until_parked();
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     rig.shell.update_in(cx, |shell, window, cx| {
         let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
         dialog
@@ -1032,4 +1032,217 @@ fn switching_source_clears_the_path_fields_error(cx: &mut TestAppContext) {
     let _ = next_accounts_request(&mut rig);
     assert_eq!(add_form(&rig, cx, |form| form.path_error.clone()), None);
     assert!(!field_error(&rig, cx), "the field's error is cleared too");
+}
+
+#[gpui::test]
+fn searching_indicator_shows_on_initial_load_debounce_and_in_flight_then_clears(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-no-account").is_some(),
+        "before choosing an account, the prompt shows"
+    );
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+
+    // Choosing an account starts the initial load immediately with a visible spinner.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let first = next_repo_request(&mut rig, "octocat", None);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "searching indicator appears on initial account load"
+    );
+    assert!(
+        cx.debug_bounds("add-project-repo-spinner").is_some(),
+        "spinner is rendered immediately"
+    );
+    assert!(cx.debug_bounds("add-project-repo-stale").is_none());
+
+    let _ = first.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_none(),
+        "searching indicator clears once initial results arrive"
+    );
+    assert!(
+        cx.debug_bounds("add-project-repo-browse-header").is_some(),
+        "nothing typed yet shows the browse state"
+    );
+
+    // Typing shows the searching indicator immediately during the 250 ms debounce while keeping
+    // previous results visible and dimmed.
+    type_repo_query(&rig, cx, "rocket");
+    assert!(rig.script.next().is_none(), "still waiting on debounce");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "searching indicator appears immediately on typing during debounce"
+    );
+    assert!(cx.debug_bounds("add-project-repo-spinner").is_some());
+    assert!(
+        cx.debug_bounds("add-project-repo-stale").is_some(),
+        "previous results stay visible and dimmed while searching"
+    );
+
+    // After the debounce fires, the searching indicator remains while the request is in flight.
+    wait_out_debounce(cx);
+    let second = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_some());
+    assert!(cx.debug_bounds("add-project-repo-stale").is_some());
+
+    // Once the answer arrives, searching clears and search results show.
+    let _ = second.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-stale").is_none());
+    assert!(
+        cx.debug_bounds("add-project-repo-search-header").is_some(),
+        "typed query with results shows the search results state"
+    );
+}
+
+#[gpui::test]
+fn empty_and_error_states_render_and_retry_reloads_repositories(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let first = next_repo_request(&mut rig, "octocat", None);
+    let _ = first.send(Ok(GhRepoList {
+        repos: Vec::new(),
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-empty").is_some(),
+        "empty results render the empty state"
+    );
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+
+    // A failed search renders the error state with a working Retry action.
+    type_repo_query(&rig, cx, "rocket");
+    wait_out_debounce(cx);
+    let failed = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    let _ = failed.send(Err(Refusal::unavailable(
+        "GitHub CLI could not reach github.com.",
+    )));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-error").is_some(),
+        "failed search renders the error state"
+    );
+    assert!(cx.debug_bounds("add-project-repo-empty").is_none());
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+
+    click(cx, "error-retry");
+    let retried = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "retry transitions back to searching"
+    );
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+
+    let _ = retried.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+    assert!(cx.debug_bounds("add-project-repo-search-header").is_some());
+}
+
+#[gpui::test]
+fn repository_results_render_as_list_rows_not_buttons_and_select_on_click_or_keys(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+
+    let mut private_fork = github_repo_named("acme/secret-fork");
+    private_fork.private = true;
+    private_fork.fork = true;
+    private_fork.archived = true;
+    private_fork.default_branch = Some("develop".into());
+    private_fork.description = Some("Internal service".into());
+
+    let reply = next_repo_request(&mut rig, "octocat", None);
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo(), private_fork.clone()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    // Results render as list rows with stable selectors, never as buttons.
+    assert!(cx.debug_bounds("add-project-repo-row-0").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-1").is_some());
+    assert!(cx.debug_bounds("button:add-project-repo-0").is_none());
+    assert!(cx.debug_bounds("button:add-project-repo-row-0").is_none());
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_none());
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_none());
+    assert!(!add_form(&rig, cx, |form| form.can_submit()));
+
+    // Clicking a row selects it and shows its check mark; setting destination enables Clone and add.
+    click(cx, "add-project-repo-row-1");
+    draw(cx);
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(private_fork.clone())
+    );
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_none());
+    assert!(
+        !add_form(&rig, cx, |form| form.can_submit()),
+        "destination is still required"
+    );
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/secret", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.can_submit()),
+        "selecting a row and setting destination enables Clone and add"
+    );
+
+    // Arrow keys and Enter from the repository search field move highlight and select the row.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        let handle = dialog.repo_search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    draw(cx);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(add_form(&rig, cx, |form| form.repo_active), Some(0));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(github_repo())
+    );
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_none());
 }
