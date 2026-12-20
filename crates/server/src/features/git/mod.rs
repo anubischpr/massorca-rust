@@ -4,6 +4,7 @@ pub(super) mod commands;
 
 mod branch;
 mod commit;
+mod commit_message;
 mod diff;
 mod index;
 mod log;
@@ -44,6 +45,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     handles.extend(log::register(registries)?);
     handles.extend(index::register(registries)?);
     handles.extend(commit::register(registries)?);
+    handles.extend(commit_message::register(registries)?);
     handles.extend(branch::register(registries)?);
     handles.extend(remote::register(registries)?);
     handles.extend(remotes::register(registries)?);

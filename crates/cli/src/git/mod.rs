@@ -32,6 +32,9 @@ pub enum GitCommand {
     Discard(index::DiscardArgs),
     /// Commits the staged changes, or amends HEAD; hooks run.
     Commit(commit::CommitArgs),
+    /// Prints a one-line commit message for the staged changes (or every change when none is staged), written by the
+    /// agent of the workspace's session. Commits nothing.
+    CommitMessage(commit::CommitMessageArgs),
     /// Fetches from a remote, pruning branches deleted there.
     Fetch(remote::FetchArgs),
     /// Brings the branch up to date with its upstream; never merges unless `--mode` says so.
@@ -95,6 +98,7 @@ pub async fn execute(
         GitCommand::Unstage(args) => index::run_unstage(&client, args, output).await,
         GitCommand::Discard(args) => index::run_discard(&client, args, output).await,
         GitCommand::Commit(args) => commit::run(&client, args, output).await,
+        GitCommand::CommitMessage(args) => commit::run_message(&client, args, output).await,
         GitCommand::Fetch(args) => remote::run_fetch(&client, args, output).await,
         GitCommand::Pull(args) => remote::run_pull(&client, args, output).await,
         GitCommand::Push(args) => remote::run_push(&client, args, output).await,

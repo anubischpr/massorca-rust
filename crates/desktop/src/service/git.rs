@@ -13,7 +13,9 @@ use std::time::Duration;
 use massorca_client::{Client, ClientError, Subscription};
 use massorca_protocol::codes;
 use massorca_protocol::methods::git::GitWorkspaceRef;
-use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
+use massorca_protocol::methods::git::commit::{
+    GitCommitMessage, GitCommitMessageParams, GitCommitParams, GitCommitted,
+};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
 use massorca_protocol::methods::git::index::{GitDiscardParams, GitDiscarded, GitPathsParams};
 use massorca_protocol::methods::git::log::{DEFAULT_LOG_LIMIT, GitLog, GitLogParams};
@@ -81,6 +83,15 @@ impl ServiceHandle {
     /// `git.commit`. The status and history change through the refetch that follows, not this answer.
     pub async fn git_commit(&self, params: GitCommitParams) -> Result<GitCommitted, Refusal> {
         self.ask(|reply| Command::GitCommit { params, reply }).await
+    }
+
+    /// `git.commit_message`: asks the workspace's agent to write a commit message. Read-only, so nothing is refetched.
+    pub async fn git_commit_message(
+        &self,
+        params: GitCommitMessageParams,
+    ) -> Result<GitCommitMessage, Refusal> {
+        self.ask(|reply| Command::GitCommitMessage { params, reply })
+            .await
     }
 
     /// Follows the git state of `workspace` until `git_unwatch`. The bridge keeps the watch across
@@ -165,6 +176,16 @@ pub(super) fn spawn(
                 move |client| async move { client.git_commit(&params).await },
             );
         }
+        Command::GitCommitMessage { params, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .git_commit_message(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
         Command::GitFetch { params, reply } => {
             let workspace = params.workspace.clone();
             mutate(
@@ -219,6 +240,9 @@ pub(super) fn refuse(command: Command, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         Command::GitCommit { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::GitCommitMessage { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::GitFetch { reply, .. } => {

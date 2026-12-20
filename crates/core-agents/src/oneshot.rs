@@ -16,6 +16,7 @@ use massorca_protocol::codes;
 
 use crate::account_check::{account_command, account_strip_names, collect, read_limited};
 use crate::catalog::Catalog;
+use crate::commit_text::{commit_message, commit_message_prompt};
 use crate::credentials;
 use crate::kind::{CredentialsDecl, KindDecl, OneshotDecl, OptionalArgDecl, PROMPT_PLACEHOLDER};
 use crate::probe::cached_probe;
@@ -259,6 +260,49 @@ pub(crate) fn human_title_of(run: OneshotRun, kind: &str) -> Result<String, Agen
     extract_title(run, kind, human_title)
 }
 
+/// The commit message a run writes, or the refusal it ends with. Output is never in the error.
+pub(crate) fn commit_message_of(run: OneshotRun, kind: &str) -> Result<String, AgentError> {
+    let failed = |why: &str| {
+        AgentError::new(
+            codes::AGENT_ONESHOT_FAILED,
+            format!("agent kind {kind} could not write the commit message: {why}"),
+        )
+    };
+    match run {
+        OneshotRun::Finished {
+            code: Some(0),
+            output,
+        } => commit_message(&output).ok_or_else(|| failed("it printed no usable message")),
+        OneshotRun::Finished {
+            code: Some(code), ..
+        } => Err(failed(&format!("it exited with status {code}"))),
+        OneshotRun::Finished { code: None, .. } => Err(failed("a signal ended it")),
+        OneshotRun::TimedOut => Err(AgentError::new(
+            codes::AGENT_ONESHOT_TIMEOUT,
+            format!("agent kind {kind} did not write the commit message within its time limit"),
+        )),
+        OneshotRun::NotStarted => Err(failed("its program did not start")),
+    }
+}
+
+/// What a commit message run is asked for: the kind of the session that writes it (any kind that can when absent or
+/// unable), the model that session uses, and the change text with the recent commit subjects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMessageRequest {
+    pub kind: Option<String>,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub changes: String,
+    pub recent_subjects: Vec<String>,
+}
+
+/// A commit message and the kind whose run wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedCommitMessage {
+    pub message: String,
+    pub kind: String,
+}
+
 fn extract_title(
     run: OneshotRun,
     kind: &str,
@@ -377,7 +421,9 @@ impl Agents {
             });
         }
 
-        if let Some(title) = self.try_fallback_oneshot(&request.kind, &text, timeout) {
+        if let Some((_, title)) =
+            self.try_fallback_oneshot(Some(&request.kind), &text, timeout, human_title_of)
+        {
             return Ok(GeneratedTitle {
                 title,
                 from_oneshot: true,
@@ -392,18 +438,66 @@ impl Agents {
             .ok_or_else(|| failed(&request.kind, "the prompt holds no usable title"))
     }
 
+    /// Writes a commit message for the change text by a one-shot run. The request's kind writes it when it declares a
+    /// one-shot form and has a usable account, and its refusal is then the answer; otherwise the first other kind that
+    /// can writes it. Refuses with `agent.oneshot_unsupported` when no kind can, or with the run's refusal.
+    pub fn generate_commit_message(
+        &self,
+        request: CommitMessageRequest,
+        timeout: Duration,
+    ) -> Result<GeneratedCommitMessage, AgentError> {
+        if request.changes.trim().is_empty() {
+            return Err(AgentError::new(
+                codes::GIT_NOTHING_TO_COMMIT,
+                "there are no changes to describe",
+            ));
+        }
+        let text = commit_message_prompt(&request.changes, &request.recent_subjects);
+        if let Some(kind) = request.kind.as_deref()
+            && let Ok((decl, program)) = self.startable_kind(kind)
+            && let Some(oneshot) = decl.oneshot.as_ref()
+            && let Some(credentials) = decl.credentials.as_ref()
+            && let Ok(account) = self.title_account(&decl.id, request.account.as_deref())
+            && let Ok(home) = self.title_home(&decl.id, &account, credentials)
+        {
+            let run = self.execute_oneshot(
+                &decl,
+                &program,
+                oneshot,
+                credentials,
+                &home,
+                request.model.as_deref(),
+                &text,
+                timeout,
+            )?;
+            return Ok(GeneratedCommitMessage {
+                message: commit_message_of(run, &decl.id)?,
+                kind: decl.id.clone(),
+            });
+        }
+        self.try_fallback_oneshot(request.kind.as_deref(), &text, timeout, commit_message_of)
+            .map(|(kind, message)| GeneratedCommitMessage { message, kind })
+            .ok_or_else(|| {
+                AgentError::new(
+                    codes::AGENT_ONESHOT_UNSUPPORTED,
+                    "no agent kind that can write a commit message has a signed-in account",
+                )
+            })
+    }
+
     /// Tries other enabled kinds that declare `oneshot` and have a usable active account, without forwarding the
-    /// original kind's model id.
+    /// original kind's model id. Returns the kind that answered and what `parse` read from its run.
     fn try_fallback_oneshot(
         &self,
-        excluded_kind: &str,
+        excluded_kind: Option<&str>,
         text: &str,
         timeout: Duration,
-    ) -> Option<String> {
+        parse: fn(OneshotRun, &str) -> Result<String, AgentError>,
+    ) -> Option<(String, String)> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let mut seen = HashSet::new();
         for entry in &catalog.entries {
-            if entry.id == excluded_kind || !seen.insert(entry.id.clone()) {
+            if Some(entry.id.as_str()) == excluded_kind || !seen.insert(entry.id.clone()) {
                 continue;
             }
             let Ok((decl, program)) = self.startable_kind(&entry.id) else {
@@ -433,8 +527,8 @@ impl Agents {
             ) else {
                 continue;
             };
-            if let Ok(title) = human_title_of(run, &decl.id) {
-                return Some(title);
+            if let Ok(text) = parse(run, &decl.id) {
+                return Some((decl.id.clone(), text));
             }
         }
         None

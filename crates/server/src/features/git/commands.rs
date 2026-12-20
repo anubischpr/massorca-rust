@@ -68,6 +68,12 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             })),
         ),
         command(
+            "git.commit-message",
+            "Have the workspace's session agent write a commit message for its changes; commits nothing",
+            "git.commit_message",
+            workspace_args(json!({ "session": { "type": "string" } })),
+        ),
+        command(
             "git.fetch",
             "Fetch from a remote, pruning deleted branches",
             "git.fetch",

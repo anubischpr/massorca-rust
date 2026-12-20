@@ -197,6 +197,8 @@ pub(super) struct SourceControl {
     pub commit_field: Entity<TextField>,
     /// Set after a commit, so the next frame (which has the window) empties the field.
     pub clear_field: bool,
+    /// A message the agent wrote, which the next frame (which has the window) puts in the field.
+    pub fill_field: Option<String>,
     /// A stage or unstage call is out, and its controls wait for the answer.
     pub busy: bool,
     /// What the last stage or unstage refused, under the panel's header.
@@ -227,6 +229,7 @@ impl SourceControl {
             commit: CommitForm::default(),
             commit_field,
             clear_field: false,
+            fill_field: None,
             busy: false,
             error: None,
             notice: None,
@@ -372,6 +375,7 @@ impl Shell {
             // A message typed for one workspace is not carried to another; the spec keeps no draft.
             self.source_control.commit = CommitForm::default();
             self.source_control.clear_field = true;
+            self.source_control.fill_field = None;
             self.source_control.open = None;
             self.source_control.diff = None;
             self.source_control.images = None;
@@ -382,6 +386,10 @@ impl Shell {
             self.source_control.clear_field = false;
             let field = self.source_control.commit_field.clone();
             field.update(cx, |field, cx| field.set_text("", window, cx));
+        }
+        if let Some(text) = self.source_control.fill_field.take() {
+            let field = self.source_control.commit_field.clone();
+            field.update(cx, |field, cx| field.set_text(&text, window, cx));
         }
         let sidebar_open = self.model.region_visible(Region::ProjectSidebar);
         let wanted = selected.filter(|_| sidebar_open);
@@ -915,6 +923,59 @@ impl Shell {
                 .ok();
         })
         .detach();
+    }
+
+    /// Asks the agent of the workspace's main session to write the commit message; its answer fills the box. The open
+    /// session writes it when it is a top-level session of that workspace, else the service picks the workspace's
+    /// newest one.
+    pub(super) fn generate_commit_message(&mut self, cx: &mut Context<Self>) {
+        let workspace = self
+            .source_control
+            .workspace
+            .clone()
+            .or_else(|| self.project_sidebar_workspace(cx));
+        let (Some(workspace), Some(handle)) = (workspace, self.service.clone()) else {
+            return;
+        };
+        let session = self
+            .model
+            .open_session_row()
+            .filter(|session| session.workspace_id == workspace && session.place.is_none())
+            .map(|session| session.id.clone());
+        let answer_for = workspace.clone();
+        let Some(params) = self.source_control.commit.generate(&workspace, session) else {
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = handle
+                .git_commit_message(params)
+                .await
+                .map(|generated| generated.message);
+            this.update(cx, |shell, cx| {
+                shell.finish_commit_message(&answer_for, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The agent's answer. One for a workspace the panel no longer shows changes nothing it shows.
+    fn finish_commit_message(
+        &mut self,
+        workspace: &str,
+        result: Result<String, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.source_control.workspace.as_deref() != Some(workspace) {
+            cx.notify();
+            return;
+        }
+        if let Ok(message) = &result {
+            self.source_control.fill_field = Some(message.clone());
+        }
+        self.source_control.commit.generated(result);
+        cx.notify();
     }
 
     /// The commit call's answer. An answer for a workspace the panel no longer shows changes nothing it shows.

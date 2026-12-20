@@ -92,6 +92,7 @@ const SCOPED: &[&str] = &[
     "git.branch_rename",
     "git.branch_switch",
     "git.commit",
+    "git.commit_message",
     "git.discard",
     "git.fetch",
     "git.pull",

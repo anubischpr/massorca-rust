@@ -13,6 +13,7 @@ mod attachments;
 pub mod catalog;
 pub mod chat;
 mod check_retry;
+pub mod commit_text;
 #[cfg(all(test, windows))]
 mod console_window;
 pub mod credentials;

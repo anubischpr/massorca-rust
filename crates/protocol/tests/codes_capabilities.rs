@@ -311,6 +311,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::WORKSPACE_ROW_NAME, "workspace-row-name/1");
     assert_eq!(capabilities::GIT, "git/1");
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
+    assert_eq!(capabilities::GIT_COMMIT_MESSAGE, "git-commit-message/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");
     assert_eq!(capabilities::HOSTED_REVIEW_STATUS, "hosted-review-status/1");
     assert_eq!(capabilities::HOSTED_REVIEW_PACING, "hosted-review-pacing/1");

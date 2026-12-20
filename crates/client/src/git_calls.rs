@@ -6,7 +6,9 @@ use massorca_protocol::methods::git::branch::{
     GitBranchRenameParams, GitBranchSwitchParams, GitBranchSwitched, GitBranches,
     GitBranchesParams,
 };
-use massorca_protocol::methods::git::commit::{self, GitCommitParams, GitCommitted};
+use massorca_protocol::methods::git::commit::{
+    self, GitCommitMessage, GitCommitMessageParams, GitCommitParams, GitCommitted,
+};
 use massorca_protocol::methods::git::diff::{
     self, GitDiff, GitDiffFile, GitDiffFileParams, GitDiffParams, GitFileContent,
     GitFileContentParams,
@@ -64,6 +66,14 @@ impl Client {
     /// `git.commit`: commits the staged changes, or amends HEAD.
     pub async fn git_commit(&self, params: &GitCommitParams) -> Result<GitCommitted, ClientError> {
         self.call(commit::COMMIT, params).await
+    }
+
+    /// `git.commit_message`: a commit message for the workspace's changes, written by an agent. Commits nothing.
+    pub async fn git_commit_message(
+        &self,
+        params: &GitCommitMessageParams,
+    ) -> Result<GitCommitMessage, ClientError> {
+        self.call(commit::COMMIT_MESSAGE, params).await
     }
 
     /// `git.fetch`: fetches with prune; reports the remote-tracking refs that changed.

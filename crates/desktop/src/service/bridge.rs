@@ -35,7 +35,9 @@ use massorca_protocol::methods::events::{
     TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_SWARM_CHANGED,
     TOPIC_WORKSPACE_UPDATED,
 };
-use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
+use massorca_protocol::methods::git::commit::{
+    GitCommitMessage, GitCommitMessageParams, GitCommitParams, GitCommitted,
+};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
 use massorca_protocol::methods::git::index::{GitDiscardParams, GitDiscarded, GitPathsParams};
 use massorca_protocol::methods::git::remote::{
@@ -439,6 +441,10 @@ pub(crate) enum Command {
     GitCommit {
         params: GitCommitParams,
         reply: oneshot::Sender<Result<GitCommitted, Refusal>>,
+    },
+    GitCommitMessage {
+        params: GitCommitMessageParams,
+        reply: oneshot::Sender<Result<GitCommitMessage, Refusal>>,
     },
     GitFetch {
         params: GitFetchParams,

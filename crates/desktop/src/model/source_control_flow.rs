@@ -3,7 +3,7 @@
 //! D-DF-02). Free of GPUI, so the rules test without a window.
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::git::commit::GitCommitParams;
+use massorca_protocol::methods::git::commit::{GitCommitMessageParams, GitCommitParams};
 use massorca_protocol::methods::git::index::GitDiscardParams;
 
 use super::workspace_flow::{DialogCopy, DialogKind};
@@ -275,6 +275,8 @@ fn listed(paths: &[String]) -> Vec<String> {
 pub struct CommitForm {
     pub message: String,
     busy: bool,
+    /// An agent is writing the message, so the box waits for it.
+    generating: bool,
     /// Under the message field: the service refused an empty message.
     pub message_error: Option<String>,
     /// Under the box: any other refusal, in the service's words.
@@ -286,9 +288,41 @@ impl CommitForm {
         self.busy
     }
 
+    pub fn generating(&self) -> bool {
+        self.generating
+    }
+
+    /// Asks for a message written by the agent, for `workspace_id` and the session that writes it. `None` while a
+    /// commit or another request is out.
+    pub fn generate(
+        &mut self,
+        workspace_id: &str,
+        session: Option<String>,
+    ) -> Option<GitCommitMessageParams> {
+        if self.busy || self.generating {
+            return None;
+        }
+        self.generating = true;
+        self.message_error = None;
+        self.error = None;
+        Some(GitCommitMessageParams {
+            workspace: workspace_id.to_owned(),
+            session,
+        })
+    }
+
+    /// The agent answered: its message replaces what the box held, or its refusal is said under the box.
+    pub fn generated(&mut self, result: Result<String, Refusal>) {
+        self.generating = false;
+        match result {
+            Ok(message) => self.message = message,
+            Err(refusal) => self.error = Some(refusal.message()),
+        }
+    }
+
     /// The commit for the message as typed, or `None` while one is out.
     pub fn submit(&mut self, workspace_id: &str) -> Option<GitCommitParams> {
-        if self.busy {
+        if self.busy || self.generating {
             return None;
         }
         self.busy = true;
@@ -535,6 +569,49 @@ mod tests {
         assert!(!params.amend && !params.allow_published);
         form.committed();
         assert_eq!(form, CommitForm::default());
+    }
+
+    #[test]
+    fn a_generated_message_fills_the_box_and_holds_the_commit_while_it_is_written() {
+        let mut form = CommitForm {
+            message: "draft".into(),
+            ..CommitForm::default()
+        };
+        let params = form
+            .generate("w1", Some("s1".into()))
+            .expect("the request goes out");
+        assert_eq!(params.workspace, "w1");
+        assert_eq!(params.session.as_deref(), Some("s1"));
+        assert!(form.generating());
+        assert!(form.generate("w1", None).is_none(), "one request at a time");
+        assert!(
+            form.submit("w1").is_none(),
+            "no commit while the message is written"
+        );
+        form.generated(Ok("feat: add the button".into()));
+        assert!(!form.generating());
+        assert_eq!(form.message, "feat: add the button");
+        assert!(form.submit("w1").is_some());
+        assert!(
+            form.generate("w1", None).is_none(),
+            "nothing while a commit is out"
+        );
+    }
+
+    #[test]
+    fn a_refused_generation_keeps_the_message_and_says_why() {
+        let mut form = CommitForm {
+            message: "draft".into(),
+            ..CommitForm::default()
+        };
+        form.generate("w1", None);
+        form.generated(Err(Refusal::Failed {
+            code: codes::AGENT_ONESHOT_UNSUPPORTED.into(),
+            message: "no agent can write it".into(),
+        }));
+        assert!(!form.generating());
+        assert_eq!(form.message, "draft");
+        assert_eq!(form.error.as_deref(), Some("no agent can write it"));
     }
 
     #[test]

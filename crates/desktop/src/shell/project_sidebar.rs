@@ -1075,16 +1075,34 @@ fn commit_box(
             error.clone(),
         ));
     }
+    let generate = handle.clone();
+    let waiting = form.busy() || form.generating();
     column
         .child(
-            div().flex().justify_end().child(
-                Button::new("source-control-commit", label)
-                    .variant(ButtonVariant::Primary)
-                    .disabled(form.busy())
-                    .on_click(move |_, cx| {
-                        let _ = submit.update(cx, |shell, cx| shell.submit_commit(cx));
-                    }),
-            ),
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(SPACE_1))
+                .child(
+                    Button::new("source-control-generate-message", "Generate")
+                        .variant(ButtonVariant::Secondary)
+                        .leading_icon(IconName::Sparkles)
+                        .loading(form.generating())
+                        .disabled(waiting || panel.is_clean())
+                        .tooltip("Have the session's agent write the commit message")
+                        .on_click(move |_, cx| {
+                            let _ =
+                                generate.update(cx, |shell, cx| shell.generate_commit_message(cx));
+                        }),
+                )
+                .child(
+                    Button::new("source-control-commit", label)
+                        .variant(ButtonVariant::Primary)
+                        .disabled(waiting)
+                        .on_click(move |_, cx| {
+                            let _ = submit.update(cx, |shell, cx| shell.submit_commit(cx));
+                        }),
+                ),
         )
         .into_any_element()
 }

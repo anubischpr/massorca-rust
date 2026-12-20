@@ -123,6 +123,8 @@ pub const GIT: &str = "git/1";
 pub const GIT_PROJECT_BRANCHES: &str = "git-project-branches/1";
 /// The hosting identity of a repository's remotes (`git.remotes`, decision 0114).
 pub const GIT_REMOTE_IDENTITY: &str = "git-remote-identity/1";
+/// `git.commit_message`: a commit message for a workspace's changes, written by a one-shot run of its session's agent.
+pub const GIT_COMMIT_MESSAGE: &str = "git-commit-message/1";
 /// `git.rebase_base`: rebasing a worktree's branch onto its base branch (decision 0181).
 pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
 /// The hosted review methods (`hosted_review.*`): a branch's pull or merge request, creating one, and whether one can be created (decision 0186).

@@ -1,8 +1,8 @@
-//! `massorca git commit`.
+//! `massorca git commit` and `massorca git commit-message`.
 
 use clap::Args;
 use massorca_client::Client;
-use massorca_protocol::methods::git::commit::GitCommitParams;
+use massorca_protocol::methods::git::commit::{GitCommitMessageParams, GitCommitParams};
 
 use super::WorkspaceArg;
 use crate::error::CliError;
@@ -38,5 +38,30 @@ pub(super) async fn run(client: &Client, args: CommitArgs, output: Output) -> Re
         None => format!("[detached {short}] {}", committed.subject),
     };
     output.success(&committed, &[line]);
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+pub struct CommitMessageArgs {
+    /// The session whose agent writes the message; defaults to the workspace's newest top-level session.
+    #[arg(long)]
+    pub session: Option<String>,
+    #[command(flatten)]
+    pub workspace: WorkspaceArg,
+}
+
+pub(super) async fn run_message(
+    client: &Client,
+    args: CommitMessageArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let generated = client
+        .git_commit_message(&GitCommitMessageParams {
+            workspace: args.workspace.selector()?,
+            session: args.session,
+        })
+        .await?;
+    let line = generated.message.clone();
+    output.success(&generated, &[line]);
     Ok(())
 }
