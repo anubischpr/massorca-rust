@@ -792,3 +792,173 @@ fn send_now_needs_no_question_for_a_live_input_chat_and_asks_otherwise(cx: &mut 
         );
     }
 }
+
+/// The working chat `s1` in a workspace at `dir`, with one queued prompt `q1` naming `attachments`.
+fn edit_rig<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &std::path::Path,
+    attachments: &[&str],
+) -> (Rig, &'a mut VisualTestContext) {
+    let queued = massorca_protocol::methods::agents::QueuedPrompt {
+        attachments: attachments.iter().map(|&name| name.to_owned()).collect(),
+        ..crate::service::fixtures::queued("q1", "s1", 1)
+    };
+    let (rig, cx) = queue_rig(
+        cx,
+        vec![kind(false)],
+        vec![working_chat()],
+        Some(vec![AgentQueueList {
+            items: vec![queued],
+            ..crate::service::fixtures::base_agent_queue_list()
+        }]),
+    );
+    let mut w1 = crate::service::fixtures::workspace("w1", "p1", "fix-login", 1);
+    w1.path = dir.to_string_lossy().into_owned();
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(w1))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    (rig, cx)
+}
+
+/// Presses Edit on queued prompt `q1` of `s1`'s dock and returns the removal the shell asked for.
+fn press_edit(
+    rig: &mut Rig,
+    cx: &mut VisualTestContext,
+) -> oneshot::Sender<Result<massorca_protocol::methods::agents::QueuedPrompt, Refusal>> {
+    let dock = rig
+        .shell
+        .read_with(cx, |shell, _| shell.session_composers["s1"].dock.clone());
+    assert!(
+        dock.read_with(cx, |dock, _| dock.edits_in_composer()),
+        "the session dock edits in the composer"
+    );
+    dock.update_in(cx, |dock, window, cx| {
+        dock.request_edit(crate::model::agent_queue::row_id("q1"), window, cx);
+    });
+    cx.run_until_parked();
+    let mut removal = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentQueue(QueueCommand::Remove { id, reply }) = command {
+            assert_eq!(id, "q1");
+            removal = Some(reply);
+        }
+    }
+    removal.expect("Edit takes the prompt out of the queue through agent.queue.remove")
+}
+
+fn removed_q1(attachments: &[&str]) -> massorca_protocol::methods::agents::QueuedPrompt {
+    massorca_protocol::methods::agents::QueuedPrompt {
+        attachments: attachments.iter().map(|&name| name.to_owned()).collect(),
+        ..crate::service::fixtures::queued("q1", "s1", 1)
+    }
+}
+
+fn chip_names(composer: &Entity<Composer>, cx: &VisualTestContext) -> Vec<String> {
+    composer.read_with(cx, |composer, _| {
+        composer
+            .attachments()
+            .iter()
+            .map(|chip| chip.name.to_string())
+            .collect()
+    })
+}
+
+fn notice_of_s1(rig: &Rig, cx: &VisualTestContext) -> Option<String> {
+    rig.shell
+        .read_with(cx, |shell, _| shell.session_notices.get("s1").cloned())
+}
+
+#[gpui::test]
+fn edit_on_a_queued_message_brings_its_text_and_files_back_to_the_composer_with_focus(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().expect("workspace dir");
+    std::fs::create_dir_all(dir.path().join("docs")).expect("docs folder");
+    std::fs::write(dir.path().join("docs").join("plan.md"), b"plan").expect("a file");
+    let (mut rig, cx) = edit_rig(cx, dir.path(), &["docs/plan.md", "gone.txt"]);
+    let reply = press_edit(&mut rig, cx);
+    let composer = composer_of(&rig, cx);
+    assert_eq!(
+        draft_of(&composer, cx),
+        "",
+        "nothing moves before the queue lets go"
+    );
+
+    reply
+        .send(Ok(removed_q1(&["docs/plan.md", "gone.txt"])))
+        .expect("the shell waits for the answer");
+    cx.run_until_parked();
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+
+    assert_eq!(
+        draft_of(&composer, cx),
+        "prompt q1",
+        "the text the person typed"
+    );
+    assert_eq!(chip_names(&composer, cx), ["plan.md"]);
+    let notice = notice_of_s1(&rig, cx).expect("the missing file is named");
+    assert!(notice.contains("gone.txt"), "{notice}");
+    cx.simulate_input("!");
+    assert!(
+        draft_of(&composer, cx).contains('!'),
+        "the composer has the keyboard: {:?}",
+        draft_of(&composer, cx)
+    );
+}
+
+#[gpui::test]
+fn a_refused_removal_leaves_the_composer_as_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("workspace dir");
+    std::fs::write(dir.path().join("notes.txt"), b"x").expect("a file");
+    let (mut rig, cx) = edit_rig(cx, dir.path(), &["notes.txt"]);
+    let composer = composer_of(&rig, cx);
+    composer.update(cx, |composer, cx| composer.set_draft("mine", cx));
+    let reply = press_edit(&mut rig, cx);
+
+    reply
+        .send(Err(Refusal::Failed {
+            code: massorca_protocol::codes::AGENT_BUSY.to_owned(),
+            message: "queued prompt q1 is being sent".to_owned(),
+        }))
+        .expect("the shell waits for the answer");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert_eq!(draft_of(&composer, cx), "mine");
+    assert!(chip_names(&composer, cx).is_empty());
+    let notice = notice_of_s1(&rig, cx).expect("the refusal is said");
+    assert!(
+        notice.starts_with("Could not edit the queued message"),
+        "{notice}"
+    );
+}
+
+#[gpui::test]
+fn a_draft_in_progress_is_kept_and_the_queued_text_follows_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("workspace dir");
+    std::fs::write(dir.path().join("notes.txt"), b"x").expect("a file");
+    let picked = dir.path().join("picked.txt");
+    std::fs::write(&picked, b"y").expect("a picked file");
+    let (mut rig, cx) = edit_rig(cx, dir.path(), &["notes.txt"]);
+    let composer = composer_of(&rig, cx);
+    composer.update(cx, |composer, cx| {
+        composer.set_draft("first thoughts", cx);
+        cx.emit(ComposerEvent::DroppedFiles(vec![picked.clone()]));
+    });
+    cx.run_until_parked();
+    assert_eq!(chip_names(&composer, cx), ["picked.txt"]);
+    let reply = press_edit(&mut rig, cx);
+
+    reply
+        .send(Ok(removed_q1(&["notes.txt"])))
+        .expect("the shell waits for the answer");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert_eq!(draft_of(&composer, cx), "first thoughts\n\nprompt q1");
+    assert_eq!(chip_names(&composer, cx), ["picked.txt", "notes.txt"]);
+    assert_eq!(notice_of_s1(&rig, cx), None);
+}

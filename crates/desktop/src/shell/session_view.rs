@@ -1373,7 +1373,8 @@ impl Shell {
                 _ => {}
             },
         );
-        let dock = cx.new(|_| QueuedMessages::new());
+        // Edit brings a queued message back to this composer rather than editing it inline above it.
+        let dock = cx.new(|_| QueuedMessages::new().edit_in_composer(true));
         let id = session.to_owned();
         let dock_events = cx.subscribe(&dock, move |shell, _, event: &QueuedMessagesEvent, cx| {
             shell.on_queue_event(&id, event, cx);
@@ -1512,12 +1513,7 @@ impl Shell {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        // A side-question session is unlisted and can be missing from the store after a resync: its tab knows
-        // the workspace.
-        let root = match self.side_questions.workspace_of_session(session) {
-            Some(workspace) => self.workspace_root_for_id(workspace, cx),
-            None => self.workspace_root_for_session(session, cx),
-        };
+        let root = self.session_workspace_root(session, cx);
         let paths = super::composer_attachments::stage_attachments_into_or_fallback(
             &pending,
             root.as_deref(),
@@ -1707,6 +1703,14 @@ impl Shell {
             .as_ref()
             .and_then(|queues| queues.get(session).cloned())
             .unwrap_or_default();
+        if let QueuedMessagesEvent::EditInComposer(row) = event {
+            let queued = prompt_id(&prompts, *row)
+                .and_then(|id| prompts.iter().find(|prompt| prompt.id == id).cloned());
+            if let Some(queued) = queued {
+                self.edit_queued_in_composer(session, queued, service, cx);
+            }
+            return;
+        }
         let prompt = |row: u64| prompt_id(&prompts, row);
         let call = match event {
             QueuedMessagesEvent::Edited { id, text } => prompt(*id).map(|id| QueueCall::Edit {
@@ -1718,7 +1722,6 @@ impl Shell {
                 prompt(*id).map(QueueCall::SendNow)
             }
             QueuedMessagesEvent::Resume => Some(QueueCall::Resume(session.to_owned())),
-            // Only a dock in edit-in-composer mode emits it.
             QueuedMessagesEvent::EditInComposer(_) => None,
         };
         let Some(call) = call else {
@@ -1740,6 +1743,108 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Edit on a queued message in edit-in-composer mode: the prompt leaves the queue through the service first, and only
+    /// once the service took it out do its text and files come back to the session's composer. A refused removal (the
+    /// prompt was delivered meanwhile) leaves the composer as it is and says why above it.
+    fn edit_queued_in_composer(
+        &mut self,
+        session: &str,
+        queued: QueuedPrompt,
+        service: ServiceHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_notices.remove(session);
+        let id = session.to_owned();
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let answer = service.agent_queue_remove(&queued.id).await;
+            let _ = shell.update(cx, |shell, cx| match answer {
+                Ok(removed) => shell.load_queued_into_composer(&id, &removed, cx),
+                Err(refusal) => {
+                    shell.session_notices.insert(
+                        id,
+                        format!("Could not edit the queued message: {}", refusal.sentence()),
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts a prompt taken out of the queue back into the composer `session` is typed into: its text (what the person
+    /// typed, never the text sent to the agent) after a blank line when a draft is already there, and its files as
+    /// pending attachments beside the ones already picked. A file no longer in the workspace is skipped and named above
+    /// the composer. The composer takes the keyboard.
+    pub(super) fn load_queued_into_composer(
+        &mut self,
+        session: &str,
+        queued: &QueuedPrompt,
+        cx: &mut Context<Self>,
+    ) {
+        let composer = self.composer_of_session(session, cx);
+        let draft = composer.read(cx).draft(cx);
+        let text = if draft.trim().is_empty() {
+            queued.text.clone()
+        } else {
+            format!("{draft}\n\n{}", queued.text)
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_draft(&text, cx);
+            composer.request_focus(cx);
+        });
+        let root = self.session_workspace_root(session, cx);
+        let mut present = Vec::new();
+        let mut missing = Vec::new();
+        for name in &queued.attachments {
+            match root.as_deref().map(|root| workspace_file(root, name)) {
+                Some(path) if path.is_file() => present.push(path),
+                _ => missing.push(name.clone()),
+            }
+        }
+        let mut problems = Vec::new();
+        if !missing.is_empty() {
+            problems.push(format!(
+                "Not attached again, no longer in the workspace: {}.",
+                missing.join(", ")
+            ));
+        }
+        if let Some(bucket) = self.session_attachment_bucket(session) {
+            if !present.is_empty()
+                && let Err(reason) = bucket.borrow_mut().add_paths(&present)
+            {
+                problems.push(reason);
+            }
+            bucket.borrow().sync_to_composer(&composer, cx);
+        }
+        if !problems.is_empty() {
+            self.session_notices
+                .insert(session.to_owned(), problems.join(" "));
+        }
+        cx.notify();
+    }
+
+    /// The composer `session` is typed into: its side-question tab's, or else its session composer.
+    fn composer_of_session(&mut self, session: &str, cx: &mut Context<Self>) -> Entity<Composer> {
+        let side = self
+            .side_questions
+            .sessions
+            .iter()
+            .find(|sq| sq.session_id.as_deref() == Some(session))
+            .map(|sq| sq.composer.clone());
+        side.unwrap_or_else(|| self.session_composer(session, cx))
+    }
+
+    /// The root of the workspace `session` works in. A side-question session is unlisted and can be missing from the
+    /// store after a resync: its tab knows the workspace.
+    fn session_workspace_root(&self, session: &str, cx: &App) -> Option<PathBuf> {
+        match self.side_questions.workspace_of_session(session) {
+            Some(workspace) => self.workspace_root_for_id(workspace, cx),
+            None => self.workspace_root_for_session(session, cx),
+        }
     }
 
     /// The `seq` of the pending approval item of `session` that asks `request_id`, as the person sees it. None when the
@@ -2357,6 +2462,17 @@ impl QueueCall {
             ),
         }
     }
+}
+
+/// The file a queued prompt names, `name` being its path from the workspace root with `/` separators (or an absolute
+/// path under the root, which `agent.queue` also takes).
+fn workspace_file(root: &Path, name: &str) -> PathBuf {
+    if Path::new(name).is_absolute() {
+        return PathBuf::from(name);
+    }
+    name.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
 /// The session's name in its header: its title, or its agent's name when it has none.

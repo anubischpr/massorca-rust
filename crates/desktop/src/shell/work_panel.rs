@@ -1493,7 +1493,8 @@ impl Shell {
                 _ => {}
             },
         );
-        let dock = cx.new(|_| QueuedMessages::new());
+        // Edit brings a queued question back to this tab's composer rather than editing it inline above it.
+        let dock = cx.new(|_| QueuedMessages::new().edit_in_composer(true));
         let id = tab_id.to_owned();
         let dock_events = cx.subscribe(&dock, move |shell, _, event: &QueuedMessagesEvent, cx| {
             if let Some(session_id) = shell
