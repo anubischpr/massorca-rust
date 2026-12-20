@@ -435,7 +435,8 @@ pub(super) fn picker_agents(
                     })
                     .collect()
             };
-            let listing_runs = reading.contains(&choice.id) && kind.is_some_and(is_on_demand);
+            let listing_runs = reading.contains(&choice.id)
+                && (kind.is_some_and(is_on_demand) || reasons.contains_key(&choice.id));
             AgentOption {
                 kind: super::rail::agent_kind(agent_of_kind(&choice.id)),
                 availability: AgentAvailability::Ready,
@@ -449,7 +450,7 @@ pub(super) fn picker_agents(
                 listing_reason: reasons
                     .get(&choice.id)
                     .map(|reason| SharedString::from(reason.clone())),
-                featured_rows: featured.get(&choice.id).copied(),
+                featured_rows: featured.get(&choice.id).copied().filter(|&count| count > 0),
             }
         })
         .collect()
@@ -899,6 +900,7 @@ impl Shell {
     /// Refreshes every cached start composer (workspace start pages and `+ Create`) when store
     /// settings such as `sessions.default_access_level` change.
     pub(super) fn refresh_all_start_composers(&mut self, cx: &mut Context<Self>) {
+        self.retry_timed_out_model_listings(cx);
         let targets: Vec<(String, Entity<Composer>)> = self
             .start_composers
             .iter()

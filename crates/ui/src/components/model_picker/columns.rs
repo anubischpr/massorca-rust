@@ -217,14 +217,21 @@ impl ModelPicker {
         )
     }
 
-    /// "Listing models..." under the search while the open agent's on-demand listing runs; the declared rows are below.
+    /// Progress under the search while the open agent's listing runs (on-demand load or retry after failure);
+    /// the declared or cached rows stay below.
     fn listing_progress_line(&self, p: &Palette) -> Option<Stateful<Div>> {
         let PickerView::Agent(agent) = self.state.view() else {
             return None;
         };
-        if self.state.agents().get(agent)?.list != ModelList::Loading {
+        let option = self.state.agents().get(agent)?;
+        if option.list != ModelList::Loading {
             return None;
         }
+        let label = if option.listing_reason.is_some() {
+            "Retrying model listing..."
+        } else {
+            "Listing models..."
+        };
         Some(
             div()
                 .id("model-picker-listing-progress")
@@ -234,7 +241,7 @@ impl ModelPicker {
                 .px(px(SPACE_2))
                 .text_style(TYPE_BODY)
                 .text_color(p.text.secondary)
-                .child("Listing models..."),
+                .child(label),
         )
     }
 
@@ -270,7 +277,16 @@ impl ModelPicker {
                     .child(self.unset_row(label.clone(), agent, cx)),
             );
         }
-        if rows.is_empty() {
+        let is_loading = matches!(
+            self.state.view(),
+            PickerView::Agent(agent)
+                if self
+                    .state
+                    .agents()
+                    .get(agent)
+                    .is_some_and(|option| option.list == ModelList::Loading)
+        );
+        if rows.is_empty() && !is_loading {
             list = list.child(self.empty_line(&p, self.empty_copy()));
         }
         for (position, row) in rows.iter().copied().enumerate() {

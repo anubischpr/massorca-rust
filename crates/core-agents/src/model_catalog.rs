@@ -561,14 +561,34 @@ pub struct ProgramStamp {
     modified_ms: u64,
 }
 
-/// A `pi-table` listing as it is kept on disk (decision 0166, amendment): the account it is for, the program version it ran
-/// from, when it answered and its rows. A restart reads it back, so an installed version of the program runs once.
+/// A listing as it is kept on disk (decision 0166, amendment): the account it is for, the program version it ran from
+/// (set for `pi-table` listings), when it answered and its rows. A restart reads it back so a timed-out or failed fetch
+/// keeps the last good list instead of falling back to an empty picker, and an installed `pi-table` version runs once.
 #[derive(Serialize, Deserialize)]
 struct StoredListing {
     account: Option<String>,
-    stamp: ProgramStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<ProgramStamp>,
     at_ms: u64,
     models: Vec<Listed>,
+}
+
+/// On-disk representation of a kind's stored listings: a list per account, with a single-entry fallback for files written
+/// by older builds.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredListings {
+    Many(Vec<StoredListing>),
+    One(StoredListing),
+}
+
+impl StoredListings {
+    fn into_vec(self) -> Vec<StoredListing> {
+        match self {
+            Self::Many(entries) => entries,
+            Self::One(entry) => vec![entry],
+        }
+    }
 }
 
 impl ProgramStamp {
@@ -603,11 +623,15 @@ impl Entry {
     }
 }
 
-/// The listings the service keeps, shared by every call, behind one lock. Held in memory, and a `pi-table` listing also on
-/// disk in its profile, so a restart does not run the program again (decisions 0166, amendment).
+/// The listings the service keeps, shared by every call, behind one lock. Held in memory and persisted per kind in its
+/// profile, so a restart keeps the last good listing across timeouts and does not re-run a `pi-table` version (decision
+/// 0166, amendment).
 #[derive(Debug, Default)]
 pub struct ModelCache {
     state: Mutex<CacheState>,
+    /// Serialises read-modify-write access to `<profile>/agents/model-listings/<kind>.json`.
+    /// Lock order: never acquire `state` while holding `file_io`.
+    file_io: Mutex<()>,
     /// The profile the on-disk listings are kept in; `None` keeps every listing in memory only.
     profile: Option<PathBuf>,
 }
@@ -751,10 +775,11 @@ impl Drop for Leader<'_> {
 }
 
 impl ModelCache {
-    /// A cache that keeps the `pi-table` listings of `profile` on disk as well as in memory.
+    /// A cache that keeps the listings of `profile` on disk as well as in memory.
     pub fn in_profile(profile: PathBuf) -> Self {
         Self {
             state: Mutex::default(),
+            file_io: Mutex::default(),
             profile: Some(profile),
         }
     }
@@ -763,6 +788,7 @@ impl ModelCache {
     /// of a listing already running for the key, or the lead of a new listing. Concurrent first requests share one listing.
     pub fn claim(&self, key: &ListingKey, now_ms: u64, refresh: bool) -> Claim<'_> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.adopt_stored(&mut state, key);
         if !refresh && let Some(entry) = fresh_entry(state.entries.get(key), now_ms) {
             return Claim::Fresh(entry);
         }
@@ -817,7 +843,7 @@ impl ModelCache {
 
     /// Drops the answer for `key`. A listing running for it still answers its own callers, but caches nothing.
     pub fn invalidate(&self, key: &ListingKey) {
-        self.forget_stored(&key.kind);
+        self.forget_stored_entry(key);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.remove(key);
         state.refused.remove(key);
@@ -896,14 +922,23 @@ impl ModelCache {
         Some(listed.models.clone())
     }
 
-    /// The file a `pi-table` listing of `kind` is kept in, when the cache is bound to a profile and the kind id is valid.
+    /// The file a kind's listings are kept in, when the cache is bound to a profile and the kind id is valid.
     fn stored_path(&self, kind: &str) -> Option<PathBuf> {
         model_listing_file(self.profile.as_deref()?, kind)
     }
 
-    /// Reads the `pi-table` listing kept on disk for `key` into the cache, when the cache holds no entry for it: a restart
-    /// then answers from it, and a failed run keeps it as the last good list (decision 0166, amendment). A file of another
-    /// account, or one that does not read, is no listing.
+    /// Reads every stored listing entry for `path`, tolerating missing or corrupt files.
+    fn read_stored_entries(path: &Path) -> Vec<StoredListing> {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StoredListings>(&bytes).ok())
+            .map(StoredListings::into_vec)
+            .unwrap_or_default()
+    }
+
+    /// Reads the listing kept on disk for `key` into the cache, when the cache holds no entry for it: a restart then
+    /// answers from it while fresh, and a failed or timed-out run keeps it as the last good list (decision 0166,
+    /// amendment). A file with no entry for this account, or one that does not read, is no listing.
     fn adopt_stored(&self, state: &mut CacheState, key: &ListingKey) {
         if state.entries.contains_key(key) {
             return;
@@ -911,15 +946,15 @@ impl ModelCache {
         let Some(path) = self.stored_path(&key.kind) else {
             return;
         };
-        let Some(stored) = fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<StoredListing>(&bytes).ok())
-        else {
+        let stored = {
+            let _io = self.file_io.lock().unwrap_or_else(PoisonError::into_inner);
+            Self::read_stored_entries(&path)
+                .into_iter()
+                .find(|entry| entry.account == key.account)
+        };
+        let Some(stored) = stored else {
             return;
         };
-        if stored.account != key.account {
-            return;
-        }
         state.entries.insert(
             key.clone(),
             Entry {
@@ -928,24 +963,45 @@ impl ModelCache {
                     models: stored.models,
                 }),
                 failed: None,
-                stamp: Some(stored.stamp),
+                stamp: stored.stamp,
             },
         );
         evict_oldest(&mut state.entries);
     }
 
-    /// Keeps a `pi-table` answer on disk for its program version. A file that cannot be written costs one more run later.
-    fn store_listing(&self, key: &ListingKey, stamp: &ProgramStamp, fetched: &Fetched) {
+    /// Keeps a successful listing on disk for its `(kind, account)`. A file that cannot be written costs one more run later.
+    fn store_listing(&self, key: &ListingKey, stamp: Option<&ProgramStamp>, fetched: &Fetched) {
         let Some(path) = self.stored_path(&key.kind) else {
             return;
         };
-        let record = StoredListing {
+        let _io = self.file_io.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = Self::read_stored_entries(&path);
+        entries.retain(|entry| entry.account != key.account);
+        entries.push(StoredListing {
             account: key.account.clone(),
-            stamp: stamp.clone(),
+            stamp: stamp.cloned(),
             at_ms: fetched.at_ms,
             models: fetched.models.clone(),
+        });
+        if let Ok(text) = serde_json::to_string(&entries) {
+            let _ = write_atomically(&path, &text);
+        }
+    }
+
+    /// Removes `key.account`'s stored listing from its kind's file, deleting the file when no other account remains.
+    fn forget_stored_entry(&self, key: &ListingKey) {
+        let Some(path) = self.stored_path(&key.kind) else {
+            return;
         };
-        if let Ok(text) = serde_json::to_string(&record) {
+        let _io = self.file_io.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = Self::read_stored_entries(&path);
+        let before = entries.len();
+        entries.retain(|entry| entry.account != key.account);
+        if entries.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else if entries.len() != before
+            && let Ok(text) = serde_json::to_string(&entries)
+        {
             let _ = write_atomically(&path, &text);
         }
     }
@@ -953,6 +1009,7 @@ impl ModelCache {
     /// Removes the file a kind's listing is kept in, so a restart does not read back a listing that was dropped.
     fn forget_stored(&self, kind: &str) {
         if let Some(path) = self.stored_path(kind) {
+            let _io = self.file_io.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = fs::remove_file(path);
         }
     }
@@ -995,12 +1052,11 @@ impl ModelCache {
             state.running.remove(key);
         }
         drop(state);
-        if let (true, Some(stamp), Some(fetched)) = (
-            entry.failed.is_none() && !superseded,
-            entry.stamp.as_ref(),
-            entry.listed.as_ref(),
-        ) {
-            self.store_listing(key, stamp, fetched);
+        if entry.failed.is_none()
+            && !superseded
+            && let Some(fetched) = entry.listed.as_ref()
+        {
+            self.store_listing(key, entry.stamp.as_ref(), fetched);
         }
         running.settle(&entry);
         entry
@@ -1275,11 +1331,14 @@ pub fn view(
     };
     let models = merge(declared, listed_models, featured_prefix);
     // The featured prefix's rows are featured and lead the list, so their count is how many a picker shows first.
-    let featured = featured_prefix.map(|prefix| {
-        models
+    // Never report `Some(0)`: an empty or non-matching list falls back to the picker's default row count rather than
+    // collapsing all rows behind "More models".
+    let featured = featured_prefix.and_then(|prefix| {
+        let count = models
             .iter()
             .filter(|model| model.id.starts_with(prefix))
-            .count() as u32
+            .count() as u32;
+        (count > 0).then_some(count)
     });
     AgentModels {
         models,
@@ -1610,10 +1669,12 @@ impl Agents {
         Ok(Some((id, home)))
     }
 
-    /// How long the listing of `discover` may run: an on-demand `pi-table` listing gets the longer limit (decision 0166,
-    /// amendment), every other listing the normal one.
+    /// How long the listing of `discover` may run: a kind's own `timeout_ms` when declared, else the longer on-demand
+    /// limit for `pi-table` (decision 0166, amendment), else the normal listing limit.
     fn timeout_for(&self, discover: &DiscoverDecl) -> Duration {
-        if discover.format == ListingFormat::PiTable {
+        if let Some(timeout_ms) = discover.timeout_ms {
+            Duration::from_millis(timeout_ms)
+        } else if discover.format == ListingFormat::PiTable {
             self.on_demand_listing_timeout()
         } else {
             self.listing_timeout()
@@ -3440,5 +3501,526 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["override-model"]
         );
+    }
+
+    fn write_delayed_listing_script(
+        dir: &Path,
+        stem: &str,
+        delay_secs: u64,
+        model_id: &str,
+        model_label: &str,
+    ) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.cmd"));
+            let delay = if delay_secs > 0 {
+                format!("ping -n {} 127.0.0.1 >nul\r\n", delay_secs + 1)
+            } else {
+                String::new()
+            };
+            let body = format!("@echo off\r\n{delay}echo {model_id}\t{model_label}\r\n");
+            std::fs::write(&path, body).expect("write delayed listing script");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(stem);
+            let delay = if delay_secs > 0 {
+                format!("sleep {delay_secs}\n")
+            } else {
+                String::new()
+            };
+            let body =
+                format!("#!/bin/sh\n{delay}printf '%s\\t%s\\n' '{model_id}' '{model_label}'\n");
+            std::fs::write(&path, body).expect("write delayed listing script");
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    fn test_search_env(bin_dir: &Path) -> crate::resolve::SearchEnv {
+        crate::resolve::SearchEnv {
+            path: Some(bin_dir.as_os_str().to_os_string()),
+            pathext: cfg!(windows).then(|| ".COM;.EXE;.BAT;.CMD".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_slow_listing_within_the_kind_timeout_budget_succeeds() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct TimedKinds;
+        impl KindPackages for TimedKinds {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![
+                    PackageKind {
+                        kind_id: "slow-allowed".to_owned(),
+                        package_id: "ext.slow-allowed".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "slow-allowed",
+                            "name": "Slow Allowed",
+                            "program": ["slow-listing-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 10000
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                    PackageKind {
+                        kind_id: "tight-budget".to_owned(),
+                        package_id: "ext.tight-budget".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "tight-budget",
+                            "name": "Tight Budget",
+                            "program": ["slow-listing-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 400
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                ]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _script = write_delayed_listing_script(
+            dir.path(),
+            "slow-listing-cli",
+            2,
+            "gemini-4-neon",
+            "Gemini Neon",
+        );
+        let (agents, _, _profile) = service_searching(
+            Arc::new(TimedKinds),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let tight = agents
+            .agent_models("tight-budget", None, false)
+            .expect("returns timeout status");
+        assert_eq!(
+            tight.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut),
+            "a kind with a 200ms budget times out on a 1s CLI"
+        );
+        assert!(tight.models.is_empty());
+
+        let allowed = agents
+            .agent_models("slow-allowed", None, false)
+            .expect("succeeds within per-kind budget");
+        assert_eq!(allowed.error, None);
+        assert_eq!(
+            allowed
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"],
+            "the same 1s CLI succeeds for a kind with a 5000ms budget"
+        );
+    }
+
+    #[test]
+    fn one_kind_timing_out_does_not_affect_another_kind() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct TwoKinds;
+        impl KindPackages for TwoKinds {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![
+                    PackageKind {
+                        kind_id: "hanging-kind".to_owned(),
+                        package_id: "ext.hanging-kind".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "hanging-kind",
+                            "name": "Hanging Kind",
+                            "program": ["hanging-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 3000
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                    PackageKind {
+                        kind_id: "fast-kind".to_owned(),
+                        package_id: "ext.fast-kind".to_owned(),
+                        version: "1.0.0".to_owned(),
+                        state: PackageState::Enabled,
+                        description: None,
+                        decl: Ok(json!({
+                            "id": "fast-kind",
+                            "name": "Fast Kind",
+                            "program": ["fast-cli"],
+                            "resume": ["--resume", "{ref}"],
+                            "model": {
+                                "flag": "--model",
+                                "choices": [],
+                                "discover": {
+                                    "args": ["models"],
+                                    "format": "lines",
+                                    "timeout_ms": 10000
+                                }
+                            }
+                        })
+                        .to_string()),
+                    },
+                ]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _hang =
+            write_delayed_listing_script(dir.path(), "hanging-cli", 15, "never-seen", "Never");
+        let _fast =
+            write_delayed_listing_script(dir.path(), "fast-cli", 0, "fast-model", "Fast Model");
+        let (agents, _, _profile) = service_searching(
+            Arc::new(TwoKinds),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let (hang_res, (fast_res, fast_finished_before_hang)) = thread::scope(|scope| {
+            let hang_done = Arc::new(AtomicBool::new(false));
+            let hang_done_flag = Arc::clone(&hang_done);
+            let hang_agents = agents.clone();
+            let hang = scope.spawn(move || {
+                let res = hang_agents.agent_models("hanging-kind", None, false);
+                hang_done_flag.store(true, Ordering::SeqCst);
+                res
+            });
+            // Give the hanging listing a head start so it is actively running while the fast kind lists.
+            thread::sleep(Duration::from_millis(150));
+            let fast = agents.agent_models("fast-kind", None, false);
+            let before_hang = !hang_done.load(Ordering::SeqCst);
+            (hang.join().expect("hang thread"), (fast, before_hang))
+        });
+
+        let fast = fast_res.expect("fast kind returns");
+        assert_eq!(fast.error, None);
+        assert_eq!(
+            fast.models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fast-model"]
+        );
+        assert!(
+            fast_finished_before_hang,
+            "fast kind completed while hanging kind was still waiting on its timeout"
+        );
+
+        let hang = hang_res.expect("hanging kind returns");
+        assert_eq!(
+            hang.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+        assert!(hang.models.is_empty());
+    }
+
+    fn write_toggleable_listing_script(
+        dir: &Path,
+        stem: &str,
+        hang_flag: &Path,
+        model_id: &str,
+        model_label: &str,
+    ) -> PathBuf {
+        let flag = hang_flag.to_string_lossy();
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.cmd"));
+            let body = format!(
+                "@echo off\r\nif exist \"{flag}\" (\r\n  ping -n 20 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho {model_id}\t{model_label}\r\n"
+            );
+            std::fs::write(&path, body).expect("write toggleable listing script");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(stem);
+            let body = format!(
+                "#!/bin/sh\nif [ -f \"{flag}\" ]; then\n  sleep 20\n  exit 0\nfi\nprintf '%s\\t%s\\n' '{model_id}' '{model_label}'\n"
+            );
+            std::fs::write(&path, body).expect("write toggleable listing script");
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_a_previous_success_serves_the_stale_list() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct ToggleKind;
+        impl KindPackages for ToggleKind {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![PackageKind {
+                    kind_id: "agy-like".to_owned(),
+                    package_id: "ext.agy-like".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    state: PackageState::Enabled,
+                    description: None,
+                    decl: Ok(json!({
+                        "id": "agy-like",
+                        "name": "Agy Like",
+                        "program": ["toggle-listing-cli"],
+                        "resume": ["--resume", "{ref}"],
+                        "model": {
+                            "flag": "--model",
+                            "choices": [],
+                            "discover": {
+                                "args": ["models"],
+                                "format": "lines",
+                                "featured_prefix": "gemini-",
+                                "timeout_ms": 2000
+                            }
+                        }
+                    })
+                    .to_string()),
+                }]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hang_flag = dir.path().join("hang.flag");
+        let _script = write_toggleable_listing_script(
+            dir.path(),
+            "toggle-listing-cli",
+            &hang_flag,
+            "gemini-4-neon",
+            "Gemini Neon",
+        );
+        let (agents, _, profile) = service_searching(
+            Arc::new(ToggleKind),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let initial = agents
+            .agent_models("agy-like", None, false)
+            .expect("initial listing succeeds");
+        assert_eq!(initial.error, None);
+        assert!(initial.fetched_at_ms.is_some());
+        assert_eq!(initial.featured, Some(1));
+        assert_eq!(
+            initial
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"]
+        );
+
+        // Next refresh times out: the last good listing stays served alongside the timeout warning.
+        std::fs::write(&hang_flag, b"hang").expect("enable hang");
+        let stale = agents
+            .agent_models("agy-like", None, true)
+            .expect("timed-out refresh keeps stale listing");
+        assert_eq!(
+            stale.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+        assert_eq!(stale.fetched_at_ms, initial.fetched_at_ms);
+        assert_eq!(stale.featured, Some(1));
+        assert_eq!(
+            stale
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"],
+            "a timeout after a previous success serves the stale list instead of an empty list"
+        );
+
+        // Even after a cache restart (past the freshness window), the persisted listing is kept on timeout.
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        let k = key("agy-like", None);
+        let Claim::Lead(leader) = restarted.claim(&k, u64::MAX, false) else {
+            panic!("past the freshness window a restarted cache leads a fresh fetch");
+        };
+        let after_restart = leader.finish(Err(failure(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        )));
+        assert_eq!(
+            after_restart.listed.as_ref().map(|fetched| fetched
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>()),
+            Some(vec!["gemini-4-neon"]),
+            "persisted last-good listing survives a restart and a subsequent timeout"
+        );
+        assert_eq!(
+            after_restart.failed.as_ref().map(|f| f.error.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_timeout_with_no_previous_list_reports_error_and_later_refresh_succeeds() {
+        use serde_json::json;
+        use std::sync::Arc;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::VendorSearch;
+        use crate::sessions::tests::service_searching;
+
+        struct ToggleKind;
+        impl KindPackages for ToggleKind {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![PackageKind {
+                    kind_id: "agy-cold".to_owned(),
+                    package_id: "ext.agy-cold".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    state: PackageState::Enabled,
+                    description: None,
+                    decl: Ok(json!({
+                        "id": "agy-cold",
+                        "name": "Agy Cold",
+                        "program": ["cold-listing-cli"],
+                        "resume": ["--resume", "{ref}"],
+                        "model": {
+                            "flag": "--model",
+                            "choices": [],
+                            "discover": {
+                                "args": ["models"],
+                                "format": "lines",
+                                "featured_prefix": "gemini-",
+                                "timeout_ms": 2000
+                            }
+                        }
+                    })
+                    .to_string()),
+                }]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hang_flag = dir.path().join("hang.flag");
+        std::fs::write(&hang_flag, b"hang").expect("start in hanging mode");
+        let _script = write_toggleable_listing_script(
+            dir.path(),
+            "cold-listing-cli",
+            &hang_flag,
+            "gemini-4-neon",
+            "Gemini Neon",
+        );
+        let (agents, _, _profile) = service_searching(
+            Arc::new(ToggleKind),
+            VendorSearch::fixed(test_search_env(dir.path())),
+        );
+
+        let timed_out = agents
+            .agent_models("agy-cold", None, false)
+            .expect("first timeout returns error view");
+        assert!(timed_out.models.is_empty());
+        assert_eq!(timed_out.fetched_at_ms, None);
+        assert_eq!(
+            timed_out.featured, None,
+            "an empty listing must not report featured=Some(0)"
+        );
+        assert_eq!(
+            timed_out.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+
+        // Once the CLI recovers, an explicit refresh bypasses the failure cache window and succeeds.
+        std::fs::remove_file(&hang_flag).expect("clear hang flag");
+        let refreshed = agents
+            .agent_models("agy-cold", None, true)
+            .expect("refresh succeeds");
+        assert_eq!(refreshed.error, None);
+        assert!(refreshed.fetched_at_ms.is_some());
+        assert_eq!(refreshed.featured, Some(1));
+        assert_eq!(
+            refreshed
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"]
+        );
+    }
+
+    #[test]
+    fn persisted_listings_keep_each_account_separate_and_survive_restart() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let alpha = key("claude", Some("alpha"));
+        let beta = key("claude", Some("beta"));
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader_a) = cache.claim(&alpha, 1_000, false) else {
+            panic!("alpha leads");
+        };
+        leader_a.finish(Ok(listed("model-a")));
+        let Claim::Lead(leader_b) = cache.claim(&beta, 2_000, false) else {
+            panic!("beta leads");
+        };
+        leader_b.finish(Ok(listed("model-b")));
+
+        cache.invalidate_account("claude", "alpha");
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        assert!(
+            matches!(restarted.claim(&alpha, 2_100, false), Claim::Lead(_)),
+            "invalidated account is not read back from disk"
+        );
+        match restarted.claim(&beta, 2_100, false) {
+            Claim::Fresh(entry) => assert_eq!(
+                entry.listed.map(|f| f.models),
+                Some(listed("model-b")),
+                "other account's persisted listing stays intact across restart"
+            ),
+            other => panic!("expected fresh persisted entry for beta: {other:?}"),
+        }
     }
 }

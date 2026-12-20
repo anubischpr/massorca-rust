@@ -477,11 +477,12 @@ impl PickerState {
         }
     }
 
-    /// How many rows of an agent's view show before "More models": its featured rows when its listing gives a count.
+    /// How many rows of an agent's view show before "More models": its featured rows when its listing gives a positive count.
     pub fn featured_count(&self, agent: usize) -> usize {
         self.agents
             .get(agent)
             .and_then(|option| option.featured_rows)
+            .filter(|&count| count > 0)
             .unwrap_or(Self::FEATURED_ROWS)
     }
 
@@ -816,6 +817,68 @@ mod tests {
         assert_eq!(names(&state).len(), 8);
         state.collapse();
         assert_eq!(names(&state).len(), 6);
+    }
+
+    #[test]
+    fn zero_featured_rows_does_not_hide_available_models() {
+        let models = vec![
+            model(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                &["Low", "High"],
+                1,
+                false,
+            ),
+            model(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                &["Low", "High"],
+                1,
+                false,
+            ),
+        ];
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Antigravity, models)],
+            Choice {
+                model: "claude-opus-5-5".into(),
+                effort: Some(1),
+                fast: false,
+            },
+        );
+        state.agents[0].featured_rows = Some(0);
+        assert_eq!(state.featured_count(0), PickerState::FEATURED_ROWS);
+        assert_eq!(
+            names(&state),
+            vec!["Claude Opus 5.5", "Claude Sonnet 5.5"],
+            "a zero featured count must never hide available or cached models behind More models"
+        );
+    }
+
+    #[test]
+    fn cached_models_stay_selectable_when_listing_has_a_warning_reason() {
+        let models = vec![
+            model("gemini-4-neon", "Gemini Neon", &["Low", "High"], 1, false),
+            model(
+                "gemini-4-carbon",
+                "Gemini Carbon",
+                &["Low", "High"],
+                1,
+                false,
+            ),
+        ];
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Antigravity, models)],
+            Choice {
+                model: "gemini-4-neon".into(),
+                effort: Some(1),
+                fast: false,
+            },
+        );
+        state.agents[0].listing_reason =
+            Some("Could not list models: the vendor CLI did not list its models in time".into());
+        assert_eq!(names(&state), vec!["Gemini Neon", "Gemini Carbon"]);
+        state.select_model(RowRef { agent: 0, model: 1 });
+        assert_eq!(state.choice().model.as_ref(), "gemini-4-carbon");
     }
 
     #[test]

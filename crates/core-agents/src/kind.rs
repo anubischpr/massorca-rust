@@ -335,7 +335,14 @@ pub struct DiscoverDecl {
     /// `group_variants` and the launch field `planner`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_planners: Vec<VariantPlannerDecl>,
+    /// Optional per-kind time limit for the listing command, in milliseconds. Overrides the default listing timeout for
+    /// vendor CLIs with slower cold starts or network fetches, without raising the limit for every kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
+
+/// The longest per-kind model listing time limit a declaration may set, in milliseconds.
+pub const DISCOVER_TIMEOUT_MAX_MS: u64 = 120_000;
 
 /// The planner a variant of a grouped model launches with (decision 0211): the listed model whose levels its sub-menu
 /// offers, such as `gemini-4-carbon` for the variant `gemini-pro-orchestrator`.
@@ -1642,6 +1649,13 @@ impl KindDecl {
                     "model.discover.stdin is not used by the codex-app-server format: its requests wait for each reply"
                         .to_owned(),
                 );
+            }
+            if let Some(timeout_ms) = discover.timeout_ms
+                && !(1..=DISCOVER_TIMEOUT_MAX_MS).contains(&timeout_ms)
+            {
+                problems.push(format!(
+                    "model.discover.timeout_ms must be from 1 to {DISCOVER_TIMEOUT_MAX_MS}"
+                ));
             }
         }
         if model
@@ -3684,6 +3698,37 @@ mod tests {
         let unknown: Result<DiscoverDecl, _> =
             serde_json::from_value(serde_json::json!({ "args": ["models"], "format": "table" }));
         assert!(unknown.is_err(), "an unknown format is refused");
+        let valid_timeout = problems_of(|value| {
+            value["model"] = serde_json::json!({
+                "flag": "--model",
+                "discover": { "args": ["models"], "format": "lines", "timeout_ms": 60_000 }
+            });
+        });
+        assert!(valid_timeout.is_empty(), "{valid_timeout:?}");
+        let zero_timeout = problems_of(|value| {
+            value["model"] = serde_json::json!({
+                "flag": "--model",
+                "discover": { "args": ["models"], "format": "lines", "timeout_ms": 0 }
+            });
+        });
+        assert!(
+            zero_timeout
+                .iter()
+                .any(|problem| problem.contains("timeout_ms")),
+            "{zero_timeout:?}"
+        );
+        let huge_timeout = problems_of(|value| {
+            value["model"] = serde_json::json!({
+                "flag": "--model",
+                "discover": { "args": ["models"], "format": "lines", "timeout_ms": DISCOVER_TIMEOUT_MAX_MS + 1 }
+            });
+        });
+        assert!(
+            huge_timeout
+                .iter()
+                .any(|problem| problem.contains("timeout_ms")),
+            "{huge_timeout:?}"
+        );
     }
 
     #[test]
@@ -3821,6 +3866,7 @@ mod tests {
         assert_eq!(discover.format, ListingFormat::Lines);
         assert_eq!(discover.args, ["models"]);
         assert_eq!(discover.stdin, None);
+        assert_eq!(discover.timeout_ms, Some(60_000));
 
         let gentle =
             KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
