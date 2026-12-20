@@ -40,6 +40,23 @@ pub enum AddProjectSource {
     GitHub,
 }
 
+/// What the GitHub repository results area shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoListState {
+    /// No signed-in GitHub account is chosen yet.
+    NoAccount,
+    /// A repository search is waiting out its debounce or is in flight.
+    Searching { has_previous: bool },
+    /// The last repository search failed; the owner can retry.
+    Error,
+    /// The search completed with no repositories.
+    Empty,
+    /// Repositories shown when nothing is typed yet.
+    BrowseResults,
+    /// Repositories matching a typed search query.
+    SearchResults,
+}
+
 /// The form's state: the typed path, where a refusal is shown, and the folder the warning is about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddProjectForm {
@@ -175,6 +192,7 @@ impl AddProjectForm {
             self.repo = None;
             self.repos.clear();
             self.repos_loading = false;
+            self.repo_query_pending = false;
             self.repos_error = None;
         }
     }
@@ -204,13 +222,32 @@ impl AddProjectForm {
     pub fn set_repo_query(&mut self, query: String) {
         self.repo_query = query;
         self.repo = None;
-        self.repo_query_pending = true;
+        self.repo_query_pending = self.account.is_some();
         self.repos_error = None;
     }
 
     /// Whether the list shown is about to be replaced: a search waits out its debounce or is out.
     pub fn repo_search_pending(&self) -> bool {
-        self.repo_query_pending || self.repos_loading
+        self.account.is_some() && (self.repo_query_pending || self.repos_loading)
+    }
+
+    /// Distinct state of the GitHub repository results area.
+    pub fn repo_list_state(&self) -> RepoListState {
+        if self.account.is_none() {
+            RepoListState::NoAccount
+        } else if self.repo_search_pending() {
+            RepoListState::Searching {
+                has_previous: !self.repos.is_empty(),
+            }
+        } else if self.repos_error.is_some() {
+            RepoListState::Error
+        } else if self.repos.is_empty() {
+            RepoListState::Empty
+        } else if self.repo_query.trim().is_empty() {
+            RepoListState::BrowseResults
+        } else {
+            RepoListState::SearchResults
+        }
     }
 
     pub fn begin_repo_search(&mut self) {
@@ -231,17 +268,20 @@ impl AddProjectForm {
         }
         self.repos = repos;
         self.repos_loading = false;
+        self.repo_query_pending = false;
         self.repos_error = None;
     }
 
     pub fn refuse_repos(&mut self, message: String) {
         self.repos_loading = false;
+        self.repo_query_pending = false;
         self.repos_error = Some(message);
     }
 
-    /// A row of the list is chosen; the list of a search being replaced, or a running clone, is not a choice.
+    /// A row of the list is chosen; the list of a search being replaced, an errored search, or a
+    /// running clone is not a choice.
     pub fn choose_repo(&mut self, full_name: &str) {
-        if self.busy || self.repo_search_pending() {
+        if self.busy || self.repo_search_pending() || self.repos_error.is_some() {
             return;
         }
         self.repo = self
@@ -509,6 +549,75 @@ mod tests {
         form.begin_repo_search();
         form.choose_repo("acme/other");
         assert_eq!(form.repo, None, "no choice while the search is out");
+    }
+
+    #[test]
+    fn repo_list_state_distinguishes_searching_browse_query_empty_and_error() {
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        assert_eq!(form.repo_list_state(), RepoListState::NoAccount);
+
+        // Typing before choosing an account never leaves the dialog stuck searching.
+        form.set_repo_query("rocket".into());
+        assert!(!form.repo_search_pending());
+        assert_eq!(form.repo_list_state(), RepoListState::NoAccount);
+
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat")],
+            diagnostic: String::new(),
+        });
+        form.repo_query.clear();
+        form.choose_account("github.com/octocat");
+        form.begin_repo_search();
+        assert_eq!(
+            form.repo_list_state(),
+            RepoListState::Searching {
+                has_previous: false
+            }
+        );
+
+        form.apply_repos(vec![github_repo()]);
+        assert_eq!(form.repo_list_state(), RepoListState::BrowseResults);
+
+        // Immediately upon typing (during debounce), searching is active with previous results.
+        form.set_repo_query("rocket".into());
+        assert!(form.repo_search_pending());
+        assert_eq!(
+            form.repo_list_state(),
+            RepoListState::Searching { has_previous: true }
+        );
+
+        // In-flight request keeps searching active with previous results.
+        form.begin_repo_search();
+        assert_eq!(
+            form.repo_list_state(),
+            RepoListState::Searching { has_previous: true }
+        );
+
+        form.apply_repos(vec![github_repo()]);
+        assert_eq!(form.repo_list_state(), RepoListState::SearchResults);
+
+        // Empty results state.
+        form.begin_repo_search();
+        form.apply_repos(Vec::new());
+        assert_eq!(form.repo_list_state(), RepoListState::Empty);
+
+        // Error state and retry back to searching.
+        form.begin_repo_search();
+        form.refuse_repos("gh timed out.".into());
+        assert_eq!(form.repo_list_state(), RepoListState::Error);
+        form.begin_repo_search();
+        assert_eq!(
+            form.repo_list_state(),
+            RepoListState::Searching {
+                has_previous: false
+            }
+        );
     }
 
     #[test]

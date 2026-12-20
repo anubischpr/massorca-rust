@@ -1033,3 +1033,137 @@ fn switching_source_clears_the_path_fields_error(cx: &mut TestAppContext) {
     assert_eq!(add_form(&rig, cx, |form| form.path_error.clone()), None);
     assert!(!field_error(&rig, cx), "the field's error is cleared too");
 }
+
+#[gpui::test]
+fn searching_indicator_shows_on_initial_load_debounce_and_in_flight_then_clears(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-no-account").is_some(),
+        "before choosing an account, the prompt shows"
+    );
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+
+    // Choosing an account starts the initial load immediately with a visible spinner.
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let first = next_repo_request(&mut rig, "octocat", None);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "searching indicator appears on initial account load"
+    );
+    assert!(
+        cx.debug_bounds("add-project-repo-spinner").is_some(),
+        "spinner is rendered immediately"
+    );
+    assert!(cx.debug_bounds("add-project-repo-stale").is_none());
+
+    let _ = first.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_none(),
+        "searching indicator clears once initial results arrive"
+    );
+    assert!(
+        cx.debug_bounds("add-project-repo-browse-header").is_some(),
+        "nothing typed yet shows the browse state"
+    );
+
+    // Typing shows the searching indicator immediately during the 250 ms debounce while keeping
+    // previous results visible and dimmed.
+    type_repo_query(&rig, cx, "rocket");
+    assert!(rig.script.next().is_none(), "still waiting on debounce");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "searching indicator appears immediately on typing during debounce"
+    );
+    assert!(cx.debug_bounds("add-project-repo-spinner").is_some());
+    assert!(
+        cx.debug_bounds("add-project-repo-stale").is_some(),
+        "previous results stay visible and dimmed while searching"
+    );
+
+    // After the debounce fires, the searching indicator remains while the request is in flight.
+    wait_out_debounce(cx);
+    let second = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_some());
+    assert!(cx.debug_bounds("add-project-repo-stale").is_some());
+
+    // Once the answer arrives, searching clears and search results show.
+    let _ = second.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-stale").is_none());
+    assert!(
+        cx.debug_bounds("add-project-repo-search-header").is_some(),
+        "typed query with results shows the search results state"
+    );
+}
+
+#[gpui::test]
+fn empty_and_error_states_render_and_retry_reloads_repositories(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+    let first = next_repo_request(&mut rig, "octocat", None);
+    let _ = first.send(Ok(GhRepoList {
+        repos: Vec::new(),
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-empty").is_some(),
+        "empty results render the empty state"
+    );
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+
+    // A failed search renders the error state with a working Retry action.
+    type_repo_query(&rig, cx, "rocket");
+    wait_out_debounce(cx);
+    let failed = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    let _ = failed.send(Err(Refusal::unavailable(
+        "GitHub CLI could not reach github.com.",
+    )));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-error").is_some(),
+        "failed search renders the error state"
+    );
+    assert!(cx.debug_bounds("add-project-repo-empty").is_none());
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+
+    click(cx, "error-retry");
+    let retried = next_repo_request(&mut rig, "octocat", Some("rocket"));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("add-project-repo-searching").is_some(),
+        "retry transitions back to searching"
+    );
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+
+    let _ = retried.send(Ok(GhRepoList {
+        repos: vec![github_repo()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("add-project-repo-searching").is_none());
+    assert!(cx.debug_bounds("add-project-repo-error").is_none());
+    assert!(cx.debug_bounds("add-project-repo-search-header").is_some());
+}

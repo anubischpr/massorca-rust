@@ -4,22 +4,30 @@ use super::Shell;
 use super::path_field::{PickKind, path_field};
 use super::project_mark::project_mark;
 use super::workspace_dialogs::AddProjectDialog;
-use crate::model::project_add::{AddProjectForm, AddProjectSource, plain_folder_copy};
+use crate::model::project_add::{
+    AddProjectForm, AddProjectSource, RepoListState, plain_folder_copy,
+};
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::session_delete::{SessionDeleteFlow, SessionDeleteStage};
 use crate::model::workspace_flow::{DialogCopy, DialogKind, KEEP_BRANCH_LATER, RemoveFlow};
-use gpui::{AnyElement, App, Focusable, SharedString, WeakEntity, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Focusable, Role, SharedString, WeakEntity, Window, div, prelude::*, px,
+};
 use massorca_protocol::methods::projects::ProjectIcon;
 use massorca_ui::ActiveTheme;
 use massorca_ui::IconName;
+use massorca_ui::IconSize;
 use massorca_ui::TextStyled;
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
+use massorca_ui::components::empty_state::{EmptyState, EmptyStateVariant};
+use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
 use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::progress::Spinner;
 use massorca_ui::components::project_icon_popover::ProjectIconControl;
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
-use massorca_ui::tokens::{SPACE_3, TYPE_BODY_SM};
+use massorca_ui::tokens::{RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_CAPTION};
 
 /// "Add a project…": a source switch between a local folder and a GitHub repository (SW-10), then
 /// the fields of the source. The local source is one path field; the GitHub source adds the
@@ -162,28 +170,186 @@ fn add_project_github_body(
     rows
 }
 
-/// The chosen account's repositories (SW-10): a button per repository, over loading, empty and
-/// error copy, in a list that scrolls. The chosen repository is the one the clone uses.
+/// The chosen account's repositories (SW-10): distinct searching, empty, error, browse and query
+/// states in a bordered, scrollable container. While a search is pending (debounce or in-flight),
+/// the searching indicator appears immediately and previous results stay visible, dimmed, and
+/// non-clickable.
 fn add_project_repo_list(
     dialog: &AddProjectDialog,
     shell: &WeakEntity<Shell>,
     cx: &App,
 ) -> AnyElement {
     let form = &dialog.form;
-    let mut rows: Vec<AnyElement> = Vec::new();
-    if form.repos_loading {
-        rows.push(quiet_line("Searching repositories\u{2026}", cx));
+    let p = cx.theme().palette;
+    let mut container = div()
+        .debug_selector(|| "add-project-repo-list".to_owned())
+        .w_full()
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border.r#default)
+        .bg(p.surface.raised)
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    match form.repo_list_state() {
+        RepoListState::NoAccount => {
+            container = container.child(
+                div()
+                    .debug_selector(|| "add-project-repo-no-account".to_owned())
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_3))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child("Choose a GitHub account to see its repositories."),
+            );
+        }
+        RepoListState::Searching { has_previous } => {
+            container = container.child(searching_repo_bar(has_previous, cx));
+            if has_previous {
+                container = container.child(
+                    div()
+                        .debug_selector(|| "add-project-repo-stale".to_owned())
+                        .opacity(0.55)
+                        .child(add_project_repo_rows(form, shell, false)),
+                );
+            }
+        }
+        RepoListState::Error => {
+            let error = form
+                .repos_error
+                .clone()
+                .unwrap_or_else(|| "Could not load repositories.".to_owned());
+            let retry_shell = shell.clone();
+            container = container.child(
+                div()
+                    .debug_selector(|| "add-project-repo-error".to_owned())
+                    .p(px(SPACE_3))
+                    .child(
+                        ErrorState::new("add-project-repo-error", "Could not load repositories")
+                            .variant(ErrorStateVariant::Inline)
+                            .explanation(error)
+                            .on_retry(move |_, cx| {
+                                let _ = retry_shell
+                                    .update(cx, |shell, cx| shell.retry_add_project_repos(cx));
+                            }),
+                    ),
+            );
+        }
+        RepoListState::Empty => {
+            let explanation = if form.repo_query.trim().is_empty() {
+                "This account has no accessible repositories.".to_owned()
+            } else {
+                format!("No matches for \"{}\".", form.repo_query.trim())
+            };
+            container = container.child(
+                div()
+                    .debug_selector(|| "add-project-repo-empty".to_owned())
+                    .p(px(SPACE_2))
+                    .child(
+                        EmptyState::new("add-project-repo-empty", "No repositories found")
+                            .variant(EmptyStateVariant::Compact)
+                            .explanation(explanation),
+                    ),
+            );
+        }
+        RepoListState::BrowseResults => {
+            container = container
+                .child(repo_results_header(
+                    "add-project-repo-browse-header",
+                    "Recent repositories",
+                    repo_count_label(form.repos.len()),
+                    cx,
+                ))
+                .child(add_project_repo_rows(form, shell, !form.busy));
+        }
+        RepoListState::SearchResults => {
+            let heading = format!("Matching \"{}\"", form.repo_query.trim());
+            container = container
+                .child(repo_results_header(
+                    "add-project-repo-search-header",
+                    heading,
+                    repo_count_label(form.repos.len()),
+                    cx,
+                ))
+                .child(add_project_repo_rows(form, shell, !form.busy));
+        }
     }
-    if let Some(error) = &form.repos_error {
-        rows.push(danger_line(error.clone(), cx));
+
+    container.into_any_element()
+}
+
+/// Immediate searching feedback shown during debounce, in-flight search, and initial account load.
+fn searching_repo_bar(with_previous: bool, cx: &App) -> AnyElement {
+    let p = cx.theme().palette;
+    let mut bar = div()
+        .id("add-project-repo-searching")
+        .debug_selector(|| "add-project-repo-searching".to_owned())
+        .role(Role::Status)
+        .aria_label("Searching repositories\u{2026}")
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(if with_previous { SPACE_2 } else { SPACE_3 }))
+        .text_style(TYPE_BODY_SM)
+        .text_color(p.text.secondary)
+        .child(
+            div()
+                .debug_selector(|| "add-project-repo-spinner".to_owned())
+                .flex_none()
+                .child(
+                    Spinner::new()
+                        .size(IconSize::XSmall)
+                        .color(p.text.secondary),
+                ),
+        )
+        .child("Searching repositories\u{2026}");
+    if with_previous {
+        bar = bar.border_b_1().border_color(p.border.subtle);
     }
-    if !form.repos_loading
-        && form.repos_error.is_none()
-        && form.account.is_some()
-        && form.repos.is_empty()
-    {
-        rows.push(quiet_line("No repositories found.", cx));
+    bar.into_any_element()
+}
+
+/// Header strip distinguishing initial browse results from query-filtered results.
+fn repo_results_header(
+    selector: &'static str,
+    title: impl Into<SharedString>,
+    count: String,
+    cx: &App,
+) -> AnyElement {
+    let p = cx.theme().palette;
+    div()
+        .debug_selector(move || selector.to_owned())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_1))
+        .border_b_1()
+        .border_color(p.border.subtle)
+        .text_style(TYPE_CAPTION)
+        .text_color(p.text.tertiary)
+        .child(div().min_w_0().truncate().child(title.into()))
+        .child(div().flex_none().tabular_figures().child(count))
+        .into_any_element()
+}
+
+fn repo_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 repository".to_owned()
+    } else {
+        format!("{count} repositories")
     }
+}
+
+fn add_project_repo_rows(
+    form: &AddProjectForm,
+    shell: &WeakEntity<Shell>,
+    interactive: bool,
+) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(form.repos.len());
     for (index, repo) in form.repos.iter().enumerate() {
         let chosen = form.repo.as_ref().is_some_and(|picked| picked == repo);
         let mut button = Button::new(format!("add-project-repo-{index}"), repo.full_name.clone())
@@ -192,8 +358,7 @@ fn add_project_repo_list(
             } else {
                 ButtonVariant::Secondary
             })
-            // The list of a query being replaced is not a choice until the new answer lands.
-            .disabled(form.busy || form.repo_search_pending());
+            .disabled(!interactive);
         if chosen {
             button = button.leading_icon(IconName::Check);
         }
@@ -210,12 +375,12 @@ fn add_project_repo_list(
     }
     div()
         .id("add-project-repo-scroll")
-        .debug_selector(|| "add-project-repo-list".to_owned())
         .max_h(px(240.0))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(SPACE_3))
+        .gap(px(SPACE_2))
+        .p(px(SPACE_2))
         .children(rows)
         .into_any_element()
 }

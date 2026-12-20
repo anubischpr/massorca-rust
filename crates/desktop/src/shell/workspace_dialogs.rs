@@ -653,6 +653,9 @@ impl Shell {
             TextField::new(cx)
                 .label("Search repositories")
                 .placeholder("Search repositories")
+                .leading_icon(IconName::Search)
+                .clearable()
+                .search()
         });
         let focus = path.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -880,6 +883,20 @@ impl Shell {
     /// The repository search's Enter: the request goes out at once, without waiting for the debounce.
     fn search_add_project_repos_now(&mut self, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialogs.add_project.as_mut() {
+            if dialog.form.busy {
+                return;
+            }
+            dialog.repo_debounce = None;
+        }
+        self.load_add_project_repos(cx);
+    }
+
+    /// Retry in the repository list's error state: searches the chosen account again (SW-10).
+    pub(super) fn retry_add_project_repos(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialogs.add_project.as_mut() {
+            if dialog.form.source != AddProjectSource::GitHub || dialog.form.busy {
+                return;
+            }
             dialog.repo_debounce = None;
         }
         self.load_add_project_repos(cx);
@@ -894,7 +911,7 @@ impl Shell {
         else {
             return;
         };
-        if dialog.form.source != AddProjectSource::GitHub {
+        if dialog.form.source != AddProjectSource::GitHub || dialog.form.busy {
             return;
         }
         let Some(account) = dialog.form.account.clone() else {
