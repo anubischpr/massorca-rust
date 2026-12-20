@@ -863,7 +863,35 @@ fn queued(state: agents::QueueState, reason: Option<&str>) -> agents::QueuedProm
         reason: reason.map(str::to_owned),
         created_at_ms: 1,
         updated_at_ms: 2,
+        attachments: Vec::new(),
     }
+}
+
+#[test]
+fn a_queued_prompt_names_its_attachments_and_an_older_one_decodes_without() {
+    let with_files = agents::QueuedPrompt {
+        attachments: vec!["docs/plan.md".to_owned(), "shot.png".to_owned()],
+        ..queued(agents::QueueState::Waiting, Some(agents::QUEUE_REASON_BUSY))
+    };
+    assert_wire(
+        &with_files,
+        &json!({
+            "id": "q-1", "session": "s-1", "position": 1, "text": "next",
+            "state": "waiting", "reason": "busy", "created_at_ms": 1, "updated_at_ms": 2,
+            "attachments": ["docs/plan.md", "shot.png"]
+        }),
+    );
+    let older: agents::QueuedPrompt = serde_json::from_value(json!({
+        "id": "q-1", "session": "s-1", "position": 1, "text": "next",
+        "state": "waiting", "created_at_ms": 1, "updated_at_ms": 2
+    }))
+    .unwrap();
+    assert!(older.attachments.is_empty());
+    let printed = format!("{with_files:?}");
+    assert!(
+        printed.contains("2 files") && !printed.contains("plan.md"),
+        "{printed}"
+    );
 }
 
 #[test]

@@ -1192,6 +1192,8 @@ fn queued_item(
         reason,
         created_at_ms: row.created_at_ms,
         updated_at_ms: row.updated_at_ms,
+        // Names `queue_add` checked and stored; a row that cannot be read shows none rather than failing the list.
+        attachments: serde_json::from_str(&row.attachments_json).unwrap_or_default(),
     }
 }
 
@@ -1911,6 +1913,14 @@ mod tests {
             .expect("the prompt is stored");
         assert_eq!(stored.attachments_json, r#"["notes.txt"]"#);
         assert_eq!(queued.text, "look");
+        // The queue view names them too, so a client can bring the prompt back with its files.
+        assert_eq!(queued.attachments, ["notes.txt"]);
+        let listed = agents.queue_list(&session).unwrap();
+        assert_eq!(listed.items[0].attachments, ["notes.txt"]);
+        let plain = agents
+            .queue_add_with_attachments(&session, "no files", None, false, &[])
+            .unwrap();
+        assert!(plain.attachments.is_empty());
     }
 
     #[test]

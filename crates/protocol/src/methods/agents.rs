@@ -200,6 +200,10 @@ pub struct QueuedPrompt {
     pub reason: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// The files the prompt names, by their path from the workspace root, as `agent.queue` took them (decision 0172).
+    /// Empty (absent) when it names none, and from an older peer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// Prints every field but the text, which is replaced by its length: a queued prompt is never printed into a log.
@@ -214,6 +218,10 @@ impl std::fmt::Debug for QueuedPrompt {
             .field("reason", &self.reason)
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
+            .field(
+                "attachments",
+                &format_args!("{} files", self.attachments.len()),
+            )
             .finish()
     }
 }
