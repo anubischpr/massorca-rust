@@ -247,6 +247,7 @@ impl Shell {
             session: state
                 .agents
                 .iter()
+                .filter(|session| !session.unlisted)
                 .max_by_key(|session| session.created_at_ms)
                 .map(|session| session.id.clone()),
             sessions_answered: sample || state.agents_answered,
@@ -254,6 +255,7 @@ impl Shell {
             child: state
                 .agents
                 .iter()
+                .filter(|session| !session.unlisted)
                 .find(|session| session.parent_id.is_some() && session.brought_back_at_ms.is_none())
                 .map(|session| session.id.clone()),
             workspaces_answered: sample || state.loaded,
