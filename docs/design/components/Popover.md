@@ -8,7 +8,7 @@ Inventory IDs: X-DLG-02 (container). Used by D-SH-15 (usage detail in the rail),
 
 ## Anatomy
 
-- Container: `surface.overlay`, `border.default` 1 px, radius `radius.lg` (8 px), `shadow.e2`, padding `space.3` (12 px). Width is the content width, capped at `layout.popover.width.md` (320 px) for composer actions, `layout.popover.width.sm` (280 px) for the usage popover and `layout.popover.width.lg` (360 px) otherwise.
+- Container: `surface.overlay`, `border.default` 1 px, radius `radius.2xl` (16 px), `shadow.e2`, padding `space.3` (12 px), overflow clipped to the panel bounds. Width is the content width, capped at `layout.popover.width.md` (320 px) for composer actions, `layout.popover.width.sm` (280 px) for the usage popover and `layout.popover.width.lg` (360 px) otherwise.
 - Anchor offset: `space.2` (8 px) from the trigger edge.
 - Header (optional): `title-sm` in `text.primary`, with an IconButton close (compact) on the trailing edge.
 - Body: `body` and `body-sm` content; lists use ListRow rows.
