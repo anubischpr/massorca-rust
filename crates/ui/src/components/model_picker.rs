@@ -31,16 +31,18 @@ use gpui::{
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::field_trigger::{field_trigger, field_trigger_chevron};
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
-use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
+use crate::components::popover::{
+    OVERLAY_PANEL_RADIUS, OverlayLayer, TriggerBounds, fade_in, overlay_surface,
+};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::key_table::{self, KeyGroup};
 use crate::style::FocusRing;
-use crate::theme::{ActiveTheme, TextStyled};
+use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
     LAYOUT_MODEL_PICKER_CHIP_MAX_WIDTH, LAYOUT_MODEL_PICKER_MAX_HEIGHT,
-    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, RADIUS_XL,
-    SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_BODY, TYPE_LABEL,
+    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, SIZE_CONTROL_DEFAULT,
+    SPACE_1, SPACE_2, TYPE_BODY, TYPE_LABEL,
 };
 
 actions!(
@@ -702,14 +704,9 @@ impl ModelPicker {
         let footer = (!none && self.state.fast_offered()).then(|| self.footer(cx));
         let trigger = self.trigger_bounds.clone();
         let width = self.panel_width();
-        overlay_surface(&theme, RADIUS_XL, theme.shadows.e2)
+        model_picker_surface(&theme, width)
             .key_context(KEY_CONTEXT)
             .occlude()
-            .w(px(width))
-            .max_h(px(LAYOUT_MODEL_PICKER_MAX_HEIGHT))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
             .text_color(p.text.primary)
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 // A click on the trigger is the trigger's own toggle; while a variant sub-menu is
@@ -748,6 +745,17 @@ impl ModelPicker {
             .child(body)
             .when_some(footer, |panel, footer| panel.child(footer))
     }
+}
+
+/// Outer overlay surface for the model picker popover: 16 px corners, `shadow.e2`, and
+/// clipped overflow so columns and scroll areas stay inside the rounded corners.
+fn model_picker_surface(theme: &Theme, width: f32) -> Div {
+    overlay_surface(theme, OVERLAY_PANEL_RADIUS, theme.shadows.e2)
+        .w(px(width))
+        .max_h(px(LAYOUT_MODEL_PICKER_MAX_HEIGHT))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
 }
 
 #[cfg(test)]
@@ -1773,5 +1781,24 @@ mod tests {
             after.origin, before.origin,
             "changing the trigger chip width must not move the open popover"
         );
+    }
+
+    #[test]
+    fn model_picker_panel_uses_16px_corners_and_clips_overflow() {
+        use crate::tokens::{Appearance, RADIUS_2XL};
+        use gpui::{AbsoluteLength, Overflow};
+
+        let expected = Some(AbsoluteLength::Pixels(px(RADIUS_2XL)));
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let theme = Theme::new(appearance);
+            let mut panel = model_picker_surface(&theme, LAYOUT_MODEL_PICKER_WIDTH);
+            let style = panel.style();
+            assert_eq!(style.corner_radii.top_left, expected);
+            assert_eq!(style.corner_radii.top_right, expected);
+            assert_eq!(style.corner_radii.bottom_right, expected);
+            assert_eq!(style.corner_radii.bottom_left, expected);
+            assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+        }
     }
 }
