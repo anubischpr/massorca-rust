@@ -933,3 +933,32 @@ fn backgrounded_run_command_with_short_wait_or_async_duration_is_flagged_backgro
     };
     assert!(!fg_tool.background);
 }
+
+#[test]
+fn a_prompt_sent_while_a_prompt_runs_is_held_by_the_adapter_so_it_has_no_live_input() {
+    let mut adapter = AntigravityAdapter::new();
+    assert!(
+        !adapter.live_input(),
+        "ACP runs one prompt at a time: mid-turn messages wait in MassOrca's queue"
+    );
+    adapter.launch_args(Vec::new());
+    let init = parse_lines(adapter.opening());
+    let ops = adapter.translate(
+        &json!({ "jsonrpc": "2.0", "id": init[0]["id"], "result": { "protocolVersion": 1 } })
+            .to_string(),
+    );
+    let [JournalOp::Send { bytes }] = ops.as_slice() else {
+        panic!("expected session/new send: {ops:?}");
+    };
+    let open = parse_lines(bytes.clone());
+    adapter.translate(
+        &json!({ "jsonrpc": "2.0", "id": open[0]["id"], "result": { "sessionId": "agy-1" } })
+            .to_string(),
+    );
+    let first = parse_lines(adapter.encode_prompt("inspect repo"));
+    assert_eq!(first[0]["method"], "session/prompt");
+    assert!(
+        adapter.encode_prompt("and the docs").is_empty(),
+        "held until the running prompt answers"
+    );
+}

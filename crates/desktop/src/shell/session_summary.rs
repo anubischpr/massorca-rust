@@ -2118,6 +2118,24 @@ fn build_child_sessions(
     )
 }
 
+/// Whether a session is a hidden worker of its parent: an unlisted child that is not a side question, such as a
+/// Swarm worker or verifier, a Boost challenger or a child started with `massorca agent delegate --unlisted`.
+fn is_hidden_worker(session: &AgentSession) -> bool {
+    session.unlisted && session.side_question_of.is_none()
+}
+
+/// Where a worker sorts among its siblings: running and waiting first, then failed, then finished.
+fn worker_rank(state: UiAgentState) -> u8 {
+    match state {
+        UiAgentState::Error => 1,
+        UiAgentState::Done => 2,
+        _ => 0,
+    }
+}
+
+/// The children of `parent_id` as tree nodes: the listed children by creation time, then the hidden workers, running
+/// and waiting first, then failed, then finished, each by creation time. Archived children and side questions stay
+/// out. A worker is marked as one and does not open, since the Canvas opens only the sessions the Sidebar lists.
 fn collect_child_nodes(
     sessions: &[AgentSession],
     workspaces: &[Workspace],
@@ -2126,23 +2144,30 @@ fn collect_child_nodes(
     parent_workspace_id: &str,
     visited: &mut HashSet<String>,
 ) -> Vec<DelegationNode> {
-    let mut direct: Vec<&AgentSession> = sessions
+    let mut direct: Vec<(&AgentSession, UiAgentState)> = sessions
         .iter()
         .filter(|session| {
             session.parent_id.as_deref() == Some(parent_id)
                 && !session.archived
-                && !session.unlisted
+                && (!session.unlisted || is_hidden_worker(session))
         })
+        .map(|session| (session, glyph_state(session_state(session))))
         .collect();
-    direct.sort_by_key(|session| session.created_at_ms);
+    direct.sort_by_key(|(session, state)| {
+        let rank = if session.unlisted {
+            1 + worker_rank(*state)
+        } else {
+            0
+        };
+        (rank, session.created_at_ms)
+    });
 
     let mut nodes = Vec::with_capacity(direct.len());
-    for child in direct {
+    for (child, ui_state) in direct {
         if !visited.insert(child.id.clone()) {
             continue;
         }
         let ui_kind = agent_kind(agent_of_kind(&child.kind));
-        let ui_state = glyph_state(session_state(child));
         let ws = workspaces.iter().find(|w| w.id == child.workspace_id);
         let title = non_empty(child.title.as_deref())
             .or_else(|| ws.map(workspace_title))
@@ -2169,6 +2194,11 @@ fn collect_child_nodes(
         node.model = model;
         node.branch = branch;
         node.children = nested;
+        if child.unlisted {
+            node.worker = true;
+            node.navigable = false;
+            node.role = Some("Worker".into());
+        }
         nodes.push(node);
     }
     nodes
@@ -2348,7 +2378,7 @@ mod tests {
     use crate::service::fixtures::{agent, base_activity, project, workspace};
     use crate::service::{ConnectionState, HostSessions, StoreUpdate};
     use gpui::{TestAppContext, VisualTestContext};
-    use massorca_protocol::methods::agents::{Activity, ActivityState, Execution};
+    use massorca_protocol::methods::agents::{Activity, ActivityState, Execution, Outcome};
     use massorca_protocol::methods::chat::{
         ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, DiffStatus, PlanEntry,
         PlanStatus, SubagentStatus,
@@ -2762,7 +2792,7 @@ mod tests {
     }
 
     #[test]
-    fn child_sessions_exclude_archived_and_unlisted_children() {
+    fn child_sessions_exclude_archived_children_and_side_questions_but_keep_hidden_workers() {
         let mut state = connected_state();
         let parent = agent("s1", "w1", 10);
         let mut active_child = agent("c-active", "w1", 20);
@@ -2783,7 +2813,25 @@ mod tests {
         unlisted_child.side_question_of = Some("s1".into());
         unlisted_child.title = Some("Side question".into());
 
-        state.agents = vec![parent, active_child, archived_child, unlisted_child];
+        let mut worker = agent("c-worker", "w1", 35);
+        worker.parent_id = Some("s1".into());
+        worker.kind = "claude".into();
+        worker.unlisted = true;
+        worker.title = Some("Swarm worker".into());
+
+        let mut archived_worker = agent("c-archived-worker", "w1", 40);
+        archived_worker.parent_id = Some("s1".into());
+        archived_worker.unlisted = true;
+        archived_worker.archived = true;
+
+        state.agents = vec![
+            parent,
+            active_child,
+            archived_child,
+            unlisted_child,
+            worker,
+            archived_worker,
+        ];
 
         let summary = build_session_summary(SummarySource {
             state: &state,
@@ -2799,7 +2847,244 @@ mod tests {
             .iter()
             .map(|node| node.id.as_ref())
             .collect();
-        assert_eq!(ids, vec!["c-active"]);
+        assert_eq!(ids, vec!["c-active", "c-worker"]);
+        assert!(!summary.child_sessions[0].worker);
+        assert!(summary.child_sessions[0].navigable);
+        let worker = &summary.child_sessions[1];
+        assert!(worker.worker);
+        assert!(
+            !worker.navigable,
+            "the Canvas cannot open an unlisted session"
+        );
+        assert_eq!(worker.title.as_ref(), "Swarm worker");
+        assert_eq!(worker.role.as_deref(), Some("Worker"));
+        assert_eq!(worker.agent, UiAgentKind::Claude);
+    }
+
+    fn worker_of(parent: &str, id: &str, workspace: &str, created: i64) -> AgentSession {
+        let mut session = agent(id, workspace, created);
+        session.parent_id = Some(parent.into());
+        session.unlisted = true;
+        session.title = Some(format!("Task {id}"));
+        session
+    }
+
+    fn reporting_worker(
+        parent: &str,
+        id: &str,
+        created: i64,
+        state: ActivityState,
+        outcome: Option<Outcome>,
+    ) -> AgentSession {
+        let mut session = worker_of(parent, id, "w1", created);
+        session.activity = Some(Activity {
+            state,
+            outcome,
+            at_ms: created + 1,
+            seen_at_ms: None,
+            ..base_activity()
+        });
+        session
+    }
+
+    fn summary_of(state: &StoreState, session: &str) -> SessionSummary {
+        build_session_summary(SummarySource {
+            state,
+            local_session_id: Some(session),
+            remote_session: None,
+            transcript: None,
+            captured_prototypes: &[],
+            now: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn a_hidden_worker_shows_its_state_kind_model_and_other_worktree_branch() {
+        let mut state = connected_state();
+        state.workspaces[1].branch = Some("swarm/worker-1".into());
+        let mut worker = reporting_worker("s1", "w-1", 20, ActivityState::Working, None);
+        worker.workspace_id = "w2".into();
+        worker.kind = "codex".into();
+        worker.meta.model = Some("gpt-5.5".into());
+        worker.meta.effort = Some("high".into());
+        state.agents = vec![agent("s1", "w1", 10), worker];
+
+        let summary = summary_of(&state, "s1");
+        let node = &summary.child_sessions[0];
+        assert_eq!(node.state, UiAgentState::Running);
+        assert_eq!(node.agent, UiAgentKind::Codex);
+        assert_eq!(node.title.as_ref(), "Task w-1");
+        assert_eq!(node.model.as_deref(), Some("gpt-5.5, high"));
+        assert_eq!(node.branch.as_deref(), Some("swarm/worker-1"));
+    }
+
+    #[test]
+    fn a_listed_childs_hidden_worker_hangs_under_it() {
+        let mut state = connected_state();
+        let mut child = agent("c1", "w1", 20);
+        child.parent_id = Some("s1".into());
+        let nested = reporting_worker("c1", "w-nested", 30, ActivityState::Working, None);
+        let mut side_question = worker_of("c1", "sq", "w1", 40);
+        side_question.side_question_of = Some("c1".into());
+        state.agents = vec![agent("s1", "w1", 10), child, nested, side_question];
+
+        let summary = summary_of(&state, "s1");
+        assert_eq!(summary.child_sessions.len(), 1);
+        let under: Vec<&str> = summary.child_sessions[0]
+            .children
+            .iter()
+            .map(|node| node.id.as_ref())
+            .collect();
+        assert_eq!(under, vec!["w-nested"]);
+        assert!(summary.child_sessions[0].children[0].worker);
+    }
+
+    #[test]
+    fn workers_sort_active_then_failed_then_finished_each_by_creation_after_listed_children() {
+        let mut state = connected_state();
+        let mut listed = agent("listed", "w1", 90);
+        listed.parent_id = Some("s1".into());
+        state.agents = vec![
+            agent("s1", "w1", 10),
+            reporting_worker(
+                "s1",
+                "done-a",
+                20,
+                ActivityState::Done,
+                Some(Outcome::Success),
+            ),
+            reporting_worker(
+                "s1",
+                "fail-a",
+                30,
+                ActivityState::Done,
+                Some(Outcome::Failure),
+            ),
+            reporting_worker("s1", "run-b", 50, ActivityState::Working, None),
+            reporting_worker("s1", "wait-a", 40, ActivityState::Waiting, None),
+            reporting_worker(
+                "s1",
+                "done-b",
+                15,
+                ActivityState::Done,
+                Some(Outcome::Success),
+            ),
+            listed,
+        ];
+
+        let summary = summary_of(&state, "s1");
+        let ids: Vec<&str> = summary
+            .child_sessions
+            .iter()
+            .map(|node| node.id.as_ref())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["listed", "wait-a", "run-b", "fail-a", "done-b", "done-a"]
+        );
+    }
+
+    #[test]
+    fn past_six_finished_workers_the_card_keeps_the_active_and_three_latest_finished() {
+        use massorca_ui::components::delegation_tree::{
+            DEPTH_LIMIT, Row, node_at, rows, rows_with_finished,
+        };
+
+        let mut state = connected_state();
+        let mut agents = vec![
+            agent("s1", "w1", 10),
+            reporting_worker("s1", "run", 100, ActivityState::Working, None),
+            reporting_worker(
+                "s1",
+                "fail",
+                101,
+                ActivityState::Done,
+                Some(Outcome::Failure),
+            ),
+        ];
+        agents.extend((0..8).map(|i| {
+            reporting_worker(
+                "s1",
+                &format!("done-{i}"),
+                20 + i,
+                ActivityState::Done,
+                Some(Outcome::Success),
+            )
+        }));
+        state.agents = agents;
+
+        let summary = summary_of(&state, "s1");
+        assert_eq!(summary.child_sessions.len(), 10);
+        let shown = rows(
+            &summary.child_sessions,
+            &HashSet::new(),
+            &HashSet::new(),
+            DEPTH_LIMIT,
+        );
+        let ids: Vec<String> = shown
+            .iter()
+            .filter_map(|row| match row {
+                Row::Node { path, .. } => {
+                    node_at(&summary.child_sessions, path).map(|node| node.id.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["run", "fail", "done-5", "done-6", "done-7"]);
+        assert_eq!(
+            shown.last(),
+            Some(&Row::FinishedMore {
+                path: Vec::new(),
+                depth: 0,
+                hidden: 5
+            })
+        );
+        let open: HashSet<SharedString> = [SharedString::default()].into_iter().collect();
+        assert_eq!(
+            rows_with_finished(
+                &summary.child_sessions,
+                &HashSet::new(),
+                &HashSet::new(),
+                &open,
+                DEPTH_LIMIT
+            )
+            .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn the_child_sessions_header_counts_running_workers_nested_ones_included() {
+        let mut state = connected_state();
+        let mut child = agent("c1", "w1", 20);
+        child.parent_id = Some("s1".into());
+        state.agents = vec![
+            agent("s1", "w1", 10),
+            child,
+            reporting_worker("s1", "run-1", 30, ActivityState::Working, None),
+            reporting_worker("c1", "run-2", 40, ActivityState::Working, None),
+            reporting_worker(
+                "s1",
+                "done-1",
+                50,
+                ActivityState::Done,
+                Some(Outcome::Success),
+            ),
+        ];
+
+        let summary = summary_of(&state, "s1");
+        assert_eq!(
+            summary.value(CardKind::ChildSessions).as_deref(),
+            Some("4 · 2 working")
+        );
+        state
+            .agents
+            .retain(|session| session.id != "run-1" && session.id != "run-2");
+        let idle = summary_of(&state, "s1");
+        assert_eq!(
+            idle.value(CardKind::ChildSessions).as_deref(),
+            Some("2 · 0 working")
+        );
     }
 
     #[test]

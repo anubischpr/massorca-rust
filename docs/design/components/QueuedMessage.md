@@ -12,8 +12,9 @@ Inventory ID: X-CH-03 (Android: M-CH-04). Related: A10 (queued messages wait for
 - Header (shown from two messages): "Queued (2)" in `label` `text.secondary`, with a chevron to collapse the list.
 - Row: height at least `size.control.comfortable` (32 px), padding `space.2` `space.3`. Left: clock icon 16 px (`text.tertiary`). Middle: the message text, one line, `body`, `text.primary`, truncated with an ellipsis; under it, in `caption` `text.tertiary`, the reason it waits. Right: three icon buttons at `size.control.compact`: send now (arrow-up), edit (pencil), remove (x), `text.secondary`.
 - Container: `surface.raised`, `border.default`, `radius.lg`, `shadow.e1`. Rows inside are separated by `border.subtle`. A single queued message is one row in its own container.
-- Inline confirm (replaces the row's content): text "Send now? The agent will stop what it is doing and read this." in `body-sm`, then two buttons: "Cancel" (secondary, focused) and "Send now" (primary).
-- Inline editor (replaces the text): a multi-line TextField on `surface.sunken` with Save and Cancel.
+- Inline confirm (replaces the row's content): a question in `body-sm` that says what happens to the message, then two buttons: "Cancel" (secondary, focused) and "Send now" (primary). A chat session whose agent takes messages mid-turn (`live_input`, decision 0263) sends at once with no confirm.
+- Inline editor (replaces the text): a multi-line TextField on `surface.sunken` with Save and Cancel. The row grows to hold the editor and its buttons; nothing paints over the row below, and the list makes room for an editor as tall as the composer.
+- Edit in the composer (opt-in, the desktop session and side-question docks): Edit takes the message out of the queue and puts its text and files back in the session's composer instead of opening the inline editor.
 
 ## Variants and sizes
 
@@ -78,12 +79,12 @@ Inventory ID: X-CH-03 (Android: M-CH-04). Related: A10 (queued messages wait for
 ## Copy
 
 - Header: "Queued (2)". Reasons: "Waits for the agent", "Waits for VPS to confirm. Sends when it reconnects.", "Sending".
-- Confirm: "Send now? The agent will stop what it is doing and read this." Buttons: "Cancel", "Send now".
+- Confirm (decision 0263), by what Send now does: a chat agent that cannot take a message mid-turn: "Send now? The agent reads it when its current turn ends, before the rest of the queue."; a terminal session: "Send now? It is typed into the agent's terminal while the agent works." A live-input chat sends with no confirm. Buttons: "Cancel", "Send now".
 - Remove toast: "Removed from queue". Action: "Undo".
 - Failure: "Not sent: <reason>". Actions: "Retry", "Remove".
 
 ## Token gaps and open points
 
 - Token gap: none.
-- Open: whether "Send now" should interrupt a running tool call or wait for the current step to end. The design says interrupt, as the old dialog implied; confirm with the agent adapters.
+- Settled (decision 0263): "Send now" never interrupts. A live-input chat agent gets the message while it works; another chat agent reads it when its turn ends; a terminal session has it typed in.
 - Open: no reorder control by decision; add drag handles later if users ask.

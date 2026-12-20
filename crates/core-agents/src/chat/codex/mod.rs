@@ -299,6 +299,12 @@ impl ChatAdapter for CodexAdapter {
         self.turn_start(text)
     }
 
+    /// A prompt sent mid-turn is a `turn/start` at once, which the app-server steers into the running turn (decision
+    /// 0173, D7; decision 0263). Only an opening thread or an interrupted turn holds it.
+    fn live_input(&self) -> bool {
+        true
+    }
+
     fn translate(&mut self, line: &str) -> Vec<JournalOp> {
         if line.trim().is_empty() {
             return Vec::new();

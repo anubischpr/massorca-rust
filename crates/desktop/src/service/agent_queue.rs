@@ -87,8 +87,9 @@ impl ServiceHandle {
     }
 }
 
-/// Reads the queue of every session. `None` when the service offers no queue; a session whose list is refused holds
-/// none. A lost link is passed on.
+/// Reads the queue of every listed session. `None` when the service offers no queue; a session whose list is refused
+/// holds none. Unlisted sessions (hidden workers, side questions) get theirs from `agent.queue_changed`, so a long
+/// mission's workers do not slow the connect. A lost link is passed on.
 pub(super) async fn read_all(
     client: &Client,
     sessions: &[AgentSession],
@@ -97,7 +98,7 @@ pub(super) async fn read_all(
         return Ok(None);
     }
     let mut queues = Vec::new();
-    for session in sessions {
+    for session in sessions.iter().filter(|session| !session.unlisted) {
         match client.agent_queue_list(&session.id).await {
             Ok(list) => queues.push(list),
             Err(ClientError::Remote(_)) => {}

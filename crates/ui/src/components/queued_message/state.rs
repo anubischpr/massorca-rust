@@ -175,6 +175,9 @@ pub enum QueuedMessagesEvent {
     SendNow(u64),
     /// The user saved an edited text for this message.
     Edited { id: u64, text: SharedString },
+    /// The user asked to edit this message in the session's composer (the dock's edit-in-composer mode): the owner
+    /// takes it out of the queue and loads its text and files into the composer.
+    EditInComposer(u64),
     /// The user removed this message; the owner removes it and may offer Undo.
     Removed(u64),
     /// The user asked to send a failed message again.

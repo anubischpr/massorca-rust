@@ -2976,3 +2976,124 @@ fn side_question_quote_shows_above_its_composer_and_travels_with_the_next_questi
     draw(cx);
     assert!(cx.debug_bounds("work-side-question-replying").is_none());
 }
+
+#[gpui::test]
+fn edit_on_a_side_questions_queued_message_brings_it_back_to_the_tabs_composer(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::{AgentQueueList, PackageState, QueuedPrompt};
+    use massorca_protocol::methods::chat::RunType;
+
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+    let mut parent = crate::service::fixtures::agent("s1", "w1", 10);
+    parent.run = RunType::Chat;
+    parent.terminal_id = None;
+    let mut asked = crate::service::fixtures::agent("sq-sess-1", "w1", 20);
+    asked.run = RunType::Chat;
+    asked.terminal_id = None;
+    asked.read_only = true;
+    asked.unlisted = true;
+    asked.side_question_of = Some("s1".to_owned());
+    let workspace_dir = tempfile::tempdir().expect("workspace temp dir");
+    std::fs::write(workspace_dir.path().join("notes.txt"), b"x").expect("a file");
+    let mut w1 = crate::service::fixtures::workspace("w1", "p1", "fix-login", 1);
+    w1.path = workspace_dir.path().to_string_lossy().into_owned();
+    let queued = QueuedPrompt {
+        attachments: vec!["notes.txt".to_owned()],
+        ..crate::service::fixtures::queued("q1", "sq-sess-1", 1)
+    };
+    for update in [
+        StoreUpdate::AgentKindsResync(vec![crate::service::fixtures::agent_kind(
+            "claude",
+            "Claude Code",
+            PackageState::Enabled,
+        )]),
+        StoreUpdate::AgentsResync(vec![parent]),
+        StoreUpdate::AgentChanged(Box::new(asked)),
+        StoreUpdate::WorkspaceChanged(w1),
+        StoreUpdate::AgentQueuesResync(Some(vec![AgentQueueList {
+            session: "sq-sess-1".to_owned(),
+            items: vec![queued.clone()],
+        }])),
+    ] {
+        rig.updates.send(update).expect("store listens");
+    }
+    cx.run_until_parked();
+    rig.shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_question(
+            "s1",
+            "Claude Code".to_owned(),
+            "an excerpt".to_owned(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    // The tab's chat has started: it names its session.
+    rig.shell.update(cx, |shell, cx| {
+        let sq = shell
+            .side_questions
+            .sessions
+            .iter_mut()
+            .find(|sq| sq.tab_id == "sq-1")
+            .expect("sq-1 exists");
+        sq.session_id = Some("sq-sess-1".to_owned());
+        sq.starting = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+    while rig.script.next().is_some() {}
+    let (composer, dock) = rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        (sq.composer.clone(), sq.dock.clone())
+    });
+    assert!(dock.read_with(cx, |dock, _| dock.edits_in_composer()));
+    composer.update(cx, |composer, cx| composer.set_draft("and also", cx));
+
+    dock.update_in(cx, |dock, window, cx| {
+        dock.request_edit(crate::model::agent_queue::row_id("q1"), window, cx);
+    });
+    cx.run_until_parked();
+    let reply = find_call(&mut rig.script, |cmd| match cmd {
+        Command::AgentQueue(crate::service::QueueCommand::Remove { id, reply }) => {
+            Some((id, reply))
+        }
+        _ => None,
+    });
+    let (id, reply) = reply.expect("Edit takes the question out of the queue");
+    assert_eq!(id, "q1");
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.draft(cx)),
+        "and also"
+    );
+    reply.send(Ok(queued)).expect("the shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.draft(cx)),
+        "and also\n\nprompt q1"
+    );
+    let chips: Vec<String> = composer.read_with(cx, |composer, _| {
+        composer
+            .attachments()
+            .iter()
+            .map(|chip| chip.name.to_string())
+            .collect()
+    });
+    assert_eq!(chips, ["notes.txt"]);
+    rig.shell.read_with(cx, |shell, _| {
+        let sq = shell.side_questions.find("sq-1").expect("sq-1 exists");
+        assert_eq!(
+            sq.attachments.borrow().items().len(),
+            1,
+            "in the tab's own bucket"
+        );
+        assert!(
+            !shell.session_composers.contains_key("sq-sess-1"),
+            "no session composer is made for a side question"
+        );
+    });
+}

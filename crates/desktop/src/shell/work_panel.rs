@@ -33,7 +33,7 @@ use massorca_ui::components::dialog::{Dialog, DialogVariant};
 use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::popover::{OverlayLayer, TriggerBounds};
-use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
+use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent, SendNowPath};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
@@ -69,7 +69,7 @@ use super::webview_host::{
     script_agent_eval, script_agent_inspect, script_clear_annotations, script_clear_find,
     script_find_in_page, script_reload_ignoring_cache, script_set_picker_active,
 };
-use crate::model::agent_queue::queued_items;
+use crate::model::agent_queue::{queued_items, send_now_path};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::model::browser_navigation::parse_browser_ipc_message;
 use crate::model::browser_navigation::{
@@ -1493,7 +1493,8 @@ impl Shell {
                 _ => {}
             },
         );
-        let dock = cx.new(|_| QueuedMessages::new());
+        // Edit brings a queued question back to this tab's composer rather than editing it inline above it.
+        let dock = cx.new(|_| QueuedMessages::new().edit_in_composer(true));
         let id = tab_id.to_owned();
         let dock_events = cx.subscribe(&dock, move |shell, _, event: &QueuedMessagesEvent, cx| {
             if let Some(session_id) = shell
@@ -1629,6 +1630,8 @@ impl Shell {
             pending_ready,
         } in snapshots
         {
+            let mut live = false;
+            let mut path = SendNowPath::default();
             let (busy, reason, queue_items, runs) = if starting {
                 (false, Some("Starting…"), None, false)
             } else if let Some(session_id) = session_id.as_deref() {
@@ -1643,6 +1646,8 @@ impl Shell {
                     Some(session) => {
                         let terms = composer_terms(session, false, call);
                         let runs = session.execution.state != TerminalState::Exited;
+                        live = terms.live;
+                        path = send_now_path(session);
                         (terms.busy, terms.reason, queue, runs)
                     }
                     None => {
@@ -1663,6 +1668,7 @@ impl Shell {
             };
             composer.update(cx, |composer, cx| {
                 composer.set_busy(busy, cx);
+                composer.set_live_input(live, cx);
                 composer.set_disabled_reason(reason.map(SharedString::from), cx);
                 composer.set_resume_offered(false, cx);
             });
@@ -1670,6 +1676,7 @@ impl Shell {
                 dock.update(cx, |dock, cx| {
                     dock.set_items(queued_items(&prompts), cx);
                     dock.set_send_now_enabled(runs, cx);
+                    dock.set_send_now_path(path, cx);
                 });
             }
         }

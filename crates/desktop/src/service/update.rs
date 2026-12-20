@@ -1358,6 +1358,7 @@ pub(crate) mod fixtures {
             reason: Some(QUEUE_REASON_BUSY.into()),
             created_at_ms: 1,
             updated_at_ms: 1,
+            attachments: Vec::new(),
         }
     }
 
@@ -1522,6 +1523,7 @@ pub(crate) mod fixtures {
             meta: massorca_protocol::methods::agents::SessionMeta::default(),
             fast: None,
             shared_folder_with: Vec::new(),
+            live_input: false,
         }
     }
 
@@ -1587,6 +1589,7 @@ pub(crate) mod fixtures {
             reason: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            attachments: Vec::new(),
         }
     }
 
@@ -2934,6 +2937,24 @@ mod tests {
             state.agent_kind_chat.is_empty(),
             "a resync drops the chat support of the kinds it no longer lists"
         );
+    }
+
+    #[test]
+    fn a_resync_keeps_the_unlisted_children_the_service_lists() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let mut worker = agent("worker", "w2", 20);
+        worker.parent_id = Some("lead".into());
+        worker.unlisted = true;
+        state.apply(StoreUpdate::AgentChanged(Box::new(worker.clone())), now);
+        state.apply(
+            StoreUpdate::AgentsResync(vec![agent("lead", "w1", 10), worker.clone()]),
+            now,
+        );
+        let ids: Vec<&str> = state.agents.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["lead", "worker"]);
+        assert!(state.agents[1].unlisted);
+        assert_eq!(state.agents[1].parent_id.as_deref(), Some("lead"));
     }
 
     #[test]

@@ -4000,6 +4000,16 @@ impl Agents {
         };
         let mut session = record(row, execution, resume, placement, run, archived, fast);
         session.shared_folder_with = shared_folder_with;
+        let dialect = run == RunType::Chat
+            && self
+                .chat_run(&session.id)
+                .is_some_and(|chat| chat.is_live() && chat.live_input);
+        session.live_input = live_input_of(
+            run,
+            session.execution.state,
+            session.activity.as_ref().map(|activity| activity.state),
+            dialect,
+        );
         if full {
             let run_dir = paths::run_dir(self.profile_dir(), &session.id);
             session.notes.extend(run_notes::read(&run_dir));
@@ -4395,8 +4405,24 @@ fn record(
         notes: placement.notes,
         fast,
         shared_folder_with: Vec::new(),
+        live_input: false,
         meta: Default::default(),
     }
+}
+
+/// Whether a message sent now reaches a session's agent mid-turn without stopping its turn (decision 0263): a running
+/// chat run whose dialect takes one (`dialect`), while no request waits for the person. A terminal run never does: what
+/// typed input does to a TUI is the vendor's.
+fn live_input_of(
+    run: RunType,
+    execution: TerminalState,
+    activity: Option<ActivityState>,
+    dialect: bool,
+) -> bool {
+    run == RunType::Chat
+        && dialect
+        && execution != TerminalState::Exited
+        && activity != Some(ActivityState::Waiting)
 }
 
 /// Whether a workspace of `kind` takes one writing session at a time (`agent.workspace_busy`). Only a worktree does: a
@@ -5057,6 +5083,45 @@ pub(crate) mod tests {
 
     /// A row read before a `done` report landed must not turn that report into an interrupted turn when the exit is
     /// applied: the exit rule reads the row as it is under the status lock.
+    #[test]
+    fn live_input_is_only_for_a_running_chat_whose_dialect_takes_it_while_nothing_waits() {
+        use super::live_input_of;
+        let working = Some(ActivityState::Working);
+        assert!(live_input_of(
+            RunType::Chat,
+            TerminalState::Live,
+            working,
+            true
+        ));
+        assert!(live_input_of(
+            RunType::Chat,
+            TerminalState::Live,
+            None,
+            true
+        ));
+        assert!(
+            !live_input_of(RunType::Chat, TerminalState::Live, working, false),
+            "a dialect that holds mid-turn messages"
+        );
+        assert!(
+            !live_input_of(RunType::Terminal, TerminalState::Live, working, true),
+            "a terminal run"
+        );
+        assert!(
+            !live_input_of(
+                RunType::Chat,
+                TerminalState::Live,
+                Some(ActivityState::Waiting),
+                true
+            ),
+            "the agent waits for an answer"
+        );
+        assert!(
+            !live_input_of(RunType::Chat, TerminalState::Exited, None, true),
+            "an ended run"
+        );
+    }
+
     #[test]
     fn an_exit_applied_through_a_stale_row_keeps_the_done_report_and_its_result() {
         let (agents, workspace_id, _profile) = service();

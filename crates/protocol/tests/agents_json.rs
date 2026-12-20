@@ -863,7 +863,35 @@ fn queued(state: agents::QueueState, reason: Option<&str>) -> agents::QueuedProm
         reason: reason.map(str::to_owned),
         created_at_ms: 1,
         updated_at_ms: 2,
+        attachments: Vec::new(),
     }
+}
+
+#[test]
+fn a_queued_prompt_names_its_attachments_and_an_older_one_decodes_without() {
+    let with_files = agents::QueuedPrompt {
+        attachments: vec!["docs/plan.md".to_owned(), "shot.png".to_owned()],
+        ..queued(agents::QueueState::Waiting, Some(agents::QUEUE_REASON_BUSY))
+    };
+    assert_wire(
+        &with_files,
+        &json!({
+            "id": "q-1", "session": "s-1", "position": 1, "text": "next",
+            "state": "waiting", "reason": "busy", "created_at_ms": 1, "updated_at_ms": 2,
+            "attachments": ["docs/plan.md", "shot.png"]
+        }),
+    );
+    let older: agents::QueuedPrompt = serde_json::from_value(json!({
+        "id": "q-1", "session": "s-1", "position": 1, "text": "next",
+        "state": "waiting", "created_at_ms": 1, "updated_at_ms": 2
+    }))
+    .unwrap();
+    assert!(older.attachments.is_empty());
+    let printed = format!("{with_files:?}");
+    assert!(
+        printed.contains("2 files") && !printed.contains("plan.md"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -1595,6 +1623,29 @@ fn shared_folder_with_lists_the_other_writers_and_is_absent_when_empty() {
     assert!(alone.get("shared_folder_with").is_none(), "{alone}");
     let older: AgentSession = serde_json::from_value(alone).expect("an older record decodes");
     assert!(older.shared_folder_with.is_empty());
+}
+
+#[test]
+fn live_input_is_named_only_when_true_and_an_older_peer_decodes_without_it() {
+    let live = AgentSession {
+        run: RunType::Chat,
+        terminal_id: None,
+        live_input: true,
+        ..live_session()
+    };
+    let value = serde_json::to_value(live.clone()).expect("serializes");
+    assert_eq!(value["live_input"], json!(true));
+    let decoded: AgentSession = serde_json::from_value(value).expect("deserializes");
+    assert_eq!(decoded, live);
+
+    let terminal = serde_json::to_value(live_session()).expect("serializes");
+    assert!(terminal.get("live_input").is_none(), "{terminal}");
+    let older: AgentSession = serde_json::from_value(json!({
+        "id": "s-1", "kind": "claude", "workspace_id": "w-1", "read_only": false, "run": "chat",
+        "created_at_ms": 1, "execution": { "state": "live" }
+    }))
+    .expect("a session from an older peer decodes");
+    assert!(!older.live_input);
 }
 
 #[test]

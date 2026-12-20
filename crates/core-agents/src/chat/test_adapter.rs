@@ -59,6 +59,11 @@ impl ChatAdapter for TestAdapter {
         line_of(&json!({ "type": "user", "text": text }))
     }
 
+    /// The fake agent reads each message as it comes, mid-turn too, as Claude's dialect does.
+    fn live_input(&self) -> bool {
+        true
+    }
+
     fn translate(&mut self, line: &str) -> Vec<JournalOp> {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
             return unreadable();

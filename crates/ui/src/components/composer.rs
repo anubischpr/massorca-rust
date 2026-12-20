@@ -46,6 +46,8 @@ actions!(composer, [OpenModelPicker]);
 
 pub(crate) const KEY_CONTEXT: &str = "Composer";
 const PLACEHOLDER: &str = "Ask anything, @ to mention agents, files, or sessions, / for commands";
+/// The caption under the text while the agent runs and takes messages live (decision 0263).
+pub const LIVE_INPUT_HINT: &str = "The agent gets your message now and keeps working.";
 const MENTION_ARIA_LABEL: &str = "Mention agents, files, or sessions";
 const MENTION_LOADING_LABEL: &str = "Searching workspace files, agents, and sessions…";
 const MENTION_EMPTY_LABEL: &str = "No matching agents, files, or sessions";
@@ -220,6 +222,11 @@ pub struct Composer {
     model_note: Option<SharedString>,
     /// Whether a message sent while the agent runs queues behind its turn.
     queueing_offered: bool,
+    /// Whether a message sent while the agent runs reaches it at once without stopping it (decision 0263): Send keeps
+    /// its look and a caption says so.
+    live_input: bool,
+    /// The text takes the keyboard on the next frame; see [`Self::request_focus`].
+    focus_requested: bool,
     /// Whether typing `/` triggers slash command autocomplete in the mention menu.
     slash_commands_offered: bool,
     primary_focus: FocusHandle,
@@ -317,6 +324,8 @@ impl Composer {
             model_picker_offered: true,
             model_note: None,
             queueing_offered: true,
+            live_input: false,
+            focus_requested: false,
             slash_commands_offered: true,
             primary_focus: cx.focus_handle().tab_stop(true),
             access_focus: cx.focus_handle().tab_stop(true),
@@ -652,6 +661,13 @@ impl Composer {
         }
     }
 
+    /// Gives the text the keyboard when the composer is next drawn, for an owner that has no window at hand (an answer
+    /// that arrives after a service call).
+    pub fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.focus_requested = true;
+        cx.notify();
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.text
             .clone()
@@ -667,6 +683,20 @@ impl Composer {
             self.clear_hint();
         }
         cx.notify();
+    }
+
+    /// Whether a message sent while the agent runs reaches it at once without stopping it (decision 0263). While the
+    /// agent runs, Send stays Send instead of Queue, and a caption under the text says the agent gets the message now.
+    pub fn set_live_input(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live_input != live {
+            self.live_input = live;
+            cx.notify();
+        }
+    }
+
+    /// Whether a message sent while the agent runs reaches it at once.
+    pub fn live_input(&self) -> bool {
+        self.live_input
     }
 
     /// `false` while the host is unreachable: the message stays in the composer.
@@ -825,6 +855,7 @@ impl Composer {
                 && !self.sends_empty,
             composing: area.is_composing(),
             queueing: self.queueing_offered,
+            live_input: self.live_input,
         }
     }
 
@@ -1469,6 +1500,53 @@ mod tests {
         assert_eq!(draft_of(&composer, cx), "hello", "not accepted yet");
         composer.update(cx, |composer, cx| composer.set_draft("", cx));
         assert_eq!(draft_of(&composer, cx), "");
+    }
+
+    #[gpui::test]
+    fn enter_while_a_live_input_agent_runs_sends_and_the_caption_says_it_keeps_working(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_busy(true, cx);
+            composer.set_live_input(true, cx);
+        });
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+        assert!(
+            cx.debug_bounds("composer-hint").is_some(),
+            "the caption shows while the agent runs"
+        );
+        cx.simulate_input("also the docs");
+        assert_eq!(
+            composer.read_with(cx, |composer, cx| composer.primary_action(cx)),
+            PrimaryAction::Send,
+            "Send keeps its look"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            *events.borrow(),
+            vec![ComposerEvent::Send("also the docs".into())]
+        );
+        composer.update(cx, |composer, cx| composer.set_live_input(false, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-hint").is_none(), "gone with it");
+        assert_eq!(
+            composer.read_with(cx, |composer, cx| composer.primary_action(cx)),
+            PrimaryAction::Queue
+        );
+    }
+
+    #[gpui::test]
+    fn a_requested_focus_takes_hold_when_the_composer_is_drawn(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        composer.update(cx, |composer, cx| composer.request_focus(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.simulate_input("typed");
+        assert_eq!(draft_of(&composer, cx), "typed");
     }
 
     #[gpui::test]
