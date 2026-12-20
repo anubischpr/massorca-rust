@@ -2,10 +2,12 @@
 //! a row's number leads back to its prompt's id.
 
 use massorca_protocol::methods::agents::{
-    QUEUE_REASON_ASKING, QUEUE_REASON_BEHIND_FAILED, QUEUE_REASON_PAUSED_RESTARTED,
-    QUEUE_REASON_PAUSED_STOPPED, QueueState, QueuedPrompt,
+    ActivityState, AgentSession, QUEUE_REASON_ASKING, QUEUE_REASON_BEHIND_FAILED,
+    QUEUE_REASON_PAUSED_RESTARTED, QUEUE_REASON_PAUSED_STOPPED, QueueState, QueuedPrompt,
 };
-use massorca_ui::components::queued_message::{QueueStatus, QueuedItem, WaitReason};
+use massorca_protocol::methods::chat::RunType;
+use massorca_protocol::methods::terminals::TerminalState;
+use massorca_ui::components::queued_message::{QueueStatus, QueuedItem, SendNowPath, WaitReason};
 
 /// The failure shown when the service gives none.
 const FAILED_WITHOUT_REASON: &str = "the delivery failed";
@@ -28,6 +30,30 @@ pub fn queued_items(prompts: &[QueuedPrompt]) -> Vec<QueuedItem> {
             status: status(prompt),
         })
         .collect()
+}
+
+/// Whether a message sent to `session` now goes to its agent at once instead of the queue (decision 0263): the service
+/// says the chat run takes a message mid-turn without stopping (`live_input`), and the agent works. Sent then with
+/// `agent.prompt` `force`; while the agent waits for the person it queues as before.
+pub fn sends_live(session: &AgentSession) -> bool {
+    session.live_input
+        && session.run == RunType::Chat
+        && session.execution.state == TerminalState::Live
+        && session
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.state == ActivityState::Working)
+}
+
+/// What Send now does with a queued message of `session` (decision 0263), so the dock asks only when the message will
+/// not reach the agent live, and says what happens: a chat run that takes messages mid-turn gets it at once; another
+/// chat run reads it when its turn ends; a terminal run has it typed in.
+pub fn send_now_path(session: &AgentSession) -> SendNowPath {
+    match session.run {
+        RunType::Chat if session.live_input => SendNowPath::Live,
+        RunType::Chat => SendNowPath::AfterTurn,
+        _ => SendNowPath::Typed,
+    }
 }
 
 /// The id of the prompt drawn as row `row`.
@@ -75,6 +101,52 @@ mod tests {
             reason: reason.map(str::to_owned),
             ..crate::service::fixtures::base_queued_prompt()
         }
+    }
+
+    fn chat(live_input: bool, state: Option<ActivityState>) -> AgentSession {
+        AgentSession {
+            run: RunType::Chat,
+            terminal_id: None,
+            live_input,
+            activity: state.map(|state| massorca_protocol::methods::agents::Activity {
+                state,
+                ..crate::service::fixtures::base_activity()
+            }),
+            ..crate::service::fixtures::agent("s", "w1", 1)
+        }
+    }
+
+    #[test]
+    fn a_message_goes_live_only_to_a_working_chat_that_takes_it() {
+        assert!(sends_live(&chat(true, Some(ActivityState::Working))));
+        assert!(
+            !sends_live(&chat(false, Some(ActivityState::Working))),
+            "a kind without live input queues"
+        );
+        assert!(
+            !sends_live(&chat(true, Some(ActivityState::Waiting))),
+            "waiting for the person queues"
+        );
+        assert!(
+            !sends_live(&chat(true, Some(ActivityState::Idle))),
+            "idle sends as usual"
+        );
+        let terminal = AgentSession {
+            live_input: true,
+            activity: chat(true, Some(ActivityState::Working)).activity,
+            ..crate::service::fixtures::agent("t", "w1", 1)
+        };
+        assert!(!sends_live(&terminal), "a terminal run queues");
+    }
+
+    #[test]
+    fn send_now_asks_unless_the_message_reaches_the_agent_live() {
+        assert_eq!(send_now_path(&chat(true, None)), SendNowPath::Live);
+        assert_eq!(send_now_path(&chat(false, None)), SendNowPath::AfterTurn);
+        assert_eq!(
+            send_now_path(&crate::service::fixtures::agent("t", "w1", 1)),
+            SendNowPath::Typed
+        );
     }
 
     #[test]

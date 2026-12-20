@@ -200,6 +200,10 @@ pub struct QueuedPrompt {
     pub reason: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// The files the prompt names, by their path from the workspace root, as `agent.queue` took them (decision 0172).
+    /// Empty (absent) when it names none, and from an older peer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// Prints every field but the text, which is replaced by its length: a queued prompt is never printed into a log.
@@ -214,6 +218,10 @@ impl std::fmt::Debug for QueuedPrompt {
             .field("reason", &self.reason)
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
+            .field(
+                "attachments",
+                &format_args!("{} files", self.attachments.len()),
+            )
             .finish()
     }
 }
@@ -1344,6 +1352,13 @@ pub struct AgentSession {
     /// shows that another session also writes in the folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_folder_with: Vec<String>,
+    /// Whether a message sent now while a turn runs reaches the agent at once without interrupting its turn
+    /// (capability `agent-live-input/1`, decision 0263): a live chat run whose dialect takes a message mid-turn, while
+    /// no request waits for the person. A client sends such a message with `agent.prompt` `force` instead of queueing
+    /// it. False (absent) for a terminal run, an exited session, a dialect that cannot, while the agent waits, and from
+    /// an older peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_input: bool,
     /// Start options, lineage, branch and preview (decision 0168), flat on the wire.
     #[serde(flatten)]
     pub meta: SessionMeta,

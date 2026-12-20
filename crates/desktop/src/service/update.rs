@@ -1358,6 +1358,7 @@ pub(crate) mod fixtures {
             reason: Some(QUEUE_REASON_BUSY.into()),
             created_at_ms: 1,
             updated_at_ms: 1,
+            attachments: Vec::new(),
         }
     }
 
@@ -1522,6 +1523,7 @@ pub(crate) mod fixtures {
             meta: massorca_protocol::methods::agents::SessionMeta::default(),
             fast: None,
             shared_folder_with: Vec::new(),
+            live_input: false,
         }
     }
 
@@ -1587,6 +1589,7 @@ pub(crate) mod fixtures {
             reason: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            attachments: Vec::new(),
         }
     }
 

@@ -160,3 +160,53 @@ fn a_refused_interrupt_clears_turn_hold_and_releases_waiting_prompts() {
     assert_eq!(sent_after[0]["method"], "turn/start");
     assert_eq!(sent_after[0]["params"]["input"][0]["text"], "follow-up");
 }
+
+#[test]
+fn a_prompt_sent_mid_turn_is_a_turn_start_at_once_and_the_running_turn_goes_on() {
+    let (mut adapter, _) = opened(&[]);
+    assert!(adapter.live_input(), "Codex takes a message mid-turn");
+    let first = lines(&adapter.encode_prompt("go"));
+    feed(
+        &mut adapter,
+        json!({ "id": first[0]["id"], "result": { "turn": { "id": "t1", "status": "inProgress" } } }),
+    );
+    // Mid-turn: written at once as a `turn/start`, which the app-server steers into t1.
+    let steer = lines(&adapter.encode_prompt("also check the docs"));
+    assert_eq!(steer.len(), 1, "written at once, not held");
+    assert_eq!(steer[0]["method"], "turn/start");
+    assert_eq!(steer[0]["params"]["threadId"], "thr-1");
+    // Its answer naming the running turn ends nothing, and t1's items still reach the journal.
+    let answer = feed(
+        &mut adapter,
+        json!({ "id": steer[0]["id"], "result": { "turn": { "id": "t1", "status": "inProgress" } } }),
+    );
+    assert!(answer.is_empty(), "{answer:?}");
+    let item = feed(
+        &mut adapter,
+        notify(
+            "item/started",
+            json!({ "threadId": "thr-1", "turnId": "t1",
+                    "item": { "type": "agentMessage", "id": "m1", "text": "" } }),
+        ),
+    );
+    assert!(
+        !item
+            .iter()
+            .any(|op| matches!(op, JournalOp::EndTurn { .. })),
+        "{item:?}"
+    );
+    let end = feed(
+        &mut adapter,
+        notify(
+            "turn/completed",
+            json!({ "threadId": "thr-1", "turn": { "id": "t1", "status": "completed" } }),
+        ),
+    );
+    assert_eq!(
+        end,
+        [JournalOp::EndTurn {
+            state: TurnState::Completed,
+            outcome: Some(Outcome::Success)
+        }]
+    );
+}

@@ -110,6 +110,9 @@ pub const AUTO_ROUTE: &str = "auto-route/1";
 /// Structured chat sessions (`agent.chat.*`, decision 0101): `agent.chat.start`, the transcript stream, history paging,
 /// approvals and interrupt, and `chat` on `agent.kinds`. Not offered until the service runs chat sessions.
 pub const AGENT_CHAT: &str = "agent-chat/1";
+/// `live_input` on a session view (decision 0263): whether a message sent while a chat turn runs reaches the agent at
+/// once, as a forced `agent.prompt`, without interrupting the turn. A service without it never sets the field.
+pub const AGENT_LIVE_INPUT: &str = "agent-live-input/1";
 /// Import source detection (decision 0097): `agent.accounts.import_candidates`, and `agent.accounts.import` without
 /// `from`, which copies each declared file from where the kind's CLI keeps it.
 pub const AGENT_IMPORT_DETECT: &str = "agent-import-detect/1";

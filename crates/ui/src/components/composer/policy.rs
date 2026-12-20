@@ -580,6 +580,9 @@ pub struct Situation {
     pub composing: bool,
     /// A message sent while the agent runs queues behind its turn; otherwise the button stops the run.
     pub queueing: bool,
+    /// A message sent while the agent runs reaches it at once without stopping its turn (decision 0263): it is sent,
+    /// not queued.
+    pub live_input: bool,
 }
 
 /// What the primary button in the bottom row does.
@@ -594,10 +597,12 @@ pub enum PrimaryAction {
 }
 
 /// The primary button: Stop when there is nothing to send and the agent runs, or while it runs
-/// when the composer cannot queue; otherwise Send, or Queue while the agent runs. Send is disabled
-/// while the host is unreachable (the message stays in the composer and is not queued).
+/// when the composer can neither queue nor send live; otherwise Send, or Queue while the agent runs
+/// unless the message reaches it live. Send is disabled while the host is unreachable (the message
+/// stays in the composer and is not queued).
 pub fn primary_action(situation: Situation) -> PrimaryAction {
-    if situation.agent_busy && (situation.text_empty || !situation.queueing) {
+    let takes_input = situation.queueing || situation.live_input;
+    if situation.agent_busy && (situation.text_empty || !takes_input) {
         return PrimaryAction::Stop;
     }
     if situation.text_empty {
@@ -606,7 +611,7 @@ pub fn primary_action(situation: Situation) -> PrimaryAction {
     if situation.disabled || !situation.host_confirmed {
         return PrimaryAction::Disabled;
     }
-    if situation.agent_busy {
+    if situation.agent_busy && !situation.live_input {
         PrimaryAction::Queue
     } else {
         PrimaryAction::Send
@@ -725,6 +730,7 @@ mod tests {
             text_empty,
             composing: false,
             queueing: true,
+            live_input: false,
         }
     }
 
@@ -794,6 +800,31 @@ mod tests {
             enter_action(at(false, true, false), true, true),
             EnterAction::Send
         );
+    }
+
+    #[test]
+    fn a_message_for_a_live_input_agent_is_sent_while_it_runs_not_queued() {
+        let live = |text_empty| Situation {
+            live_input: true,
+            ..at(true, true, text_empty)
+        };
+        assert_eq!(primary_action(live(false)), PrimaryAction::Send);
+        assert_eq!(enter_action(live(false), false, false), EnterAction::Send);
+        assert_eq!(
+            primary_action(live(true)),
+            PrimaryAction::Stop,
+            "nothing typed still offers Stop"
+        );
+        let without_queue = Situation {
+            queueing: false,
+            ..live(false)
+        };
+        assert_eq!(primary_action(without_queue), PrimaryAction::Send);
+        let unreachable = Situation {
+            host_confirmed: false,
+            ..live(false)
+        };
+        assert_eq!(primary_action(unreachable), PrimaryAction::Disabled);
     }
 
     #[test]

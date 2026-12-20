@@ -116,6 +116,13 @@ pub trait ChatAdapter: Send {
         false
     }
 
+    /// Whether a message sent while a turn runs goes to the CLI at once and leaves the running turn going (decision
+    /// 0263): the CLI folds it into that turn or runs it next, and nothing is stopped. False by default, and for a
+    /// dialect whose adapter holds a mid-turn message itself until the turn ends: its messages wait in MassOrca's queue.
+    fn live_input(&self) -> bool {
+        false
+    }
+
     /// What one line of standard output (without its line ending) means for the journal. A line the adapter cannot read
     /// should become a `notice`, never an error.
     fn translate(&mut self, line: &str) -> Vec<JournalOp>;

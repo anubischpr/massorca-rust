@@ -81,6 +81,9 @@ pub(crate) struct ChatRun {
     mention: Option<String>,
     /// Mode held before an in-flight live switch, restored if the CLI refuses the switch.
     previous_mode: Mutex<Option<RunMode>>,
+    /// Whether the run's dialect takes a message mid-turn without stopping the turn (decision 0263), read from its
+    /// adapter when the run starts.
+    pub(crate) live_input: bool,
 }
 
 impl ChatRun {
@@ -357,10 +360,12 @@ impl Agents {
             &crate::paths::run_dir(self.profile_dir(), session),
             &token,
         );
+        let live_input = adapter.live_input();
         let run = Arc::new(ChatRun {
             run_id,
             token,
             pipe,
+            live_input,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -1794,10 +1799,12 @@ impl Agents {
             remove_env: Vec::new(),
         };
         let pipe = pipe::spawn(&spec, on_line, on_exit).expect("test chat pipe spawns");
+        let live_input = adapter.live_input();
         let run = Arc::new(ChatRun {
             run_id,
             token: "test-token".to_owned(),
             pipe,
+            live_input,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -2854,6 +2861,188 @@ mod tests {
         assert_eq!(err.code, codes::REQUEST_INVALID_PARAMS);
 
         agents.stop_chat_run(&session_id, true);
+    }
+
+    #[test]
+    fn a_forced_prompt_mid_turn_on_a_live_input_dialect_is_written_at_once_and_the_turn_goes_on() {
+        use std::sync::{Arc, Mutex};
+
+        use massorca_protocol::codes;
+        use massorca_protocol::methods::agents::ActivityState;
+        use massorca_protocol::methods::chat::{ChatHistoryParams, TurnState};
+
+        struct RecordingAdapter {
+            live: bool,
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for RecordingAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!(
+                    "{text}
+"
+                )
+                .into_bytes()
+            }
+
+            fn live_input(&self) -> bool {
+                self.live
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let start = |live: bool, encoded: &Arc<Mutex<Vec<String>>>| {
+            let (program, args) = if cfg!(windows) {
+                (
+                    std::path::PathBuf::from("cmd.exe"),
+                    vec!["/C".to_owned(), "more".to_owned()],
+                )
+            } else {
+                (std::path::PathBuf::from("/bin/cat"), Vec::new())
+            };
+            let session_id = new_id();
+            let row = AgentSessionRow {
+                id: session_id.clone(),
+                kind: "claude".to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            };
+            let run = agents.spawn_test_chat_run(
+                &session_id,
+                program,
+                args,
+                std::path::PathBuf::from(&workspace_path),
+                Box::new(RecordingAdapter {
+                    live,
+                    encoded: Arc::clone(encoded),
+                }),
+            );
+            agents
+                .store()
+                .insert_agent_session_started(
+                    &row,
+                    &massorca_core_store::SessionOrigin::default(),
+                    Some(&run.run_id),
+                    false,
+                )
+                .unwrap();
+            agents.begin_chat(&session_id, &run, None, None).unwrap();
+            session_id
+        };
+
+        let encoded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let live = start(true, &encoded);
+        agents.prompt(&live, "first", false).unwrap();
+        let working = agents.show(&live).unwrap();
+        assert_eq!(
+            working.activity.as_ref().map(|activity| activity.state),
+            Some(ActivityState::Working)
+        );
+        assert!(working.live_input, "a live-input dialect says so mid-turn");
+        // Unforced, the busy gate still refuses it: a client forces it because the session says live_input.
+        assert_eq!(
+            agents.prompt(&live, "second", false).unwrap_err().code,
+            codes::AGENT_BUSY
+        );
+        agents.prompt(&live, "second", true).unwrap();
+        assert_eq!(
+            *encoded.lock().unwrap(),
+            vec!["first".to_owned(), "second".to_owned()],
+            "the forced prompt is written at once"
+        );
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: live.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        let users: Vec<&str> = history
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["first", "second"], "shown at once");
+        let turns: Vec<TurnState> = history
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                ChatItemBody::Turn(turn) => Some(turn.state),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !turns.is_empty() && turns.iter().all(|state| *state == TurnState::Running),
+            "the running turn is not ended: {turns:?}"
+        );
+        let still = agents.show(&live).unwrap();
+        assert_eq!(
+            still.activity.as_ref().map(|activity| activity.state),
+            Some(ActivityState::Working)
+        );
+        assert!(still.live_input);
+
+        let held = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queued = start(false, &held);
+        agents.prompt(&queued, "first", false).unwrap();
+        assert!(
+            !agents.show(&queued).unwrap().live_input,
+            "a dialect that holds mid-turn messages keeps them on the queue"
+        );
+
+        agents.stop_chat_run(&live, true);
+        agents.stop_chat_run(&queued, true);
     }
 
     #[test]

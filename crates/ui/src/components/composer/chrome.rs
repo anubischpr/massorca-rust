@@ -18,7 +18,7 @@ use super::policy::{
 };
 use super::{
     AccessMode, Attachment, AttachmentPreview, Composer, ComposerEvent, KEY_CONTEXT,
-    OpenModelPicker,
+    LIVE_INPUT_HINT, OpenModelPicker,
 };
 use crate::components::agent_icon::{AgentIcon, AgentIconSize};
 use crate::components::badge::{Badge, BadgeTone};
@@ -1356,21 +1356,36 @@ impl Composer {
             .map(|reason| error_row(&composer, reason, action.as_ref(), cx).into_any_element())
     }
 
-    /// The hint under the text while Escape is armed.
+    /// The hint under the text: while Escape is armed, how to stop; else, while the agent runs and takes messages
+    /// live, that a message sent now reaches it without stopping it (decision 0263).
     fn hint_line(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let p = cx.theme().palette;
-        self.hint_shown.then(|| {
+        let text = if self.hint_shown {
+            "Press Escape again to stop"
+        } else if self.agent_busy && self.live_input {
+            LIVE_INPUT_HINT
+        } else {
+            return None;
+        };
+        Some(
             div()
+                .debug_selector(|| "composer-hint".to_owned())
                 .text_style(TYPE_BODY_SM)
                 .text_color(p.text.secondary)
-                .child("Press Escape again to stop")
-                .into_any_element()
-        })
+                .child(text)
+                .into_any_element(),
+        )
     }
 }
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_requested) {
+            let text = self.text.clone();
+            window.on_next_frame(move |window, cx| {
+                text.update(cx, |area, cx| area.focus(window, cx));
+            });
+        }
         let theme = *cx.theme();
         let p = theme.palette;
         let situation = self.situation(cx);

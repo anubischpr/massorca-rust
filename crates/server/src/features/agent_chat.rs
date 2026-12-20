@@ -72,6 +72,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_CHAT, Owner::Core)?,
+        // `live_input` on session views (decision 0263).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_LIVE_INPUT, Owner::Core)?,
     ])
 }
 
