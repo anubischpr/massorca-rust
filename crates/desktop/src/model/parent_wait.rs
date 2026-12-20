@@ -23,6 +23,8 @@ pub fn child_wait(sessions: &[AgentSession], parent: &AgentSession) -> Option<Ch
         .iter()
         .filter(|session| session.parent_id.as_deref() == Some(parent.id.as_str()))
         .filter(|session| !session.read_only && session.workspace_id == parent.workspace_id)
+        // A hidden worker or side question is not a child the strip can open; the Session summary shows workers.
+        .filter(|session| !session.unlisted)
         .filter(|session| !matches!(session_state(session), AgentState::Done | AgentState::Error))
         .min_by_key(|session| session.created_at_ms)
         .map(|session| ChildWait {
@@ -90,6 +92,14 @@ mod tests {
         });
         let sessions = [parent.clone(), reader, own_worktree, finished];
         assert_eq!(child_wait(&sessions, &parent), None);
+    }
+
+    #[test]
+    fn an_unlisted_child_in_the_parent_worktree_leaves_the_parent_free() {
+        let parent = agent("p", "w1", 10);
+        let mut worker = child_of("p", "u", "w1", 20);
+        worker.unlisted = true;
+        assert_eq!(child_wait(&[parent.clone(), worker], &parent), None);
     }
 
     #[test]

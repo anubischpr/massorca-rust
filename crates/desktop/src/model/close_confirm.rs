@@ -52,9 +52,11 @@ pub fn plan_close(
 }
 
 /// What closing now would put at stake, or None when no session is running or waiting and the window closes at once.
+/// Unlisted sessions (hidden workers, side questions) are not counted: the confirm names the sessions the person sees.
 pub fn close_check(sessions: &[AgentSession]) -> Option<CloseRisk> {
     let running_sessions = sessions
         .iter()
+        .filter(|session| !session.unlisted)
         .filter(|session| {
             matches!(
                 session_state(session),
@@ -100,6 +102,27 @@ mod tests {
         ];
         assert_eq!(close_check(&sessions), None);
         assert_eq!(close_check(&[]), None);
+    }
+
+    #[test]
+    fn unlisted_running_sessions_are_not_counted() {
+        let mut worker = reporting("worker", ActivityState::Working, None);
+        worker.parent_id = Some("a".into());
+        worker.unlisted = true;
+        let mut side_question = reporting("sq", ActivityState::Waiting, None);
+        side_question.unlisted = true;
+        side_question.side_question_of = Some("a".into());
+        assert_eq!(close_check(&[worker.clone(), side_question.clone()]), None);
+        assert_eq!(
+            close_check(&[
+                reporting("a", ActivityState::Working, None),
+                worker,
+                side_question
+            ]),
+            Some(CloseRisk {
+                running_sessions: 1
+            })
+        );
     }
 
     #[test]

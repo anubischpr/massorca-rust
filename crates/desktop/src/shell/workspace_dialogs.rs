@@ -1684,7 +1684,9 @@ fn count_descendant_sessions(
     let mut any_running = false;
     while let Some(parent_id) = queue.pop_front() {
         for candidate in agents {
+            // Unlisted descendants (hidden workers, side questions) are not counted, as the Sidebar does not list them.
             if candidate.parent_id.as_deref() == Some(parent_id)
+                && !candidate.unlisted
                 && visited.insert(candidate.id.as_str())
             {
                 count += 1;
@@ -1696,4 +1698,30 @@ fn count_descendant_sessions(
         }
     }
     (count, any_running)
+}
+
+#[cfg(test)]
+mod descendant_tests {
+    use massorca_protocol::methods::terminals::TerminalState;
+
+    use super::count_descendant_sessions;
+    use crate::service::fixtures::agent;
+
+    #[test]
+    fn unlisted_descendants_are_not_counted_nor_make_the_session_running() {
+        let root = agent("root", "w1", 10);
+        let mut listed = agent("listed", "w1", 20);
+        listed.parent_id = Some("root".into());
+        listed.execution.state = TerminalState::Exited;
+        let mut worker = agent("worker", "w2", 30);
+        worker.parent_id = Some("root".into());
+        worker.unlisted = true;
+        let mut nested_worker = agent("nested", "w3", 40);
+        nested_worker.parent_id = Some("listed".into());
+        nested_worker.unlisted = true;
+        assert_eq!(
+            count_descendant_sessions(&[root, listed, worker, nested_worker], "root"),
+            (1, false)
+        );
+    }
 }

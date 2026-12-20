@@ -284,10 +284,11 @@ fn placeholder_rows(state: &StoreState, keep: impl Fn(&Workspace) -> bool) -> Ve
         .collect()
 }
 
-/// Counts active Workspaces vs background Bot Teams / team-room sessions for the status bar.
+/// Counts active Workspaces vs background Bot Teams / team-room sessions for the status bar. Unlisted sessions (hidden
+/// workers, side questions) are not counted: the status bar counts the sessions the Sidebar lists.
 pub fn agent_run_breakdown(state: &StoreState) -> AgentRunBreakdown {
     let mut breakdown = AgentRunBreakdown::default();
-    for session in &state.agents {
+    for session in state.agents.iter().filter(|session| !session.unlisted) {
         let state_of = session_state(session);
         let is_team = is_bot_teams_session(state, session);
         match (is_team, state_of) {
@@ -1145,6 +1146,51 @@ mod tests {
             snapshot.projects[0].hosts[0].reach,
             HostReach::Unreachable { minutes: 5 }
         ));
+    }
+
+    #[test]
+    fn unlisted_workers_and_side_questions_stay_out_of_the_status_bar_counts() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        state.apply(StoreUpdate::Connection(connected()), now);
+        let working = Activity {
+            state: ActivityState::Working,
+            outcome: None,
+            ..crate::service::fixtures::base_activity()
+        };
+        let waiting = Activity {
+            state: ActivityState::Waiting,
+            outcome: None,
+            ..crate::service::fixtures::base_activity()
+        };
+        let mut lead = agent("lead", "w1", 10);
+        lead.activity = Some(working.clone());
+        let mut worker = agent("worker", "w2", 20);
+        worker.parent_id = Some("lead".into());
+        worker.unlisted = true;
+        worker.activity = Some(working);
+        let mut side_question = agent("sq", "w1", 30);
+        side_question.parent_id = Some("lead".into());
+        side_question.unlisted = true;
+        side_question.side_question_of = Some("lead".into());
+        side_question.activity = Some(waiting);
+        state.apply(
+            StoreUpdate::AgentsResync(vec![lead, worker, side_question]),
+            now,
+        );
+
+        assert_eq!(
+            agent_run_breakdown(&state),
+            AgentRunBreakdown {
+                workspaces_waiting: 0,
+                workspaces_running: 1,
+                bot_teams_waiting: 0,
+                bot_teams_running: 0,
+            }
+        );
+        let snapshot = service_snapshot(&state, now);
+        assert_eq!(snapshot.status.running, 1);
+        assert_eq!(snapshot.status.waiting, 0);
     }
 
     #[test]
