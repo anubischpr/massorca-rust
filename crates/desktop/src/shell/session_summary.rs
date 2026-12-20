@@ -4345,8 +4345,13 @@ mod tests {
                 },
             ],
         };
+        // The session's own list wins over an active mission's tasks: the Swarm tab already shows those.
+        let own =
+            resolve_session_checklist(Some(&active_swarm), &items).expect("the session's list");
+        assert_eq!(own.tasks[0].content, "Audit");
+        // The mission's tasks stand in only while the session has no list of its own.
         let from_swarm =
-            resolve_session_checklist(Some(&active_swarm), &items).expect("active swarm tasks");
+            resolve_session_checklist(Some(&active_swarm), &[]).expect("active swarm tasks");
         assert_eq!(from_swarm.tasks.len(), 2);
         assert_eq!(from_swarm.tasks[0].content, "First");
         assert_eq!(from_swarm.tasks[0].status, TaskStatus::Completed);

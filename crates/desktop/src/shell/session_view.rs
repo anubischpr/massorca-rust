@@ -281,6 +281,8 @@ pub(super) struct SessionFrame {
     pub teamwork_link: Option<SessionTeamworkLink>,
     /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
     pub task_list: Option<TaskListData>,
+    /// The agent is at work: a task in progress turns a spinner in the task list.
+    pub working: bool,
     /// Agent descriptions `(kind_id, description)` passed through to inline mention pills.
     pub agent_descriptions: Vec<(String, String)>,
     /// Per-window quote and side-question state bound via `window.use_keyed_state` in `session_page`.
@@ -683,6 +685,7 @@ impl RenderOnce for SessionPageView {
                             .mx_auto()
                             .child(
                                 TaskList::new(task_list_id, Rc::new(list))
+                                    .working(frame.working)
                                     .presentation(TaskListPresentation::Composer),
                             ),
                     )
@@ -1126,6 +1129,7 @@ impl Shell {
             swarm_link,
             teamwork_link,
             task_list,
+            working: session_working,
             agent_descriptions: kinds
                 .iter()
                 .filter_map(|kind| {
