@@ -605,3 +605,190 @@ fn resume_in_an_ended_terminal_session_still_sizes_its_terminal(cx: &mut TestApp
     let (cols, rows) = grid.expect("Resume asks the service for a new run");
     assert!(cols.is_some() && rows.is_some());
 }
+
+/// The chat session `s1` while its agent works, of a kind whose run takes messages mid-turn (decision 0263).
+fn working_live_chat() -> AgentSession {
+    AgentSession {
+        live_input: true,
+        ..working_chat()
+    }
+}
+
+fn empty_queue() -> Option<Vec<AgentQueueList>> {
+    Some(vec![AgentQueueList {
+        ..crate::service::fixtures::base_agent_queue_list()
+    }])
+}
+
+/// The prompt and queue calls the shell sent since the last look, in order.
+fn prompt_and_queue_calls(script: &mut Script) -> Vec<Command> {
+    let mut calls = Vec::new();
+    while let Some(command) = script.next() {
+        if matches!(
+            command,
+            Command::AgentPrompt { .. } | Command::AgentQueue(QueueCommand::Add { .. })
+        ) {
+            calls.push(command);
+        }
+    }
+    calls
+}
+
+#[gpui::test]
+fn while_a_live_input_turn_runs_send_forces_the_prompt_in_and_queues_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = queue_rig(
+        cx,
+        vec![kind(false)],
+        vec![working_live_chat()],
+        empty_queue(),
+    );
+    draw(cx);
+    let composer = composer_of(&rig, cx);
+    composer.update(cx, |composer, cx| composer.set_draft("and the docs", cx));
+    assert!(composer.read_with(cx, |composer, _| composer.live_input()));
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.primary_action(cx)),
+        massorca_ui::components::composer::policy::PrimaryAction::Send,
+        "Send keeps its look while the agent works"
+    );
+
+    emit(&rig, cx, "and the docs", ComposerEvent::Send);
+
+    let mut calls = prompt_and_queue_calls(&mut rig.script);
+    assert_eq!(calls.len(), 1, "one call, and no agent.queue");
+    let Some(Command::AgentPrompt { params, reply }) = calls.pop() else {
+        panic!("the text goes out as agent.prompt");
+    };
+    assert_eq!(
+        (params.session.as_str(), params.text.as_str(), params.force),
+        ("s1", "and the docs", true)
+    );
+    reply
+        .send(Ok(PromptReceipt {
+            ..crate::service::fixtures::base_prompt_receipt()
+        }))
+        .expect("the shell waits for the receipt");
+    cx.run_until_parked();
+    assert!(prompt_and_queue_calls(&mut rig.script).is_empty());
+    assert_eq!(
+        draft_of(&composer_of(&rig, cx), cx),
+        "",
+        "accepted: cleared"
+    );
+}
+
+#[gpui::test]
+fn without_live_input_a_working_chat_still_queues(cx: &mut TestAppContext) {
+    let (rig, cx) = queue_rig(cx, vec![kind(false)], vec![working_chat()], empty_queue());
+    draw(cx);
+    let composer = composer_of(&rig, cx);
+    composer.update(cx, |composer, cx| composer.set_draft("and the docs", cx));
+    assert!(!composer.read_with(cx, |composer, _| composer.live_input()));
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.primary_action(cx)),
+        massorca_ui::components::composer::policy::PrimaryAction::Queue
+    );
+}
+
+#[gpui::test]
+fn a_live_send_refused_as_busy_queues_the_same_draft(cx: &mut TestAppContext) {
+    let (mut rig, cx) = queue_rig(
+        cx,
+        vec![kind(false)],
+        vec![working_live_chat()],
+        empty_queue(),
+    );
+    draw(cx);
+
+    emit(&rig, cx, "and the docs", ComposerEvent::Send);
+
+    let Some(Command::AgentPrompt { params, reply }) =
+        prompt_and_queue_calls(&mut rig.script).pop()
+    else {
+        panic!("the text goes out as agent.prompt");
+    };
+    assert!(params.force);
+    reply
+        .send(Err(Refusal::Failed {
+            code: massorca_protocol::codes::AGENT_BUSY.to_owned(),
+            message: "session s1 is sending a queued prompt".to_owned(),
+        }))
+        .expect("the shell waits for the receipt");
+    cx.run_until_parked();
+
+    let mut calls = prompt_and_queue_calls(&mut rig.script);
+    let Some(Command::AgentQueue(QueueCommand::Add { params, reply })) = calls.pop() else {
+        panic!("the refused draft is queued");
+    };
+    assert_eq!(
+        (params.session.as_str(), params.text.as_str()),
+        ("s1", "and the docs")
+    );
+    assert_eq!(
+        draft_of(&composer_of(&rig, cx), cx),
+        "and the docs",
+        "kept until the queue takes it"
+    );
+    reply
+        .send(Ok(crate::service::fixtures::queued("q1", "s1", 1)))
+        .expect("the shell waits for the answer");
+    cx.run_until_parked();
+    assert_eq!(draft_of(&composer_of(&rig, cx), cx), "", "queued: cleared");
+}
+
+#[gpui::test]
+fn send_now_needs_no_question_for_a_live_input_chat_and_asks_otherwise(cx: &mut TestAppContext) {
+    use massorca_ui::components::queued_message::SendNowPath;
+
+    let (mut rig, cx) = queue_rig(
+        cx,
+        vec![kind(false)],
+        vec![working_live_chat()],
+        Some(vec![AgentQueueList {
+            items: vec![crate::service::fixtures::queued("q1", "s1", 1)],
+            ..crate::service::fixtures::base_agent_queue_list()
+        }]),
+    );
+    draw(cx);
+    let dock = rig
+        .shell
+        .read_with(cx, |shell, _| shell.session_composers["s1"].dock.clone());
+    assert_eq!(
+        dock.read_with(cx, |dock, _| dock.send_now_path()),
+        SendNowPath::Live
+    );
+    dock.update(cx, |dock, cx| {
+        dock.request_send_now(crate::model::agent_queue::row_id("q1"), cx);
+    });
+    cx.run_until_parked();
+    let mut sent = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentQueue(QueueCommand::SendNow { id, .. }) = command {
+            sent = Some(id);
+        }
+    }
+    assert_eq!(sent.as_deref(), Some("q1"), "sent at once, no question");
+
+    // A chat whose kind cannot take a message mid-turn asks first, saying it is read when the turn ends.
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(working_chat())))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        dock.read_with(cx, |dock, _| dock.send_now_path()),
+        SendNowPath::AfterTurn
+    );
+    dock.update(cx, |dock, cx| {
+        dock.request_send_now(crate::model::agent_queue::row_id("q1"), cx);
+    });
+    cx.run_until_parked();
+    while let Some(command) = rig.script.next() {
+        assert!(
+            !matches!(command, Command::AgentQueue(QueueCommand::SendNow { .. })),
+            "the first click only asks"
+        );
+    }
+}
