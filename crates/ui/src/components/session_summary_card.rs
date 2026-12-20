@@ -5,7 +5,9 @@
 
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
-use crate::components::delegation_tree::{DelegationNode, DelegationTree, TreeAction, TreeVariant};
+use crate::components::delegation_tree::{
+    DelegationNode, DelegationTree, TreeAction, TreeVariant, counts,
+};
 use crate::components::diff_view::file_icon;
 use crate::components::plan_view::{Plan, PlanAction, PlanVariant, PlanView, StepStatus};
 use crate::components::switch::ease;
@@ -277,13 +279,10 @@ impl SessionSummary {
             CardKind::Results => self
                 .has(kind)
                 .then(|| format!("{} reported", self.results.len())),
+            // Every node counts, the workers under a child too, so a folded card still shows the work going on.
             CardKind::ChildSessions => self.has(kind).then(|| {
-                let working = self
-                    .child_sessions
-                    .iter()
-                    .filter(|node| node.state == AgentState::Running)
-                    .count();
-                format!("{} · {working} working", self.child_sessions.len())
+                let totals = counts(&self.child_sessions);
+                format!("{} · {} working", totals.agents, totals.running)
             }),
             CardKind::Subagents => self.has(kind).then(|| {
                 let running = self
@@ -1378,6 +1377,22 @@ mod tests {
             s.value(CardKind::ChildSessions).as_deref(),
             Some("3 · 1 working")
         );
+        let mut nested = s.clone();
+        nested.child_sessions[1].children = vec![
+            DelegationNode {
+                worker: true,
+                ..node("w1", AgentState::Running)
+            },
+            DelegationNode {
+                worker: true,
+                ..node("w2", AgentState::Running)
+            },
+        ];
+        assert_eq!(
+            nested.value(CardKind::ChildSessions).as_deref(),
+            Some("5 · 3 working"),
+            "workers under a child count in the header"
+        );
         assert_eq!(
             s.value(CardKind::BackgroundTasks).as_deref(),
             Some("1 running")
@@ -1789,5 +1804,79 @@ mod tests {
 
         assert!(cx.debug_bounds("summary-checklist-0").is_some());
         assert!(cx.debug_bounds("summary-checklist-1").is_some());
+    }
+
+    #[gpui::test]
+    fn finished_workers_fold_behind_a_count_that_opens_them_and_worker_rows_do_not_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        struct ChildHarness {
+            summary: Rc<SessionSummary>,
+            actions: Rc<RefCell<Vec<SummaryAction>>>,
+        }
+
+        impl gpui::Render for ChildHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div().w(px(320.)).child(
+                    SessionSummaryCard::new(CardKind::ChildSessions, self.summary.clone())
+                        .on_action(move |action, _, _| {
+                            actions.borrow_mut().push(action);
+                        }),
+                )
+            }
+        }
+
+        let worker = |id: &str, state| DelegationNode {
+            worker: true,
+            navigable: false,
+            ..DelegationNode::new(
+                id,
+                crate::components::agent_icon::AgentKind::Claude,
+                state,
+                id,
+            )
+        };
+        let mut child_sessions = vec![worker("w-run", AgentState::Running)];
+        child_sessions.extend((0..8).map(|i| worker(&format!("w-done-{i}"), AgentState::Done)));
+        let summary = Rc::new(SessionSummary {
+            child_sessions,
+            ..SessionSummary::default()
+        });
+        let actions: Rc<RefCell<Vec<SummaryAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = actions.clone();
+        let (_view, cx) = cx.add_window_view(|_, _| ChildHarness {
+            summary,
+            actions: recorded,
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tree-node-w-run").is_some());
+        assert!(cx.debug_bounds("tree-node-w-done-0").is_none());
+        assert!(cx.debug_bounds("tree-node-w-done-4").is_none());
+        assert!(cx.debug_bounds("tree-node-w-done-5").is_some());
+        assert!(cx.debug_bounds("tree-node-w-done-7").is_some());
+
+        let run_row = cx
+            .debug_bounds("tree-node-w-run")
+            .expect("running worker row")
+            .center();
+        cx.simulate_click(run_row, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            actions.borrow().is_empty(),
+            "a worker row that cannot open sends nothing"
+        );
+
+        let more = cx
+            .debug_bounds("tree-finished-more")
+            .expect("+N finished row")
+            .center();
+        cx.simulate_click(more, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tree-node-w-done-0").is_some());
+        assert!(cx.debug_bounds("tree-finished-more").is_none());
     }
 }

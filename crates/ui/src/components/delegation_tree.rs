@@ -18,7 +18,7 @@ use crate::tokens::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, App, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, RenderOnce, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Window, div, px,
 };
@@ -33,6 +33,12 @@ pub const CHILD_SHOWN: usize = 8;
 
 /// The depth shown by default; the rows below it show "+N deeper" (D-ST-02).
 pub const DEPTH_LIMIT: usize = 3;
+
+/// Finished workers one parent lists before the older ones fold behind "+N finished".
+pub const FINISHED_WORKER_LIMIT: usize = 6;
+
+/// Finished workers that stay in view, the most recent ones, once the others fold.
+pub const FINISHED_WORKERS_SHOWN: usize = 3;
 
 /// Horizontal step per depth: a child's icon sits under the first letter of its parent's title,
 /// so the step is the parent's icon and the gap after it.
@@ -98,6 +104,11 @@ pub struct DelegationNode {
     pub commits_ready: u32,
     /// How this node's children run; `None` when the order does not matter.
     pub run: Option<RunOrder>,
+    /// A hidden worker the session started (a swarm worker, a verifier, an unlisted child). Once more than
+    /// [`FINISHED_WORKER_LIMIT`] of a parent's workers are done, the older finished ones fold behind "+N finished".
+    pub worker: bool,
+    /// Whether the row opens the session. A row that cannot open has no pointer, no Open and sends no Select.
+    pub navigable: bool,
     pub children: Vec<DelegationNode>,
 }
 
@@ -127,8 +138,15 @@ impl DelegationNode {
             host: None,
             commits_ready: 0,
             run: None,
+            worker: false,
+            navigable: true,
             children: Vec::new(),
         }
+    }
+
+    /// Whether the node is a worker that has finished, the kind that folds behind "+N finished".
+    pub fn finished_worker(&self) -> bool {
+        self.worker && self.state == AgentState::Done
     }
 
     /// The row's status word (DelegationTree.md Copy): an idle child has not started yet, and an
@@ -266,6 +284,12 @@ pub enum Row {
         depth: usize,
         hidden: usize,
     },
+    /// The older finished workers under the node at `path` (the roots when `path` is empty): "+N finished".
+    FinishedMore {
+        path: Vec<usize>,
+        depth: usize,
+        hidden: usize,
+    },
 }
 
 impl Row {
@@ -274,7 +298,8 @@ impl Row {
             Self::Node { depth, .. }
             | Self::Caption { depth, .. }
             | Self::Deeper { depth, .. }
-            | Self::ShowMore { depth, .. } => *depth,
+            | Self::ShowMore { depth, .. }
+            | Self::FinishedMore { depth, .. } => *depth,
         }
     }
 }
@@ -283,6 +308,7 @@ impl Row {
 struct Ctx<'a> {
     collapsed: &'a HashSet<SharedString>,
     shown_all: &'a HashSet<SharedString>,
+    finished_open: &'a HashSet<SharedString>,
     depth_limit: usize,
 }
 
@@ -294,25 +320,78 @@ pub fn rows(
     shown_all: &HashSet<SharedString>,
     depth_limit: usize,
 ) -> Vec<Row> {
+    rows_with_finished(roots, collapsed, shown_all, &HashSet::new(), depth_limit)
+}
+
+/// The visible rows as [`rows`] gives them, where the older finished workers of a parent fold behind
+/// "+N finished" unless the parent's id (the empty id for the roots, see [`finished_key`]) is in `finished_open`.
+pub fn rows_with_finished(
+    roots: &[DelegationNode],
+    collapsed: &HashSet<SharedString>,
+    shown_all: &HashSet<SharedString>,
+    finished_open: &HashSet<SharedString>,
+    depth_limit: usize,
+) -> Vec<Row> {
     let ctx = Ctx {
         collapsed,
         shown_all,
+        finished_open,
         depth_limit,
     };
     let mut out = Vec::new();
-    push_rows(roots, &mut Vec::new(), 0, false, &ctx, &mut out);
+    let (shown, hidden) = unfolded(roots, &SharedString::default(), &ctx);
+    push_rows(roots, &shown, &mut Vec::new(), 0, false, &ctx, &mut out);
+    if hidden > 0 {
+        out.push(Row::FinishedMore {
+            path: Vec::new(),
+            depth: 0,
+            hidden,
+        });
+    }
     out
+}
+
+/// The key a "+N finished" row opens: the id of the parent at `path`, or the empty id for the roots.
+pub fn finished_key(roots: &[DelegationNode], path: &[usize]) -> SharedString {
+    if path.is_empty() {
+        return SharedString::default();
+    }
+    node_at(roots, path)
+        .map(|node| node.id.clone())
+        .unwrap_or_default()
+}
+
+/// The indexes of `nodes` that show, and how many finished workers fold: when more than
+/// [`FINISHED_WORKER_LIMIT`] workers are done, all but the last [`FINISHED_WORKERS_SHOWN`] of them fold
+/// unless `key` is open.
+fn unfolded(nodes: &[DelegationNode], key: &SharedString, ctx: &Ctx<'_>) -> (Vec<usize>, usize) {
+    let finished: Vec<usize> = (0..nodes.len())
+        .filter(|index| nodes[*index].finished_worker())
+        .collect();
+    if finished.len() <= FINISHED_WORKER_LIMIT || ctx.finished_open.contains(key) {
+        return ((0..nodes.len()).collect(), 0);
+    }
+    let folded: HashSet<usize> = finished[..finished.len() - FINISHED_WORKERS_SHOWN]
+        .iter()
+        .copied()
+        .collect();
+    let shown = (0..nodes.len())
+        .filter(|index| !folded.contains(index))
+        .collect();
+    (shown, folded.len())
 }
 
 fn push_rows(
     nodes: &[DelegationNode],
+    indexes: &[usize],
     prefix: &mut Vec<usize>,
     depth: usize,
     sequence: bool,
     ctx: &Ctx<'_>,
     out: &mut Vec<Row>,
 ) {
-    for (index, node) in nodes.iter().enumerate() {
+    for &index in indexes {
+        let node = &nodes[index];
         prefix.push(index);
         let has_children = !node.children.is_empty();
         let open = has_children && !ctx.collapsed.contains(&node.id);
@@ -351,8 +430,9 @@ fn push_children(
             run,
         });
     }
+    let (shown, folded) = unfolded(&node.children, &node.id, ctx);
     let shown_all = ctx.shown_all.contains(&node.id);
-    let total = node.children.len();
+    let total = shown.len();
     let limit = if shown_all || total <= CHILD_LIMIT {
         total
     } else {
@@ -360,7 +440,8 @@ fn push_children(
     };
     let mut path = prefix.to_vec();
     push_rows(
-        &node.children[..limit],
+        &node.children,
+        &shown[..limit],
         &mut path,
         depth + 1,
         node.run == Some(RunOrder::Sequence),
@@ -372,6 +453,13 @@ fn push_children(
             path: prefix.to_vec(),
             depth: depth + 1,
             hidden: total - limit,
+        });
+    }
+    if folded > 0 {
+        out.push(Row::FinishedMore {
+            path: prefix.to_vec(),
+            depth: depth + 1,
+            hidden: folded,
         });
     }
 }
@@ -437,9 +525,10 @@ pub fn node_at<'a>(roots: &'a [DelegationNode], path: &[usize]) -> Option<&'a De
 /// The id of the node a row is about: the node itself, or the parent of a folded or cut list.
 pub fn row_id(roots: &[DelegationNode], row: &Row) -> Option<SharedString> {
     match row {
-        Row::Node { path, .. } | Row::Deeper { path, .. } | Row::ShowMore { path, .. } => {
-            node_at(roots, path).map(|node| node.id.clone())
-        }
+        Row::Node { path, .. }
+        | Row::Deeper { path, .. }
+        | Row::ShowMore { path, .. }
+        | Row::FinishedMore { path, .. } => node_at(roots, path).map(|node| node.id.clone()),
         Row::Caption { .. } => None,
     }
 }
@@ -467,6 +556,10 @@ pub fn handle_key(
     };
     let id = row_id(roots, row);
     let node = matches!(row, Row::Node { .. });
+    let navigable = match row {
+        Row::Node { path, .. } => node_at(roots, path).is_some_and(|node| node.navigable),
+        _ => false,
+    };
     let expanded = match row {
         Row::Node { expanded, .. } => *expanded,
         _ => None,
@@ -493,7 +586,7 @@ pub fn handle_key(
             *cursor = last;
             None
         }
-        "enter" if node => id.map(TreeAction::Open),
+        "enter" if node && navigable => id.map(TreeAction::Open),
         "right" if expanded == Some(false) => id.map(TreeAction::Toggle),
         "left" if expanded == Some(true) => id.map(TreeAction::Toggle),
         "right" if expanded == Some(true) => {
@@ -529,6 +622,8 @@ struct TreeUi {
     scroll: ScrollHandle,
     open: bool,
     cursor: usize,
+    /// The parents whose older finished workers the reader opened, by [`finished_key`].
+    finished_open: HashSet<SharedString>,
 }
 
 /// What the rows read from the view.
@@ -540,6 +635,7 @@ struct Look {
     cursor: usize,
     focused: bool,
     handler: Option<TreeActionHandler>,
+    state: Entity<TreeUi>,
 }
 
 /// A click listener that sends one action to the handler.
@@ -719,12 +815,14 @@ fn node_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> A
             .gap(px(SPACE_1))
             .flex_none()
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                Button::new(("tree-open", index), node.open_label())
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .on_click(on(&handler, TreeAction::Open(id.clone()))),
-            );
+            .when(node.navigable, |actions| {
+                actions.child(
+                    Button::new(("tree-open", index), node.open_label())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Compact)
+                        .on_click(on(&handler, TreeAction::Open(id.clone()))),
+                )
+            });
         if node.commits_ready > 0 {
             actions = actions
                 .child(Badge::text(format!("{} commits ready", node.commits_ready)))
@@ -740,8 +838,10 @@ fn node_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> A
 
     let select_id = id.clone();
     let select_handler = handler.clone();
+    let selector_id = id.clone();
     let mut el = div()
         .id(("tree-row", index))
+        .debug_selector(move || format!("tree-node-{selector_id}"))
         .relative()
         .role(Role::TreeItem)
         .aria_level(depth + 1)
@@ -764,18 +864,19 @@ fn node_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> A
         .pr(px(SPACE_2))
         .py(px(SPACE_1))
         .rounded(px(RADIUS_MD))
-        .cursor_pointer()
+        .when(node.navigable, |el| {
+            el.cursor_pointer().on_click(move |_, window, cx| {
+                emit(
+                    &select_handler,
+                    TreeAction::Select(select_id.clone()),
+                    window,
+                    cx,
+                )
+            })
+        })
         .state_fills(&look.theme, Surface::Raised)
         .when_some(fill, |el, color| el.bg(color))
-        .when(selected, |el| el.bg(p.fill.selected_raised))
-        .on_click(move |_, window, cx| {
-            emit(
-                &select_handler,
-                TreeAction::Select(select_id.clone()),
-                window,
-                cx,
-            )
-        });
+        .when(selected, |el| el.bg(p.fill.selected_raised));
     if let Some(open) = expanded {
         el = el.aria_expanded(*open);
     }
@@ -795,10 +896,32 @@ fn node_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> A
     }
     if card {
         el = el.child(name_line);
+        // A worker's card row names its model and, in another worktree, its branch (the Session summary).
+        if let Some(line) = node.worker.then(|| card_worker_line(node)).flatten() {
+            el = el.child(
+                div()
+                    .pl(px(SIZE_ICON_XS + SPACE_2))
+                    .min_w_0()
+                    .truncate()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.tertiary)
+                    .child(line),
+            );
+        }
     } else {
         el = el.child(name_line).child(meta);
     }
     el.into_any_element()
+}
+
+/// The second line of a worker's card row: its model and the branch of its own worktree, when known.
+pub fn card_worker_line(node: &DelegationNode) -> Option<SharedString> {
+    let parts: Vec<&str> = [node.model.as_deref(), node.branch.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
 
 /// The worktree or branch a Workspaces child runs in, as a chip with the branch icon.
@@ -860,6 +983,30 @@ fn other_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> 
                     )),
             )
             .into_any_element(),
+        Row::FinishedMore {
+            depth,
+            hidden,
+            path,
+        } => {
+            let key = finished_key(roots, path);
+            let state = look.state.clone();
+            div()
+                .debug_selector(|| "tree-finished-more".to_owned())
+                .pl(px(SPACE_2 + *depth as f32 * INDENT_STEP))
+                .child(
+                    Button::new(("tree-finished", index), format!("+{hidden} finished"))
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Compact)
+                        .on_click(move |window, cx| {
+                            let key = key.clone();
+                            state.update(cx, |s, _| {
+                                s.finished_open.insert(key);
+                            });
+                            window.refresh();
+                        }),
+                )
+                .into_any_element()
+        }
         Row::Node { .. } => node_row(index, row, roots, look),
     }
 }
@@ -949,13 +1096,26 @@ impl RenderOnce for DelegationTree {
             scroll: ScrollHandle::new(),
             open: true,
             cursor: 0,
+            finished_open: HashSet::new(),
         });
-        let (focus, scroll, open, cursor) = {
+        let (focus, scroll, open, cursor, finished_open) = {
             let s = state.read(cx);
-            (s.focus.clone(), s.scroll.clone(), s.open, s.cursor)
+            (
+                s.focus.clone(),
+                s.scroll.clone(),
+                s.open,
+                s.cursor,
+                s.finished_open.clone(),
+            )
         };
         let roots = self.roots.clone();
-        let visible = rows(&roots, &self.collapsed, &self.shown_all, self.depth_limit);
+        let visible = rows_with_finished(
+            &roots,
+            &self.collapsed,
+            &self.shown_all,
+            &finished_open,
+            self.depth_limit,
+        );
         let totals = counts(&roots);
         let card = self.variant == TreeVariant::Card;
         let handler = self.on_action.clone();
@@ -967,6 +1127,7 @@ impl RenderOnce for DelegationTree {
             cursor,
             focused: focus.is_focused(window),
             handler: handler.clone(),
+            state: state.clone(),
         };
 
         let header = (!card).then(|| {
@@ -1046,7 +1207,13 @@ impl RenderOnce for DelegationTree {
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     let (used, action) = key_state.update(cx, |s, _| {
-                        let rows = rows(&key_roots, &key_collapsed, &key_shown, depth);
+                        let rows = rows_with_finished(
+                            &key_roots,
+                            &key_collapsed,
+                            &key_shown,
+                            &s.finished_open,
+                            depth,
+                        );
                         let result = handle_key(&key_roots, &rows, &mut s.cursor, key);
                         key_scroll.scroll_to_item(s.cursor);
                         result
@@ -1348,5 +1515,131 @@ mod tests {
     #[test]
     fn indent_steps_put_a_child_icon_under_its_parent_title() {
         assert_eq!(INDENT_STEP, 28.0);
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    fn worker(id: &str, state: AgentState) -> DelegationNode {
+        DelegationNode {
+            worker: true,
+            navigable: false,
+            ..DelegationNode::new(id, AgentKind::Claude, state, id)
+        }
+    }
+
+    /// One running worker, one failed, then `done` finished workers, in the order the owner sorts them.
+    fn workers(done: usize) -> Vec<DelegationNode> {
+        let mut nodes = vec![
+            worker("run", AgentState::Running),
+            worker("fail", AgentState::Error),
+        ];
+        nodes.extend((0..done).map(|i| worker(&format!("done-{i}"), AgentState::Done)));
+        nodes
+    }
+
+    fn shown_ids(roots: &[DelegationNode], rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .filter_map(|row| match row {
+                Row::Node { path, .. } => node_at(roots, path).map(|node| node.id.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn six_finished_workers_all_show() {
+        let roots = workers(FINISHED_WORKER_LIMIT);
+        let rows = rows(&roots, &HashSet::new(), &HashSet::new(), DEPTH_LIMIT);
+        assert_eq!(rows.len(), 2 + FINISHED_WORKER_LIMIT);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, Row::FinishedMore { .. }))
+        );
+    }
+
+    #[test]
+    fn past_six_finished_workers_the_older_ones_fold_until_opened() {
+        let roots = workers(9);
+        let folded = rows(&roots, &HashSet::new(), &HashSet::new(), DEPTH_LIMIT);
+        assert_eq!(
+            shown_ids(&roots, &folded),
+            vec!["run", "fail", "done-6", "done-7", "done-8"]
+        );
+        assert_eq!(
+            folded.last(),
+            Some(&Row::FinishedMore {
+                path: Vec::new(),
+                depth: 0,
+                hidden: 6
+            })
+        );
+        assert_eq!(finished_key(&roots, &[]), SharedString::default());
+        let open: HashSet<SharedString> = [finished_key(&roots, &[])].into_iter().collect();
+        let all = rows_with_finished(&roots, &HashSet::new(), &HashSet::new(), &open, DEPTH_LIMIT);
+        assert_eq!(all.len(), 2 + 9);
+    }
+
+    #[test]
+    fn listed_children_that_are_done_never_fold() {
+        let roots: Vec<_> = (0..9)
+            .map(|i| {
+                DelegationNode::new(format!("c{i}"), AgentKind::Codex, AgentState::Done, "Task")
+            })
+            .collect();
+        assert_eq!(
+            rows(&roots, &HashSet::new(), &HashSet::new(), DEPTH_LIMIT).len(),
+            9
+        );
+    }
+
+    #[test]
+    fn a_listed_childs_finished_workers_fold_under_it() {
+        let roots = vec![
+            DelegationNode::new("child", AgentKind::Codex, AgentState::Running, "Child")
+                .children(workers(8)),
+        ];
+        let folded = rows(&roots, &HashSet::new(), &HashSet::new(), DEPTH_LIMIT);
+        assert_eq!(
+            folded.last(),
+            Some(&Row::FinishedMore {
+                path: vec![0],
+                depth: 1,
+                hidden: 5
+            })
+        );
+        assert_eq!(finished_key(&roots, &[0]).as_ref(), "child");
+        let open: HashSet<SharedString> = ["child".into()].into_iter().collect();
+        assert_eq!(
+            rows_with_finished(&roots, &HashSet::new(), &HashSet::new(), &open, DEPTH_LIMIT).len(),
+            1 + 2 + 8
+        );
+    }
+
+    #[test]
+    fn enter_does_not_open_a_row_that_cannot_open() {
+        let roots = workers(0);
+        let rows = rows(&roots, &HashSet::new(), &HashSet::new(), DEPTH_LIMIT);
+        let mut cursor = 0;
+        assert_eq!(
+            handle_key(&roots, &rows, &mut cursor, "enter"),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn a_workers_card_line_names_its_model_and_branch() {
+        let mut node = worker("w", AgentState::Running);
+        assert_eq!(card_worker_line(&node), None);
+        node.model = Some("Opus 5.5, high".into());
+        assert_eq!(card_worker_line(&node).as_deref(), Some("Opus 5.5, high"));
+        node.branch = Some("swarm/w1".into());
+        assert_eq!(
+            card_worker_line(&node).as_deref(),
+            Some("Opus 5.5, high · swarm/w1")
+        );
     }
 }
