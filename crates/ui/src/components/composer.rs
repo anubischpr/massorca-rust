@@ -225,6 +225,8 @@ pub struct Composer {
     /// Whether a message sent while the agent runs reaches it at once without stopping it (decision 0263): Send keeps
     /// its look and a caption says so.
     live_input: bool,
+    /// The text takes the keyboard on the next frame; see [`Self::request_focus`].
+    focus_requested: bool,
     /// Whether typing `/` triggers slash command autocomplete in the mention menu.
     slash_commands_offered: bool,
     primary_focus: FocusHandle,
@@ -323,6 +325,7 @@ impl Composer {
             model_note: None,
             queueing_offered: true,
             live_input: false,
+            focus_requested: false,
             slash_commands_offered: true,
             primary_focus: cx.focus_handle().tab_stop(true),
             access_focus: cx.focus_handle().tab_stop(true),
@@ -656,6 +659,13 @@ impl Composer {
         for id in removed {
             cx.emit(ComposerEvent::MentionRemoved(id));
         }
+    }
+
+    /// Gives the text the keyboard when the composer is next drawn, for an owner that has no window at hand (an answer
+    /// that arrives after a service call).
+    pub fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.focus_requested = true;
+        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -1525,6 +1535,18 @@ mod tests {
             composer.read_with(cx, |composer, cx| composer.primary_action(cx)),
             PrimaryAction::Queue
         );
+    }
+
+    #[gpui::test]
+    fn a_requested_focus_takes_hold_when_the_composer_is_drawn(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        composer.update(cx, |composer, cx| composer.request_focus(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.simulate_input("typed");
+        assert_eq!(draft_of(&composer, cx), "typed");
     }
 
     #[gpui::test]

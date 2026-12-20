@@ -1380,6 +1380,12 @@ impl Composer {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_requested) {
+            let text = self.text.clone();
+            window.on_next_frame(move |window, cx| {
+                text.update(cx, |area, cx| area.focus(window, cx));
+            });
+        }
         let theme = *cx.theme();
         let p = theme.palette;
         let situation = self.situation(cx);
