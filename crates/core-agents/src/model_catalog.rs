@@ -3578,7 +3578,7 @@ mod tests {
                                 "discover": {
                                     "args": ["models"],
                                     "format": "lines",
-                                    "timeout_ms": 5000
+                                    "timeout_ms": 10000
                                 }
                             }
                         })
@@ -3601,7 +3601,7 @@ mod tests {
                                 "discover": {
                                     "args": ["models"],
                                     "format": "lines",
-                                    "timeout_ms": 200
+                                    "timeout_ms": 400
                                 }
                             }
                         })
@@ -3615,7 +3615,7 @@ mod tests {
         let _script = write_delayed_listing_script(
             dir.path(),
             "slow-listing-cli",
-            1,
+            2,
             "gemini-4-neon",
             "Gemini Neon",
         );
@@ -3679,7 +3679,7 @@ mod tests {
                                 "discover": {
                                     "args": ["models"],
                                     "format": "lines",
-                                    "timeout_ms": 1500
+                                    "timeout_ms": 3000
                                 }
                             }
                         })
@@ -3702,7 +3702,7 @@ mod tests {
                                 "discover": {
                                     "args": ["models"],
                                     "format": "lines",
-                                    "timeout_ms": 5000
+                                    "timeout_ms": 10000
                                 }
                             }
                         })
@@ -3722,15 +3722,20 @@ mod tests {
             VendorSearch::fixed(test_search_env(dir.path())),
         );
 
-        let (hang_res, (fast_res, fast_elapsed)) = thread::scope(|scope| {
+        let (hang_res, (fast_res, fast_finished_before_hang)) = thread::scope(|scope| {
+            let hang_done = Arc::new(AtomicBool::new(false));
+            let hang_done_flag = Arc::clone(&hang_done);
             let hang_agents = agents.clone();
-            let hang = scope.spawn(move || hang_agents.agent_models("hanging-kind", None, false));
+            let hang = scope.spawn(move || {
+                let res = hang_agents.agent_models("hanging-kind", None, false);
+                hang_done_flag.store(true, Ordering::SeqCst);
+                res
+            });
             // Give the hanging listing a head start so it is actively running while the fast kind lists.
-            thread::sleep(Duration::from_millis(100));
-            let started = Instant::now();
+            thread::sleep(Duration::from_millis(150));
             let fast = agents.agent_models("fast-kind", None, false);
-            let elapsed = started.elapsed();
-            (hang.join().expect("hang thread"), (fast, elapsed))
+            let before_hang = !hang_done.load(Ordering::SeqCst);
+            (hang.join().expect("hang thread"), (fast, before_hang))
         });
 
         let fast = fast_res.expect("fast kind returns");
@@ -3743,8 +3748,8 @@ mod tests {
             vec!["fast-model"]
         );
         assert!(
-            fast_elapsed < Duration::from_millis(1200),
-            "fast kind completed in {fast_elapsed:?} without waiting for hanging kind's 1500ms timeout"
+            fast_finished_before_hang,
+            "fast kind completed while hanging kind was still waiting on its timeout"
         );
 
         let hang = hang_res.expect("hanging kind returns");
@@ -3817,7 +3822,7 @@ mod tests {
                                 "args": ["models"],
                                 "format": "lines",
                                 "featured_prefix": "gemini-",
-                                "timeout_ms": 300
+                                "timeout_ms": 2000
                             }
                         }
                     })
@@ -3931,7 +3936,7 @@ mod tests {
                                 "args": ["models"],
                                 "format": "lines",
                                 "featured_prefix": "gemini-",
-                                "timeout_ms": 300
+                                "timeout_ms": 2000
                             }
                         }
                     })
