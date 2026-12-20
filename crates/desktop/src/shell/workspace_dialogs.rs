@@ -28,8 +28,8 @@ use crate::model::workspace_flow::{
 };
 use crate::service::Refusal;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, Focusable, Pixels, Point, Subscription, Task,
-    Window,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Pixels, Point,
+    ScrollHandle, Subscription, Task, Window,
 };
 use massorca_protocol::methods::hosted_services::{GhAccount, GhReposParams};
 use massorca_protocol::methods::projects::{
@@ -38,6 +38,7 @@ use massorca_protocol::methods::projects::{
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{WorkspaceCreateParams, WorkspaceKind};
 use massorca_ui::IconName;
+use massorca_ui::components::list_row::ListMove;
 use massorca_ui::components::menu::{MenuChoice, MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::picker::{
     PickerEvent, PickerItem, PickerState, PickerStatus, PickerView,
@@ -57,6 +58,10 @@ pub(super) struct AddProjectDialog {
     pub account: Entity<PickerView>,
     /// The repository search field of the chosen account.
     pub repo_search: Entity<TextField>,
+    /// Scroll state of the repository list, so keyboard navigation keeps the active row in view.
+    pub repo_scroll: ScrollHandle,
+    /// Focus handle of the repository list container for keyboard navigation.
+    pub repo_list_focus: FocusHandle,
     /// Which open of the dialog this is ([`next_dialog_instance`]): an answer to a request of a
     /// closed dialog never reaches a dialog opened after it, whatever its generations say.
     instance: u64,
@@ -672,7 +677,7 @@ impl Shell {
             window,
             |shell, _, event: &TextFieldEvent, _, cx| match event {
                 TextFieldEvent::Changed => shell.read_add_project_repo_query(cx),
-                TextFieldEvent::Submitted => shell.search_add_project_repos_now(cx),
+                TextFieldEvent::Submitted => shell.submit_add_project_repo_search(cx),
             },
         );
         let account_events = cx.subscribe_in(
@@ -689,6 +694,8 @@ impl Shell {
             path,
             account,
             repo_search,
+            repo_scroll: ScrollHandle::new(),
+            repo_list_focus: cx.focus_handle(),
             instance: next_dialog_instance(),
             accounts_generation: 0,
             repos_generation: 0,
@@ -880,6 +887,22 @@ impl Shell {
         cx.notify();
     }
 
+    /// Enter in the repository search field: selects the keyboard-highlighted row when settled, or
+    /// runs the search at once without waiting for the debounce.
+    fn submit_add_project_repo_search(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return;
+        };
+        if dialog.form.busy {
+            return;
+        }
+        if !dialog.form.repo_search_pending() && dialog.form.choose_active_repo() {
+            cx.notify();
+            return;
+        }
+        self.search_add_project_repos_now(cx);
+    }
+
     /// The repository search's Enter: the request goes out at once, without waiting for the debounce.
     fn search_add_project_repos_now(&mut self, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialogs.add_project.as_mut() {
@@ -889,6 +912,35 @@ impl Shell {
             dialog.repo_debounce = None;
         }
         self.load_add_project_repos(cx);
+    }
+
+    /// Moves the keyboard highlight in the GitHub repository list and scrolls it into view.
+    pub(super) fn move_add_project_repo_active(
+        &mut self,
+        movement: ListMove,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return false;
+        };
+        let Some(index) = dialog.form.move_repo_active(movement) else {
+            return false;
+        };
+        dialog.repo_scroll.scroll_to_item(index);
+        cx.notify();
+        true
+    }
+
+    /// Selects the keyboard-highlighted GitHub repository row.
+    pub(super) fn choose_active_add_project_repo(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.dialogs.add_project.as_mut() else {
+            return false;
+        };
+        if !dialog.form.choose_active_repo() {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     /// Retry in the repository list's error state: searches the chosen account again (SW-10).

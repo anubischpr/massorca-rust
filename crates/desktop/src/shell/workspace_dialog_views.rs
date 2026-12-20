@@ -11,23 +11,37 @@ use crate::model::project_icon::ProjectGlyph;
 use crate::model::session_delete::{SessionDeleteFlow, SessionDeleteStage};
 use crate::model::workspace_flow::{DialogCopy, DialogKind, KEEP_BRANCH_LATER, RemoveFlow};
 use gpui::{
-    AnyElement, App, Focusable, Role, SharedString, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, Focusable, KeyDownEvent, Role, SharedString, WeakEntity, Window, div,
+    prelude::*, px,
 };
+use massorca_protocol::methods::hosted_services::GhRepo;
 use massorca_protocol::methods::projects::ProjectIcon;
 use massorca_ui::ActiveTheme;
+use massorca_ui::Icon;
 use massorca_ui::IconName;
 use massorca_ui::IconSize;
 use massorca_ui::TextStyled;
-use massorca_ui::components::button::{Button, ButtonVariant};
+use massorca_ui::components::badge::Badge;
+use massorca_ui::components::button::Button;
 use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
 use massorca_ui::components::empty_state::{EmptyState, EmptyStateVariant};
 use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
+use massorca_ui::components::list_row::{ListMove, list_move};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::progress::Spinner;
 use massorca_ui::components::project_icon_popover::ProjectIconControl;
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
-use massorca_ui::tokens::{RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_CAPTION};
+use massorca_ui::style::Surface;
+use massorca_ui::tokens::{
+    BORDER_WIDTH_THICK, Color, RADIUS_MD, SIZE_CONTROL_COMFORTABLE, SIZE_ROW_TWO_LINE, SPACE_1,
+    SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
+};
+
+/// Visible rows before the GitHub repository list scrolls.
+const REPO_LIST_MAX_ROWS: usize = 6;
+/// Fixed max height of the scrollable repository list (about 6 rows).
+const REPO_LIST_MAX_HEIGHT: f32 = REPO_LIST_MAX_ROWS as f32 * SIZE_ROW_TWO_LINE;
 
 /// "Add a project…": a source switch between a local folder and a GitHub repository (SW-10), then
 /// the fields of the source. The local source is one path field; the GitHub source adds the
@@ -149,10 +163,28 @@ fn add_project_github_body(
                 .into_any_element(),
         );
     }
+    let nav_shell = shell.clone();
     rows.push(
         div()
             .w_full()
             .debug_selector(|| "add-project-repo-search".to_owned())
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let movement = match event.keystroke.key.as_str() {
+                    "down" => Some(ListMove::Next),
+                    "up" => Some(ListMove::Previous),
+                    _ => None,
+                };
+                if let Some(movement) = movement {
+                    let moved = nav_shell
+                        .update(cx, |shell, cx| {
+                            shell.move_add_project_repo_active(movement, cx)
+                        })
+                        .unwrap_or(false);
+                    if moved {
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .child(dialog.repo_search.clone())
             .into_any_element(),
     );
@@ -211,7 +243,7 @@ fn add_project_repo_list(
                     div()
                         .debug_selector(|| "add-project-repo-stale".to_owned())
                         .opacity(0.55)
-                        .child(add_project_repo_rows(form, shell, false)),
+                        .child(add_project_repo_rows(dialog, shell, false, cx)),
                 );
             }
         }
@@ -261,7 +293,7 @@ fn add_project_repo_list(
                     repo_count_label(form.repos.len()),
                     cx,
                 ))
-                .child(add_project_repo_rows(form, shell, !form.busy));
+                .child(add_project_repo_rows(dialog, shell, !form.busy, cx));
         }
         RepoListState::SearchResults => {
             let heading = format!("Matching \"{}\"", form.repo_query.trim());
@@ -272,7 +304,7 @@ fn add_project_repo_list(
                     repo_count_label(form.repos.len()),
                     cx,
                 ))
-                .child(add_project_repo_rows(form, shell, !form.busy));
+                .child(add_project_repo_rows(dialog, shell, !form.busy, cx));
         }
     }
 
@@ -345,44 +377,234 @@ fn repo_count_label(count: usize) -> String {
 }
 
 fn add_project_repo_rows(
-    form: &AddProjectForm,
+    dialog: &AddProjectDialog,
     shell: &WeakEntity<Shell>,
     interactive: bool,
+    cx: &App,
 ) -> AnyElement {
-    let mut rows: Vec<AnyElement> = Vec::with_capacity(form.repos.len());
-    for (index, repo) in form.repos.iter().enumerate() {
-        let chosen = form.repo.as_ref().is_some_and(|picked| picked == repo);
-        let mut button = Button::new(format!("add-project-repo-{index}"), repo.full_name.clone())
-            .variant(if chosen {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Secondary
-            })
-            .disabled(!interactive);
-        if chosen {
-            button = button.leading_icon(IconName::Check);
-        }
-        let (shell, full_name) = (shell.clone(), repo.full_name.clone());
-        rows.push(
-            button
-                .on_click(move |_, cx| {
-                    let _ = shell.update(cx, |shell, cx| {
-                        shell.choose_add_project_repo(full_name.as_str(), cx)
-                    });
-                })
-                .into_any_element(),
-        );
-    }
-    div()
+    let form = &dialog.form;
+    let rows: Vec<AnyElement> = form
+        .repos
+        .iter()
+        .enumerate()
+        .map(|(index, repo)| {
+            let chosen = form.repo.as_ref().is_some_and(|picked| picked == repo);
+            let active = form.repo_active == Some(index);
+            add_project_repo_row(index, repo, chosen, active, interactive, shell, cx)
+        })
+        .collect();
+    let mut list = div()
         .id("add-project-repo-scroll")
-        .max_h(px(240.0))
+        .track_scroll(&dialog.repo_scroll)
+        .role(Role::ListBox)
+        .aria_label("Repositories")
+        .max_h(px(REPO_LIST_MAX_HEIGHT))
         .overflow_y_scroll()
         .flex()
         .flex_col()
+        .gap(px(SPACE_HALF))
+        .p(px(SPACE_1))
+        .children(rows);
+    if interactive && !form.repos.is_empty() {
+        let focus = dialog.repo_list_focus.clone().tab_stop(true);
+        let key_shell = shell.clone();
+        list = list
+            .track_focus(&focus)
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if let Some(movement) = list_move(key) {
+                    let moved = key_shell
+                        .update(cx, |shell, cx| {
+                            shell.move_add_project_repo_active(movement, cx)
+                        })
+                        .unwrap_or(false);
+                    if moved {
+                        cx.stop_propagation();
+                    }
+                } else if matches!(key, "enter" | "space") {
+                    let chosen = key_shell
+                        .update(cx, |shell, cx| shell.choose_active_add_project_repo(cx))
+                        .unwrap_or(false);
+                    if chosen {
+                        cx.stop_propagation();
+                    }
+                }
+            });
+    }
+    list.into_any_element()
+}
+
+/// One GitHub repository row: repository icon, `owner/name`, optional description, right-aligned
+/// metadata (private/fork/archived tags and default branch), hover/keyboard highlight, and a check
+/// mark with selected fill when chosen.
+fn add_project_repo_row(
+    index: usize,
+    repo: &GhRepo,
+    chosen: bool,
+    active: bool,
+    interactive: bool,
+    shell: &WeakEntity<Shell>,
+    cx: &App,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let p = theme.palette;
+    let fills = Surface::Raised.fills(&theme);
+    let transparent = Color::rgba8(0, 0, 0, 0.0);
+    let rest_bg = if chosen {
+        fills.selected
+    } else if active && interactive {
+        fills.hover
+    } else {
+        transparent
+    };
+    let border_color = if active && interactive {
+        p.border.focus
+    } else {
+        transparent
+    };
+    let (title_color, secondary_color, icon_color) = if interactive {
+        (p.text.primary, p.text.secondary, p.text.secondary)
+    } else {
+        (p.text.disabled, p.text.disabled, p.text.disabled)
+    };
+    let repo_icon = if repo.private {
+        IconName::Lock
+    } else {
+        IconName::Book
+    };
+    let description = repo
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+
+    let mut text_col = div().flex_1().min_w_0().flex().flex_col().child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_style(if chosen { TYPE_BODY_STRONG } else { TYPE_BODY })
+            .text_color(title_color)
+            .child(repo.full_name.clone()),
+    );
+    if let Some(description) = description {
+        text_col = text_col.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_CAPTION)
+                .text_color(secondary_color)
+                .child(description.to_owned()),
+        );
+    }
+
+    let mut meta = div().flex_none().flex().items_center().gap(px(SPACE_1));
+    if repo.private {
+        meta = meta.child(Badge::tag("Private").disabled(!interactive));
+    }
+    if repo.fork {
+        meta = meta.child(Badge::tag("Fork").disabled(!interactive));
+    }
+    if repo.archived {
+        meta = meta.child(Badge::tag("Archived").disabled(!interactive));
+    }
+    if let Some(branch) = repo
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let branch_color = if interactive {
+            p.text.tertiary
+        } else {
+            p.text.disabled
+        };
+        meta = meta.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_HALF))
+                .max_w(px(96.0))
+                .text_style(TYPE_CAPTION)
+                .text_color(branch_color)
+                .child(
+                    Icon::new(IconName::GitBranch)
+                        .size(IconSize::XSmall)
+                        .color(branch_color),
+                )
+                .child(div().min_w_0().truncate().child(branch.to_owned())),
+        );
+    }
+    if chosen {
+        meta =
+            meta.child(
+                div()
+                    .debug_selector(move || format!("add-project-repo-row-{index}-check"))
+                    .flex_none()
+                    .child(Icon::new(IconName::Check).size(IconSize::Small).color(
+                        if interactive {
+                            p.accent.fg
+                        } else {
+                            p.text.disabled
+                        },
+                    )),
+            );
+    }
+
+    let mut row = div()
+        .id(format!("add-project-repo-row-{index}"))
+        .debug_selector(move || format!("add-project-repo-row-{index}"))
+        .role(Role::ListBoxOption)
+        .aria_label(repo.full_name.clone())
+        .aria_selected(chosen)
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .flex()
+        .items_center()
         .gap(px(SPACE_2))
-        .p(px(SPACE_2))
-        .children(rows)
-        .into_any_element()
+        .min_h(px(if description.is_some() {
+            SIZE_ROW_TWO_LINE
+        } else {
+            SIZE_CONTROL_COMFORTABLE
+        }))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_MD))
+        .border_2()
+        .border_color(border_color)
+        .bg(rest_bg)
+        .child(Icon::new(repo_icon).size(IconSize::Small).color(icon_color))
+        .child(text_col)
+        .child(meta);
+    if chosen {
+        row = row.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(BORDER_WIDTH_THICK))
+                .bg(if interactive {
+                    p.accent.fg
+                } else {
+                    p.text.disabled
+                }),
+        );
+    }
+    if interactive {
+        let hover_bg = if chosen { fills.selected } else { fills.hover };
+        let (shell, full_name) = (shell.clone(), repo.full_name.clone());
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(fills.pressed))
+            .on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.choose_add_project_repo(full_name.as_str(), cx)
+                });
+            });
+    }
+    row.into_any_element()
 }
 
 /// A quiet line of copy inside the dialog, such as a loading or an empty state (SW-10).

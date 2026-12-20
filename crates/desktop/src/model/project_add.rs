@@ -10,6 +10,7 @@ use massorca_protocol::methods::projects::{
 
 use crate::model::workspace_flow::{DialogCopy, DialogKind};
 use crate::service::Refusal;
+use massorca_ui::components::list_row::{ListMove, move_index};
 
 /// The project menu's last row, which opens the dialog (A38).
 pub const ADD_PROJECT_LABEL: &str = "Add a project\u{2026}";
@@ -80,6 +81,8 @@ pub struct AddProjectForm {
     /// searches again.
     pub repos_interrupted: bool,
     pub repo: Option<GhRepo>,
+    /// Keyboard-highlighted row index in `repos`.
+    pub repo_active: Option<usize>,
     pub path: String,
     pub busy: bool,
     /// A refusal about the path, shown under the path field.
@@ -190,6 +193,7 @@ impl AddProjectForm {
         }) {
             self.account = None;
             self.repo = None;
+            self.repo_active = None;
             self.repos.clear();
             self.repos_loading = false;
             self.repo_query_pending = false;
@@ -212,6 +216,7 @@ impl AddProjectForm {
                 login: account.login.clone(),
             });
         self.repo = None;
+        self.repo_active = None;
         self.repos.clear();
         self.repos_loading = false;
         self.repo_query_pending = false;
@@ -222,6 +227,7 @@ impl AddProjectForm {
     pub fn set_repo_query(&mut self, query: String) {
         self.repo_query = query;
         self.repo = None;
+        self.repo_active = None;
         self.repo_query_pending = self.account.is_some();
         self.repos_error = None;
     }
@@ -267,6 +273,11 @@ impl AddProjectForm {
             self.repo = None;
         }
         self.repos = repos;
+        self.repo_active = self.repo.as_ref().and_then(|chosen| {
+            self.repos
+                .iter()
+                .position(|repo| repo.full_name == chosen.full_name)
+        });
         self.repos_loading = false;
         self.repo_query_pending = false;
         self.repos_error = None;
@@ -275,6 +286,7 @@ impl AddProjectForm {
     pub fn refuse_repos(&mut self, message: String) {
         self.repos_loading = false;
         self.repo_query_pending = false;
+        self.repo_active = None;
         self.repos_error = Some(message);
     }
 
@@ -284,12 +296,55 @@ impl AddProjectForm {
         if self.busy || self.repo_search_pending() || self.repos_error.is_some() {
             return;
         }
-        self.repo = self
+        if let Some((index, repo)) = self
             .repos
             .iter()
-            .find(|repo| repo.full_name == full_name)
-            .cloned();
+            .enumerate()
+            .find(|(_, repo)| repo.full_name == full_name)
+        {
+            self.repo = Some(repo.clone());
+            self.repo_active = Some(index);
+        } else {
+            self.repo = None;
+        }
         self.error = None;
+    }
+
+    /// Moves the keyboard-highlighted repository row; ignored while busy, searching, errored, or empty.
+    pub fn move_repo_active(&mut self, movement: ListMove) -> Option<usize> {
+        if self.busy
+            || self.repo_search_pending()
+            || self.repos_error.is_some()
+            || self.repos.is_empty()
+        {
+            return None;
+        }
+        let next = match self.repo_active {
+            Some(current) => move_index(current, self.repos.len(), movement)?,
+            None => match movement {
+                ListMove::Next | ListMove::First => 0,
+                ListMove::Previous | ListMove::Last => self.repos.len() - 1,
+            },
+        };
+        self.repo_active = Some(next);
+        Some(next)
+    }
+
+    /// Selects the keyboard-highlighted repository row, if any.
+    pub fn choose_active_repo(&mut self) -> bool {
+        if self.busy || self.repo_search_pending() || self.repos_error.is_some() {
+            return false;
+        }
+        let Some(repo) = self
+            .repo_active
+            .and_then(|index| self.repos.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.repo = Some(repo);
+        self.error = None;
+        true
     }
 
     /// Sends the form: busy until the service answers, with no earlier refusal shown.
@@ -618,6 +673,42 @@ mod tests {
                 has_previous: false
             }
         );
+    }
+
+    #[test]
+    fn keyboard_navigation_moves_active_repo_and_selects_it_when_settled() {
+        let mut second = github_repo();
+        second.full_name = "acme/satellite".into();
+        second.name = "satellite".into();
+
+        let mut form = AddProjectForm {
+            source: AddProjectSource::GitHub,
+            ..AddProjectForm::default()
+        };
+        form.apply_accounts(GhAccountsStatus {
+            program: HostedReviewProgram::Found,
+            version: None,
+            signed_in: HostedReviewSignedIn::Yes,
+            accounts: vec![github_account("octocat")],
+            diagnostic: String::new(),
+        });
+        form.choose_account("github.com/octocat");
+        form.apply_repos(vec![github_repo(), second.clone()]);
+
+        assert_eq!(form.repo_active, None);
+        assert_eq!(form.move_repo_active(ListMove::Next), Some(0));
+        assert_eq!(form.move_repo_active(ListMove::Next), Some(1));
+        assert_eq!(form.move_repo_active(ListMove::Next), Some(1));
+        assert_eq!(form.move_repo_active(ListMove::Previous), Some(0));
+        assert_eq!(form.move_repo_active(ListMove::Last), Some(1));
+        assert!(form.choose_active_repo());
+        assert_eq!(form.repo, Some(second));
+
+        // Searching or busy blocks keyboard navigation and selection.
+        form.set_repo_query("rocket".into());
+        assert_eq!(form.repo_active, None);
+        assert_eq!(form.move_repo_active(ListMove::Next), None);
+        assert!(!form.choose_active_repo());
     }
 
     #[test]

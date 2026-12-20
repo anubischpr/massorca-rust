@@ -1,7 +1,7 @@
 //! The Add a project dialog's icon: the grid chooses a bundled icon, Reset leaves the icon to the service, and an upload
 //! is kept as the icon or refused with its reason under the grid. A fake picker answers in place of the system's dialog.
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Focusable, TestAppContext, VisualTestContext};
 use massorca_protocol::methods::hosted_review::{HostedReviewProgram, HostedReviewSignedIn};
 use massorca_protocol::methods::hosted_services::{
     GhAccount, GhAccountsStatus, GhRepo, GhRepoList, GhReposParams,
@@ -302,7 +302,7 @@ fn clone_waits_for_choices_reports_progress_and_errors_then_adds(cx: &mut TestAp
     }
     cx.run_until_parked();
     draw(cx);
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     click(cx, "dialog-action");
     assert!(
         rig.script.next().is_none(),
@@ -830,13 +830,13 @@ fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut Te
 
     // The query changed, its search waits out the debounce: the old row is not a choice.
     type_repo_query(&rig, cx, "other");
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
 
     // The search is out: the old row is still not a choice.
     wait_out_debounce(cx);
     let reply = next_repo_request(&mut rig, "octocat", Some("other"));
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(add_form(&rig, cx, |form| form.repo.clone()), None);
 
     let _ = reply.send(Ok(GhRepoList {
@@ -851,7 +851,7 @@ fn the_previous_repo_list_cannot_be_chosen_while_a_search_is_pending(cx: &mut Te
             "Clone and add waits for a shown repository"
         );
     });
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     assert_eq!(
         add_form(&rig, cx, |form| form.repo.clone()),
         Some(github_repo_named("acme/other")),
@@ -933,7 +933,7 @@ fn a_running_clone_locks_the_source_account_repository_and_destination(cx: &mut 
         next_page: None,
     }));
     cx.run_until_parked();
-    click(cx, "button:add-project-repo-0");
+    click(cx, "add-project-repo-row-0");
     rig.shell.update_in(cx, |shell, window, cx| {
         let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
         dialog
@@ -1166,4 +1166,83 @@ fn empty_and_error_states_render_and_retry_reloads_repositories(cx: &mut TestApp
     assert!(cx.debug_bounds("add-project-repo-searching").is_none());
     assert!(cx.debug_bounds("add-project-repo-error").is_none());
     assert!(cx.debug_bounds("add-project-repo-search-header").is_some());
+}
+
+#[gpui::test]
+fn repository_results_render_as_list_rows_not_buttons_and_select_on_click_or_keys(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    github_add_project_dialog(&mut rig, cx, &["octocat"]);
+    choose_add_account(&rig, cx, "github.com/octocat");
+
+    let mut private_fork = github_repo_named("acme/secret-fork");
+    private_fork.private = true;
+    private_fork.fork = true;
+    private_fork.archived = true;
+    private_fork.default_branch = Some("develop".into());
+    private_fork.description = Some("Internal service".into());
+
+    let reply = next_repo_request(&mut rig, "octocat", None);
+    let _ = reply.send(Ok(GhRepoList {
+        repos: vec![github_repo(), private_fork.clone()],
+        next_page: None,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    // Results render as list rows with stable selectors, never as buttons.
+    assert!(cx.debug_bounds("add-project-repo-row-0").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-1").is_some());
+    assert!(cx.debug_bounds("button:add-project-repo-0").is_none());
+    assert!(cx.debug_bounds("button:add-project-repo-row-0").is_none());
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_none());
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_none());
+    assert!(!add_form(&rig, cx, |form| form.can_submit()));
+
+    // Clicking a row selects it and shows its check mark; setting destination enables Clone and add.
+    click(cx, "add-project-repo-row-1");
+    draw(cx);
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(private_fork.clone())
+    );
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_none());
+    assert!(
+        !add_form(&rig, cx, |form| form.can_submit()),
+        "destination is still required"
+    );
+
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        dialog
+            .path
+            .update(cx, |field, cx| field.set_text("/repos/secret", window, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        add_form(&rig, cx, |form| form.can_submit()),
+        "selecting a row and setting destination enables Clone and add"
+    );
+
+    // Arrow keys and Enter from the repository search field move highlight and select the row.
+    rig.shell.update_in(cx, |shell, window, cx| {
+        let dialog = shell.dialogs.add_project.as_ref().expect("dialog open");
+        let handle = dialog.repo_search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    draw(cx);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(add_form(&rig, cx, |form| form.repo_active), Some(0));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        add_form(&rig, cx, |form| form.repo.clone()),
+        Some(github_repo())
+    );
+    assert!(cx.debug_bounds("add-project-repo-row-0-check").is_some());
+    assert!(cx.debug_bounds("add-project-repo-row-1-check").is_none());
 }
