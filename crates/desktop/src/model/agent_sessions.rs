@@ -1263,6 +1263,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_workers_kept_across_a_resync_stay_out_of_sidebar_rows() {
+        let parent = agent("p1", "w1", 10);
+        let listed_child = child_of("p1", "c1", "w1", 20);
+        let mut worker = child_of("p1", "worker", "w2", 30);
+        worker.unlisted = true;
+        let mut nested_worker = child_of("c1", "nested", "w1", 40);
+        nested_worker.unlisted = true;
+        let mut state = store_with(vec![]);
+        state.apply(
+            crate::service::StoreUpdate::AgentsResync(vec![
+                parent,
+                listed_child,
+                worker,
+                nested_worker,
+            ]),
+            std::time::Instant::now(),
+        );
+        assert_eq!(state.agents.len(), 4, "the store holds the workers");
+
+        let rows = top_session_rows(&state, |_| true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "p1");
+        assert_eq!(rows[0].children.len(), 1);
+        assert_eq!(rows[0].children[0].id, "c1");
+        assert!(rows[0].children[0].children.is_empty());
+        let by_workspace = sessions_by_workspace(&state);
+        assert!(!by_workspace.contains_key("w2"));
+    }
+
+    #[test]
     fn live_done_session_with_pending_massorca_question_shows_waiting_and_is_not_turn_busy() {
         let mut asking = session_with(reporting(ActivityState::Done, Some(Outcome::Success)));
         asking.result = Some(

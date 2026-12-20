@@ -2937,6 +2937,24 @@ mod tests {
     }
 
     #[test]
+    fn a_resync_keeps_the_unlisted_children_the_service_lists() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let mut worker = agent("worker", "w2", 20);
+        worker.parent_id = Some("lead".into());
+        worker.unlisted = true;
+        state.apply(StoreUpdate::AgentChanged(Box::new(worker.clone())), now);
+        state.apply(
+            StoreUpdate::AgentsResync(vec![agent("lead", "w1", 10), worker.clone()]),
+            now,
+        );
+        let ids: Vec<&str> = state.agents.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["lead", "worker"]);
+        assert!(state.agents[1].unlisted);
+        assert_eq!(state.agents[1].parent_id.as_deref(), Some("lead"));
+    }
+
+    #[test]
     fn a_changed_session_replaces_its_record_and_a_gone_one_is_dropped() {
         let now = Instant::now();
         let mut state = StoreState::default();

@@ -7,10 +7,10 @@ use std::future::Future;
 use massorca_client::{Client, ClientError};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentKind, AgentMarkSeenParams,
-    AgentModeSet, AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession,
-    AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, BringBackResult, KindSettings,
-    KindSettingsSetParams, PromptReceipt,
+    AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentKind, AgentListParams,
+    AgentMarkSeenParams, AgentModeSet, AgentOptionsSet, AgentPromptParams, AgentResumeParams,
+    AgentSession, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, BringBackResult,
+    KindSettings, KindSettingsSetParams, PromptReceipt,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,15 +23,22 @@ use super::update::StoreUpdate;
 /// Show archived). A service that predates agents answers with a remote error, which lists none; a lost link is passed
 /// on so the session ends and reconnects.
 pub(super) async fn list_sessions(client: &Client) -> Result<Vec<AgentSession>, ClientError> {
-    let params = massorca_protocol::methods::agents::AgentListParams {
-        workspace: None,
-        include_archived: client.has_capability(agent_forget::AGENT_ARCHIVE),
-        include_unlisted: false,
-    };
+    let params = list_params(client.has_capability(agent_forget::AGENT_ARCHIVE));
     match client.agent_list_with(&params).await {
         Ok(list) => Ok(list.sessions),
         Err(ClientError::Remote(_)) => Ok(Vec::new()),
         Err(error) => Err(error),
+    }
+}
+
+/// The `agent.list` params of a resync. Unlisted sessions (hidden workers and side questions) are listed too, so a
+/// session's workers stay in the store across a resync for the Session summary; every place that lists sessions to the
+/// person filters them out. A service that predates the flag ignores it and lists the listed sessions only.
+fn list_params(archive_offered: bool) -> AgentListParams {
+    AgentListParams {
+        workspace: None,
+        include_archived: archive_offered,
+        include_unlisted: true,
     }
 }
 
@@ -474,5 +481,21 @@ async fn refetch_tree(
             let _ = updates.send(StoreUpdate::AgentGone(session.to_owned()));
         }
         Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_params;
+
+    #[test]
+    fn a_resync_lists_unlisted_sessions_and_archived_ones_where_offered() {
+        let offered = list_params(true);
+        assert!(offered.include_unlisted);
+        assert!(offered.include_archived);
+        assert_eq!(offered.workspace, None);
+        let plain = list_params(false);
+        assert!(plain.include_unlisted);
+        assert!(!plain.include_archived);
     }
 }
