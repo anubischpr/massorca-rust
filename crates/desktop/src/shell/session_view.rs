@@ -45,6 +45,7 @@ use massorca_ui::components::secret_request_card::SecretState;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::task_list::{TaskList, TaskListData, TaskListPresentation};
 use massorca_ui::components::terminal_surface::TerminalSurface;
+use massorca_ui::components::toast::{ToastKind, ToastSpec, Toasts};
 use massorca_ui::components::transcript::{
     ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
     clamp_preview, quote_banner_view,
@@ -63,6 +64,7 @@ use super::session_summary::resolve_session_checklist;
 use super::sidebar_rows::glyph_state;
 use super::transcript_rows::{QuestionTracking, summarize_answer, transcript_rows_for_session};
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
+use super::work_panel_editor::reveal_path_in_file_explorer;
 use crate::model::agent_queue::{prompt_id, queued_items, send_now_path, sends_live};
 use crate::model::agent_sessions::{
     agent_of_kind, checklist_has_incomplete, session_state, session_turn_busy,
@@ -1980,8 +1982,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// Resolves a clicked transcript file reference inside the session's workspace (opening it in the
-    /// Work Panel editor and scrolling to `line` when present) or falls back to the OS opener outside it.
+    /// Resolves a clicked transcript file reference inside the session's workspace or parent project
+    /// (opening it in the Work Panel editor and scrolling to `line` when present). If the file is
+    /// outside both roots, shows a persistent actionable toast to reveal it in the OS file explorer
+    /// instead of launching it with the system opener.
     pub(super) fn open_transcript_file(
         &mut self,
         session: &str,
@@ -1989,63 +1993,94 @@ impl Shell {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        let (workspace_id, workspace_root) = {
+        let (workspace_id, workspace_root, project_target) = {
             let state = self.store.read(cx).state();
             let Some(agent) = state.agents.iter().find(|record| record.id == session) else {
                 return;
             };
-            let root = state
-                .workspace(&agent.workspace_id)
-                .map(|ws| PathBuf::from(&ws.path));
-            (agent.workspace_id.clone(), root)
+            let ws = state.workspace(&agent.workspace_id);
+            let root = ws.map(|ws| PathBuf::from(&ws.path));
+            let project = ws
+                .and_then(|ws| state.project(&ws.project_id))
+                .map(|proj| (proj.id.clone(), PathBuf::from(&proj.path)));
+            (agent.workspace_id.clone(), root, project)
         };
-        match resolve_workspace_file(raw_path, workspace_root.as_deref()) {
-            Ok(rel_path) => {
-                let tab_id = self.open_file_in_work_panel(&workspace_id, &rel_path, cx);
-                if let Some(line_1_based) = line {
-                    let target_line = line_1_based.saturating_sub(1) as usize;
-                    let already_loaded = self.editors.model.find(&tab_id).is_some_and(|tab| {
-                        !tab.loading && tab.error.is_none() && !tab.binary && !tab.too_large
-                    });
-                    let editor = self
-                        .editors
-                        .views
-                        .get(&tab_id)
-                        .map(|view| view.editor.clone());
-                    if let Some(editor) = editor {
-                        if already_loaded {
-                            editor.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
-                        } else if self
-                            .editors
-                            .model
-                            .find(&tab_id)
-                            .is_some_and(|tab| tab.loading)
-                        {
-                            let done = std::rc::Rc::new(std::cell::Cell::new(false));
-                            let tab_id_owned = tab_id;
-                            cx.observe(&editor, move |shell, ed, cx| {
-                                if done.get() {
-                                    return;
-                                }
-                                let Some(tab) = shell.editors.model.find(&tab_id_owned) else {
-                                    done.set(true);
-                                    return;
-                                };
-                                if tab.loading {
-                                    return;
-                                }
-                                done.set(true);
-                                if tab.error.is_none() && !tab.binary && !tab.too_large {
-                                    ed.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
-                                }
-                            })
-                            .detach();
-                        }
-                    }
+        let opened_tab_id = match resolve_workspace_file(raw_path, workspace_root.as_deref()) {
+            Ok(rel_path) => Some(self.open_file_in_work_panel(&workspace_id, &rel_path, cx)),
+            Err(outside_path) => {
+                if let Some((project_id, project_root)) = project_target
+                    && let Ok(rel_path) = resolve_workspace_file(
+                        &outside_path.to_string_lossy(),
+                        Some(project_root.as_path()),
+                    )
+                {
+                    Some(self.open_project_file_in_workspace_work_panel(
+                        &workspace_id,
+                        &project_id,
+                        &rel_path,
+                        cx,
+                    ))
+                } else {
+                    let file_name = outside_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("File");
+                    let message = format!(
+                        "{file_name} is outside this workspace and cannot be opened in the Work Panel."
+                    );
+                    let reveal_target = outside_path;
+                    Toasts::show_with_action(
+                        cx,
+                        ToastSpec::new(ToastKind::Info, message)
+                            .with_action("Show in file explorer", false),
+                        move |_, cx| {
+                            reveal_path_in_file_explorer(&reveal_target, cx);
+                        },
+                    );
+                    None
                 }
             }
-            Err(outside_path) => {
-                cx.open_with_system(&outside_path);
+        };
+        if let (Some(tab_id), Some(line_1_based)) = (opened_tab_id, line) {
+            let target_line = line_1_based.saturating_sub(1) as usize;
+            let already_loaded = self.editors.model.find(&tab_id).is_some_and(|tab| {
+                !tab.loading && tab.error.is_none() && !tab.binary && !tab.too_large
+            });
+            let editor = self
+                .editors
+                .views
+                .get(&tab_id)
+                .map(|view| view.editor.clone());
+            if let Some(editor) = editor {
+                if already_loaded {
+                    editor.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                } else if self
+                    .editors
+                    .model
+                    .find(&tab_id)
+                    .is_some_and(|tab| tab.loading)
+                {
+                    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let tab_id_owned = tab_id;
+                    cx.observe(&editor, move |shell, ed, cx| {
+                        if done.get() {
+                            return;
+                        }
+                        let Some(tab) = shell.editors.model.find(&tab_id_owned) else {
+                            done.set(true);
+                            return;
+                        };
+                        if tab.loading {
+                            return;
+                        }
+                        done.set(true);
+                        if tab.error.is_none() && !tab.binary && !tab.too_large {
+                            ed.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                        }
+                    })
+                    .detach();
+                }
             }
         }
     }

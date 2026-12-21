@@ -3167,3 +3167,140 @@ fn underfilled_chat_session_auto_backfills_once_and_stops_when_has_older_is_fals
         "must not issue extra history RPCs once has_older is false"
     );
 }
+
+#[gpui::test]
+fn open_transcript_file_routes_workspace_project_binary_and_outside_toast_reveal(
+    cx: &mut TestAppContext,
+) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use massorca_protocol::methods::files::FileRead;
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let worktree_dir = project_dir.path().join(".worktrees").join("tw-1");
+    std::fs::create_dir_all(&worktree_dir).expect("create worktree dir");
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+
+    let mut proj = project("p1", "massorca-rust");
+    proj.path = project_dir.path().to_string_lossy().into_owned();
+    let mut ws = workspace("w1", "p1", "tw-1", 1);
+    ws.path = worktree_dir.to_string_lossy().into_owned();
+
+    rig.updates
+        .send(StoreUpdate::Resync {
+            projects: vec![proj],
+            workspaces: vec![ws],
+        })
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    while rig.script.next().is_some() {}
+    let _ = super::work_panel_editor::take_revealed_paths();
+
+    // 1. In-workspace text file opens an editor tab scoped to workspace w1.
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_transcript_file("s1", "src/lib.rs", None, cx);
+    });
+    cx.run_until_parked();
+    let Some(Command::Files(crate::service::FileCommand::Read { params, reply })) =
+        rig.script.next()
+    else {
+        panic!("expected file.read for in-workspace text file");
+    };
+    assert_eq!(params.workspace, "w1");
+    assert_eq!(params.project, None);
+    assert_eq!(params.path, "src/lib.rs");
+    let _ = reply.send(Ok(FileRead {
+        path: "src/lib.rs".into(),
+        size: 12,
+        offset: 0,
+        content_base64: Some(STANDARD.encode("pub fn ok(){}")),
+        binary: false,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].rel_path, "src/lib.rs");
+        assert_eq!(tabs[0].project_scope, None);
+    });
+
+    // 2. Parent-project .exe (outside worktree, inside project root) opens inside w1's Work Panel
+    // using project scope and shows EmptyState("Binary file") with "Show in file explorer".
+    let project_exe = project_dir
+        .path()
+        .join("target")
+        .join("debug")
+        .join("massorca-desktop.exe");
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_transcript_file("s1", &project_exe.to_string_lossy(), None, cx);
+    });
+    cx.run_until_parked();
+    let Some(Command::Files(crate::service::FileCommand::Read { params, reply })) =
+        rig.script.next()
+    else {
+        panic!("expected file.read for parent-project binary file");
+    };
+    assert_eq!(params.workspace, "");
+    assert_eq!(params.project.as_deref(), Some("p1"));
+    assert_eq!(params.path, "target/debug/massorca-desktop.exe");
+    let _ = reply.send(Ok(FileRead {
+        path: "target/debug/massorca-desktop.exe".into(),
+        size: 4096,
+        offset: 0,
+        content_base64: None,
+        binary: true,
+        too_large: false,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    let binary_tab_id = rig.shell.read_with(cx, |shell, _| {
+        let tabs = shell.editor_tabs_for_workspace("w1");
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[1].project_scope.as_deref(), Some("p1"));
+        assert!(tabs[1].binary);
+        tabs[1].tab_id.clone()
+    });
+    assert_eq!(binary_tab_id, "editor-2");
+    assert!(cx.debug_bounds("button:editor-reveal-editor-2").is_some());
+    click(cx, "button:editor-reveal-editor-2");
+    assert_eq!(
+        super::work_panel_editor::take_revealed_paths(),
+        vec![project_exe]
+    );
+
+    // 3. File outside BOTH workspace and project root must NEVER open with system; it pushes a
+    // persistent actionable toast whose "Show in file explorer" button invokes reveal_path.
+    let outside_exe = outside_dir.path().join("external-tool.exe");
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_transcript_file("s1", &outside_exe.to_string_lossy(), None, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        rig.script.next().is_none(),
+        "outside-root file must not issue file.read"
+    );
+    assert_eq!(cx.opened_url(), None);
+    let toast_action: &'static str = Box::leak(
+        format!(
+            "button:{}",
+            gpui::ElementId::from((gpui::ElementId::from(("toast", 1usize)), "action"))
+        )
+        .into_boxed_str(),
+    );
+    assert!(
+        cx.debug_bounds(toast_action).is_some(),
+        "expected persistent actionable toast with 'Show in file explorer'"
+    );
+    click(cx, toast_action);
+    assert_eq!(
+        super::work_panel_editor::take_revealed_paths(),
+        vec![outside_exe]
+    );
+}
