@@ -299,6 +299,7 @@ impl Composer {
                 .label("Message to Claude")
                 .heights(SIZE_COMPOSER_MIN_HEIGHT, SIZE_COMPOSER_MAX_HEIGHT)
                 .highlight_mentions(true)
+                .markdown_formatting(true)
         });
         let picker = cx.new(|cx| ModelPicker::new(picker, cx));
         let text_events = cx.subscribe(&text, |this, _, event: &TextAreaEvent, cx| {
