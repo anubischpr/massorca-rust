@@ -7,9 +7,10 @@ use std::ops::Range;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, Font, Hsla, InteractiveElement, IntoElement, PaintQuad,
-    ParentElement, Pixels, Point, ShapedLine, SharedString, Size, StatefulInteractiveElement,
-    Styled, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, div, fill, point, px,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Font, FontStyle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, PaintQuad, ParentElement, Pixels, Point, ShapedLine,
+    SharedString, Size, StatefulInteractiveElement, StrikethroughStyle, Styled, TextAlign, TextRun,
+    UnderlineStyle, Window, WrappedLine, div, fill, point, px, quad, size,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
@@ -17,6 +18,7 @@ use crate::components::file_icon;
 use crate::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
+use crate::text_preferences::monospace_family;
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
     DURATION_TOOLTIP_DELAY, RADIUS_FULL, SPACE_1, SPACE_HALF, TYPE_CAPTION, TYPE_LABEL,
@@ -188,13 +190,45 @@ pub fn inline_mention_pill(spec: &InlinePillSpec, selected: bool, cx: &App) -> A
         .into_any_element()
 }
 
-/// Optional styling span overlaid onto plain text segments (IME underline or typed `@` highlight).
-#[derive(Clone, Debug, PartialEq)]
+/// Optional styling span overlaid onto plain text segments (IME underline, typed `@` highlight,
+/// or live Markdown formatting).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InlineTextSpan {
     pub range: Range<usize>,
     pub color: Option<Hsla>,
     pub background_color: Option<Hsla>,
     pub underline: Option<UnderlineStyle>,
+    pub font_weight: Option<FontWeight>,
+    pub font_style: Option<FontStyle>,
+    pub monospace: bool,
+    pub strikethrough: Option<StrikethroughStyle>,
+}
+
+/// Visual block-level decoration attached to a hard line in [`InlineLayout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineBlockDecoration {
+    CodeFence {
+        open: bool,
+        close: bool,
+        inside: bool,
+    },
+    Blockquote,
+    HorizontalRule,
+}
+
+/// Per-hard-line layout overrides for [`InlineLayout::shape`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineLayoutStyle {
+    /// Left indent applied to the first visual row of the hard line.
+    pub left_indent: Pixels,
+    /// Additional indent applied to wrapped continuation rows of the hard line.
+    pub hanging_indent: Pixels,
+    /// Optional per-line font size override (e.g. Markdown headings).
+    pub font_size: Option<Pixels>,
+    /// Optional per-line height override (e.g. Markdown headings).
+    pub line_height: Option<Pixels>,
+    /// Optional block decoration painted behind the line.
+    pub decoration: Option<LineBlockDecoration>,
 }
 
 /// One placed segment on a wrapped visual row.
@@ -244,9 +278,12 @@ impl RowSegment {
 pub struct VisualRow {
     pub y: Pixels,
     pub height: Pixels,
+    pub text_line_height: Pixels,
+    pub left_indent: Pixels,
     pub byte_start: usize,
     pub byte_end: usize,
     pub hard_line_end: bool,
+    pub decoration: Option<LineBlockDecoration>,
     pub segments: Vec<RowSegment>,
 }
 
@@ -273,6 +310,7 @@ pub struct InlineShapeRequest<'a> {
     pub wrap_width: Option<Pixels>,
     pub spans: &'a [InlineTextSpan],
     pub pills: &'a [(Range<usize>, Size<Pixels>)],
+    pub line_styles: &'a [LineLayoutStyle],
 }
 
 impl InlineLayout {
@@ -301,19 +339,46 @@ impl InlineLayout {
         let mut line_start = 0usize;
         let mut pill_cursor = 0usize;
 
-        for raw_line in text.split('\n') {
+        let clamp_indent = |indent: Pixels| -> Pixels {
+            let clamped = px(f32::from(indent).max(0.));
+            if let Some(max_w) = req.wrap_width {
+                let limit = px((f32::from(max_w) - 24.0).max(0.));
+                clamped.min(limit)
+            } else {
+                clamped
+            }
+        };
+
+        for (line_idx, raw_line) in text.split('\n').enumerate() {
             let line_end = line_start + raw_line.len();
+            let line_style = req.line_styles.get(line_idx).copied().unwrap_or_default();
+            let line_font_size = line_style.font_size.unwrap_or(req.font_size);
+            let line_height = line_style.line_height.unwrap_or(text_line_height);
+            let first_indent = clamp_indent(line_style.left_indent);
+            let cont_indent = clamp_indent(line_style.left_indent + line_style.hanging_indent);
+
             while pill_cursor < pills.len() && pills[pill_cursor].1.end <= line_start {
                 pill_cursor += 1;
             }
 
             if line_start == line_end {
-                cursor.push_empty_line(line_start);
+                cursor.push_empty_line(
+                    line_start,
+                    line_height,
+                    first_indent,
+                    line_style.decoration,
+                );
                 line_start = line_end + '\n'.len_utf8();
                 continue;
             }
 
-            cursor.begin_line(line_start);
+            cursor.begin_line(
+                line_start,
+                line_height,
+                first_indent,
+                cont_indent,
+                line_style.decoration,
+            );
 
             // Collect ordered chunks (text slices + pills) across this hard line.
             let mut pos = line_start;
@@ -324,6 +389,7 @@ impl InlineLayout {
                         Self::layout_text_slice(
                             text,
                             pos..pill_range.start,
+                            line_font_size,
                             &req,
                             window,
                             &mut cursor,
@@ -332,7 +398,7 @@ impl InlineLayout {
                     }
                     if pill_range.start == pos {
                         if let Some(max_w) = req.wrap_width
-                            && f32::from(cursor.cur_x) > 0.
+                            && f32::from(cursor.cur_x) > f32::from(cursor.row_indent)
                             && f32::from(cursor.cur_x + pill_size.width) > f32::from(max_w)
                         {
                             cursor.flush_row(false, pos);
@@ -342,7 +408,14 @@ impl InlineLayout {
                     }
                     pill_cursor += 1;
                 } else {
-                    Self::layout_text_slice(text, pos..line_end, &req, window, &mut cursor);
+                    Self::layout_text_slice(
+                        text,
+                        pos..line_end,
+                        line_font_size,
+                        &req,
+                        window,
+                        &mut cursor,
+                    );
                     pos = line_end;
                 }
             }
@@ -367,6 +440,7 @@ impl InlineLayout {
     fn layout_text_slice(
         text: &str,
         slice_range: Range<usize>,
+        font_size: Pixels,
         req: &InlineShapeRequest<'_>,
         window: &Window,
         cursor: &mut FlowCursor,
@@ -378,7 +452,7 @@ impl InlineLayout {
             let runs = runs_for_slice(rem_range.clone(), req.color, &req.font, req.spans);
             let shaped = window.text_system().shape_line(
                 SharedString::from(rem_str.to_owned()),
-                req.font_size,
+                font_size,
                 &runs,
                 None,
             );
@@ -393,7 +467,7 @@ impl InlineLayout {
             }
 
             let avail = px((f32::from(max_w) - f32::from(cursor.cur_x)).max(0.));
-            let at_row_start = f32::from(cursor.cur_x) <= 0.0;
+            let at_row_start = f32::from(cursor.cur_x) <= f32::from(cursor.row_indent);
             match find_wrap_split(rem_str, &shaped, avail, at_row_start) {
                 None => {
                     cursor.push_text(rem_range, shaped, slice_range.end);
@@ -408,7 +482,7 @@ impl InlineLayout {
                         runs_for_slice(head_range.clone(), req.color, &req.font, req.spans);
                     let head_line = window.text_system().shape_line(
                         SharedString::from(text[head_range.clone()].to_owned()),
-                        req.font_size,
+                        font_size,
                         &head_runs,
                         None,
                     );
@@ -423,7 +497,7 @@ impl InlineLayout {
         }
     }
 
-    fn row_index_for_offset(&self, offset: usize) -> Option<usize> {
+    pub fn row_index_for_offset(&self, offset: usize) -> Option<usize> {
         if self.rows.is_empty() {
             return None;
         }
@@ -435,6 +509,12 @@ impl InlineLayout {
                     && (offset < row.byte_end || (row.hard_line_end && offset == row.byte_end))
             })
             .or_else(|| Some(self.rows.len() - 1))
+    }
+
+    /// Returns the visual row height for `offset`, falling back to `self.line_height`.
+    pub fn row_height_for_offset(&self, offset: usize) -> Pixels {
+        self.row_index_for_offset(offset)
+            .map_or(self.line_height, |idx| self.rows[idx].height)
     }
 
     /// The caret position of `offset`, relative to the top-left of the content.
@@ -458,7 +538,7 @@ impl InlineLayout {
                 return Some(point(x, row.y));
             }
         }
-        Some(point(px(0.), row.y))
+        Some(point(row.left_indent, row.y))
     }
 
     /// The text offset under a content-relative point, before grapheme snapping.
@@ -554,8 +634,11 @@ impl InlineLayout {
             if row.segments.is_empty() {
                 if range.start <= row.byte_start && range.end > row.byte_start {
                     let bounds = Bounds::from_corners(
-                        point(origin.x, origin.y + row.y),
-                        point(origin.x + px(6.), origin.y + row.y + row.height),
+                        point(origin.x + row.left_indent, origin.y + row.y),
+                        point(
+                            origin.x + row.left_indent + px(6.),
+                            origin.y + row.y + row.height,
+                        ),
                     );
                     quads.push(fill(bounds, color));
                 }
@@ -590,6 +673,66 @@ impl InlineLayout {
         quads
     }
 
+    /// Rounded pill background quads for inline text ranges (e.g. inline code) painted behind
+    /// selection, text, and caret.
+    pub fn span_background_quads(
+        &self,
+        ranges: &[Range<usize>],
+        origin: Point<Pixels>,
+        bg: Hsla,
+        border: Hsla,
+        radius: Pixels,
+    ) -> Vec<PaintQuad> {
+        let mut quads = Vec::new();
+        for range in ranges {
+            if range.start >= range.end {
+                continue;
+            }
+            for row in &self.rows {
+                if row.byte_end <= range.start || row.byte_start >= range.end {
+                    continue;
+                }
+                for seg in &row.segments {
+                    let RowSegment::Text {
+                        range: text_range,
+                        line,
+                        x,
+                        ..
+                    } = seg
+                    else {
+                        continue;
+                    };
+                    let from = range.start.max(text_range.start);
+                    let to = range.end.min(text_range.end);
+                    if from >= to {
+                        continue;
+                    }
+                    let left = line.x_for_index(from - text_range.start);
+                    let right = line.x_for_index(to - text_range.start);
+                    if right > left {
+                        let pad_x = px(2.0);
+                        let pad_y = px(1.0);
+                        let top = origin.y + row.y + pad_y;
+                        let height = px((f32::from(row.height) - f32::from(pad_y) * 2.0).max(2.0));
+                        let bounds = Bounds::new(
+                            point(origin.x + *x + left - pad_x, top),
+                            size(right - left + pad_x * 2.0, height),
+                        );
+                        quads.push(quad(
+                            bounds,
+                            Corners::all(radius),
+                            bg,
+                            px(1.0),
+                            border,
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+            }
+        }
+        quads
+    }
+
     /// Prepaints all placed pill elements at their computed positions relative to `origin`.
     pub fn prepaint_pills(
         &self,
@@ -615,25 +758,28 @@ impl InlineLayout {
         }
     }
 
-    /// Paints selection quads, text segments, pills, and optional caret clipped to `bounds`.
+    /// Paints background decorations, selection quads, text segments, pills, and optional caret
+    /// clipped to `bounds`.
     pub fn paint(&self, frame: InlinePaint<'_>, window: &mut Window, cx: &mut App) {
-        let text_line_height = self.text_line_height;
         let bounds = frame.bounds;
         let origin = frame.origin;
         let pills = frame.pills;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for bg in frame.backgrounds {
+                window.paint_quad(bg);
+            }
             for quad in frame.selection {
                 window.paint_quad(quad);
             }
             for row in &self.rows {
-                let text_dy =
-                    px(((f32::from(row.height) - f32::from(text_line_height)) * 0.5).max(0.));
+                let row_text_lh = row.text_line_height;
+                let text_dy = px(((f32::from(row.height) - f32::from(row_text_lh)) * 0.5).max(0.));
                 for seg in &row.segments {
                     match seg {
                         RowSegment::Text { line, x, .. } => {
                             line.paint(
                                 point(origin.x + *x, origin.y + row.y + text_dy),
-                                text_line_height,
+                                row_text_lh,
                                 TextAlign::Left,
                                 None,
                                 window,
@@ -660,6 +806,7 @@ impl InlineLayout {
 pub struct InlinePaint<'a> {
     pub bounds: Bounds<Pixels>,
     pub origin: Point<Pixels>,
+    pub backgrounds: Vec<PaintQuad>,
     pub selection: Vec<PaintQuad>,
     pub pills: &'a mut [AnyElement],
     pub caret: Option<PaintQuad>,
@@ -670,6 +817,7 @@ impl std::fmt::Debug for InlinePaint<'_> {
         f.debug_struct("InlinePaint")
             .field("bounds", &self.bounds)
             .field("origin", &self.origin)
+            .field("backgrounds_len", &self.backgrounds.len())
             .field("selection_len", &self.selection.len())
             .field("pills_len", &self.pills.len())
             .field("has_caret", &self.caret.is_some())
@@ -683,9 +831,13 @@ struct FlowCursor {
     y: Pixels,
     max_row_width: Pixels,
     cur_x: Pixels,
+    row_indent: Pixels,
+    cont_indent: Pixels,
     row_height: Pixels,
+    line_text_height: Pixels,
     row_start: usize,
     row_end: usize,
+    decoration: Option<LineBlockDecoration>,
     text_line_height: Pixels,
 }
 
@@ -697,31 +849,55 @@ impl FlowCursor {
             y: px(0.),
             max_row_width: px(0.),
             cur_x: px(0.),
+            row_indent: px(0.),
+            cont_indent: px(0.),
             row_height: text_line_height,
+            line_text_height: text_line_height,
             row_start: 0,
             row_end: 0,
+            decoration: None,
             text_line_height,
         }
     }
 
-    fn begin_line(&mut self, line_start: usize) {
-        self.cur_x = px(0.);
+    fn begin_line(
+        &mut self,
+        line_start: usize,
+        line_height: Pixels,
+        first_indent: Pixels,
+        cont_indent: Pixels,
+        decoration: Option<LineBlockDecoration>,
+    ) {
+        self.row_indent = first_indent;
+        self.cont_indent = cont_indent;
+        self.cur_x = first_indent;
         self.row_start = line_start;
         self.row_end = line_start;
-        self.row_height = self.text_line_height;
+        self.line_text_height = line_height;
+        self.row_height = line_height;
+        self.decoration = decoration;
         self.row_segments.clear();
     }
 
-    fn push_empty_line(&mut self, line_start: usize) {
+    fn push_empty_line(
+        &mut self,
+        line_start: usize,
+        line_height: Pixels,
+        left_indent: Pixels,
+        decoration: Option<LineBlockDecoration>,
+    ) {
         self.rows.push(VisualRow {
             y: self.y,
-            height: self.text_line_height,
+            height: line_height,
+            text_line_height: line_height,
+            left_indent,
             byte_start: line_start,
             byte_end: line_start,
             hard_line_end: true,
+            decoration,
             segments: Vec::new(),
         });
-        self.y += self.text_line_height;
+        self.y += line_height;
     }
 
     fn push_text(&mut self, range: Range<usize>, line: ShapedLine, row_end: usize) {
@@ -754,14 +930,26 @@ impl FlowCursor {
         self.rows.push(VisualRow {
             y: self.y,
             height: self.row_height,
+            text_line_height: self.line_text_height,
+            left_indent: self.row_indent,
             byte_start: self.row_start,
             byte_end: self.row_end,
             hard_line_end,
+            decoration: self.decoration,
             segments: std::mem::take(&mut self.row_segments),
         });
         self.y += self.row_height;
-        self.cur_x = px(0.);
-        self.row_height = self.text_line_height;
+        if hard_line_end {
+            self.row_indent = px(0.);
+            self.cur_x = px(0.);
+            self.line_text_height = self.text_line_height;
+            self.row_height = self.text_line_height;
+            self.decoration = None;
+        } else {
+            self.row_indent = self.cont_indent;
+            self.cur_x = self.cont_indent;
+            self.row_height = self.line_text_height;
+        }
         self.row_start = next_start;
     }
 }
@@ -805,9 +993,11 @@ fn runs_for_slice(
         if start >= end {
             continue;
         }
+        let mut run_font = font.clone();
         let mut color = default_color;
         let mut background_color = None;
         let mut underline = None;
+        let mut strikethrough = None;
         for span in &overlapping {
             if start >= span.range.start && end <= span.range.end {
                 if let Some(c) = span.color {
@@ -819,15 +1009,27 @@ fn runs_for_slice(
                 if let Some(ul) = span.underline {
                     underline = Some(ul);
                 }
+                if let Some(st) = span.strikethrough {
+                    strikethrough = Some(st);
+                }
+                if let Some(weight) = span.font_weight {
+                    run_font.weight = weight;
+                }
+                if let Some(style) = span.font_style {
+                    run_font.style = style;
+                }
+                if span.monospace {
+                    run_font.family = monospace_family();
+                }
             }
         }
         runs.push(TextRun {
             len: end - start,
-            font: font.clone(),
+            font: run_font,
             color,
             background_color,
             underline,
-            strikethrough: None,
+            strikethrough,
         });
     }
     runs
@@ -1086,6 +1288,7 @@ mod tests {
                         wrap_width: Some(px(220.)),
                         spans: &[],
                         pills: &pills,
+                        line_styles: &[],
                     },
                     window,
                 );
@@ -1114,6 +1317,79 @@ mod tests {
                 let quads =
                     layout.selection_quads(0..text.len(), point(px(0.), px(0.)), Hsla::red());
                 assert!(quads.len() >= 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn inline_layout_handles_variable_heading_heights_and_indented_wrapped_lists(
+        cx: &mut TestAppContext,
+    ) {
+        let heading = "# Big Heading";
+        let list_item = "- This is a long bullet item that wraps onto a continuation visual row";
+        let text = format!("{heading}\n{list_item}");
+        let list_start = heading.len() + 1;
+        let line_styles = vec![
+            LineLayoutStyle {
+                font_size: Some(px(20.0)),
+                line_height: Some(px(30.0)),
+                ..Default::default()
+            },
+            LineLayoutStyle {
+                left_indent: px(12.0),
+                hanging_indent: px(16.0),
+                ..Default::default()
+            },
+        ];
+
+        let window = cx.add_window(|_, _| gpui::Empty);
+        window
+            .update(cx, |_, window, _| {
+                let layout = InlineLayout::shape(
+                    InlineShapeRequest {
+                        text: &text,
+                        font: font(".SystemUIFont"),
+                        font_size: px(14.0),
+                        line_height: px(20.0),
+                        color: Hsla::black(),
+                        wrap_width: Some(px(180.0)),
+                        spans: &[],
+                        pills: &[],
+                        line_styles: &line_styles,
+                    },
+                    window,
+                );
+
+                // First row uses the heading's custom height; list rows start below y = 30.
+                assert_eq!(layout.rows[0].height, px(30.0));
+                assert_eq!(layout.row_height_for_offset(0), px(30.0));
+                assert_eq!(layout.row_height_for_offset(list_start), px(20.0));
+
+                let list_first_row_idx = layout.row_index_for_offset(list_start).unwrap();
+                assert!(
+                    layout.rows.len() > list_first_row_idx + 1,
+                    "list item should wrap onto at least two visual rows"
+                );
+                let first_list_row = &layout.rows[list_first_row_idx];
+                let cont_list_row = &layout.rows[list_first_row_idx + 1];
+                assert_eq!(first_list_row.y, px(30.0));
+                assert_eq!(first_list_row.left_indent, px(12.0));
+                assert_eq!(cont_list_row.left_indent, px(28.0));
+
+                // Cursor positions reflect per-row indent and heading y offset.
+                let list_start_pt = layout.point_for_offset(list_start).unwrap();
+                assert_eq!(list_start_pt, point(px(12.0), px(30.0)));
+                let cont_start_pt = layout.point_for_offset(cont_list_row.byte_start).unwrap();
+                assert_eq!(cont_start_pt, point(px(28.0), cont_list_row.y));
+
+                // Hit-testing inside the left indent gutter clamps to that row's byte_start.
+                assert_eq!(
+                    layout.offset_for_point(point(px(4.0), cont_list_row.y + px(8.0))),
+                    cont_list_row.byte_start
+                );
+                // Hit-testing inside the heading row hits the heading text, not the list.
+                let hit_heading = layout.offset_for_point(point(px(20.0), px(15.0)));
+                assert!(hit_heading <= heading.len());
             })
             .unwrap();
     }

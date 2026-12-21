@@ -144,7 +144,7 @@ impl Render for TextArea {
                 this.paste_text(window, cx);
             }))
             .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
-                this.edit(window, cx, |buffer| buffer.insert("\n"));
+                this.insert_newline_smart(window, cx);
             }))
             .on_action(cx.listener(|_, _: &Submit, _, cx| {
                 cx.emit(TextAreaEvent::Key(TextAreaKey::Enter));
@@ -155,16 +155,19 @@ impl Render for TextArea {
             .on_action(cx.listener(|_, _: &Cancel, _, cx| {
                 cx.emit(TextAreaEvent::Key(TextAreaKey::Escape));
             }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
-                if this.intercept_menu_keys
-                    && event.keystroke.key == "tab"
+                if event.keystroke.key == "tab"
                     && !modifiers.control
                     && !modifiers.alt
                     && !modifiers.platform
                 {
-                    cx.emit(TextAreaEvent::Key(TextAreaKey::Tab));
-                    cx.stop_propagation();
+                    if this.intercept_menu_keys {
+                        cx.emit(TextAreaEvent::Key(TextAreaKey::Tab));
+                        cx.stop_propagation();
+                    } else if this.handle_markdown_tab(modifiers.shift, window, cx) {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))

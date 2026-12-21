@@ -1,8 +1,11 @@
 //! Caret movement, atomic inline mention navigation/deletion, the clipboard and the owner's
 //! history keys of the multi-line text area.
 
+use std::ops::Range;
+
 use gpui::{ClipboardEntry, ClipboardItem, Context, Window, point};
 
+use super::markdown;
 use super::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::components::text_editing::input::{self, InputHost};
 use crate::components::text_editing::{TextBuffer, normalize_line_breaks};
@@ -71,7 +74,8 @@ impl TextArea {
         );
     }
 
-    /// Deletes the selection, an entire inline mention token at/before the caret, or one grapheme backward.
+    /// Deletes the selection, an entire inline mention token at/before the caret, an empty Markdown
+    /// list prefix / indent step (when `markdown_formatting` is enabled), or one grapheme backward.
     pub(super) fn backspace_atomic(&mut self, window: &Window, cx: &mut Context<Self>) {
         let mention_range = if self.buffer.selected().is_empty() {
             let cursor = self.buffer.cursor();
@@ -84,9 +88,173 @@ impl TextArea {
         };
         if let Some(range) = mention_range {
             self.edit(window, cx, |buffer| buffer.replace_byte_range(range, ""));
-        } else {
-            self.edit(window, cx, TextBuffer::backspace);
+            return;
         }
+        if self.markdown_formatting
+            && !self.intercept_menu_keys
+            && !self.is_composing()
+            && self.buffer.selected().is_empty()
+            && let Some(range) = compute_smart_backspace(self.buffer.text(), self.buffer.cursor())
+            && !self.has_mention_overlapping(&range)
+        {
+            self.edit(window, cx, |buffer| buffer.replace_byte_range(range, ""));
+            return;
+        }
+        self.edit(window, cx, TextBuffer::backspace);
+    }
+
+    /// Inserts a newline with smart Markdown list continuation/exit when enabled (`Shift+Enter`).
+    pub(super) fn insert_newline_smart(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.markdown_formatting
+            && !self.intercept_menu_keys
+            && !self.is_composing()
+            && self.buffer.selected().is_empty()
+            && let Some((range, replacement)) =
+                compute_smart_newline(self.buffer.text(), self.buffer.cursor())
+            && !self.has_mention_overlapping(&range)
+        {
+            self.edit(window, cx, |buffer| {
+                buffer.replace_byte_range(range, &replacement)
+            });
+            return;
+        }
+        self.edit(window, cx, |buffer| buffer.insert("\n"));
+    }
+
+    /// Inserts a newline without a window handle (`Enter` when `enter_inserts_newline` is true),
+    /// applying the same smart Markdown list continuation/exit rules as `Shift+Enter`.
+    pub(super) fn insert_newline_in_place(&mut self, cx: &mut Context<Self>) {
+        if self.markdown_formatting
+            && !self.intercept_menu_keys
+            && !self.is_composing()
+            && self.buffer.selected().is_empty()
+            && let Some((range, replacement)) =
+                compute_smart_newline(self.buffer.text(), self.buffer.cursor())
+            && !self.has_mention_overlapping(&range)
+        {
+            self.edit_in_place(|buffer| buffer.replace_byte_range(range, &replacement), cx);
+            return;
+        }
+        self.edit_in_place(|buffer| buffer.insert("\n"), cx);
+    }
+
+    /// Handles `Tab` / `Shift+Tab` indent and outdent ONLY when every line touched by the
+    /// cursor/selection is a Markdown list item or inside a fenced code block. Returns `true`
+    /// when the keystroke was handled (caller should stop propagation), or `false` on plain prose
+    /// so focus traversal stays intact.
+    pub(super) fn handle_markdown_tab(
+        &mut self,
+        outdent: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.markdown_formatting
+            || self.intercept_menu_keys
+            || !self.editable()
+            || self.is_composing()
+        {
+            return false;
+        }
+
+        let text = self.buffer.text();
+        let selected = self.buffer.selected();
+        let was_reversed = self.buffer.reversed();
+        let start_line_idx = markdown::line_index_at(text, selected.start);
+        let effective_end = if !selected.is_empty()
+            && selected.end > selected.start
+            && text.as_bytes()[selected.end - 1] == b'\n'
+        {
+            selected.end - 1
+        } else {
+            selected.end
+        };
+        let end_line_idx = markdown::line_index_at(text, effective_end);
+
+        let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+        let mut line_start = 0usize;
+        for (idx, raw_line) in text.split('\n').enumerate() {
+            let line_end = line_start + raw_line.len();
+            if idx >= start_line_idx && idx <= end_line_idx {
+                let is_list = markdown::parse_list_line(raw_line).is_some();
+                let in_fence = markdown::is_line_in_code_fence(text, idx);
+                if !is_list && !in_fence {
+                    return false;
+                }
+                lines.push((line_start, line_end, raw_line));
+            }
+            line_start = line_end + '\n'.len_utf8();
+        }
+        if lines.is_empty() {
+            return false;
+        }
+
+        let block_start = lines[0].0;
+        let block_end = lines[lines.len() - 1].1;
+        let mut replacement = String::with_capacity(block_end - block_start + lines.len() * 2);
+        let mut new_sel_start = selected.start;
+        let mut new_sel_end = selected.end;
+        let mut delta_so_far: isize = 0;
+
+        for (i, &(orig_start, _, raw_line)) in lines.iter().enumerate() {
+            if i > 0 {
+                replacement.push('\n');
+            }
+            if !outdent {
+                replacement.push_str("  ");
+                replacement.push_str(raw_line);
+                if selected.start >= orig_start {
+                    new_sel_start = (new_sel_start as isize + 2) as usize;
+                }
+                if selected.end >= orig_start {
+                    new_sel_end = (new_sel_end as isize + 2) as usize;
+                }
+                delta_so_far += 2;
+            } else {
+                let remove = if raw_line.starts_with("  ") {
+                    2
+                } else if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+                    1
+                } else {
+                    0
+                };
+                replacement.push_str(&raw_line[remove..]);
+                if remove > 0 {
+                    let shifted_start = (orig_start as isize + delta_so_far) as usize;
+                    if new_sel_start >= shifted_start + remove {
+                        new_sel_start -= remove;
+                    } else if new_sel_start > shifted_start {
+                        new_sel_start = shifted_start;
+                    }
+                    if new_sel_end >= shifted_start + remove {
+                        new_sel_end -= remove;
+                    } else if new_sel_end > shifted_start {
+                        new_sel_end = shifted_start;
+                    }
+                    delta_so_far -= remove as isize;
+                }
+            }
+        }
+
+        if replacement == text[block_start..block_end] {
+            return true;
+        }
+
+        self.edit(window, cx, |buffer| {
+            let changed = buffer.replace_byte_range(block_start..block_end, &replacement);
+            if changed {
+                if was_reversed {
+                    buffer.move_to(new_sel_end);
+                    buffer.select_to(new_sel_start);
+                } else if new_sel_start == new_sel_end {
+                    buffer.move_to(new_sel_start);
+                } else {
+                    buffer.move_to(new_sel_start);
+                    buffer.select_to(new_sel_end);
+                }
+            }
+            changed
+        });
+        true
     }
 
     /// Deletes the selection, an entire inline mention token at/after the caret, or one grapheme forward.
@@ -209,31 +377,33 @@ impl TextArea {
         let Some(shaped) = self.shaped.clone() else {
             return;
         };
-        let Some(at) = shaped.point_for_offset(self.buffer.cursor()) else {
+        let cursor = self.buffer.cursor();
+        let Some(row_idx) = shaped.row_index_for_offset(cursor) else {
             return;
         };
-        let line = shaped.line_height;
+        let Some(at) = shaped.point_for_offset(cursor) else {
+            return;
+        };
         if self.emit_vertical_boundary && !extend {
-            if down && at.y + line * 1.5 >= shaped.content_height {
+            if down && row_idx + 1 >= shaped.rows.len() {
                 cx.emit(TextAreaEvent::BoundaryDown);
                 return;
             }
-            if !down && at.y < line {
+            if !down && row_idx == 0 {
                 cx.emit(TextAreaEvent::BoundaryUp);
                 return;
             }
         }
         let target = if down {
-            let below = at.y + line * 1.5;
-            if below >= shaped.content_height {
-                self.buffer.text().len()
+            if let Some(next_row) = shaped.rows.get(row_idx + 1) {
+                shaped.offset_for_point(point(at.x, next_row.y + next_row.height * 0.5))
             } else {
-                shaped.offset_for_point(point(at.x, below))
+                self.buffer.text().len()
             }
-        } else if at.y < line {
-            0
+        } else if let Some(prev_row) = row_idx.checked_sub(1).and_then(|i| shaped.rows.get(i)) {
+            shaped.offset_for_point(point(at.x, prev_row.y + prev_row.height * 0.5))
         } else {
-            shaped.offset_for_point(point(at.x, at.y - line * 0.5))
+            0
         };
         self.move_caret(
             move |buffer| {
@@ -374,4 +544,40 @@ impl TextArea {
             cx.emit(TextAreaEvent::Key(TextAreaKey::PasteImage));
         }
     }
+}
+
+fn compute_smart_newline(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
+    let line_range = markdown::line_bounds_at(text, cursor);
+    let line_idx = markdown::line_index_at(text, cursor);
+    if markdown::is_line_in_code_fence(text, line_idx) {
+        return None;
+    }
+    let line = &text[line_range.clone()];
+    let list = markdown::parse_list_line(line)?;
+    let marker_abs_end = line_range.start + list.marker_end;
+    if cursor < marker_abs_end {
+        return None;
+    }
+    if text[marker_abs_end..line_range.end].trim().is_empty() {
+        Some((line_range, String::new()))
+    } else {
+        Some((cursor..cursor, format!("\n{}", list.next_prefix())))
+    }
+}
+
+fn compute_smart_backspace(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let line_range = markdown::line_bounds_at(text, cursor);
+    let line = &text[line_range.clone()];
+    let col = cursor.checked_sub(line_range.start)?;
+    if let Some(list) = markdown::parse_list_line(line)
+        && col == list.marker_end
+        && line[list.marker_end..].is_empty()
+    {
+        return Some(line_range.start + list.indent_len..line_range.start + list.marker_end);
+    }
+    if col >= 2 && line[..col].bytes().all(|b| b == b' ') {
+        let step = if col.is_multiple_of(2) { 2 } else { 1 };
+        return Some(cursor - step..cursor);
+    }
+    None
 }
