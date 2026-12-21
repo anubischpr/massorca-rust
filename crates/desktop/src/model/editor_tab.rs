@@ -38,6 +38,9 @@ impl MarkdownMode {
 pub struct EditorTabModel {
     pub tab_id: String,
     pub workspace_id: String,
+    /// Optional project ID when this tab is displayed inside a workspace's Work Panel strip
+    /// but reads/writes relative to the parent project root instead of the workspace root.
+    pub project_scope: Option<String>,
     pub rel_path: String,
     pub title: String,
     pub language: String,
@@ -70,6 +73,7 @@ impl EditorTabModel {
         Self {
             tab_id,
             workspace_id,
+            project_scope: None,
             rel_path: normalized,
             title,
             language,
@@ -127,6 +131,7 @@ impl EditorTabModel {
         self.title = file_title(&normalized);
         self.language = language_hint_for_path(&normalized).to_owned();
         self.rel_path = normalized;
+        self.project_scope = None;
         self.ephemeral = ephemeral;
         self.dirty = false;
         self.loading = true;
@@ -202,11 +207,11 @@ impl EditorTabsModel {
     /// an existing tab when already open.
     pub fn open_or_focus(&mut self, workspace_id: &str, rel_path: &str) -> OpenEditorOutcome {
         let normalized = normalize_rel_path(rel_path);
-        if let Some(existing) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.workspace_id == workspace_id && tab.rel_path == normalized)
-        {
+        if let Some(existing) = self.tabs.iter_mut().find(|tab| {
+            tab.workspace_id == workspace_id
+                && tab.project_scope.is_none()
+                && tab.rel_path == normalized
+        }) {
             existing.pin();
             let tab_id = existing.tab_id.clone();
             self.selected_by_workspace
@@ -222,15 +227,45 @@ impl EditorTabsModel {
         OpenEditorOutcome::CreatedNew(tab_id)
     }
 
+    /// Opens `rel_path` (relative to `project_id`'s root) as a pinned tab inside `workspace_id`'s
+    /// Work Panel strip, focusing an existing tab for the same `(workspace_id, project_id, rel_path)`.
+    pub fn open_or_focus_in_project_scope(
+        &mut self,
+        workspace_id: &str,
+        project_id: &str,
+        rel_path: &str,
+    ) -> OpenEditorOutcome {
+        let normalized = normalize_rel_path(rel_path);
+        if let Some(existing) = self.tabs.iter_mut().find(|tab| {
+            tab.workspace_id == workspace_id
+                && tab.project_scope.as_deref() == Some(project_id)
+                && tab.rel_path == normalized
+        }) {
+            existing.pin();
+            let tab_id = existing.tab_id.clone();
+            self.selected_by_workspace
+                .insert(workspace_id.to_owned(), tab_id.clone());
+            return OpenEditorOutcome::FocusedExisting(tab_id);
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let tab_id = format!("editor-{}", self.next_id);
+        let mut tab = EditorTabModel::new(tab_id.clone(), workspace_id.to_owned(), &normalized);
+        tab.project_scope = Some(project_id.to_owned());
+        self.tabs.push(tab);
+        self.selected_by_workspace
+            .insert(workspace_id.to_owned(), tab_id.clone());
+        OpenEditorOutcome::CreatedNew(tab_id)
+    }
+
     /// Opens `rel_path` as an ephemeral preview tab in `workspace_id`, focusing an existing tab
     /// if already open or reusing the workspace's clean ephemeral slot with a full state reset.
     pub fn open_ephemeral(&mut self, workspace_id: &str, rel_path: &str) -> OpenEditorOutcome {
         let normalized = normalize_rel_path(rel_path);
-        if let Some(existing) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.workspace_id == workspace_id && tab.rel_path == normalized)
-        {
+        if let Some(existing) = self.tabs.iter().find(|tab| {
+            tab.workspace_id == workspace_id
+                && tab.project_scope.is_none()
+                && tab.rel_path == normalized
+        }) {
             let tab_id = existing.tab_id.clone();
             self.selected_by_workspace
                 .insert(workspace_id.to_owned(), tab_id.clone());

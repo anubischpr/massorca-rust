@@ -2,6 +2,7 @@
 //! debounced fast-model inline AI autocomplete (`file.complete`), and tab rendering.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -54,6 +55,42 @@ fn target_scope(scope_id: &str) -> (String, Option<String>) {
         Some(project_id) => (String::new(), Some(project_id.to_owned())),
         None => (scope_id.to_owned(), None),
     }
+}
+
+/// Resolves the RPC `(workspace, project)` selector pair for `tab`, honoring `tab.project_scope`
+/// when a parent-project file is displayed inside a workspace's Work Panel strip.
+fn tab_target_scope(tab: &EditorTabModel) -> (String, Option<String>) {
+    if let Some(project_id) = tab.project_scope.as_deref() {
+        (String::new(), Some(project_id.to_owned()))
+    } else {
+        target_scope(&tab.workspace_id)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REVEALED_PATHS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reveals `path` in the OS file explorer (Explorer on Windows, Finder on macOS, file manager on Linux).
+/// Under `#[cfg(test)]`, records the path into a thread-local log because GPUI's `TestPlatform::reveal_path`
+/// is `unimplemented!()`.
+pub(super) fn reveal_path_in_file_explorer(path: &Path, cx: &mut App) {
+    #[cfg(test)]
+    {
+        let _ = cx;
+        REVEALED_PATHS.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+    }
+    #[cfg(not(test))]
+    {
+        cx.reveal_path(path);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn take_revealed_paths() -> Vec<PathBuf> {
+    REVEALED_PATHS.with(|paths| std::mem::take(&mut *paths.borrow_mut()))
 }
 
 /// Live GPUI view state for one open editor tab in `Shell`.
@@ -122,6 +159,17 @@ impl Shell {
         self.open_file_in_work_panel_with_mode(&project_scope_key(project_id), rel_path, false, cx)
     }
 
+    /// Opens `rel_path` (relative to `project_id`'s root) as a tab inside `workspace_id`'s Work Panel strip.
+    pub(super) fn open_project_file_in_workspace_work_panel(
+        &mut self,
+        workspace_id: &str,
+        project_id: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.open_file_in_work_panel_with_scope(workspace_id, Some(project_id), rel_path, false, cx)
+    }
+
     /// Previews `rel_path` in an ephemeral Work Panel tab for `workspace_id`, focusing an existing
     /// tab if already open or reusing the workspace's clean ephemeral slot. Returns the tab id.
     pub(super) fn preview_file_in_work_panel(
@@ -150,7 +198,22 @@ impl Shell {
         ephemeral: bool,
         cx: &mut Context<Self>,
     ) -> String {
-        let outcome = if ephemeral {
+        self.open_file_in_work_panel_with_scope(workspace_id, None, rel_path, ephemeral, cx)
+    }
+
+    fn open_file_in_work_panel_with_scope(
+        &mut self,
+        workspace_id: &str,
+        project_scope: Option<&str>,
+        rel_path: &str,
+        ephemeral: bool,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let outcome = if let Some(project_id) = project_scope {
+            self.editors
+                .model
+                .open_or_focus_in_project_scope(workspace_id, project_id, rel_path)
+        } else if ephemeral {
             self.editors.model.open_ephemeral(workspace_id, rel_path)
         } else {
             self.editors.model.open_or_focus(workspace_id, rel_path)
@@ -413,7 +476,7 @@ impl Shell {
             return;
         };
         let load_gen = tab.load_gen;
-        let (workspace, project) = target_scope(&tab.workspace_id);
+        let (workspace, project) = tab_target_scope(tab);
         let params = FileReadParams {
             workspace,
             project,
@@ -590,7 +653,7 @@ impl Shell {
             let editor = view.editor.read(cx);
             (editor.text().to_owned(), editor.buffer().revision())
         };
-        let (workspace, project) = target_scope(&tab.workspace_id);
+        let (workspace, project) = tab_target_scope(tab);
         let params = FileWriteParams {
             workspace,
             project,
@@ -710,7 +773,7 @@ impl Shell {
         if prefix.trim().is_empty() && suffix.trim().is_empty() {
             return;
         }
-        let (workspace, project) = target_scope(&tab.workspace_id);
+        let (workspace, project) = tab_target_scope(tab);
         let params = FileCompleteParams {
             workspace,
             project,
@@ -950,6 +1013,7 @@ impl Shell {
                     ),
             );
 
+        let local_path = self.resolve_editor_tab_local_path(tab, cx);
         let body: AnyElement = if tab.loading {
             div()
                 .flex()
@@ -961,32 +1025,52 @@ impl Shell {
                 .child(format!("Loading {}…", tab.title))
                 .into_any_element()
         } else if tab.too_large {
+            let mut state = EmptyState::new("editor-too-large", "File is too large to edit")
+                .icon(IconName::File)
+                .explanation("Files larger than 2 MiB are skipped to keep the editor fast.");
+            if let Some(path) = local_path.clone() {
+                state = state.action(
+                    Button::new(
+                        SharedString::from(format!("editor-reveal-{}", tab.tab_id)),
+                        "Show in file explorer",
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, cx| {
+                        reveal_path_in_file_explorer(&path, cx);
+                    }),
+                );
+            }
             div()
                 .flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .p(px(SPACE_3))
-                .child(
-                    EmptyState::new("editor-too-large", "File is too large to edit")
-                        .icon(IconName::File)
-                        .explanation(
-                            "Files larger than 2 MiB are skipped to keep the editor fast.",
-                        ),
-                )
+                .child(state)
                 .into_any_element()
         } else if tab.binary {
+            let mut state = EmptyState::new("editor-binary", "Binary file")
+                .icon(IconName::File)
+                .explanation("Binary files cannot be edited in the text editor.");
+            if let Some(path) = local_path.clone() {
+                state = state.action(
+                    Button::new(
+                        SharedString::from(format!("editor-reveal-{}", tab.tab_id)),
+                        "Show in file explorer",
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, cx| {
+                        reveal_path_in_file_explorer(&path, cx);
+                    }),
+                );
+            }
             div()
                 .flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .p(px(SPACE_3))
-                .child(
-                    EmptyState::new("editor-binary", "Binary file")
-                        .icon(IconName::File)
-                        .explanation("Binary files cannot be edited in the text editor."),
-                )
+                .child(state)
                 .into_any_element()
         } else if let Some(view) = self.editors.views.get(tab_id) {
             render_editor_viewport(tab, view, cx)
@@ -1005,11 +1089,61 @@ impl Shell {
             .bg(p.surface.canvas)
             .child(toolbar);
         if let Some(error) = tab.error.as_deref() {
-            column = column.child(div().flex_none().px(px(SPACE_3)).py(px(SPACE_2)).child(
-                Banner::new("editor-error", BannerVariant::Danger, error.to_owned()),
-            ));
+            let mut banner = Banner::new("editor-error", BannerVariant::Danger, error.to_owned());
+            if let Some(path) = local_path {
+                banner = banner.action(
+                    Button::new(
+                        SharedString::from(format!("editor-error-reveal-{}", tab.tab_id)),
+                        "Show in file explorer",
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Compact)
+                    .on_click(move |_, cx| {
+                        reveal_path_in_file_explorer(&path, cx);
+                    }),
+                );
+            }
+            column = column.child(
+                div()
+                    .flex_none()
+                    .px(px(SPACE_3))
+                    .py(px(SPACE_2))
+                    .child(banner),
+            );
         }
         column.child(body).into_any_element()
+    }
+
+    fn resolve_editor_tab_local_path(&self, tab: &EditorTabModel, cx: &App) -> Option<PathBuf> {
+        let state = self.store.read(cx).state();
+        let root = if let Some(project_id) = tab.project_scope.as_deref() {
+            let project = state.project(project_id)?;
+            if project.remote_owner.is_some() {
+                return None;
+            }
+            PathBuf::from(&project.path)
+        } else if let Some(project_id) = tab.workspace_id.strip_prefix(PROJECT_SCOPE_PREFIX) {
+            let project = state.project(project_id)?;
+            if project.remote_owner.is_some() {
+                return None;
+            }
+            PathBuf::from(&project.path)
+        } else {
+            let workspace = state.workspace(&tab.workspace_id)?;
+            if state
+                .project(&workspace.project_id)
+                .is_some_and(|project| project.remote_owner.is_some())
+            {
+                return None;
+            }
+            PathBuf::from(&workspace.path)
+        };
+        let path = tab
+            .rel_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .fold(root, |acc, part| acc.join(part));
+        Some(path)
     }
 }
 
@@ -1889,5 +2023,138 @@ mod tests {
                     .markdown_live_preview()
             );
         });
+    }
+
+    #[gpui::test]
+    fn binary_too_large_and_error_tabs_show_file_explorer_reveal_button_and_omit_for_remote(
+        cx: &mut TestAppContext,
+    ) {
+        use std::path::PathBuf;
+
+        use crate::service::fixtures::{project, workspace};
+
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        rig.updates
+            .send(StoreUpdate::FilesOffered(true))
+            .expect("store listens");
+        rig.shell.update(cx, |shell, cx| {
+            shell.model.open_workspace("w1");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        while rig.script.next().is_some() {}
+        let _ = super::take_revealed_paths();
+
+        // 1. Binary file inside workspace shows "Show in file explorer" button that invokes reveal.
+        let bin_id = rig.shell.update(cx, |shell, cx| {
+            shell.open_file_in_work_panel("w1", "target/debug/app.exe", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for binary file");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "target/debug/app.exe".into(),
+            size: 1024,
+            offset: 0,
+            content_base64: None,
+            binary: true,
+            too_large: false,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(bin_id, "editor-1");
+        assert!(cx.debug_bounds("button:editor-reveal-editor-1").is_some());
+        click(cx, "button:editor-reveal-editor-1");
+        let ws_path = rig.shell.read_with(cx, |shell, cx| {
+            shell
+                .store
+                .read(cx)
+                .state()
+                .workspace("w1")
+                .expect("w1")
+                .path
+                .clone()
+        });
+        assert_eq!(
+            super::take_revealed_paths(),
+            vec![
+                PathBuf::from(&ws_path)
+                    .join("target")
+                    .join("debug")
+                    .join("app.exe")
+            ]
+        );
+
+        // 2. Too-large file shows "Show in file explorer" button.
+        let big_id = rig.shell.update(cx, |shell, cx| {
+            shell.open_file_in_work_panel("w1", "data/dump.sql", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for too-large file");
+        };
+        let _ = reply.send(Ok(FileRead {
+            path: "data/dump.sql".into(),
+            size: 5 * 1024 * 1024,
+            offset: 0,
+            content_base64: None,
+            binary: false,
+            too_large: true,
+        }));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(big_id, "editor-2");
+        assert!(cx.debug_bounds("button:editor-reveal-editor-2").is_some());
+        click(cx, "button:editor-reveal-editor-2");
+        assert_eq!(
+            super::take_revealed_paths(),
+            vec![PathBuf::from(&ws_path).join("data").join("dump.sql")]
+        );
+
+        // 3. Error banner includes "Show in file explorer" button when local path resolves.
+        let err_id = rig.shell.update(cx, |shell, cx| {
+            shell.open_file_in_work_panel("w1", "missing/file.txt", cx)
+        });
+        cx.run_until_parked();
+        let Some(Command::Files(FileCommand::Read { reply, .. })) = rig.script.next() else {
+            panic!("expected file.read for error file");
+        };
+        let _ = reply.send(Err(crate::service::Refusal::unavailable(
+            "Permission denied",
+        )));
+        cx.run_until_parked();
+        draw(cx);
+
+        assert_eq!(err_id, "editor-3");
+        assert!(
+            cx.debug_bounds("button:editor-error-reveal-editor-3")
+                .is_some()
+        );
+        click(cx, "button:editor-error-reveal-editor-3");
+        assert_eq!(
+            super::take_revealed_paths(),
+            vec![PathBuf::from(&ws_path).join("missing").join("file.txt")]
+        );
+
+        // 4. Remote project omits the "Show in file explorer" button.
+        let mut remote_proj = project("p1", "alpha");
+        remote_proj.remote_owner = Some("remote-box".into());
+        rig.updates
+            .send(StoreUpdate::Resync {
+                projects: vec![remote_proj],
+                workspaces: vec![workspace("w1", "p1", "fix-login", 1)],
+            })
+            .expect("store listens");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("button:editor-error-reveal-editor-3")
+                .is_none(),
+            "remote host tabs must omit local file explorer reveal button"
+        );
     }
 }

@@ -564,9 +564,9 @@ fn parse_file_token(raw: &str, require_slash: bool) -> Option<(String, Option<u3
         return None;
     }
     let (path, line) = split_file_ref_line(raw);
-    let drive_colon = !require_slash
+    let drive_colon = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && path.as_bytes().get(1) == Some(&b':')
-        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+        && matches!(path.as_bytes().get(2), Some(b'\\' | b'/'));
     let has_disallowed_colon = if drive_colon {
         path[2..].contains(':')
     } else {
@@ -619,7 +619,7 @@ fn parse_file_token(raw: &str, require_slash: bool) -> Option<(String, Option<u3
 fn valid_relative_path_lead(text: &str, pos: usize) -> bool {
     pos == 0
         || text[..pos].chars().next_back().is_some_and(|ch| {
-            ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '_')
+            ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '_' | '|')
         })
 }
 
@@ -821,7 +821,7 @@ pub fn parse_prose_inline_mentions(text: &str) -> Vec<ParsedProseMention> {
                     c.is_whitespace()
                         || matches!(
                             c,
-                            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
+                            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | '|'
                         )
                 })
                 .unwrap_or(rest.len());
