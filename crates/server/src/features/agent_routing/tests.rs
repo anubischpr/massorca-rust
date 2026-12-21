@@ -600,13 +600,41 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
     // Antigravity: grouped variant container row is skipped, native featured models (`gemini-*`) take
     // precedence over `More models` (`claude-opus-5-5` / `claude-sonnet-5-5`):
     // Heavy -> `gemini-4-neon` (`xhigh`) fallback `gemini-4-carbon` (`high`),
-    // Balanced -> `gemini-4-neon` (`medium`) fallback `gemini-4-hydrogen` (`high`),
-    // Lightweight -> `gemini-3-flash` (`None`) fallback `gemini-4-hydrogen` (`low`).
+    // Balanced -> `gemini-4-neon` (`medium`) fallback `gemini-helium` (`high`) fallback `gemini-4-hydrogen` (`high`),
+    // Lightweight -> `gemini-3-flash` (`None`) fallback `gemini-helium` (`low`) fallback `gemini-4-hydrogen` (`low`).
     let agy: KindDecl = KindDecl::from_json(include_str!(
         "../../../../core-agents/kinds/antigravity.json"
     ))
     .expect("antigravity kind");
-    let agy_models = vec![
+    let agy_helium = AgentModel {
+        id: "gemini-helium".into(),
+        label: "Gemini Helium".into(),
+        default: false,
+        efforts: Some(vec![
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+            "xhigh".into(),
+        ]),
+        source: ModelSource::Discovered,
+        variants: Vec::new(),
+        default_effort: Some("high".into()),
+    };
+    let agy_hydrogen = AgentModel {
+        id: "gemini-4-hydrogen".into(),
+        label: "Gemini Hydrogen".into(),
+        default: false,
+        efforts: Some(vec![
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+            "xhigh".into(),
+        ]),
+        source: ModelSource::Discovered,
+        variants: Vec::new(),
+        default_effort: Some("high".into()),
+    };
+    let agy_base_models = vec![
         AgentModel {
             id: "gemini-4-neon".into(),
             label: "Gemini 4 Neon".into(),
@@ -629,20 +657,6 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
             source: ModelSource::Discovered,
             variants: Vec::new(),
             default_effort: Some("medium".into()),
-        },
-        AgentModel {
-            id: "gemini-4-hydrogen".into(),
-            label: "Gemini 4 Hydrogen".into(),
-            default: false,
-            efforts: Some(vec![
-                "low".into(),
-                "medium".into(),
-                "high".into(),
-                "xhigh".into(),
-            ]),
-            source: ModelSource::Discovered,
-            variants: Vec::new(),
-            default_effort: Some("high".into()),
         },
         AgentModel {
             id: "gemini-pro-orchestrator-neon".into(),
@@ -677,10 +691,59 @@ fn live_discovered_models_select_tier_appropriate_models_for_gentle_shell_and_an
         },
     ];
 
-    // Without a Flash model in the live list:
+    // Both listing orders (Helium before Hydrogen AND Hydrogen before Helium) must select
+    // `gemini-helium` deterministically for Lightweight (`low`) and Balanced fallback (`high`),
+    // while Heavy still picks `gemini-4-neon` (`xhigh`) -> `gemini-4-carbon` (`high`).
+    let mut agy_helium_first = agy_base_models.clone();
+    agy_helium_first.insert(2, agy_helium.clone());
+    agy_helium_first.insert(3, agy_hydrogen.clone());
+
+    let mut agy_hydrogen_first = agy_base_models.clone();
+    agy_hydrogen_first.insert(2, agy_hydrogen.clone());
+    agy_hydrogen_first.insert(3, agy_helium);
+
+    for (order_label, models) in [
+        ("helium-before-hydrogen", &agy_helium_first),
+        ("hydrogen-before-helium", &agy_hydrogen_first),
+    ] {
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, models, light, None, None),
+            (Some("gemini-helium".to_owned()), Some("low".to_owned())),
+            "{order_label}: lightweight should prefer gemini-helium"
+        );
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, models, balanced, None, None),
+            (Some("gemini-4-neon".to_owned()), Some("medium".to_owned())),
+            "{order_label}: balanced should prefer gemini-4-neon"
+        );
+        let without_neon: Vec<AgentModel> = models
+            .iter()
+            .filter(|m| m.id != "gemini-4-neon")
+            .cloned()
+            .collect();
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, &without_neon, balanced, None, None),
+            (Some("gemini-helium".to_owned()), Some("high".to_owned())),
+            "{order_label}: balanced without neon should fall back to gemini-helium at high"
+        );
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, models, heavy, None, None),
+            (Some("gemini-4-neon".to_owned()), Some("xhigh".to_owned())),
+            "{order_label}: heavy should prefer gemini-4-neon"
+        );
+        assert_eq!(
+            super::select_model_and_effort_with_listed(&agy, &without_neon, heavy, None, None),
+            (Some("gemini-4-carbon".to_owned()), Some("high".to_owned())),
+            "{order_label}: heavy without neon should fall back to gemini-4-carbon"
+        );
+    }
+
+    // Fallback when `gemini-helium` is absent:
     // - Lightweight picks `gemini-4-hydrogen` (`low`, never `carbon`).
-    // - Balanced picks `gemini-4-neon` (`medium`) first, falling back to `gemini-4-hydrogen` (`high`).
-    // - Heavy picks `gemini-4-neon` (`xhigh`) first, falling back to `gemini-4-carbon` (`high`, never `hydrogen`).
+    // - Balanced without Neon falls back to `gemini-4-hydrogen` (`high`).
+    // - Heavy without Neon still picks `gemini-4-carbon` (`high`, never `hydrogen`).
+    let mut agy_models = agy_base_models;
+    agy_models.insert(2, agy_hydrogen);
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, light, None, None),
         (Some("gemini-4-hydrogen".to_owned()), Some("low".to_owned()))
@@ -1232,7 +1295,21 @@ fn assess_teamwork_task_profile_prevents_routine_xhigh_escalation_and_calibrates
         },
         AgentModel {
             id: "gemini-4-hydrogen".into(),
-            label: "Gemini 4 Hydrogen".into(),
+            label: "Gemini Hydrogen".into(),
+            default: false,
+            efforts: Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+            ]),
+            source: ModelSource::Discovered,
+            variants: Vec::new(),
+            default_effort: None,
+        },
+        AgentModel {
+            id: "gemini-helium".into(),
+            label: "Gemini Helium".into(),
             default: false,
             efforts: Some(vec![
                 "low".into(),
@@ -1262,7 +1339,8 @@ fn assess_teamwork_task_profile_prevents_routine_xhigh_escalation_and_calibrates
         (Some("gemini-4-neon".to_owned()), Some("medium".to_owned()))
     );
 
-    // Explorer stays Lightweight + low (picks gemini-4-hydrogen · low on Antigravity).
+    // Explorer stays Lightweight + low (prefers gemini-helium · low even when listed after
+    // Hydrogen, falling back to gemini-4-hydrogen · low when Helium is absent).
     let explorer = super::assess_teamwork_task_profile(
         "Inspect repository structure, sql schemas, and list modules",
         "explorer",
@@ -1272,6 +1350,15 @@ fn assess_teamwork_task_profile_prevents_routine_xhigh_escalation_and_calibrates
     assert_eq!(explorer.desired_effort(), "low");
     assert_eq!(
         super::select_model_and_effort_with_listed(&agy, &agy_models, explorer, None, None),
+        (Some("gemini-helium".to_owned()), Some("low".to_owned()))
+    );
+    let agy_without_helium: Vec<AgentModel> = agy_models
+        .iter()
+        .filter(|m| m.id != "gemini-helium")
+        .cloned()
+        .collect();
+    assert_eq!(
+        super::select_model_and_effort_with_listed(&agy, &agy_without_helium, explorer, None, None),
         (Some("gemini-4-hydrogen".to_owned()), Some("low".to_owned()))
     );
 

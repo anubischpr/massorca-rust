@@ -1429,10 +1429,10 @@ fn is_legacy_qwen36(id: &str, label: &str) -> bool {
     id.to_ascii_lowercase().contains("qwen3.6") || label.to_ascii_lowercase().contains("qwen3.6")
 }
 
-/// Smaller fallback models inside the Balanced band (`Terra`, `Hydrogen`, `Qwen3.8-Max`, `GLM5.3`,
-/// `HY4`) compensate by promoting `medium` desired effort up to `high`.
+/// Smaller fallback models inside the Balanced band (`Terra`, `Helium`, `Hydrogen`, `Qwen3.8-Max`,
+/// `GLM5.3`, `HY4`) compensate by promoting `medium` desired effort up to `high`.
 fn needs_balanced_high_effort(model_id: &str) -> bool {
-    has_model_token(model_id, "", &["terra", "hydrogen", "hy4"])
+    has_model_token(model_id, "", &["terra", "helium", "hydrogen", "hy4"])
         || (has_model_prefix(model_id, "", &["qwen"]) && has_model_token(model_id, "", &["max"]))
         || (has_model_prefix(model_id, "", &["glm"]) && !has_model_token(model_id, "", &["flash"]))
         || is_deepseek_pro(model_id, "")
@@ -1486,11 +1486,12 @@ fn model_rank(
                 || (has_prefix(&["kimi"]) && has(&["pro"]))
             {
                 0
-            } else if has(&["sonnet", "terra", "hydrogen"])
+            } else if has(&["sonnet", "terra", "helium"])
                 || (has_prefix(&["qwen"]) && has(&["max"]))
             {
                 1
-            } else if (!lightweight && has_prefix(&["glm"])) || has(&["hy4"]) {
+            } else if has(&["hydrogen"]) || (!lightweight && has_prefix(&["glm"])) || has(&["hy4"])
+            {
                 2
             } else if !lightweight && !heavy && !legacy_qwen36 {
                 3
@@ -1505,8 +1506,10 @@ fn model_rank(
         TaskTier::Lightweight => {
             if primary_flash {
                 0
-            } else if small_mid_fallback && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+            } else if has(&["helium"]) {
                 1
+            } else if small_mid_fallback && !has_prefix(&["gemma", "mimo"]) && !has(&["hy4"]) {
+                2
             } else if has(&["sol"])
                 || (!heavy
                     && !has_prefix(&["gemma", "mimo"])
@@ -1514,15 +1517,15 @@ fn model_rank(
                     && !legacy_qwen36
                     && !deepseek_pro)
             {
-                2
+                3
             } else if has_prefix(&["gemma", "mimo"])
                 || has(&["hy4"])
                 || legacy_qwen36
                 || deepseek_pro
             {
-                3
-            } else {
                 4
+            } else {
+                5
             }
         }
     }
