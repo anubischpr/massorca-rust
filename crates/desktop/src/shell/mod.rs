@@ -452,7 +452,7 @@ pub struct Shell {
     side_questions: work_panel::SideQuestionsState,
     /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
     work_panel_swarm: work_panel_swarm::WorkPanelSwarmState,
-    /// Teamwork Mode (`teamwork/1`) UI state for Work panel tabs and `Page::Teamwork`.
+    /// Teamwork Mode (`teamwork/1`) UI state for Work panel tabs.
     work_panel_teamwork: work_panel_teamwork::WorkPanelTeamworkState,
     /// Open lightweight code editor tabs hosted in the Work panel.
     editors: work_panel_editor::WorkPanelEditorsState,

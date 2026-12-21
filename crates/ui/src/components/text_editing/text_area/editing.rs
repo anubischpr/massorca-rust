@@ -195,6 +195,8 @@ impl TextArea {
         let mut new_sel_end = selected.end;
         let mut delta_so_far: isize = 0;
 
+        let mut line_edits: Vec<(usize, usize, isize)> = Vec::with_capacity(lines.len());
+
         for (i, &(orig_start, _, raw_line)) in lines.iter().enumerate() {
             if i > 0 {
                 replacement.push('\n');
@@ -202,6 +204,7 @@ impl TextArea {
             if !outdent {
                 replacement.push_str("  ");
                 replacement.push_str(raw_line);
+                line_edits.push((orig_start, 0, 2));
                 if selected.start >= orig_start {
                     new_sel_start = (new_sel_start as isize + 2) as usize;
                 }
@@ -219,6 +222,7 @@ impl TextArea {
                 };
                 replacement.push_str(&raw_line[remove..]);
                 if remove > 0 {
+                    line_edits.push((orig_start, remove, -(remove as isize)));
                     let shifted_start = (orig_start as isize + delta_so_far) as usize;
                     if new_sel_start >= shifted_start + remove {
                         new_sel_start -= remove;
@@ -239,6 +243,7 @@ impl TextArea {
             return true;
         }
 
+        let prior_mentions = self.mentions.clone();
         self.edit(window, cx, |buffer| {
             let changed = buffer.replace_byte_range(block_start..block_end, &replacement);
             if changed {
@@ -254,6 +259,32 @@ impl TextArea {
             }
             changed
         });
+        if !prior_mentions.is_empty() {
+            let mut shifted_mentions = Vec::with_capacity(prior_mentions.len());
+            for mut mention in prior_mentions {
+                let mut shift: isize = 0;
+                let mut untouched = true;
+                for &(orig_start, removed_len, delta) in &line_edits {
+                    if mention.range.start >= orig_start + removed_len {
+                        shift += delta;
+                    } else if mention.range.end > orig_start {
+                        untouched = false;
+                        break;
+                    }
+                }
+                if untouched {
+                    let new_start = (mention.range.start as isize + shift) as usize;
+                    let new_end = (mention.range.end as isize + shift) as usize;
+                    if self.buffer.text().get(new_start..new_end)
+                        == Some(mention.chip.insert.as_ref())
+                    {
+                        mention.range = new_start..new_end;
+                        shifted_mentions.push(mention);
+                    }
+                }
+            }
+            self.mentions = shifted_mentions;
+        }
         true
     }
 

@@ -1248,4 +1248,72 @@ mod tests {
         assert_eq!(text_of(&area, cx), "-  ");
         assert!(area.read_with(cx, |area, _| area.mentions.is_empty()));
     }
+
+    #[gpui::test]
+    fn multiline_markdown_tab_and_shift_tab_preserve_inline_mentions(cx: &mut TestAppContext) {
+        use crate::components::composer::{MentionChip, MentionKind};
+
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).markdown_formatting(true));
+        focus_and_draw(&area, cx);
+
+        let main_chip = MentionChip {
+            id: 1,
+            kind: MentionKind::File,
+            agent: None,
+            key: "src/main.rs".into(),
+            label: "src/main.rs".into(),
+            detail: None,
+            insert: "@file:src/main.rs".into(),
+        };
+        let lib_chip = MentionChip {
+            id: 2,
+            kind: MentionKind::File,
+            agent: None,
+            key: "src/lib.rs".into(),
+            label: "src/lib.rs".into(),
+            detail: None,
+            insert: "@file:src/lib.rs".into(),
+        };
+        area.update(cx, |area, cx| {
+            area.set_text_in_place("- check \n- fix ", cx);
+            let first_slot = "- check ".len();
+            area.insert_mention_at_range(first_slot..first_slot, main_chip, cx);
+            let second_slot = area.buffer.text().len();
+            area.insert_mention_at_range(second_slot..second_slot, lib_chip, cx);
+            let len = area.buffer.text().len();
+            area.buffer.move_to(0);
+            area.buffer.select_to(len);
+        });
+
+        let expected_base = "- check @file:src/main.rs\n- fix @file:src/lib.rs ";
+        assert_eq!(text_of(&area, cx), expected_base);
+
+        // Multi-line Tab indents both list items and shifts both inline mentions losslessly.
+        cx.simulate_keystrokes("tab");
+        let expected_indented = "  - check @file:src/main.rs\n  - fix @file:src/lib.rs ";
+        assert_eq!(text_of(&area, cx), expected_indented);
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.mentions.len(), 2);
+            for mention in &area.mentions {
+                assert_eq!(
+                    area.buffer.text().get(mention.range.clone()),
+                    Some(mention.chip.insert.as_ref())
+                );
+            }
+        });
+
+        // Multi-line Shift+Tab outdents both list items and restores both inline mentions.
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(text_of(&area, cx), expected_base);
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.mentions.len(), 2);
+            for mention in &area.mentions {
+                assert_eq!(
+                    area.buffer.text().get(mention.range.clone()),
+                    Some(mention.chip.insert.as_ref())
+                );
+            }
+        });
+    }
 }
