@@ -7,8 +7,8 @@ use super::{
 };
 use crate::model::teams::{BotId, Column, RoomLine, Speaker, Team};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    Styled, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Role, SharedString, Styled, WeakEntity, Window, div, prelude::*, px,
 };
 use massorca_protocol::methods::teams::{
     BringBackStatus, MissionStatus, MissionTask, MissionTaskQueueState, MonitorState,
@@ -199,7 +199,7 @@ mod side_panel {
             );
 
         let body = match frame.tab {
-            SwarmPanelTab::Board => render_board_tab(&frame, theme),
+            SwarmPanelTab::Board => render_board_tab(&frame, theme, window, cx),
             SwarmPanelTab::Overview => render_overview_tab(&frame, theme, window, cx),
             SwarmPanelTab::Members => render_members_tab(&frame, theme),
         };
@@ -229,7 +229,25 @@ mod side_panel {
             .into_any_element()
     }
 
-    fn render_board_tab(frame: &SwarmPanelFrame<'_>, theme: &Theme) -> AnyElement {
+    #[derive(Default)]
+    struct BoardUiState {
+        expanded_messages: BTreeSet<String>,
+    }
+
+    fn board_message_preview(text: &str) -> String {
+        text.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    }
+
+    fn render_board_tab(
+        frame: &SwarmPanelFrame<'_>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let p = theme.palette;
         let lines: Vec<&RoomLine> = frame
             .board_lines
@@ -237,6 +255,25 @@ mod side_panel {
             .copied()
             .filter(|line| line.is_swarm_board || is_internal_swarm_traffic(line))
             .collect();
+
+        let ui_state = window.use_keyed_state(
+            SharedString::from(format!("swarm-board-ui-{}", frame.team.id.0)),
+            cx,
+            |_, _| BoardUiState::default(),
+        );
+        let active_ids: BTreeSet<&str> = lines.iter().map(|line| line.id.as_str()).collect();
+        if ui_state
+            .read(cx)
+            .expanded_messages
+            .iter()
+            .any(|id| !active_ids.contains(id.as_str()))
+        {
+            ui_state.update(cx, |state, _| {
+                state
+                    .expanded_messages
+                    .retain(|id| active_ids.contains(id.as_str()));
+            });
+        }
 
         if lines.is_empty() {
             return div()
@@ -264,6 +301,7 @@ mod side_panel {
                 .into_any_element();
         }
 
+        let expanded_messages = ui_state.read(cx).expanded_messages.clone();
         let mut col = div()
             .debug_selector(|| "swarm-panel-board".to_owned())
             .flex()
@@ -273,6 +311,25 @@ mod side_panel {
         for line in lines {
             let (speaker_name, shape, state) = board_line_visual(frame.team, &line.speaker);
             let tags = swarm_signal_badges(&line.text);
+            let expanded = expanded_messages.contains(&line.id);
+            let chevron = if expanded {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            };
+            let focus = window
+                .use_keyed_state(
+                    SharedString::from(format!(
+                        "swarm-board-focus-{}-{}",
+                        frame.team.id.0, line.id
+                    )),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone()
+                .tab_stop(true);
+
             let view_session = line.session_id.as_ref().map(|sid| {
                 let on_view = frame.on_view_session.clone();
                 let sid = sid.clone();
@@ -289,56 +346,145 @@ mod side_panel {
                 })
             });
 
+            let line_id = line.id.clone();
+            let toggle_selector = format!("swarm-board-toggle-{line_id}");
+            let chevron_selector = if expanded {
+                format!("swarm-board-chevron-up-{line_id}")
+            } else {
+                format!("swarm-board-chevron-down-{line_id}")
+            };
+            let preview_selector = format!("swarm-board-preview-{line_id}");
+            let body_selector = format!("swarm-board-body-{line_id}");
+            let toggle_state = ui_state.clone();
+            let toggle_key_state = ui_state.clone();
+            let toggle_id_click = line_id.clone();
+            let toggle_id_key = line_id.clone();
+            let preview = (!expanded)
+                .then(|| board_message_preview(&line.text))
+                .filter(|text| !text.is_empty());
+
+            let header = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_1))
+                .child(
+                    TeamCharacterMark::new(shape, speaker_name.clone())
+                        .id(format!("swarm-board-char-{}", line.id))
+                        .size(16.0)
+                        .state(state),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.primary)
+                        .child(speaker_name.clone()),
+                )
+                .children(
+                    tags.into_iter()
+                        .map(|(label, tone)| Badge::tag(label).tone(tone)),
+                )
+                .child(div().flex_1())
+                .when(!line.time.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(line.time.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .debug_selector(move || chevron_selector.clone())
+                        .flex_none()
+                        .child(
+                            Icon::new(chevron)
+                                .size(IconSize::Small)
+                                .color(p.text.tertiary),
+                        ),
+                );
+
+            let toggle = div()
+                .id(format!(
+                    "swarm-board-toggle-{}-{}",
+                    frame.team.id.0, line.id
+                ))
+                .debug_selector(move || toggle_selector.clone())
+                .role(Role::Button)
+                .aria_label(format!("Swarm board message from {speaker_name}"))
+                .aria_expanded(expanded)
+                .track_focus(&focus)
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .p(px(SPACE_2))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .on_click(move |_, _, cx| {
+                    toggle_state.update(cx, |state, cx| {
+                        if !state.expanded_messages.remove(&toggle_id_click) {
+                            state.expanded_messages.insert(toggle_id_click.clone());
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        toggle_key_state.update(cx, |state, cx| {
+                            if !state.expanded_messages.remove(&toggle_id_key) {
+                                state.expanded_messages.insert(toggle_id_key.clone());
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(header)
+                .when_some(preview, |el, text| {
+                    el.child(
+                        div()
+                            .debug_selector(move || preview_selector.clone())
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_BODY_SM)
+                            .text_color(p.text.secondary)
+                            .child(text),
+                    )
+                });
+
             col = col.child(
                 div()
                     .debug_selector(|| "swarm-board-line".to_owned())
                     .flex()
                     .flex_col()
-                    .gap(px(SPACE_1))
-                    .p(px(SPACE_2))
                     .rounded(px(RADIUS_MD))
                     .border_1()
                     .border_color(p.border.subtle)
                     .bg(p.surface.sunken)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_1))
-                            .child(
-                                TeamCharacterMark::new(shape, speaker_name.clone())
-                                    .id(format!("swarm-board-char-{}", line.id))
-                                    .size(16.0)
-                                    .state(state),
-                            )
-                            .child(
-                                div()
-                                    .text_style(TYPE_CAPTION)
-                                    .text_color(p.text.primary)
-                                    .child(speaker_name),
-                            )
-                            .children(
-                                tags.into_iter()
-                                    .map(|(label, tone)| Badge::tag(label).tone(tone)),
-                            )
-                            .child(div().flex_1())
-                            .when(!line.time.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .text_style(TYPE_CAPTION)
-                                        .text_color(p.text.tertiary)
-                                        .child(line.time.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_style(TYPE_BODY_SM)
-                            .text_color(p.text.secondary)
-                            .child(line.text.clone()),
-                    )
+                    .overflow_hidden()
+                    .child(toggle)
+                    .when(expanded, |card| {
+                        card.child(
+                            div()
+                                .debug_selector(move || body_selector.clone())
+                                .px(px(SPACE_2))
+                                .py(px(SPACE_2))
+                                .border_t_1()
+                                .border_color(p.border.subtle)
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.secondary)
+                                .child(line.text.clone()),
+                        )
+                    })
                     .when_some(view_session, |card, btn| {
-                        card.child(div().flex().justify_end().child(btn))
+                        card.child(
+                            div()
+                                .px(px(SPACE_2))
+                                .pb(px(SPACE_2))
+                                .flex()
+                                .justify_end()
+                                .child(btn),
+                        )
                     }),
             );
         }
@@ -2124,5 +2270,135 @@ mod tests {
                 .debug_bounds("swarm-overview-summary-row-mt-7")
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn board_message_cards_collapse_by_default_toggle_and_prune_stale_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[]);
+        let record = wire_team("t1", "Platform");
+        rig.updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![record]),
+            }))
+            .expect("teams");
+        cx.run_until_parked();
+
+        struct BoardProbe {
+            shell: WeakEntity<Shell>,
+            board_lines: Vec<RoomLine>,
+            viewed: Option<(String, String)>,
+        }
+        impl gpui::Render for BoardProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = *cx.theme();
+                let team = self
+                    .shell
+                    .read_with(cx, |shell, _| {
+                        shell.model().teams().team(TeamId(1)).cloned()
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap();
+                let lines: Vec<&RoomLine> = self.board_lines.iter().collect();
+                let entity = cx.entity().downgrade();
+                let frame = SwarmPanelFrame {
+                    team: &team,
+                    tab: SwarmPanelTab::Board,
+                    board_lines: &lines,
+                    cancelling_mission: None,
+                    bringing_back: None,
+                    on_tab: Rc::new(|_, _| {}),
+                    on_close: Rc::new(|_| {}),
+                    on_view_session: Rc::new(move |sid, speaker, _, cx| {
+                        let _ = entity.update(cx, |state, _| {
+                            state.viewed = Some((sid, speaker));
+                        });
+                    }),
+                    shell: self.shell.clone(),
+                };
+                div()
+                    .size_full()
+                    .child(swarm_side_panel(frame, &theme, window, cx))
+            }
+        }
+
+        let initial_line = sample_line(
+            "msg-1",
+            Speaker::Swarm {
+                kind: SwarmSenderKind::Worker,
+                sender_id: Some("w1".into()),
+                name: "parser-worker".into(),
+                character: TeamCharacter::Circle,
+            },
+            "First preview line [done]\nFull details line only shown when expanded.",
+            Some("s-w1"),
+        );
+
+        let shell_weak = rig.shell.downgrade();
+        let (probe, probe_cx) = cx.add_window_view(|_, _| BoardProbe {
+            shell: shell_weak,
+            board_lines: vec![initial_line.clone()],
+            viewed: None,
+        });
+        draw(probe_cx);
+
+        // Collapsed by default: preview and ChevronDown render, body is hidden, View session works.
+        assert!(probe_cx.debug_bounds("swarm-board-preview-msg-1").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-board-chevron-down-msg-1")
+                .is_some()
+        );
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_none());
+        click(probe_cx, "button:swarm-board-view-session-msg-1");
+        probe.read_with(probe_cx, |state, _| {
+            assert_eq!(
+                state.viewed,
+                Some(("s-w1".to_owned(), "parser-worker".to_owned()))
+            );
+        });
+        // Clicking View session did not expand the card.
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_none());
+
+        // Click to expand: full body and ChevronUp render, preview hides.
+        click(probe_cx, "swarm-board-toggle-msg-1");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_some());
+        assert!(
+            probe_cx
+                .debug_bounds("swarm-board-chevron-up-msg-1")
+                .is_some()
+        );
+        assert!(probe_cx.debug_bounds("swarm-board-preview-msg-1").is_none());
+
+        // Click again to collapse.
+        click(probe_cx, "swarm-board-toggle-msg-1");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_none());
+        assert!(probe_cx.debug_bounds("swarm-board-preview-msg-1").is_some());
+
+        // Re-expand, remove msg-1 to prune stale state, then re-add msg-1 -> starts collapsed again.
+        click(probe_cx, "swarm-board-toggle-msg-1");
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_some());
+
+        probe.update(probe_cx, |state, cx| {
+            state.board_lines.clear();
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-panel-board-empty").is_some());
+
+        probe.update(probe_cx, |state, cx| {
+            state.board_lines.push(initial_line);
+            cx.notify();
+        });
+        draw(probe_cx);
+        assert!(probe_cx.debug_bounds("swarm-board-body-msg-1").is_none());
+        assert!(probe_cx.debug_bounds("swarm-board-preview-msg-1").is_some());
     }
 }
