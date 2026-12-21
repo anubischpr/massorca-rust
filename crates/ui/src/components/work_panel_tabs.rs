@@ -3,6 +3,7 @@
 //! sideways when tabs overflow and tabs reorder by dragging. With no tabs it offers the four kinds.
 
 use crate::components::agent_icon::NameTooltip;
+use crate::components::badge::Badge;
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::{IconButton, IconButtonVariant};
 use crate::components::segmented_control::{segment_key, tab_segment};
@@ -82,6 +83,7 @@ pub struct WorkTab {
     loading: bool,
     ephemeral: bool,
     path: Option<SharedString>,
+    badge_count: Option<u32>,
     pub close_disabled_reason: Option<SharedString>,
 }
 
@@ -94,6 +96,7 @@ impl WorkTab {
             loading: false,
             ephemeral: false,
             path: None,
+            badge_count: None,
             close_disabled_reason: None,
         }
     }
@@ -125,6 +128,12 @@ impl WorkTab {
     /// Disables the tab's close button with `reason` as its tooltip.
     pub fn close_disabled_reason(mut self, reason: impl Into<SharedString>) -> Self {
         self.close_disabled_reason = Some(reason.into());
+        self
+    }
+
+    /// Displays a compact count badge (for example pending Teamwork gates); zero omits the badge.
+    pub fn badge_count(mut self, count: u32) -> Self {
+        self.badge_count = (count > 0).then_some(count);
         self
     }
 
@@ -395,6 +404,14 @@ fn tab_element(
                     .bg(p.text.secondary),
             )
         })
+        .when_some(tab.badge_count.filter(|&count| count > 0), |el, count| {
+            el.child(
+                div()
+                    .debug_selector(move || format!("work-tab-badge-{index}"))
+                    .flex_none()
+                    .child(Badge::count(count)),
+            )
+        })
         .child(close);
     if let Some(handler) = handler.clone() {
         element = element.on_click(move |event, window, cx| {
@@ -643,6 +660,46 @@ mod tests {
         assert!(!WorkTabKind::ALL.contains(&WorkTabKind::Teamwork));
         assert_eq!(WorkTabKind::Teamwork.label(), "Teamwork");
         assert_eq!(WorkTabKind::Teamwork.icon(), IconName::Workflow);
+    }
+
+    #[test]
+    fn badge_count_omits_zero_and_stores_positive_counts() {
+        let zero = WorkTab::new(WorkTabKind::Teamwork, "Teamwork").badge_count(0);
+        assert_eq!(zero.badge_count, None);
+        let pending = WorkTab::new(WorkTabKind::Teamwork, "Teamwork").badge_count(3);
+        assert_eq!(pending.badge_count, Some(3));
+    }
+
+    #[gpui::test]
+    fn badge_count_renders_only_when_positive(cx: &mut gpui::TestAppContext) {
+        struct BadgeHarness;
+
+        impl Render for BadgeHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child(
+                    WorkPanelTabs::new(
+                        "work-badge",
+                        vec![
+                            WorkTab::new(WorkTabKind::Teamwork, "Clean").badge_count(0),
+                            WorkTab::new(WorkTabKind::Teamwork, "Pending").badge_count(2),
+                        ],
+                    )
+                    .selected(0),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| BadgeHarness);
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("work-tab-badge-0").is_none(),
+            "zero count must omit the badge"
+        );
+        assert!(
+            cx.debug_bounds("work-tab-badge-1").is_some(),
+            "positive count must render the badge"
+        );
     }
 
     #[gpui::test]

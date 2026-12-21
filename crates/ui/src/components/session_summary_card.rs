@@ -837,7 +837,10 @@ fn card_rows(
             }));
         }
         CardKind::BackgroundTasks => {
-            rows.extend(summary.background.iter().enumerate().map(|(index, task)| {
+            let mut ordered: Vec<(usize, &BackgroundTask)> =
+                summary.background.iter().enumerate().collect();
+            ordered.sort_by_key(|(_, task)| task.state != AgentState::Running);
+            rows.extend(ordered.into_iter().map(|(index, task)| {
                 let row_expanded = expanded || expanded_bg_set.contains(&index);
                 let full_command = task.name.clone();
                 let preview = background_task_preview(&full_command);
@@ -1196,7 +1199,14 @@ impl RenderOnce for SessionSummaryCard {
             .shadow(box_shadows(theme.shadows.e1))
             .child(header)
             .when(!rows.is_empty(), |el| {
-                el.child(div().flex().flex_col().gap(px(SPACE_2)).children(rows))
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2))
+                        .min_w_0()
+                        .children(rows),
+                )
             });
         if self.fresh && !cx.reduce_motion() {
             card.with_animation(
@@ -1771,6 +1781,99 @@ mod tests {
         assert!(cx.debug_bounds("summary-bg-full-1").is_some());
         assert!(cx.debug_bounds("summary-bg-stop-0").is_some());
         assert!(cx.debug_bounds("summary-bg-stop-1").is_none());
+    }
+
+    #[gpui::test]
+    fn running_background_task_renders_first_when_collapsed_and_keeps_original_index(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        let actions: Rc<RefCell<Vec<SummaryAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let recorded = actions.clone();
+
+        struct BgOrderHarness {
+            summary: Rc<SessionSummary>,
+            actions: Rc<RefCell<Vec<SummaryAction>>>,
+        }
+
+        impl gpui::Render for BgOrderHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div().w(px(288.)).child(
+                    SessionSummaryCard::new(CardKind::BackgroundTasks, self.summary.clone())
+                        .expanded(false)
+                        .on_action(move |action, _, _| {
+                            actions.borrow_mut().push(action);
+                        }),
+                )
+            }
+        }
+
+        let mut background: Vec<BackgroundTask> = (0..6)
+            .map(|i| BackgroundTask {
+                name: format!("echo completed task {i}").into(),
+                state: AgentState::Done,
+                duration: Some(format!("{i}s").into()),
+            })
+            .collect();
+        background.push(BackgroundTask {
+            name: "cargo watch --exec check --all-targets".into(),
+            state: AgentState::Running,
+            duration: Some("12s".into()),
+        });
+        let summary = Rc::new(SessionSummary {
+            background,
+            ..SessionSummary::default()
+        });
+
+        let (_view, cx) = cx.add_window_view(|_, _| BgOrderHarness {
+            summary,
+            actions: recorded,
+        });
+        cx.run_until_parked();
+
+        // Running task at original index 6 must render first even when collapsed to COLLAPSED_ROWS (6).
+        let running_row = cx
+            .debug_bounds("summary-bg-row-6")
+            .expect("running task at index 6 must be visible while collapsed");
+        let first_done_row = cx
+            .debug_bounds("summary-bg-row-0")
+            .expect("first completed task must be visible");
+        assert!(
+            running_row.top() < first_done_row.top(),
+            "running task ({:?}) must render above completed task 0 ({:?})",
+            running_row.top(),
+            first_done_row.top()
+        );
+        assert!(
+            cx.debug_bounds("summary-bg-row-5").is_none(),
+            "6th completed task must be truncated when collapsed to 6 rows"
+        );
+
+        // Stop button on running task targets its original index (6).
+        let stop_center = cx
+            .debug_bounds("summary-bg-stop-6")
+            .expect("stop button for original index 6")
+            .center();
+        cx.simulate_click(stop_center, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[SummaryAction::StopBackgroundTask(6)]
+        );
+
+        // Clicking the running row expands full command keyed by its original index (6).
+        let running_row = cx
+            .debug_bounds("summary-bg-row-6")
+            .expect("running task row bounds");
+        let left_click = gpui::point(running_row.left() + px(24.0), running_row.center().y);
+        cx.simulate_click(left_click, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("summary-bg-full-6").is_some(),
+            "clicking running task row must reveal summary-bg-full-6"
+        );
     }
 
     #[gpui::test]

@@ -11,12 +11,13 @@ use crate::components::button::StatePreview;
 use crate::components::list_row::{ListRow, RowDensity, RowLeading};
 use crate::components::team_character::TeamCharacterMark;
 use crate::components::usage_ring::UsageSlot;
-use crate::icon::IconName;
+use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
 use crate::theme::ActiveTheme;
 use crate::tokens::{SIZE_ICON_SM, SPACE_2, TextStyleToken};
 use gpui::{
-    App, ClickEvent, ElementId, FocusHandle, IntoElement, RenderOnce, SharedString, Window,
+    App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, Styled, Window, div,
 };
 
 /// The indent a child session adds beyond its parent: one 16 px icon and a gap, so
@@ -59,6 +60,7 @@ pub enum HostConnection {
 pub struct SidebarRow {
     row: ListRow,
     usage: Option<UsageSlot>,
+    remote_host_icon: Option<IconName>,
 }
 
 impl SidebarRow {
@@ -67,6 +69,7 @@ impl SidebarRow {
         Self {
             row: ListRow::new(id, label).surface(Surface::Frame),
             usage: None,
+            remote_host_icon: None,
         }
     }
 
@@ -162,6 +165,13 @@ impl SidebarRow {
     /// agent mark then lines up with the parent's title (A83, A85).
     pub fn child_of(self, parent_indent: f32) -> Self {
         self.map_row(|r| r.indent(child_session_indent(parent_indent)))
+    }
+
+    /// Appends a compact remote-host icon (for example `IconName::Server`) immediately to the right
+    /// of the leading agent icon. Preserved when `ListRow::error_leading()` replaces the status slot.
+    pub fn remote_host_icon(mut self, icon: IconName) -> Self {
+        self.remote_host_icon = Some(icon);
+        self
     }
 
     /// The tree level: indents by one tree step per level.
@@ -279,10 +289,27 @@ impl SidebarRow {
 
 impl RenderOnce for SidebarRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        match self.usage {
-            Some(slot) => self.row.title_colour(slot.color(&cx.theme().palette)),
+        let p = cx.theme().palette;
+        let mut row = match self.usage {
+            Some(slot) => self.row.title_colour(slot.color(&p)),
             None => self.row,
+        };
+        if let Some(icon) = self.remote_host_icon {
+            row = row.leading(RowLeading::Element(
+                div()
+                    .debug_selector(|| "sidebar-row-remote-host-icon".into())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Icon::new(icon)
+                            .size(IconSize::XSmall)
+                            .color(p.text.tertiary),
+                    )
+                    .into_any_element(),
+            ));
         }
+        row
     }
 }
 
@@ -291,8 +318,8 @@ mod tests {
     use super::*;
     use crate::components::button::test_support::{focus_and_draw, press_key};
     use crate::components::list_row::TREE_INDENT;
-    use crate::tokens::{Palette, TYPE_BODY, TYPE_BODY_STRONG};
-    use gpui::{InteractiveElement, Modifiers, ParentElement, Render, Styled, div, px};
+    use crate::tokens::{Palette, SIZE_ICON_XS, TYPE_BODY, TYPE_BODY_STRONG};
+    use gpui::{Modifiers, Render, px};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -428,6 +455,55 @@ mod tests {
                 f32::from(bounds.size.width),
             ),
             Some(ActiveEffect::Effect(CharacterEffect::Bolts))
+        );
+    }
+
+    struct RemoteSessionHarness {
+        errored: bool,
+    }
+
+    impl Render for RemoteSessionHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let mut row = SidebarRow::session(
+                "remote-session",
+                "Deploy worker",
+                AgentState::Running,
+                AgentKind::Claude,
+            )
+            .remote_host_icon(IconName::Server);
+            if self.errored {
+                row = row.error("Host disconnected");
+            }
+            div().w(px(260.)).child(row)
+        }
+    }
+
+    #[gpui::test]
+    fn remote_host_icon_renders_after_agent_icon_and_survives_error_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| RemoteSessionHarness { errored: false });
+        cx.run_until_parked();
+
+        let icon_bounds = cx
+            .debug_bounds("sidebar-row-remote-host-icon")
+            .expect("remote host icon is drawn");
+        assert_eq!(f32::from(icon_bounds.size.width), SIZE_ICON_XS);
+        assert!(
+            f32::from(icon_bounds.left()) >= title_x(0.0) - SPACE_2,
+            "remote host icon ({:?}) must sit after the status and agent icons",
+            icon_bounds.left()
+        );
+
+        view.update(cx, |harness, cx| {
+            harness.errored = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("sidebar-row-remote-host-icon").is_some(),
+            "ListRow::error_leading must preserve the remote host icon"
         );
     }
 }
