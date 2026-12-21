@@ -151,7 +151,7 @@ fn session_terminal_of(session: &SessionRow) -> Option<SessionTerminal> {
 /// pages draw one icon Back, as their artboards do.
 fn full_page_back(page: Page) -> BackControl {
     match page {
-        Page::Tasks | Page::Automations | Page::Teamwork => BackControl::Labelled,
+        Page::Tasks | Page::Automations => BackControl::Labelled,
         _ => BackControl::Icon,
     }
 }
@@ -245,7 +245,6 @@ mod tests {
             // ws-tasks and ws-automations draw a labelled Back.
             (Page::Tasks, BackControl::Labelled),
             (Page::Automations, BackControl::Labelled),
-            (Page::Teamwork, BackControl::Labelled),
             // bt-settings-appearance, bt-calendar-week, bt-marketplace-catalogue and
             // sh-setup-checklist draw one icon Back. Pairing has no artboard and follows them.
             (Page::Settings, BackControl::Icon),

@@ -20,9 +20,19 @@ pub struct SessionTooltip {
     /// The model's label; None when the service sent none.
     pub model_label: Option<String>,
     pub place: Option<SessionPlace>,
+    /// The paired remote host name; None for local sessions on This PC.
+    pub host: Option<String>,
     pub running: bool,
     /// When the agent last reported activity, in ms since the Unix epoch; None before its first report.
     pub last_activity_ms: Option<i64>,
+}
+
+impl SessionTooltip {
+    /// Attaches the remote host name shown in the session hover tooltip.
+    pub fn with_host(mut self, host: Option<String>) -> Self {
+        self.host = host;
+        self
+    }
 }
 
 /// The tooltip facts of a session row.
@@ -36,6 +46,7 @@ pub fn session_tooltip(row: &SessionRow) -> SessionTooltip {
             .clone()
             .map(SessionPlace::Branch)
             .or_else(|| row.path.clone().map(SessionPlace::Folder)),
+        host: None,
         running: row.state == AgentState::Running,
         last_activity_ms: row.last_activity_ms,
     }
@@ -87,6 +98,18 @@ pub fn session_tooltip_lines(tooltip: &SessionTooltip, now_ms: i64) -> Vec<Toolt
             mono: true,
         });
     }
+    if let Some(host) = tooltip
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    {
+        lines.push(TooltipText {
+            text: format!("Host: {host}"),
+            tone: TooltipTone::Secondary,
+            mono: false,
+        });
+    }
     let activity = if tooltip.running {
         Some("Running now".to_owned())
     } else {
@@ -114,6 +137,7 @@ mod tests {
             agent_name: "Claude".into(),
             model_label: Some("Opus 5.5".into()),
             place: Some(SessionPlace::Branch("feat/feed".into())),
+            host: None,
             running: false,
             last_activity_ms: Some(0),
         }
@@ -200,5 +224,26 @@ mod tests {
         };
         let lines = session_tooltip_lines(&model_only, 0);
         assert_eq!(lines[1].text, "Opus 5.5");
+    }
+
+    #[test]
+    fn a_remote_session_includes_its_host_name_in_the_tooltip() {
+        let remote = SessionTooltip {
+            host: Some("gpu-box".into()),
+            ..tooltip()
+        };
+        let lines = session_tooltip_lines(&remote, 12 * MINUTE_MS);
+        assert_eq!(
+            texts(&lines),
+            [
+                "Feed endpoints",
+                "Claude · Opus 5.5",
+                "feat/feed",
+                "Host: gpu-box",
+                "Active 12 min ago"
+            ]
+        );
+        assert_eq!(lines[3].tone, TooltipTone::Secondary);
+        assert!(!lines[3].mono);
     }
 }

@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use massorca_desktop::model::navigation::Mode;
 use massorca_desktop::model::service_view::service_snapshot;
-use massorca_desktop::model::shell::HostReach;
 use massorca_desktop::model::sidebar::{SidebarContent, TreeRow, sidebar_content};
 use massorca_desktop::service::{ServiceBridge, ServiceHandle, StoreState, connect_options};
 use massorca_profile::Profile;
@@ -209,14 +208,10 @@ async fn sessions_and_a_delegated_child_are_rows_under_their_host_with_no_worksp
     .expect("the sessions reach the store");
 
     let tree = tree_of(&state);
-    assert_eq!(tree.len(), 5, "project, host, then the three session rows");
+    assert_eq!(tree.len(), 4, "project, then the three session rows");
     assert!(matches!(
         &tree[0],
         TreeRow::Project { name, .. } if name == "demo"
-    ));
-    assert!(matches!(
-        &tree[1],
-        TreeRow::Host { name, reach: HostReach::Connected } if name == "This PC"
     ));
 
     let child = state
@@ -235,7 +230,7 @@ async fn sessions_and_a_delegated_child_are_rows_under_their_host_with_no_worksp
                 .unwrap_or_else(|| workspace.name.clone())
         })
         .expect("the workspace is in the store");
-    let rows: Vec<(String, usize)> = tree[2..]
+    let rows: Vec<(String, usize)> = tree[1..]
         .iter()
         .filter_map(|row| match row {
             TreeRow::Session { id, depth, .. } => Some((id.clone(), *depth)),
@@ -251,7 +246,7 @@ async fn sessions_and_a_delegated_child_are_rows_under_their_host_with_no_worksp
         ],
         "oldest first, the child under its parent"
     );
-    let titles: Vec<String> = tree[2..]
+    let titles: Vec<String> = tree[1..]
         .iter()
         .filter_map(|row| match row {
             TreeRow::Session { title, .. } => Some(title.clone()),

@@ -321,16 +321,24 @@ pub fn workspace_swarm_tabs(
 }
 
 /// Builds the [`TeamworkTab`] entries visible in `workspace`'s Work panel strip from
-/// `state.teamwork_runs`, excluding locally dismissed runs and sorting active runs first.
+/// `state.teamwork_runs`, matching either `base_workspace_id == Some(workspace)` or
+/// `origin_session_id == active_session_id`, excluding locally dismissed runs, and sorting
+/// active runs first.
 pub fn workspace_teamwork_tabs(
     state: &StoreState,
     workspace: &str,
+    active_session_id: Option<&str>,
     dismissed_runs: &BTreeSet<String>,
 ) -> Vec<TeamworkTab> {
     state
-        .teamwork_runs_for_workspace(workspace)
+        .teamwork_runs()
         .into_iter()
-        .filter(|snapshot| !dismissed_runs.contains(&snapshot.run.id))
+        .filter(|snapshot| {
+            !dismissed_runs.contains(&snapshot.run.id)
+                && (snapshot.run.base_workspace_id.as_deref() == Some(workspace)
+                    || active_session_id
+                        .is_some_and(|sid| snapshot.run.origin_session_id.as_deref() == Some(sid)))
+        })
         .map(|snapshot| {
             let title = if snapshot.run.title.trim().is_empty() {
                 "Teamwork".to_owned()
@@ -347,6 +355,27 @@ pub fn workspace_teamwork_tabs(
             }
         })
         .collect()
+}
+
+/// Returns why a Teamwork Work panel tab cannot be closed manually yet, or `None` when it can be closed.
+pub fn teamwork_tab_close_reason(active: bool, pending_gates: usize) -> Option<String> {
+    match (active, pending_gates) {
+        (false, 0) => None,
+        (true, 0) => Some("Cannot close while this Teamwork run is still active.".to_owned()),
+        (false, 1) => {
+            Some("Cannot close while 1 pending Decision Gate requires review.".to_owned())
+        }
+        (false, n) => Some(format!(
+            "Cannot close while {n} pending Decision Gates require review."
+        )),
+        (true, 1) => Some(
+            "Cannot close while this Teamwork run is active and 1 pending Decision Gate requires review."
+                .to_owned(),
+        ),
+        (true, n) => Some(format!(
+            "Cannot close while this Teamwork run is active and {n} pending Decision Gates require review."
+        )),
+    }
 }
 
 /// Combines a workspace's terminal tabs and ephemeral side-question tabs into one ordered strip.
@@ -1152,14 +1181,15 @@ mod tests {
             "r-empty".to_owned(),
             make_snap("r-empty", "w1", RunPhase::Completed, false),
         );
-        state.teamwork_runs.insert(
-            "r-other".to_owned(),
-            make_snap("r-other", "w2", RunPhase::Running, true),
-        );
+        let mut origin_snap = make_snap("r-other", "w2", RunPhase::Running, true);
+        origin_snap.run.origin_session_id = Some("s-origin".to_owned());
+        state
+            .teamwork_runs
+            .insert("r-other".to_owned(), origin_snap);
 
         assert_eq!(state.pending_teamwork_gates_count(), 2);
 
-        let tabs = workspace_teamwork_tabs(&state, "w1", &BTreeSet::new());
+        let tabs = workspace_teamwork_tabs(&state, "w1", None, &BTreeSet::new());
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0].run_id, "r-active");
         assert!(tabs[0].active);
@@ -1168,9 +1198,39 @@ mod tests {
         assert_eq!(tabs[1].title, "Teamwork");
         assert!(!tabs[1].active);
 
+        // When active_session_id matches origin_session_id, the run appears even if base_workspace_id differs.
+        let with_origin = workspace_teamwork_tabs(&state, "w1", Some("s-origin"), &BTreeSet::new());
+        assert_eq!(with_origin.len(), 3);
+        assert!(with_origin.iter().any(|tab| tab.run_id == "r-other"));
+
         let dismissed = BTreeSet::from(["r-active".to_owned()]);
-        let after = workspace_teamwork_tabs(&state, "w1", &dismissed);
+        let after = workspace_teamwork_tabs(&state, "w1", None, &dismissed);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].run_id, "r-empty");
+    }
+
+    #[test]
+    fn teamwork_tab_close_reason_blocks_active_runs_and_pending_gates() {
+        assert_eq!(teamwork_tab_close_reason(false, 0), None);
+        assert!(
+            teamwork_tab_close_reason(true, 0)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("active"))
+        );
+        assert!(
+            teamwork_tab_close_reason(false, 1)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("1 pending Decision Gate"))
+        );
+        assert!(
+            teamwork_tab_close_reason(false, 2)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 pending Decision Gates"))
+        );
+        assert!(
+            teamwork_tab_close_reason(true, 1)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("active") && reason.contains("1 pending"))
+        );
     }
 }

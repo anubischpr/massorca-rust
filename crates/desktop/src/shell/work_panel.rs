@@ -1021,7 +1021,16 @@ impl Shell {
                         work_tab
                     }
                     WorkStripTab::Teamwork(tab) => {
-                        WorkTab::new(WorkTabKind::Teamwork, tab.title.clone()).loading(tab.active)
+                        let mut work_tab = WorkTab::new(WorkTabKind::Teamwork, tab.title.clone())
+                            .loading(tab.active)
+                            .badge_count(u32::try_from(tab.pending_gates).unwrap_or(u32::MAX));
+                        if let Some(reason) = crate::model::work_panel::teamwork_tab_close_reason(
+                            tab.active,
+                            tab.pending_gates,
+                        ) {
+                            work_tab = work_tab.close_disabled_reason(reason);
+                        }
+                        work_tab
                     }
                     WorkStripTab::File(tab) => {
                         let mut work_tab = WorkTab::new(WorkTabKind::File, tab.title.clone())

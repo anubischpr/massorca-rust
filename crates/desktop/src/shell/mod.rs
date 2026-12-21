@@ -63,7 +63,6 @@ mod start_page;
 mod start_placement;
 mod status_bar;
 mod teams;
-mod teamwork_page;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
@@ -1546,8 +1545,6 @@ impl Render for Shell {
                     .then(|| self.automations_frame(&shell)),
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
-                teamwork: (self.model.canvas() == Canvas::Page(Page::Teamwork))
-                    .then(|| self.render_teamwork_page(shell.clone(), cx)),
                 start,
                 home,
                 setup_rows,

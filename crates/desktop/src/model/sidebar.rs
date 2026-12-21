@@ -1,6 +1,6 @@
-//! The Sidebar's rows in each mode: the Workspaces navigation and project tree. The tree is project, host, then
-//! the host's sessions; it has no workspace row (A97). The Bot Teams rows come from the teams sidebar (D-WS-29);
-//! here Bot Teams is only the marker (A9, A10, A83).
+//! The Sidebar's rows in each mode: the Workspaces navigation and project tree. The tree is project, then
+//! its sessions directly beneath it; it has no host or workspace row (A97). The Bot Teams rows come from
+//! the teams sidebar (D-WS-29); here Bot Teams is only the marker (A9, A10, A83).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -27,7 +27,6 @@ pub enum NavKind {
     Prototypes,
     Tasks,
     Automations,
-    Teamwork,
     Mobile,
 }
 
@@ -43,7 +42,7 @@ pub struct NavRow {
     pub chevron: bool,
 }
 
-/// One row of the project tree, top to bottom: a project, its host, then that host's sessions (A97).
+/// One row of the project tree, top to bottom: a project, then its sessions directly beneath it (A97).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TreeRow {
     Project {
@@ -58,15 +57,6 @@ pub enum TreeRow {
         plain_folder: bool,
         /// Whether its rows are listed below it (A10).
         expanded: bool,
-    },
-    Host {
-        name: String,
-        reach: HostReach,
-    },
-    /// A paired remote host, listed after the projects with the state its last check left (D-HO-01).
-    RemoteHost {
-        name: String,
-        state: crate::model::hosts::HostState,
     },
     /// One session at `depth` (0 for a top session, 1 for its child sessions, A83).
     Session {
@@ -116,15 +106,16 @@ pub enum TreeRow {
         pinned: bool,
         /// Its host is This PC, so the row's folder can be opened here (Open folder).
         local: bool,
+        /// The paired host the workspace runs on; None for a workspace of This PC.
+        host: Option<String>,
     },
 }
 
-/// The indent of a project, a host and a top session, in px from the Sidebar's edge (A97).
+/// The indent of a project and a top session, in px from the Sidebar's edge (A97).
 pub const PROJECT_INDENT: f32 = 8.0;
-pub const HOST_INDENT: f32 = 24.0;
-pub const SESSION_INDENT: f32 = 40.0;
+pub const SESSION_INDENT: f32 = 24.0;
 /// A child session's indent: its agent mark lines up with the first letter of its parent's title (A85).
-pub const CHILD_INDENT: f32 = 62.0;
+pub const CHILD_INDENT: f32 = 46.0;
 
 /// The indent of a session `depth` levels below the top: each child step adds the same 22 px.
 pub fn session_indent(depth: usize) -> f32 {
@@ -169,14 +160,6 @@ pub fn sidebar_content(snapshot: &ShellSnapshot, mode: Mode) -> SidebarContent {
                     label: "Automations",
                     count: None,
                     page: Some(Page::Automations),
-                    chevron: false,
-                },
-                NavRow {
-                    kind: NavKind::Teamwork,
-                    label: "Teamwork",
-                    count: (snapshot.teamwork_pending_gates > 0)
-                        .then_some(snapshot.teamwork_pending_gates),
-                    page: Some(Page::Teamwork),
                     chevron: false,
                 },
                 NavRow {
@@ -256,12 +239,9 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
             expanded: true,
         });
         for host in &project.hosts {
-            rows.push(TreeRow::Host {
-                name: host.name.clone(),
-                reach: host.reach,
-            });
             let dimmed = matches!(host.reach, HostReach::Unreachable { .. });
             let local = host.name == LOCAL_HOST;
+            let host_name = (!local).then(|| host.name.clone());
             for session in &host.sessions {
                 push_session(
                     &mut rows,
@@ -271,6 +251,7 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
                     active,
                     dimmed,
                     local,
+                    host_name.as_deref(),
                 );
             }
             for placeholder in &host.placeholders {
@@ -289,6 +270,7 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
                     archived: placeholder.archived || ws_archived,
                     pinned: placeholder.pinned || ws_pinned,
                     local,
+                    host: host_name.clone(),
                 });
             }
         }
@@ -338,6 +320,10 @@ fn workspace_flags(workspaces: &[WorkspaceRow], workspace_id: &str) -> (bool, bo
         })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session flattening passes inherited host and selection metadata directly"
+)]
 fn push_session(
     rows: &mut Vec<TreeRow>,
     session: &SessionRow,
@@ -346,8 +332,10 @@ fn push_session(
     active: Option<&str>,
     dimmed: bool,
     local: bool,
+    host: Option<&str>,
 ) {
     let (archived, pinned) = workspace_flags(workspaces, &session.workspace_id);
+    let host_owned = host.map(str::to_owned);
     rows.push(TreeRow::Session {
         id: session.id.clone(),
         title: session.title.clone(),
@@ -357,16 +345,25 @@ fn push_session(
         selected: active == Some(session.id.as_str()),
         unread: session.unread,
         can_bring_back: session.can_bring_back,
-        tooltip: session_tooltip(session),
+        tooltip: session_tooltip(session).with_host(host_owned.clone()),
         workspace_id: session.workspace_id.clone(),
         dimmed,
         archived,
         pinned,
         local,
-        host: None,
+        host: host_owned,
     });
     for child in &session.children {
-        push_session(rows, child, workspaces, depth + 1, active, dimmed, local);
+        push_session(
+            rows,
+            child,
+            workspaces,
+            depth + 1,
+            active,
+            dimmed,
+            local,
+            host,
+        );
     }
 }
 
@@ -455,7 +452,6 @@ mod tests {
             session_title: None,
             active_session: None,
             prototypes: 0,
-            teamwork_pending_gates: 0,
             service_status: None,
             service_notice: None,
             preflight: None,
@@ -470,19 +466,11 @@ mod tests {
         };
         assert_eq!(
             labels(&nav),
-            vec![
-                "Prototypes",
-                "Tasks",
-                "Automations",
-                "Teamwork",
-                "MassOrca Mobile"
-            ]
+            vec!["Prototypes", "Tasks", "Automations", "MassOrca Mobile"]
         );
         assert_eq!(nav[0].count, Some(3));
         assert_eq!(nav[2].page, Some(Page::Automations));
-        assert_eq!(nav[3].page, Some(Page::Teamwork));
-        assert_eq!(nav[3].count, None);
-        assert_eq!(nav[4].page, None);
+        assert_eq!(nav[3].page, None);
     }
 
     #[test]
@@ -492,14 +480,14 @@ mod tests {
             panic!("workspaces content expected");
         };
         let chevrons: Vec<bool> = nav.iter().map(|row| row.chevron).collect();
-        assert_eq!(chevrons, [true, false, false, false, false]);
+        assert_eq!(chevrons, [true, false, false, false]);
     }
 
     #[test]
-    fn the_tree_has_project_host_and_session_rows_and_no_workspace_row() {
+    fn the_tree_has_project_and_session_rows_without_host_or_workspace_rows() {
         let tree = tree_of(&sample());
-        // 2 projects, 3 hosts and 6 sessions (three of them children of another): no workspace row.
-        assert_eq!(tree.len(), 11);
+        // 2 projects and 6 sessions (three of them children of another): no host or workspace row.
+        assert_eq!(tree.len(), 8);
         assert_eq!(
             tree[0],
             TreeRow::Project {
@@ -513,11 +501,7 @@ mod tests {
         );
         assert!(matches!(
             tree[1],
-            TreeRow::Host { ref name, reach: HostReach::Connected } if name == "This PC"
-        ));
-        assert!(matches!(
-            tree[2],
-            TreeRow::Session { ref title, depth: 0, .. }
+            TreeRow::Session { ref title, depth: 0, local: true, host: None, .. }
                 if title == "Implementation of master catalogs"
         ));
     }
@@ -576,15 +560,15 @@ mod tests {
     }
 
     #[test]
-    fn indents_are_eight_twenty_four_forty_and_sixty_two_px() {
+    fn indents_are_eight_twenty_four_and_forty_six_px() {
         assert_eq!(
-            [PROJECT_INDENT, HOST_INDENT, SESSION_INDENT, CHILD_INDENT],
-            [8.0, 24.0, 40.0, 62.0]
+            [PROJECT_INDENT, SESSION_INDENT, CHILD_INDENT],
+            [8.0, 24.0, 46.0]
         );
-        assert_eq!(session_indent(0), 40.0);
-        assert_eq!(session_indent(1), 62.0);
+        assert_eq!(session_indent(0), 24.0);
+        assert_eq!(session_indent(1), 46.0);
         // A grandchild steps in again by the same 22 px, so its mark stays under its parent's title.
-        assert_eq!(session_indent(2), 84.0);
+        assert_eq!(session_indent(2), 68.0);
     }
 
     #[test]
@@ -604,14 +588,59 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_host_keeps_how_long_it_has_been_unreachable() {
-        assert!(tree_of(&sample()).iter().any(|row| matches!(
-            row,
-            TreeRow::Host {
-                name,
-                reach: HostReach::Unreachable { minutes: 5 },
-            } if name == "VPS"
-        )));
+    fn remote_host_sessions_and_children_carry_host_and_tooltip_without_host_headers() {
+        let mut parent = sample_session("r1");
+        parent.children.push(sample_session("r1-child"));
+        let mut remote = host_with(vec![parent], HostReach::Unreachable { minutes: 5 });
+        remote.name = "VPS".into();
+        remote.placeholders = vec![placeholder("w-remote")];
+        let rows = tree_of(&snapshot_of(vec![ProjectGroup {
+            id: "p".into(),
+            name: "p".into(),
+            icon: ProjectGlyph::Folder,
+            owner: None,
+            plain_folder: false,
+            hosts: vec![remote],
+        }]));
+        assert_eq!(
+            rows.len(),
+            4,
+            "project, parent session, child session, placeholder — no host header"
+        );
+        assert!(matches!(
+            &rows[1],
+            TreeRow::Session {
+                id,
+                depth: 0,
+                dimmed: true,
+                local: false,
+                host: Some(host),
+                tooltip,
+                ..
+            } if id == "r1" && host == "VPS" && tooltip.host.as_deref() == Some("VPS")
+        ));
+        assert!(matches!(
+            &rows[2],
+            TreeRow::Session {
+                id,
+                depth: 1,
+                dimmed: true,
+                local: false,
+                host: Some(host),
+                tooltip,
+                ..
+            } if id == "r1-child" && host == "VPS" && tooltip.host.as_deref() == Some("VPS")
+        ));
+        assert!(matches!(
+            &rows[3],
+            TreeRow::Placeholder {
+                workspace_id,
+                dimmed: true,
+                local: false,
+                host: Some(host),
+                ..
+            } if workspace_id == "w-remote" && host == "VPS"
+        ));
     }
 
     #[test]
@@ -675,7 +704,7 @@ mod tests {
             ..empty
         };
         let rows = tree_of(&snapshot_of(vec![listed]));
-        assert_eq!(rows.len(), 3, "project, host and the session");
+        assert_eq!(rows.len(), 2, "project and the session");
         assert!(matches!(&rows[0], TreeRow::Project { name, .. } if name == NO_PROJECT_LABEL));
     }
 
@@ -691,9 +720,9 @@ mod tests {
             plain_folder: false,
             hosts: vec![host],
         }]));
-        assert_eq!(rows.len(), 4, "project, host, the session, the placeholder");
+        assert_eq!(rows.len(), 3, "project, the session, the placeholder");
         assert_eq!(
-            rows[3],
+            rows[2],
             TreeRow::Placeholder {
                 workspace_id: "w9".into(),
                 in_place: false,
@@ -704,6 +733,7 @@ mod tests {
                 archived: false,
                 pinned: false,
                 local: true,
+                host: None,
             }
         );
     }
@@ -764,7 +794,7 @@ mod tests {
             hosts: vec![host],
         };
         let rows = tree_of(&snapshot_of(vec![group]));
-        assert_eq!(rows.len(), 3, "project, host and the placeholder");
+        assert_eq!(rows.len(), 2, "project and the placeholder");
     }
 
     #[test]
@@ -844,8 +874,8 @@ mod tests {
         let rows = collapse_projects(tree_of(&sample()), &collapsed);
         assert_eq!(
             rows.len(),
-            4,
-            "the collapsed project's row, then the other project's three rows"
+            3,
+            "the collapsed project's row, then the other project and its session"
         );
         assert!(matches!(
             &rows[0],
