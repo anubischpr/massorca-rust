@@ -172,7 +172,6 @@ impl DataSource for SampleDataSource {
             session_title: Some("Implementation of master catalogs".into()),
             active_session: Some("s1".into()),
             prototypes: 3,
-            teamwork_pending_gates: 0,
             service_status: None,
             service_notice: None,
             preflight: None,

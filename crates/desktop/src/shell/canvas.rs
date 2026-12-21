@@ -62,8 +62,6 @@ pub(super) struct PageFrames<'a> {
     pub automations: Option<AutomationsFrame>,
     /// The Calendar page's frame, while the Canvas shows that page (decision 0124).
     pub calendar: Option<CalendarFrame>,
-    /// The Teamwork Campaigns page, while the Canvas shows `Page::Teamwork`.
-    pub teamwork: Option<AnyElement>,
     /// The Pairing page's state and fields (D-PR-01).
     pub pairing: PairingFrame,
     /// The open session's view, while the Canvas shows a session.
@@ -205,9 +203,6 @@ fn conversation(
         .filter(|notice| notice.tone == ServiceTone::Unreachable)
     {
         return service_down_page(notice, shell);
-    }
-    if let (Canvas::Page(Page::Teamwork), Some(page)) = (model.canvas(), pages.teamwork) {
-        return page;
     }
     // A diff opened from Source control or Files takes the Canvas over the workspace, session or home view.
     if matches!(

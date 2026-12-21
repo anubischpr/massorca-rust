@@ -147,7 +147,7 @@ fn push_tree_row(
         selected: active == Some(row.id.as_str()),
         unread: false,
         can_bring_back: false,
-        tooltip: session_tooltip(row),
+        tooltip: session_tooltip(row).with_host(Some(host.to_owned())),
         workspace_id: row.workspace_id.clone(),
         dimmed,
         archived: false,
@@ -295,9 +295,14 @@ mod tests {
         assert_eq!(sessions.rows[0].children.len(), 1);
         let tree = session_tree_rows("vps", sessions, Some("c"));
         assert!(matches!(
+            &tree[0],
+            TreeRow::Session { id, depth: 0, host: Some(host), tooltip, .. }
+                if id == "p" && host == "vps" && tooltip.host.as_deref() == Some("vps")
+        ));
+        assert!(matches!(
             &tree[1],
-            TreeRow::Session { id, depth: 1, selected: true, can_bring_back: false, host: Some(host), .. }
-                if id == "c" && host == "vps"
+            TreeRow::Session { id, depth: 1, selected: true, can_bring_back: false, host: Some(host), tooltip, .. }
+                if id == "c" && host == "vps" && tooltip.host.as_deref() == Some("vps")
         ));
     }
 

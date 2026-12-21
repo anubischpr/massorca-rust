@@ -126,8 +126,6 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
         session_title: None,
         active_session: None,
         prototypes: 0,
-        teamwork_pending_gates: u32::try_from(state.pending_teamwork_gates_count())
-            .unwrap_or(u32::MAX),
         service_status: Some(service_status(&state.connection, now)),
         service_notice: service_notice(state),
         preflight: preflight_notice(
@@ -825,17 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_tree_has_project_and_host_rows_and_no_workspace_rows() {
+    fn the_sidebar_tree_has_project_rows_and_no_host_or_workspace_rows() {
         let snapshot = service_snapshot(&loaded(Instant::now()), Instant::now());
         let SidebarContent::Workspaces { tree, .. } = sidebar_content(&snapshot, Mode::Workspaces)
         else {
             panic!("workspaces content expected");
         };
-        // 2 projects and their 2 hosts; the workspaces are not rows of the tree (A97).
-        assert_eq!(tree.len(), 4);
+        // 2 projects only; neither hosts nor workspaces are rows of the tree (A97).
+        assert_eq!(tree.len(), 2);
         assert!(
             tree.iter()
-                .all(|row| matches!(row, TreeRow::Project { .. } | TreeRow::Host { .. }))
+                .all(|row| matches!(row, TreeRow::Project { .. }))
         );
     }
 

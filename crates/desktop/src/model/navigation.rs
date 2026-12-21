@@ -64,8 +64,6 @@ pub enum Page {
     Setup,
     /// Opened from the Workspaces Sidebar, not the rail (A9).
     Automations,
-    /// Opened from the Workspaces Sidebar or palette (`teamwork/1`).
-    Teamwork,
     /// A Bot Teams page. It keeps the Sidebar open, unlike a full page (screens 3, decision 1).
     Team(TeamPage),
 }
@@ -86,7 +84,6 @@ impl Page {
             Page::Pairing => "Pairing",
             Page::Setup => "Setup",
             Page::Automations => "Automations",
-            Page::Teamwork => "Teamwork",
             Page::Team(page) => page.title(),
         }
     }

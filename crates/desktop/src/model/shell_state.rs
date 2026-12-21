@@ -20,7 +20,7 @@ use massorca_ui::tokens::{
 };
 
 use super::shell::{ProjectGroup, SessionRow, ShellSnapshot, find_session};
-use super::sidebar::{SessionTeamCharacter, SidebarContent, TreeRow, sidebar_content};
+use super::sidebar::{SessionTeamCharacter, SidebarContent, sidebar_content};
 use super::status_items::{StatusItem, StatusItemVisibility};
 use super::teams::{
     Team, TeamPage, TeamsSidebar, TeamsState, swarm_to_team_character, teams_sidebar,
@@ -389,11 +389,7 @@ impl ShellModel {
         let mut content = sidebar_content(snapshot, self.navigation.mode);
         if let SidebarContent::Workspaces { tree, .. } = &mut content {
             let active = self.snapshot.active_session.as_deref();
-            for (name, state) in &self.remote_hosts {
-                tree.push(TreeRow::RemoteHost {
-                    name: name.clone(),
-                    state: state.clone(),
-                });
+            for (name, _) in &self.remote_hosts {
                 let sessions = self
                     .remote_sessions
                     .iter()
@@ -1225,6 +1221,7 @@ fn resolve_session_team_character(
 
 #[cfg(test)]
 mod tests {
+    use super::super::sidebar::TreeRow;
     use super::*;
     use crate::data::{DataSource, SampleDataSource};
     use crate::model::navigation::Mode;
@@ -1532,6 +1529,10 @@ mod tests {
     fn a_paired_remote_host_is_listed_after_the_projects_with_its_state() {
         use crate::model::hosts::{HostState, HostTone};
         let mut model = shell(1440.0);
+        let baseline_len = match model.sidebar() {
+            SidebarContent::Workspaces { tree, .. } => tree.len(),
+            SidebarContent::BotTeams => panic!("the workspaces sidebar is shown"),
+        };
         model.set_remote_hosts(vec![(
             "vps".to_owned(),
             HostState {
@@ -1544,31 +1545,37 @@ mod tests {
         let SidebarContent::Workspaces { tree, .. } = model.sidebar() else {
             panic!("the workspaces sidebar is shown");
         };
-        let last = tree.last().expect("the tree has rows");
-        assert!(
-            matches!(last, TreeRow::RemoteHost { name, state } if name == "vps" && state.word == "Connected"),
-            "the host comes last, with its state: {last:?}"
+        assert_eq!(
+            tree.len(),
+            baseline_len,
+            "a paired host with no sessions emits no host header row"
         );
     }
     #[test]
-    fn a_remote_host_lists_its_sessions_directly_below_its_row() {
+    fn a_remote_host_appends_its_sessions_directly_without_a_host_header_row() {
         use crate::model::hosts::{HostState, HostTone};
         use crate::model::remote_sessions::remote_sessions;
         use crate::service::fixtures::{agent, workspace};
         use crate::service::{HostAgents, HostSessionsRead, StoreState, StoreUpdate};
         let mut store = StoreState::default();
+        let mut child = agent("a2", "w1", 2);
+        child.parent_id = Some("a1".to_owned());
         store.apply(
             StoreUpdate::HostSessions(HostSessionsRead {
                 host: "vps".to_owned(),
                 request: 1,
                 answer: Some(HostAgents {
-                    sessions: vec![agent("a1", "w1", 1)],
+                    sessions: vec![agent("a1", "w1", 1), child],
                     workspaces: vec![workspace("w1", "p1", "feat", 1)],
                 }),
             }),
             std::time::Instant::now(),
         );
         let mut model = shell(1440.0);
+        let baseline_len = match model.sidebar() {
+            SidebarContent::Workspaces { tree, .. } => tree.len(),
+            SidebarContent::BotTeams => panic!("the workspaces sidebar is shown"),
+        };
         model.set_remote_hosts(vec![(
             "vps".to_owned(),
             HostState {
@@ -1582,15 +1589,41 @@ mod tests {
         let SidebarContent::Workspaces { tree, .. } = model.sidebar() else {
             panic!("the workspaces sidebar is shown");
         };
-        let host = tree
-            .iter()
-            .position(|row| matches!(row, TreeRow::RemoteHost { name, .. } if name == "vps"))
-            .expect("the host row is listed");
-        assert!(
-            matches!(&tree[host + 1], TreeRow::Session { id, depth: 0, dimmed: false, .. } if id == "a1"),
-            "the session sits under its host: {tree:?}"
+        assert_eq!(
+            tree.len(),
+            baseline_len + 2,
+            "parent and child remote sessions append directly with no host header"
         );
-        assert_eq!(tree.len(), host + 2, "nothing else follows it");
+        assert!(
+            matches!(
+                &tree[baseline_len],
+                TreeRow::Session {
+                    id,
+                    depth: 0,
+                    dimmed: false,
+                    local: false,
+                    host: Some(host),
+                    tooltip,
+                    ..
+                } if id == "a1" && host == "vps" && tooltip.host.as_deref() == Some("vps")
+            ),
+            "remote parent carries host metadata and tooltip: {tree:?}"
+        );
+        assert!(
+            matches!(
+                &tree[baseline_len + 1],
+                TreeRow::Session {
+                    id,
+                    depth: 1,
+                    dimmed: false,
+                    local: false,
+                    host: Some(host),
+                    tooltip,
+                    ..
+                } if id == "a2" && host == "vps" && tooltip.host.as_deref() == Some("vps")
+            ),
+            "remote child carries host metadata and tooltip: {tree:?}"
+        );
     }
 
     #[test]
