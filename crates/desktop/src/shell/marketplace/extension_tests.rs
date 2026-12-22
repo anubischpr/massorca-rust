@@ -1862,3 +1862,257 @@ fn part_information_renders_agent_contribution_badges_when_registered(cx: &mut T
         );
     }
 }
+
+#[gpui::test]
+fn cached_cli_updates_surface_in_updates_and_card_update_routes_to_program_update_review(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::extensions::{
+        ProgramUpdateCheckState, ProgramUpdateReview, ProgramUpdateStatus, ProgramUpdated,
+        ProgramUpdatesCheckResult,
+    };
+
+    let mut tool = installed_tool_with_updatable_program();
+    tool.programs[0].cli_installed_by_package = false;
+    tool.programs[0].detected = true;
+    let (mut rig, cx, id) = open_listed(cx, vec![tool.clone()], vec![tool.clone()]);
+    rig.updates
+        .send(StoreUpdate::ProgramUpdateOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::ProgramUpdatesOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::Extensions(ExtensionsRead {
+            number: 2,
+            installed: Ok(vec![tool.clone()]),
+            catalogue: Ok(vec![tool]),
+            history: Default::default(),
+        }))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    let reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::CheckProgramUpdates { params, reply })) => {
+            assert_eq!(params.id, None);
+            assert!(!params.refresh, "automatic read check uses cached results");
+            reply
+        }
+        _ => panic!("expected cached CheckProgramUpdates"),
+    };
+    let _ = reply.send(Ok(ProgramUpdatesCheckResult {
+        checked_at_ms: 1_700_000_000_000,
+        items: vec![ProgramUpdateStatus {
+            id: "acme.notes".to_owned(),
+            program: "git".to_owned(),
+            binary: "git".to_owned(),
+            installed_version: Some("2.49.0".to_owned()),
+            latest_version: Some("2.56.1".to_owned()),
+            status: ProgramUpdateCheckState::UpdateAvailable,
+            installed_by_package: false,
+            can_update: true,
+            source: Some("winget".to_owned()),
+            error: None,
+        }],
+    }));
+    cx.run_until_parked();
+
+    assert_eq!(
+        item_state(&rig, cx, id),
+        Some(ItemState::Installed {
+            enabled: true,
+            update: Some("2.49.0 -> 2.56.1".to_owned()),
+        })
+    );
+    let updates_count = rig
+        .shell
+        .read_with(cx, |shell, _| shell.model().marketplace().updates().len());
+    assert_eq!(updates_count, 1);
+
+    // Open Updates page and verify Check for updates header button + card Update routing.
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Updates, cx)
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("button:marketplace-check-updates")
+            .is_some(),
+        "Updates header shows Check for updates button"
+    );
+
+    // Triggering card Update for a CLI update routes to open_program_update (ReviewProgramUpdate),
+    // NOT ExtensionCommand::Update.
+    rig.shell
+        .update(cx, |shell, cx| shell.run_card_update(id, cx));
+    cx.run_until_parked();
+    draw(cx);
+    let review_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::ReviewProgramUpdate { params, reply })) => {
+            assert_eq!(params.id, "acme.notes");
+            assert_eq!(params.program, "git");
+            reply
+        }
+        _ => panic!("expected ReviewProgramUpdate for CLI update"),
+    };
+    // Dialog is open and loading with program set and update None (renders "Update Notes").
+    let loading_review = review_on_screen(&rig, cx).expect("review dialog is open");
+    assert_eq!(loading_review.program.as_deref(), Some("git"));
+    assert!(loading_review.update.is_none());
+    assert!(!loading_review.reinstalling);
+
+    let _ = review_reply.send(Ok(ProgramUpdateReview {
+        id: "acme.notes".to_owned(),
+        program: "git".to_owned(),
+        binary: "git".to_owned(),
+        command: git_winget("upgrade"),
+        verify: Some(vec!["git".to_owned(), "--version".to_owned()]),
+        consent: "cli-consent".to_owned(),
+        installed_by_package: false,
+    }));
+    cx.run_until_parked();
+    draw(cx);
+
+    // Confirming the update runs UpdateProgram and then forces a refresh of check_program_updates.
+    rig.shell
+        .update(cx, |shell, cx| shell.confirm_program_update(cx));
+    cx.run_until_parked();
+    let update_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::UpdateProgram { params, reply })) => {
+            assert_eq!(params.id, "acme.notes");
+            assert_eq!(params.consent.as_deref(), Some("cli-consent"));
+            reply
+        }
+        _ => panic!("expected UpdateProgram"),
+    };
+    let _ = update_reply.send(Ok(ProgramUpdated {
+        id: "acme.notes".to_owned(),
+        program: "git".to_owned(),
+        command: git_winget("upgrade"),
+        exit_code: Some(0),
+    }));
+    cx.run_until_parked();
+
+    let refresh_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::CheckProgramUpdates { params, reply })) => {
+            assert_eq!(params.id.as_deref(), Some("acme.notes"));
+            assert!(params.refresh, "post-update refresh must bypass cache");
+            reply
+        }
+        _ => panic!("expected post-update CheckProgramUpdates refresh"),
+    };
+    let _ = refresh_reply.send(Ok(ProgramUpdatesCheckResult {
+        checked_at_ms: 1_700_000_001_000,
+        items: vec![ProgramUpdateStatus {
+            id: "acme.notes".to_owned(),
+            program: "git".to_owned(),
+            binary: "git".to_owned(),
+            installed_version: Some("2.56.1".to_owned()),
+            latest_version: Some("2.56.1".to_owned()),
+            status: ProgramUpdateCheckState::UpToDate,
+            installed_by_package: false,
+            can_update: true,
+            source: Some("winget".to_owned()),
+            error: None,
+        }],
+    }));
+    cx.run_until_parked();
+
+    assert_eq!(
+        item_state(&rig, cx, id),
+        Some(ItemState::Installed {
+            enabled: true,
+            update: None,
+        }),
+        "Updates view clears immediately after successful program update"
+    );
+}
+
+#[gpui::test]
+fn check_for_updates_dispatches_forced_refresh_from_header_and_item_menu(cx: &mut TestAppContext) {
+    use crate::model::marketplace::ItemMenuId;
+    use massorca_protocol::methods::extensions::ProgramUpdatesCheckResult;
+
+    let tool = installed_tool_with_updatable_program();
+    let (mut rig, cx, id) = open_listed(cx, vec![tool.clone()], vec![tool]);
+    rig.updates
+        .send(StoreUpdate::ProgramUpdatesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    // Header "Check for updates" button triggers refresh for all packages (id: None, refresh: true).
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Updates, cx)
+    });
+    draw(cx);
+    click(cx, "button:marketplace-check-updates");
+    cx.run_until_parked();
+    let all_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::CheckProgramUpdates { params, reply })) => {
+            assert_eq!(params.id, None);
+            assert!(params.refresh);
+            reply
+        }
+        _ => panic!("expected forced CheckProgramUpdates(None, true)"),
+    };
+    let _ = all_reply.send(Ok(ProgramUpdatesCheckResult {
+        checked_at_ms: 1_700_000_000_000,
+        items: Vec::new(),
+    }));
+    cx.run_until_parked();
+
+    // Item "..." menu CheckUpdates triggers refresh for that single package.
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_item_menu(id, ItemMenuId::CheckUpdates, cx)
+    });
+    cx.run_until_parked();
+    let single_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::CheckProgramUpdates { params, reply })) => {
+            assert_eq!(params.id.as_deref(), Some("acme.notes"));
+            assert!(params.refresh);
+            reply
+        }
+        _ => panic!("expected forced CheckProgramUpdates(Some(id), true)"),
+    };
+    let _ = single_reply.send(Ok(ProgramUpdatesCheckResult {
+        checked_at_ms: 1_700_000_000_000,
+        items: Vec::new(),
+    }));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn card_update_routes_dir_package_updates_to_update_package(cx: &mut TestAppContext) {
+    let mut pkg = installed_package(true);
+    pkg.installed = Some(InstalledInfo {
+        source: SourceRef {
+            kind: SourceKind::Dir,
+            reference: "/tmp/notes".to_owned(),
+        },
+        sha256: "old-sha".to_owned(),
+        ..crate::service::fixtures::base_installed_info()
+    });
+    let (mut rig, cx, id) = open_listed(cx, vec![pkg.clone()], vec![pkg]);
+    let inspect_reply = match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::Inspect { source, reply })) => {
+            assert_eq!(source, "dir:/tmp/notes");
+            reply
+        }
+        _ => panic!("expected dir inspect on extensions read"),
+    };
+    let mut newer = review(false);
+    newer.version = "2.0.0".to_owned();
+    newer.sha256 = "new-sha".to_owned();
+    let _ = inspect_reply.send(Ok(newer));
+    cx.run_until_parked();
+
+    rig.shell
+        .update(cx, |shell, cx| shell.run_card_update(id, cx));
+    cx.run_until_parked();
+    match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::Update { params, .. })) => {
+            assert_eq!(params.id, "acme.notes");
+            assert_eq!(params.consent.as_deref(), Some(CONSENT));
+        }
+        _ => panic!("expected ExtensionCommand::Update for dir package"),
+    }
+}

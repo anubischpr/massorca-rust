@@ -80,7 +80,7 @@ async fn lists(updates: &mut UnboundedReceiver<StoreUpdate>) -> StoreState {
 }
 
 #[tokio::test]
-async fn git_is_listed_as_a_tool_and_only_a_git_massorca_installed_can_be_updated() {
+async fn git_is_listed_as_a_tool_and_preinstalled_git_can_be_reviewed_for_update() {
     let home = temp_home();
     let service = start_service(&home.path).await;
     let (_bridge, handle, mut updates) = bridge_for(&home.path);
@@ -134,13 +134,16 @@ async fn git_is_listed_as_a_tool_and_only_a_git_massorca_installed_can_be_update
         let refusal = installed.expect_err("the installer needs its own consent");
         assert_eq!(refusal.code(), Some("extension.installer_consent_required"));
     } else {
-        // Git is already here: it is registered, never updated or uninstalled by MassOrca.
+        // Git is already here: it is registered, can be reviewed for an explicit update, and uninstall leaves it alone.
         installed.expect("the Git on this host is registered");
-        let refusal = handle
+        let update_review = handle
             .review_program_update(GIT.to_owned(), "git".to_owned())
             .await
-            .expect_err("MassOrca did not install it");
-        assert_eq!(refusal.code(), Some("extension.program_update_refused"));
+            .expect("pre-installed Git can be reviewed for update");
+        assert!(
+            !update_review.installed_by_package,
+            "pre-installed Git must be marked as not installed by MassOrca"
+        );
         let removed = handle
             .remove_extension(ExtensionRemoveParams {
                 id: GIT.to_owned(),

@@ -163,8 +163,12 @@ pub(super) struct MarketplaceFrame {
     extension_settings_offered: bool,
     /// Per-package settings controls and stored values for installed extensions.
     package_settings: package_settings::PackageSettingsView,
-    /// Whether the item page shows Update: a host program MassOrca installed, and the service offers updates.
+    /// Whether the item page shows Update: a host program or agent CLI can be updated, and the service offers updates.
     updatable: bool,
+    /// Whether a manual CLI update check is currently in flight.
+    checking_updates: bool,
+    /// Whether the Updates header shows "Check for updates" (connected local non-sample service).
+    can_check_all_updates: bool,
     shell: WeakEntity<Shell>,
 }
 
@@ -210,6 +214,10 @@ pub(super) fn frame(
             MarketplacePage::Item(id) => shell.updatable_program(id, cx).is_some(),
             _ => false,
         },
+        checking_updates: shell.marketplace_updates.is_checking_program_updates(),
+        can_check_all_updates: shell.service.is_some()
+            && !shell.store.read(cx).is_sample()
+            && shell.shown_target() == HostTarget::Local,
         shell: weak,
     }
 }

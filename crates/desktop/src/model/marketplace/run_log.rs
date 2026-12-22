@@ -18,7 +18,14 @@ pub fn kept_version(runs: &[ExtensionRun]) -> Option<String> {
             )
     })?;
     match newest.action {
-        ExtensionRunAction::Update | ExtensionRunAction::Rollback => newest.from_version.clone(),
+        ExtensionRunAction::Update => {
+            if newest.from_version.is_some() && newest.from_version != newest.to_version {
+                newest.from_version.clone()
+            } else {
+                None
+            }
+        }
+        ExtensionRunAction::Rollback => newest.from_version.clone(),
         ExtensionRunAction::Install
         | ExtensionRunAction::Remove
         | ExtensionRunAction::Reinstall
@@ -210,6 +217,25 @@ mod tests {
             kept_version(&[installed(), updated()]),
             Some("1.0.0".to_owned())
         );
+    }
+
+    #[test]
+    fn a_cli_update_without_a_package_version_change_is_not_rollback_eligible() {
+        let same_version = run(
+            ExtensionRunAction::Update,
+            ExtensionRunOutcome::Ok,
+            Some("1.0.0"),
+            Some("1.0.0"),
+        );
+        assert_eq!(kept_version(&[installed(), same_version]), None);
+
+        let missing_from = run(
+            ExtensionRunAction::Update,
+            ExtensionRunOutcome::Ok,
+            None,
+            Some("1.0.0"),
+        );
+        assert_eq!(kept_version(&[installed(), missing_from]), None);
     }
 
     #[test]

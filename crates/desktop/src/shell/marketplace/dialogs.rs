@@ -88,7 +88,7 @@ fn install_review(
         review
             .update
             .as_ref()
-            .map(|_| program_update_outcome(&name))
+            .map(|answer| program_update_outcome(&name, answer))
     } else {
         review
             .review
@@ -106,10 +106,11 @@ fn install_review(
     } else {
         review.review.is_some() && !review.sending && (!runs_installer || review.run_installer)
     };
-    let (title, action_label) = match (&outcome, reinstalling) {
-        (Some(outcome), _) => (outcome.title().to_owned(), outcome.button()),
-        (None, true) => (format!("Reinstall {name}"), "Reinstall"),
-        (None, false) => (format!("Install {name}"), "Add to MassOrca"),
+    let (loading_title, loading_action, loading_body) =
+        review_loading_copy(&name, reinstalling, updating);
+    let (title, action_label) = match &outcome {
+        Some(outcome) => (outcome.title().to_owned(), outcome.button()),
+        None => (loading_title, loading_action),
     };
     let sentence = |text: String| {
         div()
@@ -123,11 +124,7 @@ fn install_review(
             div()
                 .text_style(TYPE_BODY_SM)
                 .text_color(p.text.secondary)
-                .child(if reinstalling {
-                    "Reading what reinstalling this program does."
-                } else {
-                    "Reading what installing this package does."
-                }),
+                .child(loading_body),
         ),
         None => body,
         Some(ReviewOutcome::Add { body: text, .. })
@@ -280,6 +277,33 @@ pub(in crate::shell) fn details(
         column = column.child(list);
     }
     column.into_any_element()
+}
+
+/// The title, action button label, and loading sentence while a review dialog is waiting on the service.
+fn review_loading_copy(
+    name: &str,
+    reinstalling: bool,
+    updating: bool,
+) -> (String, &'static str, &'static str) {
+    if reinstalling {
+        (
+            format!("Reinstall {name}"),
+            "Reinstall",
+            "Reading what reinstalling this program does.",
+        )
+    } else if updating {
+        (
+            format!("Update {name}"),
+            "Update",
+            "Reading what updating this program does.",
+        )
+    } else {
+        (
+            format!("Install {name}"),
+            "Add to MassOrca",
+            "Reading what installing this package does.",
+        )
+    }
 }
 
 /// The name the review says: the catalogue item's display name, or the name the review reports for a folder package.
@@ -483,7 +507,10 @@ fn rollback(confirm: &RollbackConfirm, weak: &WeakEntity<Shell>, cx: &App) -> An
 }
 
 /// Shared destructive confirmation dialog used by uninstall, local skill deletion, and manual trash purge.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared destructive confirmation builder keeps each caller's fields explicit"
+)]
 fn destructive_dialog(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
@@ -701,4 +728,37 @@ fn uninstall(
         ),
         cx,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::review_loading_copy;
+
+    #[test]
+    fn program_update_review_loading_copy_shows_update_title_and_label() {
+        assert_eq!(
+            review_loading_copy("Git", false, true),
+            (
+                "Update Git".to_owned(),
+                "Update",
+                "Reading what updating this program does."
+            )
+        );
+        assert_eq!(
+            review_loading_copy("Git", true, false),
+            (
+                "Reinstall Git".to_owned(),
+                "Reinstall",
+                "Reading what reinstalling this program does."
+            )
+        );
+        assert_eq!(
+            review_loading_copy("Git", false, false),
+            (
+                "Install Git".to_owned(),
+                "Add to MassOrca",
+                "Reading what installing this package does."
+            )
+        );
+    }
 }

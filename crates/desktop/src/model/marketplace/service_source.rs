@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{AccountSummary, AgentKind, PackageState};
-use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionReview};
+use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionReview, ProgramUpdateStatus};
 
 use super::service_accounts::ServiceAccounts;
 
@@ -32,6 +32,8 @@ pub struct ServiceMarketplace {
     catalogue: Vec<ExtensionItem>,
     /// The current update checks: each installed package's review, from the last read.
     reviews: Vec<ExtensionReview>,
+    /// The latest CLI program update check results, keyed by package id.
+    program_updates: BTreeMap<String, ProgramUpdateStatus>,
     /// What the service offers for rollback and the run log, and each installed package's runs.
     history: ExtensionHistory,
     ids: ExtensionIds,
@@ -51,16 +53,22 @@ impl ServiceMarketplace {
             &kind_ids,
             &mut self.ids,
             &self.reviews,
+            &self.program_updates,
         )
         .into_iter()
         .map(|item| MarketplaceItem {
             host: host.clone(),
             ..item
         });
-        let agents = base
-            .items
-            .into_iter()
-            .map(|agent| with_package(agent, &self.installed, &self.catalogue, &self.reviews));
+        let agents = base.items.into_iter().map(|agent| {
+            with_package(
+                agent,
+                &self.installed,
+                &self.catalogue,
+                &self.reviews,
+                &self.program_updates,
+            )
+        });
         let items = agents
             .chain(extensions)
             .map(|item| with_kept_version(item, &self.history))
@@ -113,6 +121,7 @@ fn with_package(
     installed: &[ExtensionItem],
     catalogue: &[ExtensionItem],
     reviews: &[ExtensionReview],
+    program_updates: &BTreeMap<String, ProgramUpdateStatus>,
 ) -> MarketplaceItem {
     let Some(kind) = agent.agent_kind.as_deref() else {
         return agent;
@@ -122,7 +131,7 @@ fn with_package(
         .chain(catalogue)
         .find(|entry| provides_agent(entry, kind));
     if let Some(entry) = package {
-        agent.state = package_state(entry.state, update_version(entry, reviews));
+        agent.state = package_state(entry.state, update_version(entry, reviews, program_updates));
         // The kind carries only its name; what the page shows about the package comes from the package.
         agent.examples = banner_prompts(entry);
         agent.permissions = permissions_text(&entry.permissions);
@@ -255,6 +264,11 @@ impl MarketplaceSource for ServiceMarketplace {
 
     fn follow_update_reviews(&mut self, reviews: &[ExtensionReview]) {
         self.reviews = reviews.to_vec();
+        self.rebuild();
+    }
+
+    fn follow_program_updates(&mut self, updates: &BTreeMap<String, ProgramUpdateStatus>) {
+        self.program_updates = updates.clone();
         self.rebuild();
     }
 
@@ -467,5 +481,73 @@ mod tests {
             }]
         );
         assert!(snapshot.items.iter().all(|item| item.host == key));
+    }
+
+    #[test]
+    fn cli_program_updates_surface_in_updates_and_badge_for_agents_and_tools() {
+        use massorca_protocol::methods::extensions::{
+            ExtensionState, ProgramUpdateCheckState, ProgramUpdateStatus,
+        };
+
+        use crate::model::marketplace::counts;
+        use crate::model::marketplace::extension_items::tests::{agent_package, package};
+
+        let claude_pkg = agent_package("claude", ExtensionState::Enabled);
+        let git_pkg = package("massorca.git", "tools", ExtensionState::Enabled);
+        let mut source = ServiceMarketplace::default();
+        source.follow_agent_kinds(&[agent_kind("claude", "Claude", PackageState::Enabled)]);
+        source.follow_extensions(&[claude_pkg, git_pkg], &[]);
+
+        let mut updates = BTreeMap::new();
+        updates.insert(
+            "massorca.claude".to_owned(),
+            ProgramUpdateStatus {
+                id: "massorca.claude".to_owned(),
+                program: "claude".to_owned(),
+                binary: "claude".to_owned(),
+                installed_version: Some("1.0.0".to_owned()),
+                latest_version: Some("1.2.0".to_owned()),
+                status: ProgramUpdateCheckState::UpdateAvailable,
+                installed_by_package: false,
+                can_update: true,
+                source: Some("npm".to_owned()),
+                error: None,
+            },
+        );
+        updates.insert(
+            "massorca.git".to_owned(),
+            ProgramUpdateStatus {
+                id: "massorca.git".to_owned(),
+                program: "git".to_owned(),
+                binary: "git".to_owned(),
+                installed_version: Some("2.49.0".to_owned()),
+                latest_version: Some("2.56.1".to_owned()),
+                status: ProgramUpdateCheckState::UpdateAvailable,
+                installed_by_package: false,
+                can_update: true,
+                source: Some("winget".to_owned()),
+                error: None,
+            },
+        );
+        source.follow_program_updates(&updates);
+
+        let snapshot = source.snapshot();
+        assert_eq!(counts(&snapshot), (2, 2));
+        let claude = item_named(&snapshot, "Claude");
+        assert_eq!(
+            claude.state,
+            ItemState::Installed {
+                enabled: true,
+                update: Some("1.0.0 -> 1.2.0".to_owned()),
+            }
+        );
+        let git = item_named(&snapshot, "Name of massorca.git");
+        assert_eq!(
+            git.state,
+            ItemState::Installed {
+                enabled: true,
+                update: Some("2.49.0 -> 2.56.1".to_owned()),
+            }
+        );
     }
 }
