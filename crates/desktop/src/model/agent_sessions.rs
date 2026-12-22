@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{ActivityState, AgentKind, AgentSession, Outcome};
 use massorca_protocol::methods::chat as wire;
+use massorca_protocol::methods::orchestration::{DispatchStatus, GateStatus, RunPhase};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmSnapshot, WorkspaceSwarmTask, WorkspaceSwarmTaskStatus,
@@ -94,7 +95,7 @@ impl Listed<'_> {
     }
 }
 
-fn is_teamwork_dispatch_session(
+pub(crate) fn is_teamwork_dispatch_session(
     teamwork_runs: Option<&BTreeMap<String, TeamworkSnapshot>>,
     session_id: &str,
 ) -> bool {
@@ -145,22 +146,29 @@ fn session_row(
     children: &HashMap<&str, Vec<&AgentSession>>,
     listed: Listed<'_>,
 ) -> SessionRow {
-    let mut status = session_state(session);
-    if status == AgentState::Done && (listed.workspace_swarms.is_some() || listed.chat.is_some()) {
-        let swarm = listed
-            .workspace_swarms
-            .and_then(|swarms| swarms.get(&session.id));
-        let items = listed
-            .chat
-            .and_then(|chats| chats.get(&session.id))
-            .map(ChatTranscript::items)
-            .unwrap_or(&[]);
-        if resolve_session_checklist(swarm, items)
-            .is_some_and(|list| checklist_has_incomplete(&list))
-        {
-            status = AgentState::Waiting;
-        }
-    }
+    let teamwork = listed.teamwork_runs.and_then(|runs| {
+        runs.values()
+            .filter(|snapshot| {
+                snapshot.run.origin_session_id.as_deref() == Some(session.id.as_str())
+            })
+            .max_by_key(|snapshot| (snapshot.run.created_at_ms, &snapshot.run.id))
+    });
+    let swarm = listed
+        .workspace_swarms
+        .and_then(|swarms| swarms.get(&session.id));
+    let chat_items = listed
+        .chat
+        .and_then(|chats| chats.get(&session.id))
+        .map(ChatTranscript::items);
+    let status = session_state_with_context(
+        session,
+        SessionStateContext {
+            teamwork,
+            chat_items,
+            swarm,
+            question_sending: false,
+        },
+    );
     let workspace = listed.workspace(&session.workspace_id);
     SessionRow {
         id: session.id.clone(),
@@ -273,14 +281,193 @@ fn place_of(child: &AgentSession, parent: &AgentSession, listed: Listed<'_>) -> 
         .unwrap_or_else(|| OWN_WORKTREE.to_owned())
 }
 
+/// Context for resolving a session's effective [`AgentState`] consistently across the session
+/// view, sidebar, status bar, and close confirmation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionStateContext<'a> {
+    pub teamwork: Option<&'a TeamworkSnapshot>,
+    pub chat_items: Option<&'a [wire::ChatItem]>,
+    pub swarm: Option<&'a WorkspaceSwarmSnapshot>,
+    pub question_sending: bool,
+}
+
+/// Returns `true` when `snapshot` has at least one starting or running dispatch.
+pub fn teamwork_has_active_dispatches(snapshot: &TeamworkSnapshot) -> bool {
+    snapshot.dispatches.iter().any(|dispatch| {
+        matches!(
+            dispatch.status,
+            DispatchStatus::Starting | DispatchStatus::Running
+        )
+    })
+}
+
+/// Returns `true` when `snapshot` has a resolved Teamwork gate and no remaining pending gates.
+fn teamwork_has_resolved_gate_only(snapshot: &TeamworkSnapshot) -> bool {
+    snapshot.pending_gates_count() == 0
+        && snapshot
+            .gates
+            .iter()
+            .any(|gate| gate.status != GateStatus::Pending)
+}
+
+/// Resolves a session's effective [`AgentState`] using its newest Teamwork Run (if any), chat
+/// transcript, Workspace Swarm checklist, and in-flight question submission state.
+pub fn session_state_with_context(
+    session: &AgentSession,
+    ctx: SessionStateContext<'_>,
+) -> AgentState {
+    if matches!(
+        session.execution.state,
+        TerminalState::Unverifiable | TerminalState::Unknown
+    ) {
+        return AgentState::Unreachable;
+    }
+
+    if let Some(snapshot) = ctx.teamwork {
+        let phase = snapshot.run.phase.unwrap_or_default();
+        if snapshot.pending_gates_count() > 0 || phase == RunPhase::AwaitingPlanApproval {
+            return AgentState::Waiting;
+        }
+        if matches!(phase, RunPhase::Planning | RunPhase::Running)
+            || teamwork_has_active_dispatches(snapshot)
+        {
+            return AgentState::Running;
+        }
+        if phase == RunPhase::Completed {
+            return match session.execution.state {
+                TerminalState::Live => match session
+                    .activity
+                    .as_ref()
+                    .map(|activity| (activity.state, activity.outcome))
+                {
+                    Some((ActivityState::Working, _)) => AgentState::Running,
+                    Some((ActivityState::Waiting, _)) => AgentState::Waiting,
+                    Some((ActivityState::Done, outcome)) => done_state(outcome),
+                    Some((ActivityState::Idle | ActivityState::Unknown, _)) | None => {
+                        AgentState::Idle
+                    }
+                },
+                TerminalState::Exited => match session
+                    .activity
+                    .as_ref()
+                    .map(|activity| (activity.state, activity.outcome))
+                {
+                    Some((ActivityState::Done, outcome)) => done_state(outcome),
+                    _ => AgentState::Done,
+                },
+                TerminalState::Unverifiable | TerminalState::Unknown => AgentState::Unreachable,
+            };
+        }
+    }
+
+    let mut status = match session.execution.state {
+        TerminalState::Live => {
+            let activity = session.activity.as_ref();
+            match activity.map(|activity| (activity.state, activity.outcome)) {
+                Some((ActivityState::Working, _)) => AgentState::Running,
+                Some((ActivityState::Waiting, _)) => AgentState::Waiting,
+                Some((ActivityState::Done, outcome)) => {
+                    if outcome != Some(Outcome::Failure)
+                        && (has_pending_question_in_context(
+                            session.result.as_deref(),
+                            ctx.chat_items,
+                            ctx.teamwork,
+                            ctx.question_sending,
+                        ) || has_incomplete_checklist(session.result.as_deref()))
+                    {
+                        AgentState::Waiting
+                    } else {
+                        done_state(outcome)
+                    }
+                }
+                Some((ActivityState::Idle | ActivityState::Unknown, _)) | None => AgentState::Idle,
+            }
+        }
+        TerminalState::Exited => ended_state(session),
+        TerminalState::Unverifiable | TerminalState::Unknown => AgentState::Unreachable,
+    };
+
+    if status == AgentState::Done && (ctx.swarm.is_some() || ctx.chat_items.is_some()) {
+        let items = ctx.chat_items.unwrap_or(&[]);
+        if resolve_session_checklist(ctx.swarm, items)
+            .is_some_and(|list| checklist_has_incomplete(&list))
+        {
+            status = AgentState::Waiting;
+        }
+    }
+
+    status
+}
+
+/// Resolves `session`'s effective [`AgentState`] from `StoreState`, incorporating any active or
+/// completed Teamwork Run, chat transcript answers, and session checklists.
+pub fn resolved_session_state(state: &StoreState, session: &AgentSession) -> AgentState {
+    session_state_with_context(
+        session,
+        SessionStateContext {
+            teamwork: state.newest_teamwork_for_session(&session.id),
+            chat_items: state.chat.get(&session.id).map(ChatTranscript::items),
+            swarm: state.workspace_swarms.get(&session.id),
+            question_sending: false,
+        },
+    )
+}
+
 /// The status a session shows: how its run stands, and what its agent reported last (DelegationTree).
 pub fn session_state(session: &AgentSession) -> AgentState {
-    match session.execution.state {
-        TerminalState::Live => live_state(session),
-        TerminalState::Exited => ended_state(session),
-        // The host cannot prove the run is alive or gone, and a lost link is never read as done.
-        TerminalState::Unverifiable | TerminalState::Unknown => AgentState::Unreachable,
+    session_state_with_context(session, SessionStateContext::default())
+}
+
+fn is_internal_user_prompt_text(text: &str) -> bool {
+    text.starts_with("MassOrca: child session ")
+        || text.starts_with("[Swarm ")
+        || text.starts_with("[Teamwork ")
+        || text.starts_with("[MassOrca ")
+}
+
+/// Returns `true` when the latest assistant message in `chat_items` (or `result` when no chat
+/// transcript is loaded) contains an unanswered `massorca-question` block, accounting for
+/// subsequent `UserMessage` items, resolved Teamwork gates, and in-flight `question_sending`.
+pub fn has_pending_question_in_context(
+    result: Option<&str>,
+    chat_items: Option<&[wire::ChatItem]>,
+    teamwork: Option<&TeamworkSnapshot>,
+    question_sending: bool,
+) -> bool {
+    if question_sending {
+        return false;
     }
+    if let Some(items) = chat_items
+        && !items.is_empty()
+    {
+        for item in items.iter().rev() {
+            match &item.body {
+                wire::ChatItemBody::UserMessage { text, .. } => {
+                    if !is_internal_user_prompt_text(text) {
+                        return false;
+                    }
+                }
+                wire::ChatItemBody::AssistantMessage { text, .. } => {
+                    if !has_pending_question(Some(text)) {
+                        return false;
+                    }
+                    if teamwork.is_some_and(teamwork_has_resolved_gate_only) {
+                        return false;
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    if !has_pending_question(result) {
+        return false;
+    }
+    if teamwork.is_some_and(teamwork_has_resolved_gate_only) {
+        return false;
+    }
+    true
 }
 
 /// Whether a live session is actively executing a turn or blocked on a mid-turn backend approval,
@@ -293,27 +480,6 @@ pub fn session_turn_busy(session: &AgentSession) -> bool {
                 ActivityState::Working | ActivityState::Waiting
             )
         })
-}
-
-/// A live run shows what its agent reports now. When its latest completed turn includes a pending
-/// `massorca-question` block, it awaits the person's response just as a backend approval wait does.
-fn live_state(session: &AgentSession) -> AgentState {
-    let activity = session.activity.as_ref();
-    match activity.map(|activity| (activity.state, activity.outcome)) {
-        Some((ActivityState::Working, _)) => AgentState::Running,
-        Some((ActivityState::Waiting, _)) => AgentState::Waiting,
-        Some((ActivityState::Done, outcome)) => {
-            if outcome != Some(Outcome::Failure)
-                && (has_pending_question(session.result.as_deref())
-                    || has_incomplete_checklist(session.result.as_deref()))
-            {
-                AgentState::Waiting
-            } else {
-                done_state(outcome)
-            }
-        }
-        Some((ActivityState::Idle | ActivityState::Unknown, _)) | None => AgentState::Idle,
-    }
 }
 
 /// Detects an interactive `massorca-question` fenced block in the latest turn result while ignoring
@@ -1469,5 +1635,191 @@ mod tests {
         assert_eq!(rows[0].state, AgentState::Waiting);
         assert_eq!(rows[1].id, "s-todo");
         assert_eq!(rows[1].state, AgentState::Waiting);
+    }
+
+    #[test]
+    fn teamwork_state_resolver_handles_active_gate_completed_and_answered_questions() {
+        use massorca_protocol::methods::chat::{
+            ChatCursor, ChatEvent, ChatItem, ChatItemBody, ChatSnapshot, MessageState,
+        };
+        use massorca_protocol::methods::orchestration::{
+            DispatchStatus, GateStatus, GateType, OrchestrationMode, OrchestrationRole,
+            OrchestrationRun, RunDispatch, RunGate, RunPhase,
+        };
+
+        let mut orchestrator = agent("s-orch", "w1", 10);
+        orchestrator.activity = Some(reporting(ActivityState::Done, Some(Outcome::Success)));
+        orchestrator.result = Some(
+            "```massorca-checklist\n- [x] Plan\n- [~] Implement\n- [ ] Verify\n```\n\n```massorca-question\nquestion: Ready?\n- Yes\n```"
+                .to_owned(),
+        );
+
+        let base_snapshot = |phase: RunPhase| TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                title: "Teamwork Run".to_owned(),
+                origin_session_id: Some("s-orch".to_owned()),
+                base_workspace_id: Some("w1".to_owned()),
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(phase),
+                created_at_ms: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Active Teamwork run with 0 pending gates reports Running even when orchestrator
+        //    is Done and carries an incomplete Phase 1 checklist/question.
+        let mut active = base_snapshot(RunPhase::Running);
+        active.dispatches.push(RunDispatch {
+            id: "d1".to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: None,
+            role: OrchestrationRole::Worker,
+            session_id: Some("s-w1".to_owned()),
+            workspace_id: Some("w-worker".to_owned()),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: DispatchStatus::Running,
+            attempt: 1,
+            prompt_path: "PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at_ms: Some(10),
+            started_at_ms: 10,
+            finished_at_ms: None,
+        });
+        assert_eq!(
+            session_state_with_context(
+                &orchestrator,
+                SessionStateContext {
+                    teamwork: Some(&active),
+                    ..Default::default()
+                },
+            ),
+            AgentState::Running
+        );
+
+        // 2. Pending gate overrides active phase -> Waiting.
+        let mut gated = active.clone();
+        gated.gates.push(RunGate {
+            id: "g1".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Approve plan".to_owned(),
+            body: "Review plan".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        });
+        assert_eq!(
+            session_state_with_context(
+                &orchestrator,
+                SessionStateContext {
+                    teamwork: Some(&gated),
+                    ..Default::default()
+                },
+            ),
+            AgentState::Waiting
+        );
+
+        // 3. Completed run clears stale Phase 1 checklist/question waiting state -> Done.
+        let completed = base_snapshot(RunPhase::Completed);
+        assert_eq!(
+            session_state_with_context(
+                &orchestrator,
+                SessionStateContext {
+                    teamwork: Some(&completed),
+                    ..Default::default()
+                },
+            ),
+            AgentState::Done
+        );
+
+        // 4. Answered massorca-question via subsequent UserMessage or in-flight question_sending
+        //    is no longer treated as pending.
+        let mut asking = agent("s-ask", "w1", 20);
+        asking.activity = Some(reporting(ActivityState::Done, Some(Outcome::Success)));
+        asking.result =
+            Some("```massorca-question\nquestion: Which mode?\n- Fast\n- Safe\n```".to_owned());
+
+        let question_item = ChatItem {
+            id: "a1".to_owned(),
+            position: 1,
+            seq: 1,
+            body: ChatItemBody::AssistantMessage {
+                text: asking.result.clone().unwrap(),
+                state: MessageState::Completed,
+            },
+            ..crate::service::fixtures::base_chat_item()
+        };
+        let internal_wakeup = ChatItem {
+            id: "u-internal".to_owned(),
+            position: 2,
+            seq: 2,
+            body: ChatItemBody::UserMessage {
+                text: "[Teamwork run-1] worker finished".to_owned(),
+                reply_to: None,
+                annotations: Vec::new(),
+            },
+            ..crate::service::fixtures::base_chat_item()
+        };
+        let user_answer = ChatItem {
+            id: "u1".to_owned(),
+            position: 3,
+            seq: 3,
+            body: ChatItemBody::UserMessage {
+                text: "Fast".to_owned(),
+                reply_to: None,
+                annotations: Vec::new(),
+            },
+            ..crate::service::fixtures::base_chat_item()
+        };
+
+        // Unanswered question (even with an internal wakeup) stays Waiting.
+        let items_unanswered = [question_item.clone(), internal_wakeup.clone()];
+        assert_eq!(
+            session_state_with_context(
+                &asking,
+                SessionStateContext {
+                    chat_items: Some(&items_unanswered),
+                    ..Default::default()
+                },
+            ),
+            AgentState::Waiting
+        );
+
+        // In-flight question_sending clears pending question.
+        assert_eq!(
+            session_state_with_context(
+                &asking,
+                SessionStateContext {
+                    chat_items: Some(&items_unanswered),
+                    question_sending: true,
+                    ..Default::default()
+                },
+            ),
+            AgentState::Done
+        );
+
+        // Answered by subsequent real UserMessage clears Waiting.
+        let mut chat = ChatTranscript::default();
+        chat.apply(ChatEvent::Snapshot(Box::new(ChatSnapshot {
+            cursor: ChatCursor {
+                ..crate::service::fixtures::base_chat_cursor()
+            },
+            items: vec![question_item, internal_wakeup, user_answer],
+            ..crate::service::fixtures::base_chat_snapshot()
+        })));
+        let mut state = store_with(vec![asking.clone()]);
+        state.chat.insert("s-ask".to_owned(), chat);
+        assert_eq!(resolved_session_state(&state, &asking), AgentState::Done);
     }
 }

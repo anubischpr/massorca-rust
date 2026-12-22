@@ -1127,3 +1127,116 @@ fn remote_parent_and_child_sessions_render_server_icon_without_host_headers(
         "remote child sits directly below its remote parent"
     );
 }
+
+#[gpui::test]
+fn sidebar_session_row_reflects_teamwork_running_waiting_and_completed_states(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::shell::AgentState;
+    use crate::service::TeamworkSnapshot;
+    use massorca_protocol::methods::agents::{Activity, ActivityState, Outcome};
+    use massorca_protocol::methods::orchestration::{
+        DispatchStatus, GateStatus, GateType, OrchestrationMode, OrchestrationRole,
+        OrchestrationRun, RunDispatch, RunGate, RunPhase,
+    };
+
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut orchestrator = agent("s-orch", "w1", 10);
+    orchestrator.activity = Some(Activity {
+        state: ActivityState::Done,
+        outcome: Some(Outcome::Success),
+        at_ms: 10,
+        ..crate::service::fixtures::base_activity()
+    });
+    orchestrator.result = Some("```massorca-checklist\n- [~] Phase 1\n```".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![orchestrator]))
+        .expect("the store listens");
+
+    // 1. Active Teamwork run with 0 pending gates -> Running (NOT Waiting).
+    let active = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-1".to_owned(),
+            origin_session_id: Some("s-orch".to_owned()),
+            title: "Teamwork".to_owned(),
+            project_id: Some("p1".to_owned()),
+            base_workspace_id: Some("w1".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Running),
+            created_at_ms: 10,
+            ..Default::default()
+        },
+        dispatches: vec![RunDispatch {
+            id: "d1".to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: None,
+            role: OrchestrationRole::Worker,
+            session_id: Some("s-worker".to_owned()),
+            workspace_id: Some("w1".to_owned()),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: DispatchStatus::Running,
+            attempt: 1,
+            prompt_path: "PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at_ms: Some(10),
+            started_at_ms: 10,
+            finished_at_ms: None,
+        }],
+        ..Default::default()
+    };
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![active.clone()]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let row = &shell.model.snapshot().projects[0].hosts[0].sessions[0];
+        assert_eq!(row.id, "s-orch");
+        assert_eq!(row.state, AgentState::Running);
+    });
+
+    // 2. Pending gate -> Waiting.
+    let mut gated = active.clone();
+    gated.gates.push(RunGate {
+        id: "g1".to_owned(),
+        run_id: "run-1".to_owned(),
+        milestone_id: None,
+        task_id: None,
+        gate_type: GateType::PlanApproval,
+        title: "Approve plan".to_owned(),
+        body: "Review plan".to_owned(),
+        options: Vec::new(),
+        status: GateStatus::Pending,
+        decision: None,
+        resolved_by: None,
+        created_at_ms: 10,
+        resolved_at_ms: None,
+    });
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![gated]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let row = &shell.model.snapshot().projects[0].hosts[0].sessions[0];
+        assert_eq!(row.state, AgentState::Waiting);
+    });
+
+    // 3. Completed run clears stale Phase 1 waiting -> Done.
+    let mut completed = active;
+    completed.run.phase = Some(RunPhase::Completed);
+    completed.dispatches[0].status = DispatchStatus::Completed;
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![completed]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        let row = &shell.model.snapshot().projects[0].hosts[0].sessions[0];
+        assert_eq!(row.state, AgentState::Done);
+    });
+}

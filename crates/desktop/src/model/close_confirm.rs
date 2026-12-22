@@ -4,8 +4,9 @@
 
 use massorca_protocol::methods::agents::AgentSession;
 
-use super::agent_sessions::session_state;
+use super::agent_sessions::{is_teamwork_dispatch_session, resolved_session_state, session_state};
 use super::shell::AgentState;
+use crate::service::StoreState;
 
 /// What a close would leave running in the service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,43 @@ pub fn plan_close(
         Some(risk) => CloseDecision::Confirm(risk),
         None => CloseDecision::CloseNow,
     }
+}
+
+/// Evaluates the close transition for `close_to_tray`, `tray_available`, `trigger`, and full
+/// `StoreState` (treating active Teamwork Runs as running sessions).
+pub fn plan_close_for_state(
+    close_to_tray: bool,
+    tray_available: bool,
+    trigger: CloseTrigger,
+    state: &StoreState,
+) -> CloseDecision {
+    if close_to_tray && tray_available && trigger == CloseTrigger::WindowClose {
+        return CloseDecision::HideToTray;
+    }
+    match close_check_for_state(state) {
+        Some(risk) => CloseDecision::Confirm(risk),
+        None => CloseDecision::CloseNow,
+    }
+}
+
+/// What closing now would put at stake using full `StoreState`, treating sessions with active
+/// Teamwork Runs as running and excluding hidden Teamwork dispatch sessions.
+pub fn close_check_for_state(state: &StoreState) -> Option<CloseRisk> {
+    let running_sessions = state
+        .agents
+        .iter()
+        .filter(|session| {
+            !session.unlisted
+                && !is_teamwork_dispatch_session(Some(&state.teamwork_runs), &session.id)
+        })
+        .filter(|session| {
+            matches!(
+                resolved_session_state(state, session),
+                AgentState::Running | AgentState::Waiting
+            )
+        })
+        .count();
+    (running_sessions > 0).then_some(CloseRisk { running_sessions })
 }
 
 /// What closing now would put at stake, or None when no session is running or waiting and the window closes at once.
@@ -182,6 +220,59 @@ mod tests {
             CloseDecision::Confirm(CloseRisk {
                 running_sessions: 1
             })
+        );
+    }
+
+    #[test]
+    fn close_check_for_state_treats_active_teamwork_run_as_running_and_clears_when_completed() {
+        use std::time::Instant;
+
+        use massorca_protocol::methods::orchestration::{
+            OrchestrationMode, OrchestrationRun, RunPhase,
+        };
+
+        use super::{close_check_for_state, plan_close_for_state};
+        use crate::service::{StoreState, StoreUpdate, TeamworkSnapshot};
+
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let mut orch = reporting("s-orch", ActivityState::Done, Some(Outcome::Success));
+        orch.result = Some("```massorca-checklist\n- [~] Phase 1\n```".to_owned());
+        state.apply(StoreUpdate::AgentsResync(vec![orch]), now);
+
+        let mut run = TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                origin_session_id: Some("s-orch".to_owned()),
+                title: "Active Run".to_owned(),
+                base_workspace_id: Some("w1".to_owned()),
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Running),
+                created_at_ms: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.apply(StoreUpdate::TeamworkRunsResync(vec![run.clone()]), now);
+        assert_eq!(
+            close_check_for_state(&state),
+            Some(CloseRisk {
+                running_sessions: 1
+            })
+        );
+        assert_eq!(
+            plan_close_for_state(false, false, CloseTrigger::WindowClose, &state),
+            CloseDecision::Confirm(CloseRisk {
+                running_sessions: 1
+            })
+        );
+
+        run.run.phase = Some(RunPhase::Completed);
+        state.apply(StoreUpdate::TeamworkRunsResync(vec![run]), now);
+        assert_eq!(close_check_for_state(&state), None);
+        assert_eq!(
+            plan_close_for_state(false, false, CloseTrigger::WindowClose, &state),
+            CloseDecision::CloseNow
         );
     }
 }

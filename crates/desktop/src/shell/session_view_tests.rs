@@ -1988,6 +1988,129 @@ fn chat_teamwork_link_keeps_work_panel_closed_until_clicked_then_opens_teamwork_
 }
 
 #[gpui::test]
+fn chat_teamwork_strip_shows_running_workers_waiting_gate_and_completed_clearing_phase1_waiting(
+    cx: &mut TestAppContext,
+) {
+    use crate::service::TeamworkSnapshot;
+    use massorca_protocol::methods::agents::Outcome;
+    use massorca_protocol::methods::orchestration::{
+        DispatchStatus, GateStatus, GateType, OrchestrationMode, OrchestrationRole,
+        OrchestrationRun, RunDispatch, RunGate, RunPhase,
+    };
+    use massorca_ui::components::agent_status::AgentState as GlyphState;
+
+    let mut s1 = chat_s1(false);
+    s1.activity = Some(Activity {
+        state: ActivityState::Done,
+        outcome: Some(Outcome::Success),
+        at_ms: 10,
+        ..crate::service::fixtures::base_activity()
+    });
+    s1.result = Some("```massorca-checklist\n- [~] Phase 1\n```".to_owned());
+
+    let (rig, cx) = session_rig(cx, vec![kind(false)], vec![s1]);
+
+    let make_worker = |id: &str, status: DispatchStatus| RunDispatch {
+        id: id.to_owned(),
+        run_id: "run-1".to_owned(),
+        task_id: None,
+        role: OrchestrationRole::Worker,
+        session_id: Some(format!("s-{id}")),
+        workspace_id: Some("w1".to_owned()),
+        kind: "claude".to_owned(),
+        model: None,
+        effort: None,
+        branch: None,
+        status,
+        attempt: 1,
+        prompt_path: "PROMPT.md".to_owned(),
+        summary: None,
+        error: None,
+        last_activity_at_ms: Some(10),
+        started_at_ms: 10,
+        finished_at_ms: None,
+    };
+
+    let active = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-1".to_owned(),
+            title: "Ship M3".to_owned(),
+            origin_session_id: Some("s1".to_owned()),
+            base_workspace_id: Some("w1".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Running),
+            created_at_ms: 10,
+            ..Default::default()
+        },
+        dispatches: vec![
+            make_worker("w1", DispatchStatus::Running),
+            make_worker("w2", DispatchStatus::Starting),
+        ],
+        ..Default::default()
+    };
+
+    // 1. Active Teamwork run with 2 workers and 0 pending gates -> Running indicator + "2 workers running".
+    let (glyph, label, _) = super::session_view::teamwork_strip_status(&active);
+    assert_eq!(glyph, GlyphState::Running);
+    assert_eq!(label, "2 workers running");
+
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![active.clone()]))
+        .expect("active teamwork run");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-teamwork-status-running").is_some());
+    assert!(cx.debug_bounds("session-teamwork-status-waiting").is_none());
+
+    // 2. Pending gate -> Waiting indicator + "Waiting on approval".
+    let mut gated = active.clone();
+    gated.gates.push(RunGate {
+        id: "g1".to_owned(),
+        run_id: "run-1".to_owned(),
+        milestone_id: None,
+        task_id: None,
+        gate_type: GateType::PlanApproval,
+        title: "Approve plan".to_owned(),
+        body: "Review plan".to_owned(),
+        options: Vec::new(),
+        status: GateStatus::Pending,
+        decision: None,
+        resolved_by: None,
+        created_at_ms: 10,
+        resolved_at_ms: None,
+    });
+    let (glyph, label, _) = super::session_view::teamwork_strip_status(&gated);
+    assert_eq!(glyph, GlyphState::Waiting);
+    assert_eq!(label, "Waiting on approval");
+
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![gated]))
+        .expect("gated teamwork run");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-teamwork-status-waiting").is_some());
+    assert!(cx.debug_bounds("session-teamwork-status-running").is_none());
+
+    // 3. Completed run clears stale Phase 1 waiting -> Done indicator + "Completed".
+    let mut completed = active;
+    completed.run.phase = Some(RunPhase::Completed);
+    for dispatch in &mut completed.dispatches {
+        dispatch.status = DispatchStatus::Completed;
+    }
+    let (glyph, label, _) = super::session_view::teamwork_strip_status(&completed);
+    assert_eq!(glyph, GlyphState::Done);
+    assert_eq!(label, "Completed");
+
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![completed]))
+        .expect("completed teamwork run");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("session-teamwork-status-done").is_some());
+    assert!(cx.debug_bounds("session-teamwork-status-waiting").is_none());
+}
+
+#[gpui::test]
 fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_reply(
     cx: &mut TestAppContext,
 ) {
@@ -2041,6 +2164,15 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
     cx.simulate_click(submit.center(), Modifiers::none());
     cx.run_until_parked();
 
+    // Immediately marked Sending in flight before the RPC round-trip finishes so "waiting for you" clears on click.
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.session_calls.get("s1"),
+            Some(&super::session_view::SessionCall::Sending),
+            "answering a question must mark the session in-flight immediately"
+        );
+    });
+
     let (params, reply) = prompt_call(&mut rig.script).expect("question answer calls agent.prompt");
     assert_eq!(params.session, "s1");
     assert_eq!(params.text, "Fallback to OTP");
@@ -2049,6 +2181,13 @@ fn massorca_question_card_sends_answer_without_clearing_composer_and_settles_on_
         bytes: 15,
     }));
     cx.run_until_parked();
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.session_calls.get("s1"),
+            None,
+            "in-flight Sending clears once the answer round-trip finishes"
+        );
+    });
 
     // Unrelated composer draft stays intact.
     rig.shell.update(cx, |shell, cx| {

@@ -24,6 +24,9 @@ use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatAnnotationComment,
     ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
+use massorca_protocol::methods::orchestration::{
+    DispatchStatus, OrchestrationRole, PauseReason, RunPhase,
+};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
@@ -67,7 +70,8 @@ use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use super::work_panel_editor::reveal_path_in_file_explorer;
 use crate::model::agent_queue::{prompt_id, queued_items, send_now_path, sends_live};
 use crate::model::agent_sessions::{
-    agent_of_kind, checklist_has_incomplete, session_state, session_turn_busy,
+    SessionStateContext, agent_of_kind, session_state, session_state_with_context,
+    session_turn_busy, teamwork_has_active_dispatches,
 };
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
@@ -82,7 +86,7 @@ use crate::model::session_ended::{
 use crate::model::shell::AgentState;
 use crate::model::start_page::{VOICE_LATER, start_again_params};
 use crate::model::transcript_secret_cards::SecretCard;
-use crate::service::{Refusal, ServiceHandle, StoreUpdate};
+use crate::service::{Refusal, ServiceHandle, StoreUpdate, TeamworkSnapshot};
 
 /// What the composer of a session waits for. A session has at most one call in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,7 @@ struct TranscriptCacheKey {
     secrets_fingerprint: u64,
     question_state_fingerprint: u64,
     swarm_revision: u64,
+    teamwork_revision: u64,
     workspace_path: Option<String>,
 }
 
@@ -236,12 +241,59 @@ pub(super) struct SessionSwarmLink {
 
 /// The newest Teamwork Run invoked from this session, even after Orchestrator rotation.
 pub(super) struct SessionTeamworkLink {
-    workspace_id: String,
-    run_id: String,
-    title: String,
-    status_label: String,
-    status_tone: BadgeTone,
-    pending_gates: usize,
+    pub(super) workspace_id: String,
+    pub(super) run_id: String,
+    pub(super) title: String,
+    pub(super) status: GlyphState,
+    pub(super) status_label: String,
+    pub(super) status_tone: BadgeTone,
+    pub(super) pending_gates: usize,
+}
+
+pub(super) fn teamwork_strip_status(
+    snapshot: &TeamworkSnapshot,
+) -> (GlyphState, String, BadgeTone) {
+    let phase = snapshot.run.phase.unwrap_or_default();
+    if snapshot.pending_gates_count() > 0 || phase == RunPhase::AwaitingPlanApproval {
+        return (
+            GlyphState::Waiting,
+            "Waiting on approval".to_owned(),
+            BadgeTone::Warning,
+        );
+    }
+    if matches!(phase, RunPhase::Planning | RunPhase::Running)
+        || teamwork_has_active_dispatches(snapshot)
+    {
+        let active_workers = snapshot
+            .dispatches
+            .iter()
+            .filter(|dispatch| {
+                dispatch.role != OrchestrationRole::Orchestrator
+                    && matches!(
+                        dispatch.status,
+                        DispatchStatus::Starting | DispatchStatus::Running
+                    )
+            })
+            .count();
+        let label = match active_workers {
+            1 => "1 worker running".to_owned(),
+            n if n > 1 => format!("{n} workers running"),
+            _ if phase == RunPhase::Planning => "Planning…".to_owned(),
+            _ => "Working…".to_owned(),
+        };
+        return (GlyphState::Running, label, BadgeTone::Accent);
+    }
+    match phase {
+        RunPhase::Completed => (GlyphState::Done, "Completed".to_owned(), BadgeTone::Success),
+        RunPhase::Failed => (GlyphState::Error, "Failed".to_owned(), BadgeTone::Danger),
+        RunPhase::Cancelled => (GlyphState::Idle, "Cancelled".to_owned(), BadgeTone::Neutral),
+        RunPhase::Paused | RunPhase::Unknown => {
+            let (label, tone) =
+                super::work_panel_teamwork::phase_badge(phase, snapshot.run.pause_reason);
+            (GlyphState::Idle, label, tone)
+        }
+        RunPhase::Planning | RunPhase::AwaitingPlanApproval | RunPhase::Running => unreachable!(),
+    }
 }
 
 /// What the session view draws: the header's facts, the terminal's pane or the refusal of its attach, the refusal of
@@ -367,6 +419,7 @@ fn session_work_strip(
     title: String,
     status: Badge,
     pending_gates: usize,
+    leading_status: Option<GlyphState>,
     cx: &App,
     open: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
@@ -377,6 +430,26 @@ fn session_work_strip(
         label.to_owned()
     } else {
         format!("{label} · {title}")
+    };
+    let leading = match leading_status {
+        Some(glyph) => {
+            let status_selector = match glyph {
+                GlyphState::Running => format!("session-{key}-status-running"),
+                GlyphState::Waiting => format!("session-{key}-status-waiting"),
+                GlyphState::Done => format!("session-{key}-status-done"),
+                GlyphState::Error => format!("session-{key}-status-error"),
+                GlyphState::Idle | GlyphState::Unreachable => format!("session-{key}-status-idle"),
+            };
+            div()
+                .debug_selector(move || status_selector.clone())
+                .flex_none()
+                .child(AgentStatus::new(glyph).size(AgentStatusSize::Small))
+                .into_any_element()
+        }
+        None => Icon::new(kind.icon())
+            .size(IconSize::Small)
+            .color(p.accent.fg)
+            .into_any_element(),
     };
     let strip = div()
         .id(SharedString::from(format!("session-open-{key}")))
@@ -393,11 +466,7 @@ fn session_work_strip(
         .cursor_pointer()
         .hover(move |s| s.bg(p.fill.hover_raised))
         .on_click(move |_, _, cx| open(cx))
-        .child(
-            Icon::new(kind.icon())
-                .size(IconSize::Small)
-                .color(p.accent.fg),
-        )
+        .child(leading)
         .child(
             div()
                 .flex_1()
@@ -654,6 +723,7 @@ impl RenderOnce for SessionPageView {
                     link.title,
                     Badge::tag(link.status_label).tone(link.status_tone),
                     0,
+                    None,
                     cx,
                     move |cx| {
                         let _ = open_shell.update(cx, |shell, cx| {
@@ -673,6 +743,7 @@ impl RenderOnce for SessionPageView {
                     link.title,
                     Badge::tag(link.status_label).tone(link.status_tone),
                     link.pending_gates,
+                    Some(link.status),
                     cx,
                     move |cx| {
                         let _ = open_shell.update(cx, |shell, cx| {
@@ -845,6 +916,7 @@ impl Shell {
             queue,
             waiting,
             swarm_snapshot,
+            teamwork_snapshot,
             swarm_link,
             teamwork_link,
             workspace_path,
@@ -861,15 +933,13 @@ impl Shell {
                 .and_then(|queues| queues.get(&id).cloned());
             let waiting = child_wait(&state.agents, &session);
             let swarm_snapshot = state.workspace_swarms.get(&id).cloned();
+            let teamwork_snapshot = state.newest_teamwork_for_session(&id).cloned();
             let workspace_path = state
                 .workspace(&session.workspace_id)
                 .map(|ws| ws.path.clone());
-            let teamwork_link = state.newest_teamwork_for_session(&id).map(|snapshot| {
+            let teamwork_link = teamwork_snapshot.as_ref().map(|snapshot| {
                 let run = &snapshot.run;
-                let (status_label, status_tone) = super::work_panel_teamwork::phase_badge(
-                    run.phase.unwrap_or_default(),
-                    run.pause_reason,
-                );
+                let (status, status_label, status_tone) = teamwork_strip_status(snapshot);
                 SessionTeamworkLink {
                     workspace_id: run
                         .base_workspace_id
@@ -877,6 +947,7 @@ impl Shell {
                         .unwrap_or_else(|| session.workspace_id.clone()),
                     run_id: run.id.clone(),
                     title: run.title.clone(),
+                    status,
                     status_label,
                     status_tone,
                     pending_gates: snapshot.pending_gates_count(),
@@ -904,6 +975,7 @@ impl Shell {
                 queue,
                 waiting,
                 swarm_snapshot,
+                teamwork_snapshot,
                 swarm_link,
                 teamwork_link,
                 workspace_path,
@@ -917,14 +989,28 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
-        let session_working = session_state(&session) == AgentState::Running;
-        let chat_revision = {
+        let call = self.session_calls.get(&id).copied();
+        let question_sending = self.question_sending.iter().any(|(sess, _)| sess == &id);
+        let (chat_revision, resolved_status) = {
             let state = self.store.read(cx).state();
-            self.chat_transcripts
+            let source_transcript = self
+                .chat_transcripts
                 .get(&id)
-                .or_else(|| state.chat.get(&id))
-                .map(ChatTranscript::revision)
+                .or_else(|| state.chat.get(&id));
+            let revision = source_transcript.map(ChatTranscript::revision);
+            let status = session_state_with_context(
+                &session,
+                SessionStateContext {
+                    teamwork: teamwork_snapshot.as_ref(),
+                    chat_items: source_transcript.map(ChatTranscript::items),
+                    swarm: swarm_snapshot.as_ref(),
+                    question_sending,
+                },
+            );
+            (revision, status)
         };
+        let session_working =
+            resolved_status == AgentState::Running || call == Some(SessionCall::Sending);
         let cache_key = TranscriptCacheKey {
             chat_revision,
             session_working,
@@ -935,6 +1021,7 @@ impl Shell {
                 &self.question_answered,
             ),
             swarm_revision: swarm_revision(swarm_snapshot.as_ref()),
+            teamwork_revision: teamwork_revision(teamwork_snapshot.as_ref()),
             workspace_path: workspace_path.clone(),
         };
         let composer = self.session_composer(&id, cx);
@@ -1020,7 +1107,6 @@ impl Shell {
             .iter()
             .any(|kind| kind.id == session.kind && kind.resumable);
         let resumable = can_resume(&session, kind_resumable);
-        let call = self.session_calls.get(&id).copied();
         let terms = composer_terms(&session, resumable, call);
         let modes = kinds
             .iter()
@@ -1109,15 +1195,10 @@ impl Shell {
             title: session_title(&session, &kinds),
             kind: kind_name(&session.kind, &kinds),
             status: {
-                let base_status = session_state(&session);
                 if call == Some(SessionCall::Sending) {
                     GlyphState::Running
-                } else if base_status == AgentState::Done
-                    && task_list.as_ref().is_some_and(checklist_has_incomplete)
-                {
-                    GlyphState::Waiting
                 } else {
-                    glyph_state(base_status)
+                    glyph_state(resolved_status)
                 }
             },
             workspace: session.workspace_id.clone(),
@@ -2108,6 +2189,12 @@ impl Shell {
                     agent.id == session && session_state(agent) == AgentState::Running
                 });
         self.session_notices.remove(session);
+        let previous_call = self.session_calls.get(session).copied();
+        if previous_call.is_none() {
+            self.session_calls
+                .insert(session.to_owned(), SessionCall::Sending);
+        }
+        cx.notify();
         let id = session.to_owned();
         let summary = summarize_answer(&answer_text);
         let shell = cx.entity().downgrade();
@@ -2166,6 +2253,12 @@ impl Shell {
             };
             let _ = shell.update(cx, |shell, cx| {
                 shell.question_sending.remove(&key);
+                if previous_call.is_none()
+                    && matches!(shell.session_calls.get(&id), Some(SessionCall::Sending))
+                    && !shell.question_sending.iter().any(|(sess, _)| sess == &id)
+                {
+                    shell.session_calls.remove(&id);
+                }
                 match result {
                     Ok(()) => {
                         shell.question_answered.insert(key, summary);
@@ -2747,6 +2840,39 @@ fn swarm_revision(swarm: Option<&WorkspaceSwarmSnapshot>) -> u64 {
         std::mem::discriminant(&task.status).hash(&mut hasher);
         task.ordinal.hash(&mut hasher);
         task.updated_at_ms.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn teamwork_revision(teamwork: Option<&TeamworkSnapshot>) -> u64 {
+    let Some(snapshot) = teamwork else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    snapshot.run.id.hash(&mut hasher);
+    snapshot.run.title.hash(&mut hasher);
+    snapshot.run.phase.map(RunPhase::as_str).hash(&mut hasher);
+    snapshot
+        .run
+        .pause_reason
+        .map(PauseReason::as_str)
+        .hash(&mut hasher);
+    snapshot.dispatches.len().hash(&mut hasher);
+    for dispatch in &snapshot.dispatches {
+        dispatch.id.hash(&mut hasher);
+        dispatch.role.as_str().hash(&mut hasher);
+        dispatch.status.as_str().hash(&mut hasher);
+        dispatch.finished_at_ms.hash(&mut hasher);
+    }
+    snapshot.gates.len().hash(&mut hasher);
+    for gate in &snapshot.gates {
+        gate.id.hash(&mut hasher);
+        std::mem::discriminant(&gate.status).hash(&mut hasher);
+    }
+    snapshot.tasks.len().hash(&mut hasher);
+    for task in &snapshot.tasks {
+        task.id.hash(&mut hasher);
+        std::mem::discriminant(&task.status).hash(&mut hasher);
     }
     hasher.finish()
 }
