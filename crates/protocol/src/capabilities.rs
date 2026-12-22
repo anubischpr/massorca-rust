@@ -164,6 +164,9 @@ pub const EXTENSIONS_ROLLBACK: &str = "extensions-rollback/1";
 /// Updating a host program a tool package installed (`extensions.program_update_review`, `extensions.program_update`,
 /// decision 0151).
 pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
+/// Checking installed vs. latest versions of host programs and agent CLIs (`extensions.program_updates.check`,
+/// decision 0265).
+pub const EXTENSIONS_PROGRAM_UPDATES: &str = "extensions-program-updates/1";
 /// Reinstalling a host program with its vendor's own commands (`extensions.program_reinstall_review`,
 /// `extensions.program_reinstall`, decision 0155).
 pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";

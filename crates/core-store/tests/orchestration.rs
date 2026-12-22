@@ -4,9 +4,11 @@
 use std::path::Path;
 
 use massorca_core_store::{
-    OrchestrationArtifactRow, OrchestrationChange, OrchestrationDispatchRow, OrchestrationGateRow,
-    OrchestrationMessageRow, OrchestrationMilestoneRow, OrchestrationOutcome,
-    OrchestrationResetScope, OrchestrationRunRow, OrchestrationTaskRow, Store, StoreError,
+    AgentSessionRow, OrchestrationArtifactRow, OrchestrationChange, OrchestrationDispatchRow,
+    OrchestrationGateRow, OrchestrationMessageRow, OrchestrationMilestoneRow, OrchestrationOutcome,
+    OrchestrationResetScope, OrchestrationRunRow, OrchestrationTaskRow, ProjectKind, ProjectRow,
+    RunExit, RunExitReason, RunMode, Store, StoreError, WorkspaceKind, WorkspaceRow,
+    WorkspaceState,
 };
 
 const AT: i64 = 1_000;
@@ -1453,4 +1455,431 @@ fn rotate_orchestrator_replaces_old_bindings_without_accumulation() {
             .status,
         "completed"
     );
+}
+
+#[test]
+fn reparenting_exited_worker_sessions_preserves_sessions_and_dispatch_links_on_workspace_delete() {
+    let store = Store::open_in_memory().expect("store");
+    let project = ProjectRow {
+        id: "proj-tw".to_owned(),
+        kind: ProjectKind::Git,
+        path: "/repos/app".to_owned(),
+        path_key: "/repos/app".to_owned(),
+        name: "app".to_owned(),
+        workspaces_root: "/repos/app-ws".to_owned(),
+        added_at: AT,
+        base_ref: Some("main".to_owned()),
+        icon: None,
+    };
+    store.insert_project(&project).expect("project");
+
+    let make_ws = |id: &str, name: &str| WorkspaceRow {
+        in_place: false,
+        id: id.to_owned(),
+        project_id: project.id.clone(),
+        kind: WorkspaceKind::Worktree,
+        name: name.to_owned(),
+        path: format!("/repos/app-ws/{name}"),
+        path_key: format!("/repos/app-ws/{name}"),
+        branch: Some(format!("teamwork/{name}")),
+        base_ref: Some("main".to_owned()),
+        created_branch: true,
+        state: WorkspaceState::Ready,
+        request_id: None,
+        created_at: AT,
+        comment: None,
+        name_generated: false,
+    };
+    store
+        .insert_workspace(&make_ws("ws-integration", "int"))
+        .expect("integration workspace");
+    store
+        .insert_workspace(&make_ws("ws-worker", "worker-1"))
+        .expect("worker workspace");
+
+    let make_session = |id: &str, exit: Option<RunExit>| AgentSessionRow {
+        id: id.to_owned(),
+        kind: "fake".to_owned(),
+        workspace_id: "ws-worker".to_owned(),
+        parent_id: None,
+        title: None,
+        read_only: false,
+        agent_ref: None,
+        terminal_id: None,
+        request_id: None,
+        created_at: AT,
+        exit,
+        activity: None,
+        result: None,
+        brought_back_at: None,
+        holds_secrets: false,
+        mode: RunMode::default(),
+        pending_permission_mode: None,
+        retained: false,
+        released_at: None,
+        unlisted: false,
+        side_question_of: None,
+    };
+    store
+        .insert_agent_session(&make_session(
+            "sess-exited",
+            Some(RunExit {
+                code: Some(0),
+                signal: None,
+                reason: RunExitReason::Exited,
+                at: AT + 10,
+            }),
+        ))
+        .expect("exited session");
+    store
+        .insert_agent_session(&make_session("sess-running", None))
+        .expect("running session");
+
+    let mut run = OrchestrationRunRow::manual("run-reparent", "reparent", None, None, AT);
+    run.mode = "teamwork".to_owned();
+    run.phase = "running".to_owned();
+    apply(
+        &store,
+        "rep-run",
+        "orchestration.run_create",
+        OrchestrationChange::CreateRun {
+            run,
+            terminal: None,
+            session_id: None,
+        },
+    );
+    apply(
+        &store,
+        "rep-disp",
+        "orchestration.dispatch",
+        OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+            id: "disp-exited".to_owned(),
+            run_id: "run-reparent".to_owned(),
+            task_id: None,
+            role: "worker".to_owned(),
+            session_id: Some("sess-exited".to_owned()),
+            workspace_id: Some("ws-worker".to_owned()),
+            kind: "fake".to_owned(),
+            model: None,
+            effort: None,
+            branch: Some("teamwork/worker-1".to_owned()),
+            status: "completed".to_owned(),
+            attempt: 1,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: Some("done".to_owned()),
+            error: None,
+            last_activity_at: Some(AT + 10),
+            started_at: AT,
+            finished_at: Some(AT + 10),
+        }),
+    );
+
+    // Same-workspace call is a no-op.
+    assert_eq!(
+        store
+            .reparent_exited_sessions_workspace("ws-worker", "ws-worker")
+            .expect("same workspace"),
+        0
+    );
+
+    // Only the exited session is reparented; the live session remains in ws-worker.
+    let moved = store
+        .reparent_exited_sessions_workspace("ws-worker", "ws-integration")
+        .expect("reparent exited sessions");
+    assert_eq!(moved, 1);
+    assert_eq!(
+        store
+            .get_agent_session("sess-exited")
+            .unwrap()
+            .unwrap()
+            .workspace_id,
+        "ws-integration"
+    );
+    assert_eq!(
+        store
+            .get_agent_session("sess-running")
+            .unwrap()
+            .unwrap()
+            .workspace_id,
+        "ws-worker"
+    );
+
+    // Deleting ws-worker leaves sess-exited and orchestration_dispatches.session_id intact.
+    assert!(store.delete_workspace("ws-worker").expect("delete worker"));
+    let kept = store
+        .get_agent_session("sess-exited")
+        .expect("query kept session")
+        .expect("exited session survives delete_workspace");
+    assert_eq!(kept.workspace_id, "ws-integration");
+    let dispatch = store
+        .orchestration_dispatch("disp-exited")
+        .expect("query dispatch")
+        .expect("dispatch exists");
+    assert_eq!(dispatch.session_id.as_deref(), Some("sess-exited"));
+    assert_eq!(dispatch.workspace_id, None);
+    // Live session that was not reparented cascaded with ws-worker.
+    assert_eq!(store.get_agent_session("sess-running").unwrap(), None);
+}
+
+#[test]
+fn recipient_and_run_wide_message_ack_update_unread_counts_accurately() {
+    let store = Store::open_in_memory().expect("store");
+
+    let project = ProjectRow {
+        id: "proj-ack".to_owned(),
+        kind: ProjectKind::Folder,
+        path: "/repos/ack".to_owned(),
+        path_key: "/repos/ack".to_owned(),
+        name: "ack".to_owned(),
+        workspaces_root: "/repos/ack-ws".to_owned(),
+        added_at: AT,
+        base_ref: None,
+        icon: None,
+    };
+    store.insert_project(&project).expect("project");
+    store
+        .insert_workspace(&WorkspaceRow {
+            in_place: false,
+            id: "ws-ack".to_owned(),
+            project_id: project.id,
+            kind: WorkspaceKind::Folder,
+            name: "main".to_owned(),
+            path: "/repos/ack".to_owned(),
+            path_key: "/repos/ack".to_owned(),
+            branch: None,
+            base_ref: None,
+            created_branch: false,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: AT,
+            comment: None,
+            name_generated: false,
+        })
+        .expect("workspace");
+    for sid in ["sess-w1", "sess-w2"] {
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: sid.to_owned(),
+                kind: "fake".to_owned(),
+                workspace_id: "ws-ack".to_owned(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: AT,
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+                unlisted: false,
+                side_question_of: None,
+            })
+            .expect("session");
+    }
+
+    create_run(&store, "ack-run-a", "run-a", None);
+    create_run(&store, "ack-run-b", "run-b", None);
+
+    for (req, id, sid) in [
+        ("ack-d1", "disp-w1", "sess-w1"),
+        ("ack-d2", "disp-w2", "sess-w2"),
+    ] {
+        apply(
+            &store,
+            req,
+            "orchestration.dispatch",
+            OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+                id: id.to_owned(),
+                run_id: "run-a".to_owned(),
+                task_id: None,
+                role: "worker".to_owned(),
+                session_id: Some(sid.to_owned()),
+                workspace_id: Some("ws-ack".to_owned()),
+                kind: "fake".to_owned(),
+                model: None,
+                effort: None,
+                branch: None,
+                status: "running".to_owned(),
+                attempt: 1,
+                prompt_path: "/tmp/PROMPT.md".to_owned(),
+                summary: None,
+                error: None,
+                last_activity_at: Some(AT),
+                started_at: AT,
+                finished_at: None,
+            }),
+        );
+    }
+
+    let send = |req: &str, id: &str, run_id: &str, recipient: &str, read_at: Option<i64>| {
+        apply(
+            &store,
+            req,
+            "orchestration.message_send",
+            OrchestrationChange::SendMessage(OrchestrationMessageRow {
+                id: id.to_owned(),
+                run_id: run_id.to_owned(),
+                seq: 0,
+                sender_dispatch_id: None,
+                sender_role: "orchestrator".to_owned(),
+                recipient: recipient.to_owned(),
+                kind: "chat".to_owned(),
+                task_id: None,
+                dispatch_id: None,
+                reply_to_id: None,
+                body: format!("msg {id}"),
+                delivered_at: Some(AT),
+                read_at,
+                created_at: AT,
+            }),
+        );
+    };
+
+    send("ack-m1", "m-w1-disp", "run-a", "disp-w1", None);
+    send("ack-m2", "m-w1-sess", "run-a", "sess-w1", None);
+    send("ack-m3", "m-w1-already", "run-a", "disp-w1", Some(AT));
+    send("ack-m4", "m-w2-disp", "run-a", "disp-w2", None);
+    send("ack-m5", "m-orch", "run-a", "orchestrator", None);
+    send("ack-m6", "m-other-run", "run-b", "disp-w1", None);
+
+    assert_eq!(store.orchestration_unread_count("run-a", None).unwrap(), 4);
+    assert_eq!(store.orchestration_unread_count("run-b", None).unwrap(), 1);
+
+    // Ack recipient messages for disp-w1 clears both dispatch-id and session-id targeted unread rows.
+    let acked = store
+        .orchestration_ack_recipient_messages("run-a", "disp-w1")
+        .expect("ack recipient");
+    assert_eq!(acked, 2);
+    assert_eq!(
+        store
+            .orchestration_unread_count("run-a", Some("disp-w1"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .orchestration_unread_count("run-a", Some("sess-w1"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .orchestration_message("m-w1-already")
+            .unwrap()
+            .unwrap()
+            .read_at,
+        Some(AT),
+        "already-read timestamp is preserved"
+    );
+    assert_eq!(store.orchestration_unread_count("run-a", None).unwrap(), 2);
+    assert_eq!(store.orchestration_unread_count("run-b", None).unwrap(), 1);
+
+    // Idempotent second call changes nothing.
+    assert_eq!(
+        store
+            .orchestration_ack_recipient_messages("run-a", "disp-w1")
+            .unwrap(),
+        0
+    );
+
+    // Run-wide ack clears remaining unread messages in run-a without touching run-b.
+    let run_acked = store
+        .orchestration_ack_all_run_messages("run-a")
+        .expect("ack all run messages");
+    assert_eq!(run_acked, 2);
+    assert_eq!(store.orchestration_unread_count("run-a", None).unwrap(), 0);
+    assert_eq!(store.orchestration_unread_count("run-b", None).unwrap(), 1);
+    assert_eq!(
+        store.orchestration_ack_all_run_messages("run-a").unwrap(),
+        0
+    );
+}
+
+#[test]
+fn task_failed_dispatches_returns_failed_and_lost_attempts_in_order() {
+    let store = Store::open_in_memory().expect("store");
+    create_run(&store, "fd-run", "run-fd", None);
+    apply(
+        &store,
+        "fd-t1",
+        "orchestration.task_create",
+        OrchestrationChange::CreateTask(task_row("t-fd-1", "run-fd", "ready")),
+    );
+
+    for (req, id, attempt, status, branch, error) in [
+        (
+            "fd-d1",
+            "d-failed",
+            1,
+            "failed",
+            Some("tw/a1"),
+            Some("clippy failed"),
+        ),
+        (
+            "fd-d2",
+            "d-lost",
+            2,
+            "lost",
+            Some("tw/a2"),
+            Some("worker exited without worker-done"),
+        ),
+        ("fd-d3", "d-cancelled", 3, "cancelled", Some("tw/a3"), None),
+        ("fd-d4", "d-completed", 4, "completed", Some("tw/a4"), None),
+    ] {
+        apply(
+            &store,
+            &format!("{req}-ready"),
+            "orchestration.task_update",
+            OrchestrationChange::UpdateTaskStatus {
+                task_id: "t-fd-1".to_owned(),
+                status: "ready".to_owned(),
+            },
+        );
+        apply(
+            &store,
+            req,
+            "orchestration.dispatch",
+            OrchestrationChange::CreateDispatch(OrchestrationDispatchRow {
+                id: id.to_owned(),
+                run_id: "run-fd".to_owned(),
+                task_id: Some("t-fd-1".to_owned()),
+                role: "worker".to_owned(),
+                session_id: None,
+                workspace_id: None,
+                kind: "fake".to_owned(),
+                model: None,
+                effort: None,
+                branch: branch.map(str::to_owned),
+                status: status.to_owned(),
+                attempt,
+                prompt_path: "/tmp/PROMPT.md".to_owned(),
+                summary: None,
+                error: error.map(str::to_owned),
+                last_activity_at: Some(AT + attempt),
+                started_at: AT + attempt,
+                finished_at: Some(AT + attempt),
+            }),
+        );
+    }
+
+    let failed = store
+        .orchestration_task_failed_dispatches("run-fd", "t-fd-1")
+        .expect("query failed dispatches");
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].id, "d-failed");
+    assert_eq!(failed[0].error.as_deref(), Some("clippy failed"));
+    assert_eq!(failed[0].branch.as_deref(), Some("tw/a1"));
+    assert_eq!(failed[1].id, "d-lost");
+    assert_eq!(
+        failed[1].error.as_deref(),
+        Some("worker exited without worker-done")
+    );
+    assert_eq!(failed[1].branch.as_deref(), Some("tw/a2"));
 }

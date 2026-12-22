@@ -1313,3 +1313,174 @@ fn gh_repos_params_and_list_omit_unset_fields_and_carry_no_token() {
     );
     assert!(!serde_json::to_string(&list).unwrap().contains("token"));
 }
+
+// ADR 0265: program update checks and pre-installed update review provenance.
+
+#[test]
+fn program_updates_check_method_and_capability_follow_the_contract() {
+    use massorca_protocol::methods::extensions;
+
+    assert_eq!(
+        extensions::PROGRAM_UPDATES_CHECK,
+        "extensions.program_updates.check"
+    );
+    assert_eq!(
+        capabilities::EXTENSIONS_PROGRAM_UPDATES,
+        "extensions-program-updates/1"
+    );
+}
+
+#[test]
+fn program_updates_check_params_round_trip_and_default_when_omitted() {
+    use massorca_protocol::methods::extensions::ProgramUpdatesCheckParams;
+
+    assert_wire(
+        &ProgramUpdatesCheckParams {
+            id: None,
+            refresh: false,
+        },
+        &json!({ "refresh": false }),
+    );
+    assert_wire(
+        &ProgramUpdatesCheckParams {
+            id: Some("massorca.git".to_owned()),
+            refresh: true,
+        },
+        &json!({ "id": "massorca.git", "refresh": true }),
+    );
+    let empty: ProgramUpdatesCheckParams =
+        serde_json::from_value(json!({})).expect("empty params decode with defaults");
+    assert_eq!(empty, ProgramUpdatesCheckParams::default());
+}
+
+#[test]
+fn program_updates_check_result_and_states_round_trip_and_handle_compat() {
+    use massorca_protocol::methods::extensions::{
+        ProgramUpdateCheckState, ProgramUpdateStatus, ProgramUpdatesCheckResult,
+    };
+
+    for (state, wire) in [
+        (
+            ProgramUpdateCheckState::UpdateAvailable,
+            json!("update_available"),
+        ),
+        (ProgramUpdateCheckState::UpToDate, json!("up_to_date")),
+        (
+            ProgramUpdateCheckState::NotInstalled,
+            json!("not_installed"),
+        ),
+        (ProgramUpdateCheckState::Unsupported, json!("unsupported")),
+        (ProgramUpdateCheckState::Failed, json!("failed")),
+    ] {
+        assert_wire(&state, &wire);
+    }
+    let unknown: ProgramUpdateCheckState =
+        serde_json::from_value(json!("future_state")).expect("newer peer state decodes");
+    assert_eq!(unknown, ProgramUpdateCheckState::Unknown);
+
+    let result = ProgramUpdatesCheckResult {
+        checked_at_ms: 1_767_225_600_000,
+        items: vec![
+            ProgramUpdateStatus {
+                id: "massorca.claude".to_owned(),
+                program: "claude".to_owned(),
+                binary: "claude".to_owned(),
+                installed_version: Some("1.0.0".to_owned()),
+                latest_version: Some("1.1.0".to_owned()),
+                status: ProgramUpdateCheckState::UpdateAvailable,
+                installed_by_package: false,
+                can_update: true,
+                source: Some("npm:@anthropic-ai/claude-code".to_owned()),
+                error: None,
+            },
+            ProgramUpdateStatus {
+                id: "massorca.git".to_owned(),
+                program: "git".to_owned(),
+                binary: "git".to_owned(),
+                installed_version: None,
+                latest_version: None,
+                status: ProgramUpdateCheckState::Failed,
+                installed_by_package: true,
+                can_update: false,
+                source: None,
+                error: Some("network timeout".to_owned()),
+            },
+        ],
+    };
+    assert_wire(
+        &result,
+        &json!({
+            "checked_at_ms": 1_767_225_600_000_u64,
+            "items": [
+                {
+                    "id": "massorca.claude",
+                    "program": "claude",
+                    "binary": "claude",
+                    "installed_version": "1.0.0",
+                    "latest_version": "1.1.0",
+                    "status": "update_available",
+                    "installed_by_package": false,
+                    "can_update": true,
+                    "source": "npm:@anthropic-ai/claude-code"
+                },
+                {
+                    "id": "massorca.git",
+                    "program": "git",
+                    "binary": "git",
+                    "status": "failed",
+                    "installed_by_package": true,
+                    "can_update": false,
+                    "error": "network timeout"
+                }
+            ]
+        }),
+    );
+
+    // Older/minimal payload omitting defaulted fields decodes cleanly.
+    let minimal: ProgramUpdateStatus = serde_json::from_value(json!({
+        "id": "massorca.git",
+        "program": "git",
+        "binary": "git",
+        "status": "up_to_date"
+    }))
+    .expect("minimal status decodes");
+    assert_eq!(minimal.installed_version, None);
+    assert_eq!(minimal.latest_version, None);
+    assert!(!minimal.installed_by_package);
+    assert!(!minimal.can_update);
+    assert_eq!(minimal.source, None);
+    assert_eq!(minimal.error, None);
+}
+
+#[test]
+fn program_update_review_defaults_installed_by_package_for_older_hosts() {
+    use massorca_protocol::methods::extensions::ProgramUpdateReview;
+
+    let from_older: ProgramUpdateReview = serde_json::from_value(json!({
+        "id": "massorca.git",
+        "program": "git",
+        "binary": "git",
+        "command": ["winget", "upgrade", "Git.Git"],
+        "verify": ["git", "--version"],
+        "consent": "fp-1"
+    }))
+    .expect("older host ProgramUpdateReview decodes");
+    assert!(!from_older.installed_by_package);
+
+    let current = ProgramUpdateReview {
+        installed_by_package: true,
+        ..from_older
+    };
+    assert_wire(
+        &current,
+        &json!({
+            "id": "massorca.git",
+            "program": "git",
+            "binary": "git",
+            "command": ["winget", "upgrade", "Git.Git"],
+            "verify": ["git", "--version"],
+            "consent": "fp-1",
+            "installed_by_package": true
+        }),
+    );
+}

@@ -52,6 +52,9 @@ pub const PROGRAM_UPDATE_REVIEW: &str = "extensions.program_update_review";
 /// Params: [`ProgramUpdateParams`]. Result: [`ProgramUpdated`]. Runs the reviewed vendor update command on the host.
 /// Capability `extensions-programs/1`.
 pub const PROGRAM_UPDATE: &str = "extensions.program_update";
+/// Params: [`ProgramUpdatesCheckParams`]. Result: [`ProgramUpdatesCheckResult`]. Checks installed vs. latest versions
+/// of host programs and agent CLIs (decision 0265). Capability `extensions-program-updates/1`.
+pub const PROGRAM_UPDATES_CHECK: &str = "extensions.program_updates.check";
 /// Params: [`ProgramReinstallParams`] without consent. Result: [`ProgramReinstallReview`]. Changes nothing. Refused with
 /// `extension.program_reinstall_refused` when the package did not install the program. Capability `extensions-reinstall/1`.
 pub const PROGRAM_REINSTALL_REVIEW: &str = "extensions.program_reinstall_review";
@@ -83,6 +86,63 @@ pub struct ProgramUpdateReview {
     #[serde(default)]
     pub verify: Option<Vec<String>>,
     pub consent: String,
+    /// Whether this package installed the program on the host (decision 0265). Older hosts omit it, defaulting to false.
+    #[serde(default)]
+    pub installed_by_package: bool,
+}
+
+/// Params of `extensions.program_updates.check` (decision 0265).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramUpdatesCheckParams {
+    /// When set, checks only the programs of this package id; otherwise checks all installed packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Bypass the host's cached results and query upstream version sources immediately.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Result of `extensions.program_updates.check` (decision 0265).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramUpdatesCheckResult {
+    pub checked_at_ms: u64,
+    #[serde(default)]
+    pub items: Vec<ProgramUpdateStatus>,
+}
+
+/// Version check status for one host program or agent CLI (decision 0265).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramUpdateStatus {
+    pub id: String,
+    pub program: String,
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub status: ProgramUpdateCheckState,
+    #[serde(default)]
+    pub installed_by_package: bool,
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Outcome of comparing a host program's installed version against its upstream update source (decision 0265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramUpdateCheckState {
+    UpdateAvailable,
+    UpToDate,
+    NotInstalled,
+    Unsupported,
+    Failed,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Result of `extensions.program_update`.

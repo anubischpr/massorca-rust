@@ -372,3 +372,12 @@ fn project_github_account_and_gh_repos_capabilities_match_the_contract() {
     );
     assert_eq!(capabilities::GH_REPOS, "gh-repos/1");
 }
+
+// ADR 0265: CLI update checks and pre-installed update review provenance.
+#[test]
+fn extensions_program_updates_capability_matches_the_contract() {
+    assert_eq!(
+        capabilities::EXTENSIONS_PROGRAM_UPDATES,
+        "extensions-program-updates/1"
+    );
+}

@@ -148,6 +148,7 @@ mod tests {
             command: vec!["winget".to_owned(), "upgrade".to_owned()],
             verify: Some(vec!["git".to_owned(), "--version".to_owned()]),
             consent: "fp".to_owned(),
+            installed_by_package: true,
         };
         let details = program_update_details(&review);
         assert!(details[0].contains("winget upgrade"), "{details:?}");
