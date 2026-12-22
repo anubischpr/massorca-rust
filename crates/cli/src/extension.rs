@@ -15,7 +15,7 @@ use massorca_protocol::methods::extensions::{
     ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionSettingsSetParams, ExtensionState,
     ExtensionUpdateParams, GitInspectResult, GitInstallExtensionParams, GitInstallSkillsParams,
     PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams, ProgramReinstallReview,
-    ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
+    ProgramReinstalled, ProgramUpdateParams, ProgramUpdatesCheckParams, SourceKind, SourceRef,
 };
 use serde_json::{Value, json};
 
@@ -24,8 +24,8 @@ use crate::connect::connect;
 use crate::error::{CliError, exit};
 use crate::extension_text::{
     UNINSTALL_CLI_WARNING, command_text, doctor_lines, installed_lines, item_lines, item_rows,
-    points_lines, removed_lines, render_setting_value, review_lines, run_lines, settings_lines,
-    state_text,
+    points_lines, program_updates_lines, removed_lines, render_setting_value, review_lines,
+    run_lines, settings_lines, state_text,
 };
 use crate::output::Output;
 use crate::target::Target;
@@ -71,9 +71,11 @@ pub enum ExtensionCommand {
     },
     /// Removes an installed extension, its files and its data.
     Remove(RemoveArgs),
-    /// Updates a host program a tool package installed, such as Git, with the vendor's update command. Without --yes it
-    /// prints what would run and fails with extension.consent_required. A program MassOrca did not install is refused.
+    /// Updates a host program or agent CLI, such as Git or Claude, with the vendor's update command. Without --yes it
+    /// prints what would run and fails with extension.consent_required.
     ProgramUpdate(ProgramUpdateArgs),
+    /// Checks installed host programs and agent CLIs for upstream updates.
+    CheckUpdates(CheckUpdatesArgs),
     /// Reinstalls a host program a tool package installed, such as Git, with the vendor's uninstall and install commands.
     /// The package, its data and its accounts stay. Without --yes it prints what would run and fails with
     /// extension.consent_required. A program MassOrca did not install is refused.
@@ -207,14 +209,24 @@ pub struct ReinstallArgs {
 pub struct ProgramUpdateArgs {
     /// Package id, such as massorca.git.
     pub id: String,
-    /// The host program's id in the package, such as git.
-    pub program: String,
+    /// The host program's id in the package, such as git. Left out, the package must name exactly one.
+    pub program: Option<String>,
     /// Accepts the update command this command prints.
     #[arg(long)]
     pub yes: bool,
     /// Accepts the update review an earlier run printed, by its consent fingerprint. The update fails if it changed.
     #[arg(long, value_name = "FINGERPRINT")]
     pub consent: Option<String>,
+}
+
+/// Params of `massorca extension check-updates`: optional package filter and cache bypass flag.
+#[derive(Debug, Args)]
+pub struct CheckUpdatesArgs {
+    /// Optional package id, such as massorca.git. Left out, checks all installed packages.
+    pub id: Option<String>,
+    /// Bypass the host's cache and query upstream version sources immediately.
+    #[arg(long)]
+    pub refresh: bool,
 }
 
 /// Runs one `extension` subcommand against the service `target` names.
@@ -301,6 +313,7 @@ pub async fn execute(
         ExtensionCommand::Update(args) => update(&client, args, output).await?,
         ExtensionCommand::Rollback(args) => rollback(&client, args, output).await?,
         ExtensionCommand::ProgramUpdate(args) => program_update(&client, args, output).await?,
+        ExtensionCommand::CheckUpdates(args) => check_updates(&client, args, output).await?,
         ExtensionCommand::Reinstall(args) => reinstall(&client, args, output).await?,
         ExtensionCommand::Points => {
             let points = client.extension_points().await?;
@@ -767,18 +780,43 @@ async fn rollback(client: &Client, args: RollbackArgs, output: Output) -> Result
     }
 }
 
+async fn check_updates(
+    client: &Client,
+    args: CheckUpdatesArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let result = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: args.id,
+            refresh: args.refresh,
+        })
+        .await?;
+    output.success(&result, &program_updates_lines(&result));
+    Ok(())
+}
+
 async fn program_update(
     client: &Client,
     args: ProgramUpdateArgs,
     output: Output,
 ) -> Result<(), CliError> {
+    let program = match args.program {
+        Some(program) => program,
+        None => sole_program(client, &args.id, "update").await?,
+    };
     let consent = match args.consent {
         Some(consent) => consent,
         None => {
             let review = client
-                .extension_program_update_review(&args.id, &args.program)
+                .extension_program_update_review(&args.id, &program)
                 .await?;
             if !args.yes {
+                if !review.installed_by_package {
+                    output.progress(&format!(
+                        "warning: {} ({}) was pre-installed outside MassOrca; updating it will upgrade your existing installation in place",
+                        review.program, review.binary
+                    ));
+                }
                 output.progress(&format!(
                     "{} of {} updates with: {}",
                     review.program,
@@ -802,7 +840,7 @@ async fn program_update(
     let updated = client
         .extension_program_update(&ProgramUpdateParams {
             id: args.id,
-            program: args.program,
+            program,
             consent: Some(consent),
             agent_token: agent_token(),
         })
@@ -823,7 +861,7 @@ async fn program_update(
 async fn reinstall(client: &Client, args: ReinstallArgs, output: Output) -> Result<(), CliError> {
     let program = match args.program {
         Some(program) => program,
-        None => sole_program(client, &args.id).await?,
+        None => sole_program(client, &args.id, "reinstall").await?,
     };
     let params = |consent: Option<String>| ProgramReinstallParams {
         id: args.id.clone(),
@@ -875,7 +913,7 @@ async fn reinstall(client: &Client, args: ReinstallArgs, output: Output) -> Resu
 }
 
 /// The one host program a package names. A package that names none or several needs the program's id spelled out.
-async fn sole_program(client: &Client, id: &str) -> Result<String, CliError> {
+async fn sole_program(client: &Client, id: &str, action: &str) -> Result<String, CliError> {
     let item = client.extension_get(id).await?;
     let names: Vec<String> = item
         .agents
@@ -892,7 +930,7 @@ async fn sole_program(client: &Client, id: &str) -> Result<String, CliError> {
         )),
         _ => Err(CliError::new(
             "usage.invalid_arguments",
-            format!("{id} names more than one host program; name the one to reinstall"),
+            format!("{id} names more than one host program; name the one to {action}"),
             exit::USAGE,
         )),
     }

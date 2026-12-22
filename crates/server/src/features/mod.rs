@@ -31,6 +31,7 @@ mod hosted_services;
 mod marketplace_audit;
 mod orchestration;
 mod port_urls;
+pub(crate) mod program_update_check;
 mod projects;
 mod script_trust;
 mod secret_params;

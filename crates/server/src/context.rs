@@ -56,6 +56,8 @@ pub struct AppState {
     pub agents: Agents,
     /// Installed extensions of the profile (decision 0062). Other features register remove guards and cleanups here.
     pub extensions: Arc<Extensions>,
+    /// Cached host program and agent CLI update check results (decision 0265).
+    pub(crate) program_updates: Arc<crate::features::program_update_check::ProgramUpdateCache>,
     /// Finds and runs host programs, such as `glab` for a GitLab connection (decision 0097).
     pub(crate) host_programs: Arc<crate::features::extension_process::HostPrograms>,
     /// Skill discovery's inputs and the scan it shares for ten seconds (SKL-01).

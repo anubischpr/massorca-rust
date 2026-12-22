@@ -77,7 +77,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "extension.program-update-review",
-            "Show what updating a host program a tool package installed would run",
+            "Show what updating a host program or agent CLI would run",
             "extensions.program_update_review",
             args(
                 &["id", "program"],
@@ -86,7 +86,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "extension.program-update",
-            "Update a host program a tool package installed, with the reviewed vendor command",
+            "Update a host program or agent CLI with the reviewed vendor command",
             "extensions.program_update",
             args(
                 &["id", "program", "consent"],
@@ -94,6 +94,18 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "id": { "type": "string" },
                     "program": { "type": "string" },
                     "consent": { "type": "string" }
+                }),
+            ),
+        ),
+        command(
+            "extension.check-updates",
+            "Check installed host programs and agent CLIs for upstream updates",
+            "extensions.program_updates.check",
+            args(
+                &[],
+                json!({
+                    "id": { "type": "string" },
+                    "refresh": { "type": "boolean" }
                 }),
             ),
         ),

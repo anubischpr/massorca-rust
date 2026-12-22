@@ -169,6 +169,7 @@ const READS: &[&str] = &[
     "extensions.points",
     "extensions.program_reinstall_review",
     "extensions.program_update_review",
+    "extensions.program_updates.check",
     "extensions.settings.get",
     "file.list",
     "file.read",
