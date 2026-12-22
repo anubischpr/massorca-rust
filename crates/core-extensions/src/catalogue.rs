@@ -274,7 +274,7 @@ mod tests {
             let bytes = entry.file("extension.json").expect("manifest");
             let loaded = manifest::load(bytes).expect("valid");
             for (_, cli) in loaded.program_clis() {
-                for step in cli.install.iter().chain(&cli.uninstall) {
+                for step in cli.install.iter().chain(&cli.update).chain(&cli.uninstall) {
                     if let [shell, flag, script] = step.command.as_slice()
                         && matches!(shell.as_str(), "bash" | "sh")
                         && flag == "-c"
@@ -359,6 +359,94 @@ mod tests {
                 entry.id
             );
             assert_eq!(logo_problem(&path, bytes), None, "{} logo {path}", entry.id);
+        }
+    }
+
+    #[test]
+    fn every_catalogue_package_declares_verify_update_steps_and_update_source() {
+        use massorca_ext_package::manifest::agent::{CliOs, UpdateSource, is_vendor_program};
+
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            let loaded = manifest::load(bytes).expect("valid");
+            for (program, cli) in loaded.program_clis() {
+                assert_eq!(
+                    cli.verify.as_deref(),
+                    Some(&[cli.binary.clone(), "--version".to_owned()][..]),
+                    "{}:{program} must verify with --version",
+                    entry.id
+                );
+                assert!(
+                    !cli.update.is_empty(),
+                    "{}:{program} must declare update steps",
+                    entry.id
+                );
+                for step in &cli.update {
+                    assert!(
+                        is_vendor_program(&step.command),
+                        "{}:{program} update command must be allowlisted: {:?}",
+                        entry.id,
+                        step.command
+                    );
+                }
+            }
+        }
+
+        let cli_of = |id: &str, program: &str| {
+            let bytes = find(id)
+                .and_then(|entry| entry.file("extension.json"))
+                .expect("catalogue entry");
+            manifest::load(bytes)
+                .expect("valid")
+                .cli_of(program)
+                .expect("cli")
+                .clone()
+        };
+
+        assert_eq!(
+            cli_of("massorca.claude", "claude").update_source,
+            Some(UpdateSource::Npm {
+                package: "@anthropic-ai/claude-code".to_owned()
+            })
+        );
+        assert_eq!(
+            cli_of("massorca.codex", "codex").update_source,
+            Some(UpdateSource::Npm {
+                package: "@openai/codex".to_owned()
+            })
+        );
+        assert_eq!(
+            cli_of("massorca.gentle-shell", "gentle-shell").update_source,
+            Some(UpdateSource::Npm {
+                package: "gentle-pi".to_owned()
+            })
+        );
+        assert_eq!(
+            cli_of("massorca.git", "git").update_source,
+            Some(UpdateSource::GithubRelease {
+                repo: "git-for-windows/git".to_owned(),
+                tag_prefix: Some("v".to_owned())
+            })
+        );
+        assert_eq!(
+            cli_of("massorca.gh", "gh").update_source,
+            Some(UpdateSource::GithubRelease {
+                repo: "cli/cli".to_owned(),
+                tag_prefix: Some("v".to_owned())
+            })
+        );
+        assert_eq!(
+            cli_of("massorca.node", "node").update_source,
+            Some(UpdateSource::NodeLts)
+        );
+        let agy = cli_of("massorca.antigravity", "antigravity");
+        for os in [CliOs::Windows, CliOs::Linux, CliOs::Macos] {
+            let step = agy
+                .update
+                .iter()
+                .find(|step| step.os == os)
+                .expect("agy update step");
+            assert_eq!(step.command, ["agy", "update"]);
         }
     }
 

@@ -20,11 +20,17 @@
         "binary": "claude",
         "verify": ["claude", "--version"],
         "source": "https://code.claude.com/docs/en/setup",
-        "sourceChecked": "2026-11-22",
+        "sourceChecked": "2026-12-21",
+        "updateSource": { "kind": "npm", "package": "@anthropic-ai/claude-code" },
         "install": [
           { "os": "windows", "command": ["winget", "install", "--id", "Anthropic.ClaudeCode", "-e"] },
           { "os": "linux", "command": ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"] },
           { "os": "macos", "command": ["brew", "install", "--cask", "claude-code"] }
+        ],
+        "update": [
+          { "os": "windows", "command": ["winget", "upgrade", "--id", "Anthropic.ClaudeCode", "-e"] },
+          { "os": "linux", "command": ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"] },
+          { "os": "macos", "command": ["brew", "upgrade", "--cask", "claude-code"] }
         ],
         "uninstall": [
           { "os": "windows", "command": ["winget", "uninstall", "--id", "Anthropic.ClaudeCode", "-e"] },

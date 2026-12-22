@@ -91,18 +91,21 @@ fn gentle_shell_that_fails_its_version_check_is_not_registered() {
 }
 
 #[test]
-fn the_gentle_shell_npm_name_appears_only_in_its_install_command() {
+fn the_gentle_shell_npm_name_appears_only_in_its_install_command_and_update_source() {
     let entry = entries()
         .iter()
         .find(|entry| entry.id == "massorca.gentle-shell")
         .expect("the built-in");
     for (path, bytes) in entry.files {
         let text = String::from_utf8_lossy(bytes);
-        let outside_commands = text
+        let outside_metadata = text
             .lines()
-            .filter(|line| !line.contains("\"command\""))
+            .filter(|line| !line.contains("\"command\"") && !line.contains("\"updateSource\""))
             .any(|line| line.contains("gentle-pi"));
-        assert!(!outside_commands, "{path} names it outside a command");
+        assert!(
+            !outside_metadata,
+            "{path} names it outside a command or updateSource"
+        );
     }
 }
 

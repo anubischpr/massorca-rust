@@ -20,7 +20,8 @@
         "binary": "gentle-shell",
         "verify": ["gentle-shell", "--version"],
         "source": "https://github.com/Gentleman-Programming/gentle-shell/blob/main/docs/readme-reference.md",
-        "sourceChecked": "2026-11-28",
+        "sourceChecked": "2026-12-21",
+        "updateSource": { "kind": "npm", "package": "gentle-pi" },
         "install": [
           { "os": "windows", "command": ["npm", "install", "-g", "gentle-pi"] },
           { "os": "linux", "command": ["npm", "install", "-g", "gentle-pi"] },

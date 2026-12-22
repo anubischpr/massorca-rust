@@ -54,6 +54,15 @@ fn an_installed_item_shows_its_danger_zone_and_serializes() {
     assert_eq!(value["state"], "enabled");
     assert_eq!(value["listing"]["banner"]["examples"][0]["text"], "@claude");
     assert!(value["risk"]["level"].is_string());
+    assert_eq!(value["agents"][0]["cli"]["sourceChecked"], "2026-12-21");
+    assert_eq!(
+        value["agents"][0]["cli"]["updateSource"],
+        json!({ "kind": "npm", "package": "@anthropic-ai/claude-code" })
+    );
+    assert!(
+        value["agents"][0]["cli"].get("source_checked").is_none(),
+        "CliSpec serializes sourceChecked in camelCase to match the wire protocol"
+    );
 }
 
 #[test]

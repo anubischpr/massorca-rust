@@ -1,5 +1,6 @@
-//! Updating a host program with its vendor's update command (decision 0151). Only a program this package installed is
-//! updated, and only with the command the person reviewed.
+//! Updating a host program with its vendor's update command (decisions 0151, 0265). Both package-installed and
+//! pre-installed host programs (including adopted built-in agents) may be updated after explicit review showing
+//! provenance (`installed_by_package`), and only with the command the person reviewed.
 
 use std::fs;
 
@@ -22,6 +23,8 @@ pub struct ProgramUpdateReview {
     pub binary: String,
     pub command: Vec<String>,
     pub verify: Option<Vec<String>>,
+    /// Whether MassOrca's package installer originally installed this CLI (`false` for pre-installed or adopted CLIs).
+    pub installed_by_package: bool,
     pub consent: String,
 }
 
@@ -35,7 +38,12 @@ pub struct ProgramUpdated {
 }
 
 impl Extensions {
-    /// The update of `program` in package `id` for this OS. Refused when this package did not install the program.
+    /// The update of `program` in package `id` for this OS (decisions 0151, 0265).
+    ///
+    /// Allows updating pre-installed host programs and adopted built-in agents (whose lockfile `cli` list may be
+    /// empty) when the binary is detected on `PATH`, while recording `installed_by_package` in both the review and its
+    /// consent fingerprint. Refused when the package has no such program, has no update command for this OS, or the
+    /// binary is neither installed by the package nor detected on `PATH`.
     pub fn review_program_update(
         &self,
         id: &str,
@@ -51,20 +59,18 @@ impl Extensions {
             program: program.to_owned(),
             reason: reason.to_owned(),
         };
-        let record = entry
-            .cli
-            .iter()
-            .find(|cli| cli.agent == program)
-            .ok_or_else(|| refused("the package names no such program"))?;
-        if !record.installed_by_package {
-            return Err(refused(
-                "MassOrca did not install it; update it with the tool that installed it",
-            ));
-        }
         let manifest = self.installed_manifest(&entry)?;
         let cli = manifest
             .cli_of(program)
             .ok_or_else(|| refused("the package names no such program"))?;
+        let record = entry.cli.iter().find(|cli| cli.agent == program);
+        let installed_by_package = record.is_some_and(|r| r.installed_by_package);
+        if !installed_by_package && self.resolver.resolve(&cli.binary).is_none() {
+            return Err(refused(&format!(
+                "`{}` is not installed on this system",
+                cli.binary
+            )));
+        }
         let command = cli
             .update
             .iter()
@@ -73,10 +79,11 @@ impl Extensions {
             .ok_or_else(|| refused("the package has no update command for this system"))?;
         let consent = sha256_hex(
             json!([
-                "massorca.program-update/1",
+                "massorca.program-update/2",
                 id,
                 entry.version,
                 program,
+                installed_by_package,
                 command,
                 cli.verify
             ])
@@ -89,6 +96,7 @@ impl Extensions {
             binary: cli.binary.clone(),
             command,
             verify: cli.verify.clone(),
+            installed_by_package,
             consent,
         })
     }
@@ -108,20 +116,20 @@ impl Extensions {
         }
         let _busy = {
             let _changes = self.lock_changes();
+            self.run_guards(id)?;
             self.mark_busy(id, Vec::new())?
         };
         let log = self.layout.install_log(id);
         let offset = log_len(&log);
         let ran = self.run_update(&review, &log);
-        let version = self
-            .read_lockfile()?
-            .get(id)
-            .map(|entry| entry.version.clone());
+        // Keep `RunAction::Update` with `from_version: None, to_version: None`: a host CLI update does not change
+        // package files or save `entry.previous`, so leaving versions unset ensures clients inspecting `RunAction::Update`
+        // do not offer a bogus package rollback (decision 0265).
         self.log_run(
             id,
             RunAction::Update,
-            version.clone(),
-            version,
+            None,
+            None,
             ran.is_ok(),
             last_log_lines_after(&log, offset),
         );

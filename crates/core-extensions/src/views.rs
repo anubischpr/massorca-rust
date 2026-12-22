@@ -1,7 +1,7 @@
 //! Serializable views of the package format's types, for the review, the item page and the agents API.
 
 use massorca_ext_package::manifest::Manifest;
-use massorca_ext_package::manifest::agent::{AgentCli, CliStep};
+use massorca_ext_package::manifest::agent::{AgentCli, CliStep, UpdateSource};
 use massorca_ext_package::manifest::listing::{
     self, Category, ConnectionKind, ExampleKind, Listing,
 };
@@ -211,9 +211,13 @@ pub struct CliSpec {
     /// `None` when the vendor documents no check; the install then needs only the binary to resolve.
     pub verify: Option<Vec<String>>,
     pub source: String,
+    #[serde(rename = "sourceChecked", skip_serializing_if = "Option::is_none")]
     pub source_checked: Option<String>,
+    /// Where MassOrca checks for the latest published version of this CLI (decision 0265); omitted when absent.
+    #[serde(rename = "updateSource", skip_serializing_if = "Option::is_none")]
+    pub update_source: Option<UpdateSource>,
     pub install: Vec<CliStepView>,
-    /// The vendor's update steps of a host program (decision 0151); omitted when there are none.
+    /// The vendor's update steps of a host program (decisions 0151, 0265); omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub update: Vec<CliStepView>,
     pub uninstall: Vec<CliStepView>,
@@ -241,6 +245,7 @@ impl CliSpec {
             verify: cli.verify.clone(),
             source: cli.source.clone(),
             source_checked: cli.source_checked.clone(),
+            update_source: cli.update_source.clone(),
             install: steps(&cli.install),
             update: steps(&cli.update),
             uninstall: steps(&cli.uninstall),
