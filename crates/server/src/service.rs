@@ -290,6 +290,7 @@ impl Service {
             },
             Some(checked),
             None,
+            None,
             SelfUpdateOptions::from_env(),
             terminal_host,
         )
@@ -312,8 +313,40 @@ impl Service {
             },
             None,
             None,
+            None,
             SelfUpdateOptions::from_env(),
             terminal_host,
+        )
+        .await
+    }
+
+    /// As `start`, with a mock program update checker handler for tests (avoids live network and host CLI calls).
+    pub async fn start_with_program_update_mock<F>(
+        config: ServiceConfig,
+        handler: F,
+    ) -> Result<RunningService, ServiceError>
+    where
+        F: Fn(&str, &str, &str) -> massorca_protocol::methods::extensions::ProgramUpdateStatus
+            + Send
+            + Sync
+            + 'static,
+    {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_options(
+            config,
+            NetworkConfig::default(),
+            vault,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
+            None,
+            None,
+            Some(Arc::new(
+                features::program_update_check::ProgramUpdateCache::with_mock(Arc::new(handler)),
+            )),
+            SelfUpdateOptions::from_env(),
+            TerminalHostOptions::for_in_process(),
         )
         .await
     }
@@ -375,6 +408,7 @@ impl Service {
             homes,
             checked,
             avatar,
+            None,
             self_update,
             TerminalHostOptions::for_in_process(),
         )
@@ -392,6 +426,7 @@ impl Service {
         homes: HomeOptions,
         checked: Option<RootAccess>,
         avatar: Option<Arc<dyn AvatarTransport>>,
+        program_updates: Option<Arc<features::program_update_check::ProgramUpdateCache>>,
         self_update: SelfUpdateOptions,
         terminal_host: TerminalHostOptions,
     ) -> Result<RunningService, ServiceError> {
@@ -608,6 +643,7 @@ impl Service {
             terminals: terminals.clone(),
             agents,
             extensions,
+            program_updates: program_updates.unwrap_or_default(),
             host_programs,
             skills: features::skills::SkillScans::new(discovery_options),
             self_update: Arc::new(features::self_update::SelfUpdate::new(self_update)),

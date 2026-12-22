@@ -39,7 +39,7 @@ use massorca_protocol::methods::extensions::{
     GitCancelParams, GitCancelResult, GitInspectParams, GitInspectResult,
     GitInstallExtensionParams, GitInstallSkillsParams, GitInstallSkillsResult, GitSkillCandidate,
     ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
-    ProgramUpdateReview, ProgramUpdated,
+    ProgramUpdateReview, ProgramUpdated, ProgramUpdatesCheckParams, ProgramUpdatesCheckResult,
 };
 use massorca_protocol::methods::skill_placement::{PlacementScope, PlacementTarget};
 use massorca_protocol::methods::workspaces::WorkspaceState;
@@ -202,6 +202,17 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::EXTENSIONS_PROGRAMS,
             Permission::HostAdmin,
             program_update,
+        )?,
+        // Its own capability: checks installed vs. latest versions of host CLIs (decision 0265).
+        registries
+            .capabilities
+            .register(capabilities::EXTENSIONS_PROGRAM_UPDATES, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            extensions::PROGRAM_UPDATES_CHECK,
+            capabilities::EXTENSIONS_PROGRAM_UPDATES,
+            Permission::Read,
+            program_updates_check,
         )?,
         // Its own capability: a reinstall runs vendor commands, so only the run needs administration.
         registries
@@ -390,6 +401,7 @@ async fn install(
         )
     })
     .await?;
+    ctx.state.program_updates.invalidate();
     publish(&ctx, TOPIC_EXTENSION_INSTALLED, &entry.id);
     wire(&entry)
 }
@@ -411,6 +423,7 @@ async fn update(
         )
     })
     .await?;
+    ctx.state.program_updates.invalidate();
     publish(&ctx, TOPIC_EXTENSION_INSTALLED, &entry.id);
     wire(&entry)
 }
@@ -446,8 +459,21 @@ async fn rollback(
         extensions.rollback(&params.id, params.consent.as_deref())
     })
     .await?;
+    ctx.state.program_updates.invalidate();
     publish(&ctx, TOPIC_EXTENSION_INSTALLED, &entry.id);
     wire(&entry)
+}
+
+async fn program_updates_check(
+    ctx: RequestCtx,
+    params: ProgramUpdatesCheckParams,
+) -> Result<ProgramUpdatesCheckResult, ErrorBody> {
+    let may_see_paths = may_see_host_paths(&ctx);
+    ctx.state
+        .program_updates
+        .check(Arc::clone(&ctx.state.extensions), params)
+        .await
+        .map_err(|error| refusal_body(error, may_see_paths))
 }
 
 async fn program_update_review(
@@ -473,6 +499,7 @@ async fn program_update(
         extensions.update_program(&params.id, &params.program, params.consent.as_deref())
     })
     .await?;
+    ctx.state.program_updates.invalidate();
     wire(&updated)
 }
 
@@ -499,6 +526,7 @@ async fn program_reinstall(
         extensions.reinstall_program(&params.id, &params.program, params.consent.as_deref())
     })
     .await?;
+    ctx.state.program_updates.invalidate();
     wire(&reinstalled)
 }
 
@@ -554,6 +582,7 @@ async fn remove(
             )
         })?
         .map_err(|error| refusal_body(error, may_see_paths))?;
+    ctx.state.program_updates.invalidate();
     publish(&ctx, TOPIC_EXTENSION_REMOVED, &removed.id);
     wire(&removed)
 }
@@ -767,6 +796,7 @@ async fn git_install_extension(
         }
     };
 
+    ctx.state.program_updates.invalidate();
     publish(&ctx, TOPIC_EXTENSION_INSTALLED, &installed.id);
     wire(&installed)
 }

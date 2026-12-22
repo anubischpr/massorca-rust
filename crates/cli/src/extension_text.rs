@@ -4,7 +4,7 @@ use massorca_protocol::methods::extensions::{
     CliPlan, CliPlanState, CliRecord, CliRemoval, CliRemovalAction, ExtensionInstalled,
     ExtensionItem, ExtensionLog, ExtensionRemoved, ExtensionReview, ExtensionRunAction,
     ExtensionRunOutcome, ExtensionSettings, ExtensionState, ItemProblem, KindView, McpServerView,
-    Permission, Risk, RiskLevel, SourceKind,
+    Permission, ProgramUpdateCheckState, ProgramUpdatesCheckResult, Risk, RiskLevel, SourceKind,
 };
 
 use massorca_protocol::methods::extension_points::ExtensionPointsList;
@@ -35,6 +35,59 @@ pub fn item_rows(items: &[ExtensionItem], none: &str) -> Vec<String> {
             .map(|problem| format!("{}: {}", item.id, problem_text(problem)))
     }));
     lines
+}
+
+/// Formats `extensions.program_updates.check` results as a table plus any per-CLI error lines.
+pub fn program_updates_lines(result: &ProgramUpdatesCheckResult) -> Vec<String> {
+    if result.items.is_empty() {
+        return vec!["no installed packages with CLIs to check".to_owned()];
+    }
+    let rows = result
+        .items
+        .iter()
+        .map(|item| {
+            vec![
+                item.id.clone(),
+                item.program.clone(),
+                item.installed_version
+                    .clone()
+                    .unwrap_or_else(|| "-".to_owned()),
+                item.latest_version
+                    .clone()
+                    .unwrap_or_else(|| "-".to_owned()),
+                program_update_state_text(item.status).to_owned(),
+                item.source.clone().unwrap_or_else(|| "-".to_owned()),
+            ]
+        })
+        .collect();
+    let mut lines = workspace_text::table(
+        &[
+            "PACKAGE",
+            "PROGRAM",
+            "INSTALLED",
+            "LATEST",
+            "STATUS",
+            "SOURCE",
+        ],
+        rows,
+    );
+    lines.extend(result.items.iter().filter_map(|item| {
+        item.error
+            .as_ref()
+            .map(|error| format!("{}/{}: {error}", item.id, item.program))
+    }));
+    lines
+}
+
+fn program_update_state_text(state: ProgramUpdateCheckState) -> &'static str {
+    match state {
+        ProgramUpdateCheckState::UpdateAvailable => "update available",
+        ProgramUpdateCheckState::UpToDate => "up to date",
+        ProgramUpdateCheckState::NotInstalled => "not installed",
+        ProgramUpdateCheckState::Unsupported => "unsupported",
+        ProgramUpdateCheckState::Failed => "failed",
+        ProgramUpdateCheckState::Unknown => "unknown",
+    }
 }
 
 /// What detection sees for each agent CLI and host program: the path found, or that none was found, and the PATH it
@@ -531,8 +584,67 @@ mod tests {
     use massorca_protocol::methods::extension_points::{
         ExtensionPointOwner, ExtensionPointProblem, ExtensionPointsList,
     };
+    use massorca_protocol::methods::extensions::{
+        ProgramUpdateCheckState, ProgramUpdateStatus, ProgramUpdatesCheckResult,
+    };
 
-    use super::points_lines;
+    use super::{points_lines, program_updates_lines};
+
+    #[test]
+    fn program_updates_lines_renders_table_and_errors() {
+        let empty = ProgramUpdatesCheckResult {
+            checked_at_ms: 1,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            program_updates_lines(&empty),
+            ["no installed packages with CLIs to check"]
+        );
+
+        let result = ProgramUpdatesCheckResult {
+            checked_at_ms: 2,
+            items: vec![
+                ProgramUpdateStatus {
+                    id: "massorca.git".to_owned(),
+                    program: "git".to_owned(),
+                    binary: "git".to_owned(),
+                    installed_version: Some("2.49.0.windows.1".to_owned()),
+                    latest_version: Some("2.56.1.2".to_owned()),
+                    status: ProgramUpdateCheckState::UpdateAvailable,
+                    installed_by_package: false,
+                    can_update: true,
+                    source: Some("github:git-for-windows/git".to_owned()),
+                    error: None,
+                },
+                ProgramUpdateStatus {
+                    id: "massorca.claude".to_owned(),
+                    program: "claude".to_owned(),
+                    binary: "claude".to_owned(),
+                    installed_version: None,
+                    latest_version: None,
+                    status: ProgramUpdateCheckState::Failed,
+                    installed_by_package: false,
+                    can_update: true,
+                    source: Some("npm:@anthropic-ai/claude-code".to_owned()),
+                    error: Some("upstream returned HTTP 503".to_owned()),
+                },
+            ],
+        };
+        let lines = program_updates_lines(&result);
+        assert!(lines[0].contains("PACKAGE"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("massorca.git") && line.contains("update available")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "massorca.claude/claude: upstream returned HTTP 503"),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn points_list_each_owner_s_keys_and_the_packages_that_registered_nothing() {

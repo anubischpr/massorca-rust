@@ -161,6 +161,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "device.revoke",
             "device.whoami",
             "extension.catalogue",
+            "extension.check-updates",
             "extension.disable",
             "extension.doctor",
             "extension.enable",

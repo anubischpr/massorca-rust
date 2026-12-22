@@ -44,15 +44,34 @@ fn git_installs_and_updates_only_after_the_update_review_is_accepted() {
 }
 
 #[test]
-fn a_git_massorca_did_not_install_is_never_updated_or_uninstalled() {
+fn a_preinstalled_git_updates_with_provenance_consent_and_is_never_uninstalled() {
     let host = Host::new();
     host.put_cli("git");
     let record = host.json(&["extension", "install", GIT, "--yes"]);
     assert_eq!(record["cli"][0]["installed_by_package"], false);
 
-    let refused = host.json_error(&["extension", "program-update", GIT_ID, "git", "--yes"]);
-    assert_eq!(refused["code"], "extension.program_update_refused");
+    // Program argument is optional when the package declares a single CLI, and review exposes provenance.
+    let review_err = host.json_error(&["extension", "program-update", GIT_ID]);
+    assert_eq!(review_err["code"], "extension.consent_required");
+    assert_eq!(review_err["data"]["installed_by_package"], false);
+    assert_eq!(review_err["data"]["program"], "git");
 
+    let text_review = host.run(&["extension", "program-update", GIT_ID]).failure();
+    let stderr = String::from_utf8_lossy(&text_review.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("pre-installed outside MassOrca"),
+        "expected pre-installed warning in review output: {stderr}"
+    );
+
+    let updated = host.json(&["extension", "program-update", GIT_ID, "--yes"]);
+    assert_eq!(updated["exit_code"], 0);
+    assert!(
+        install_log(&host).contains("fake-vendor: updated git"),
+        "{}",
+        install_log(&host)
+    );
+
+    // ADR 0265 D3: uninstall still refuses to remove pre-installed CLIs.
     let removed = host.json(&["extension", "remove", GIT_ID, "--uninstall-cli", "--yes"]);
     assert_eq!(removed["cli"][0]["action"], "left_alone");
     assert!(host.has_cli("git"), "the user's Git stays");
