@@ -444,7 +444,7 @@ impl Agents {
         }
         let mut chat_working_ids: HashSet<String> = HashSet::new();
         for (id, run) in lock(&self.inner.chat_runs).iter() {
-            if run.is_live() && !run.finished.load(std::sync::atomic::Ordering::SeqCst) {
+            if run.is_working() {
                 chat_working_ids.insert(id.clone());
             }
         }
@@ -465,6 +465,7 @@ impl Agents {
                 }
                 let is_working = match row.activity.as_ref().map(|act| act.state.as_str()) {
                     Some("working") => true,
+                    Some("idle" | "done") => typed_ids.contains(&row.id),
                     Some(_) => typed_ids.contains(&row.id) || chat_working_ids.contains(&row.id),
                     None => {
                         status_unsettled_ids.contains(&row.id)
@@ -5037,5 +5038,148 @@ then report"
         );
 
         agents.stop_chat_run(&parent.id, true);
+    }
+
+    #[test]
+    fn idle_resumed_chat_run_does_not_inflate_active_working_session_kinds() {
+        use std::sync::{Arc, Mutex};
+
+        struct InterruptibleAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl crate::chat::ChatAdapter for InterruptibleAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                Some(b"interrupt\n".to_vec())
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("powershell.exe"),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-Command".to_owned(),
+                    "while ($null -ne [Console]::In.ReadLine()) {}".to_owned(),
+                ],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        let mut session = session_row(&workspace_id, None);
+        session.terminal_id = None;
+        session.exit = None;
+        session.activity = None;
+        let encoded = Arc::new(Mutex::new(Vec::new()));
+        let run = agents.spawn_test_chat_run(
+            &session.id,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(InterruptibleAdapter {
+                encoded: Arc::clone(&encoded),
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &session,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&run.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = lock(&agents.inner.journals);
+            let state =
+                crate::chat::journal::JournalState::open(agents.store(), &session.id).unwrap();
+            journals.insert(session.id.clone(), state);
+        }
+
+        // 1. Freshly resumed idle chat (`activity = None`, no turn started) must NOT count as working.
+        assert!(!run.is_working());
+        assert!(
+            !agents
+                .active_working_session_kinds()
+                .contains_key(&session.id),
+            "idle resumed ChatRun with activity=None must not inflate active_working_session_kinds"
+        );
+
+        // 2. Stored `idle` or `done` activity must NOT be overridden to working by a live idle ChatRun.
+        for state in ["idle", "done"] {
+            let stored = massorca_core_store::StoredActivity {
+                state: state.to_owned(),
+                outcome: None,
+                source: "output".to_owned(),
+                at: now_ms(),
+                seen_at: None,
+            };
+            agents
+                .store()
+                .set_agent_session_status(&session.id, Some(&stored), None, None)
+                .unwrap();
+            assert!(
+                !agents
+                    .active_working_session_kinds()
+                    .contains_key(&session.id),
+                "idle resumed ChatRun must not override stored activity={state}"
+            );
+        }
+
+        // 3. Starting an actual turn marks the ChatRun working and increments active_working_session_kinds.
+        agents.prompt(&session.id, "execute turn", false).unwrap();
+        assert!(run.is_working());
+        assert_eq!(
+            agents.active_working_session_kinds().get(&session.id),
+            Some(&session.kind),
+            "actively running ChatRun turn must be counted in active_working_session_kinds"
+        );
+
+        // 4. Interrupting the turn clears `in_turn` and removes the session from active_working_session_kinds.
+        let interrupted = agents.chat_interrupt(&session.id).unwrap();
+        assert!(interrupted.interrupted);
+        assert!(!run.is_working());
+        assert!(
+            !agents
+                .active_working_session_kinds()
+                .contains_key(&session.id),
+            "interrupted ChatRun must leave active_working_session_kinds"
+        );
+
+        agents.stop_chat_run(&session.id, true);
     }
 }

@@ -73,6 +73,10 @@ pub(crate) struct ChatRun {
     /// Whether the current (or newest) turn has completed (`Done`), updated in `change_journal` so `unfinished()`
     /// can read it under `status` without taking `journals`.
     pub(crate) finished: AtomicBool,
+    /// Whether this chat run is actively executing a turn right now (`false` for idle/resumed sessions waiting
+    /// for input, `true` while a turn is actively running, `false` when the turn ends, waits for approval, is
+    /// interrupted, or exits).
+    pub(crate) in_turn: AtomicBool,
     /// Whether the session's parent explicitly stopped or interrupted this chat run, suppressing spurious notices.
     pub(crate) stopped_by_parent: AtomicBool,
     /// Epoch milliseconds when this chat run last emitted journal output (used by Teamwork stall watchdogs).
@@ -89,6 +93,11 @@ pub(crate) struct ChatRun {
 impl ChatRun {
     pub(super) fn is_live(&self) -> bool {
         !self.pipe.has_exited()
+    }
+
+    /// Whether this chat run is live and actively executing a turn (not an idle/resumed chat waiting for input).
+    pub(super) fn is_working(&self) -> bool {
+        self.is_live() && self.in_turn.load(Ordering::SeqCst)
     }
 }
 
@@ -369,6 +378,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            in_turn: AtomicBool::new(false),
             stopped_by_parent: AtomicBool::new(false),
             last_output_at_ms: AtomicI64::new(now_ms()),
             mention,
@@ -562,12 +572,36 @@ impl Agents {
             ));
         }
         run.pipe.write(&bytes).map_err(|error| {
+            run.in_turn.store(false, Ordering::SeqCst);
             AgentError::new(
                 codes::AGENT_NOT_LIVE,
                 format!("the chat run of session {session} did not take the message: {error}"),
             )
         })?;
         Ok(bytes.len())
+    }
+
+    /// Attempts to deliver an internal wakeup prompt mid-turn via `ChatRun::live_input` when `session` has a live
+    /// chat run that is actively executing a turn and supports live input. Returns `Ok(None)` when the session is
+    /// not eligible for live mid-turn delivery so the caller can fall back to `queue_internal_prompt`.
+    pub(super) fn try_deliver_internal_live_input(
+        &self,
+        session: &str,
+        text: &str,
+    ) -> Result<Option<usize>, AgentError> {
+        let Some(run) = self.chat_run(session) else {
+            return Ok(None);
+        };
+        if !run.is_working() || !run.live_input || run.delivering.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match self.send_chat_prompt(session, &run, text, None, &[], true, None, &[], true) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if matches!(error.code, codes::AGENT_NOT_LIVE | codes::AGENT_BUSY) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The images among `files`, read for the message that sends them (decision 0172): each goes as an image block,
@@ -760,15 +794,26 @@ impl Agents {
                 .and_then(|activity| {
                     let newly_finished = match (&chat_run, activity) {
                         (Some(run), ChatActivity::Working) => {
+                            run.in_turn.store(true, Ordering::SeqCst);
                             run.finished.store(false, Ordering::SeqCst);
                             run.stopped_by_parent.store(false, Ordering::SeqCst);
                             false
                         }
+                        (Some(run), ChatActivity::Waiting) => {
+                            run.in_turn.store(false, Ordering::SeqCst);
+                            false
+                        }
                         (Some(run), ChatActivity::Done(_)) => {
+                            run.in_turn.store(false, Ordering::SeqCst);
                             !run.finished.swap(true, Ordering::SeqCst)
                         }
-                        (Some(run), ChatActivity::Idle) if interrupted_outcome.is_some() => {
-                            !run.finished.swap(true, Ordering::SeqCst)
+                        (Some(run), ChatActivity::Idle) => {
+                            run.in_turn.store(false, Ordering::SeqCst);
+                            if interrupted_outcome.is_some() {
+                                !run.finished.swap(true, Ordering::SeqCst)
+                            } else {
+                                false
+                            }
                         }
                         _ => false,
                     };
@@ -1337,7 +1382,8 @@ impl Agents {
                 }
             }
             let mut runs = lock(&self.inner.chat_runs);
-            if runs.get(session).is_some_and(|run| run.run_id == run_id) {
+            if let Some(run) = runs.get(session).filter(|run| run.run_id == run_id) {
+                run.in_turn.store(false, Ordering::SeqCst);
                 runs.remove(session);
             }
         }
@@ -1808,6 +1854,7 @@ impl Agents {
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            in_turn: AtomicBool::new(false),
             stopped_by_parent: AtomicBool::new(false),
             last_output_at_ms: AtomicI64::new(now_ms()),
             mention: None,
