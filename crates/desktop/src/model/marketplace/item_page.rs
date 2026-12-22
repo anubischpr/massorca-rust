@@ -104,9 +104,19 @@ fn palette_slot_of(seed: &str) -> usize {
     usize::try_from(hash % BANNER_PALETTE_SLOTS as u64).unwrap_or_default() + 1
 }
 
-/// The state chip beside the name. An installed agent shows its active account, and "Connected"
-/// for a signed-in one; everything else shows the item's own state.
+/// The state chip beside the name. An installed item with a waiting update shows "Update available";
+/// otherwise an installed agent shows its active account ("Connected" for a signed-in one), and
+/// everything else shows the item's own state.
 pub fn state_chip(item: &MarketplaceItem, snapshot: &MarketplaceSnapshot) -> &'static str {
+    if matches!(
+        &item.state,
+        ItemState::Installed {
+            enabled: true,
+            update: Some(_),
+        }
+    ) {
+        return "Update available";
+    }
     if let (Some(kind), true) = (&item.agent_kind, item.state.is_installed()) {
         let active = snapshot
             .accounts_for(kind)
@@ -492,6 +502,16 @@ mod tests {
         assert_eq!(
             state_chip(&find(&snapshot, 5), &snapshot),
             "Update available"
+        );
+        let mut agent_with_update = find(&snapshot, 1);
+        agent_with_update.state = ItemState::Installed {
+            enabled: true,
+            update: Some("1.0.0 -> 2.0.0".to_owned()),
+        };
+        assert_eq!(
+            state_chip(&agent_with_update, &snapshot),
+            "Update available",
+            "an installed agent with an update shows Update available instead of hiding it behind Connected"
         );
     }
 

@@ -308,20 +308,36 @@ pub(super) fn catalogue_view(
                 .text_color(p.text.secondary)
                 .child(intro(page)),
         );
-    let toolbar = div()
+    let mut toolbar = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(SPACE_2))
         .child(div().w(px(SEARCH_WIDTH)).child(frame.search.clone()))
-        .child(host_picker_row(frame, cx))
-        .child(add_extension(frame, window, cx))
-        .child(
-            div()
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.text.tertiary)
-                .child(count_line(items.len() + listed_apps)),
+        .child(host_picker_row(frame, cx));
+    if page == MarketplacePage::Updates && frame.can_check_all_updates {
+        let shell = frame.shell.clone();
+        let label = if frame.checking_updates {
+            "Checking..."
+        } else {
+            "Check for updates"
+        };
+        toolbar = toolbar.child(
+            Button::new("marketplace-check-updates", label)
+                .variant(ButtonVariant::Secondary)
+                .leading_icon(IconName::RefreshCw)
+                .disabled(frame.checking_updates)
+                .on_click(move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.check_marketplace_updates(None, cx));
+                }),
         );
+    }
+    let toolbar = toolbar.child(add_extension(frame, window, cx)).child(
+        div()
+            .text_style(TYPE_BODY_SM)
+            .text_color(p.text.tertiary)
+            .child(count_line(items.len() + listed_apps)),
+    );
     let body = match page {
         MarketplacePage::Installed => installed::installed_body(frame, &items, window, cx),
         _ if items.is_empty() => {
@@ -553,7 +569,7 @@ fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Exten
     card.on_action(move |action, window, cx| {
         let _ = shell.update(cx, |shell, cx| match action {
             ExtensionAction::Toggle(enabled) => shell.set_marketplace_enabled(id, enabled, cx),
-            ExtensionAction::Update => shell.update_package(id, cx),
+            ExtensionAction::Update => shell.run_card_update(id, cx),
             ExtensionAction::More => shell.open_item_menu(id, window, cx),
             _ => shell.open_marketplace(MarketplacePage::Item(id), cx),
         });

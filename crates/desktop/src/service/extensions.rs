@@ -19,7 +19,7 @@ use massorca_protocol::methods::extensions::{
     ExtensionSettingsSetParams, ExtensionUpdateParams, GitCancelResult, GitInspectResult,
     GitInstallExtensionParams, GitInstallSkillsParams, GitInstallSkillsResult,
     ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
-    ProgramUpdateReview, ProgramUpdated,
+    ProgramUpdateReview, ProgramUpdated, ProgramUpdatesCheckParams, ProgramUpdatesCheckResult,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -192,6 +192,7 @@ pub(super) fn spawn_host_call(
         ExtensionCommand::Inspect { .. }
             | ExtensionCommand::Asset { .. }
             | ExtensionCommand::ReviewProgramUpdate { .. }
+            | ExtensionCommand::CheckProgramUpdates { .. }
             | ExtensionCommand::ReviewProgramReinstall { .. }
             | ExtensionCommand::Log { .. }
             | ExtensionCommand::Points { .. }
@@ -263,6 +264,10 @@ async fn answer_host_call(client: &Client, command: ExtensionCommand) {
         }
         ExtensionCommand::UpdateProgram { params, reply } => {
             let result = client.extension_program_update(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::CheckProgramUpdates { params, reply } => {
+            let result = client.extension_program_updates_check(&params).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
         ExtensionCommand::ReviewProgramReinstall { params, reply } => {
@@ -352,6 +357,11 @@ pub(crate) enum ExtensionCommand {
     UpdateProgram {
         params: ProgramUpdateParams,
         reply: oneshot::Sender<Result<ProgramUpdated, Refusal>>,
+    },
+    /// `extensions.program_updates.check`: checks installed vs. latest versions of host programs and agent CLIs.
+    CheckProgramUpdates {
+        params: ProgramUpdatesCheckParams,
+        reply: oneshot::Sender<Result<ProgramUpdatesCheckResult, Refusal>>,
     },
     /// `extensions.program_reinstall_review`: what reinstalling a host program runs (decision 0155). Changes nothing.
     ReviewProgramReinstall {
@@ -574,6 +584,19 @@ impl ServiceHandle {
     ) -> Result<ProgramUpdated, Refusal> {
         self.ask(|reply| Command::Extension(ExtensionCommand::UpdateProgram { params, reply }))
             .await
+    }
+
+    /// `extensions.program_updates.check`: checks installed vs. latest versions of host programs and agent CLIs.
+    pub async fn check_program_updates(
+        &self,
+        id: Option<String>,
+        refresh: bool,
+    ) -> Result<ProgramUpdatesCheckResult, Refusal> {
+        let params = ProgramUpdatesCheckParams { id, refresh };
+        self.ask(|reply| {
+            Command::Extension(ExtensionCommand::CheckProgramUpdates { params, reply })
+        })
+        .await
     }
 
     /// `extensions.program_reinstall_review`: what reinstalling a host program would run. Nothing changes on the service.
@@ -847,6 +870,16 @@ pub(super) fn spawn_call(
                 client.extension_program_update(&params).await
             });
         }
+        ExtensionCommand::CheckProgramUpdates { params, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_program_updates_check(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
         ExtensionCommand::ReviewProgramReinstall { params, reply } => {
             let client = client.clone();
             tokio::spawn(async move {
@@ -1019,6 +1052,9 @@ pub(super) fn refuse_while_down(command: ExtensionCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::UpdateProgram { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::CheckProgramUpdates { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::ReviewProgramReinstall { reply, .. } => {

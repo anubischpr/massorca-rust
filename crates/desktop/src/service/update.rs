@@ -151,6 +151,8 @@ pub enum StoreUpdate {
     WorkspacePinOffered(bool),
     /// Whether the service offers host program updates (`extensions-programs/1`, decision 0151).
     ProgramUpdateOffered(bool),
+    /// Whether the service offers CLI program update checks (`extensions-program-updates/1`, decision 0265).
+    ProgramUpdatesOffered(bool),
     /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
     ProgramReinstallOffered(bool),
     /// Whether the service offers automatic quota-headroom routing on delegation (`auto-route/1`, decision 0247).
@@ -500,6 +502,8 @@ pub struct StoreState {
     pub workspace_pin: bool,
     /// Whether the service offers `extensions-programs/1`; without it no tool shows Update.
     pub program_update: bool,
+    /// Whether the service offers `extensions-program-updates/1`; without it no CLI update checks run.
+    pub program_updates: bool,
     /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
     pub program_reinstall: bool,
     /// Whether the service offers `auto-route/1` on `agent.delegate`; without it automatic routing stays hidden.
@@ -592,6 +596,7 @@ impl Default for StoreState {
             workspace_archive: false,
             workspace_pin: false,
             program_update: false,
+            program_updates: false,
             program_reinstall: false,
             auto_route_offered: false,
             agent_kind_chat: BTreeMap::new(),
@@ -826,6 +831,7 @@ impl StoreState {
             StoreUpdate::WorkspaceArchiveOffered(offered) => self.workspace_archive = offered,
             StoreUpdate::WorkspacePinOffered(offered) => self.workspace_pin = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
+            StoreUpdate::ProgramUpdatesOffered(offered) => self.program_updates = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
             StoreUpdate::TeamSwarmOffered(offered) => self.team_swarm_offered = offered,

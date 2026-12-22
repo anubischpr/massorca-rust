@@ -107,9 +107,17 @@ pub(super) fn row_offers_of(shell: &Shell, cx: &App) -> BTreeMap<MarketplaceItem
         .map(|item| {
             let updatable = shell.updatable_program(item.id, cx).is_some();
             let reinstallable = shell.reinstallable_program(item.id, cx).is_some();
+            let checkable = shell.can_check_updates(item.id, cx);
             (
                 item.id,
-                row_offers(item, snapshot, updatable, reinstallable, connected),
+                row_offers(
+                    item,
+                    snapshot,
+                    updatable,
+                    reinstallable,
+                    checkable,
+                    connected,
+                ),
             )
         })
         .collect()
@@ -280,6 +288,11 @@ fn manager_row(
                     Some(RowAction::Reinstall) => {
                         let _ = chosen.update(cx, |shell, cx| shell.open_program_reinstall(id, cx));
                     }
+                    Some(RowAction::CheckUpdates) => {
+                        let _ = chosen.update(cx, |shell, cx| {
+                            shell.check_marketplace_updates(Some(id), cx)
+                        });
+                    }
                     Some(RowAction::Rollback) => {
                         let _ =
                             chosen.update(cx, |shell, cx| shell.ask_marketplace_rollback(id, cx));
@@ -379,14 +392,15 @@ fn app_row(
 pub(super) enum RowAction {
     Update,
     Reinstall,
+    CheckUpdates,
     Rollback,
     ViewLog,
     Remove,
 }
 
 /// The entries of an installed row's menu in the artboard's order, each with what choosing it does; a separator has
-/// none. Update comes first, then Reinstall, then Roll back to the version an update replaced and View log, each only
-/// when offered, then Remove after a separator. An entry is listed only when it works.
+/// none. Update comes first, then Reinstall, then Check for updates, then Roll back to the version an update replaced
+/// and View log, each only when offered, then Remove after a separator. An entry is listed only when it works.
 fn row_menu(previous: Option<&str>, offers: RowOffers) -> Vec<(MenuEntry, Option<RowAction>)> {
     let mut menu: Vec<(MenuEntry, Option<RowAction>)> = Vec::new();
     if offers.update {
@@ -396,6 +410,10 @@ fn row_menu(previous: Option<&str>, offers: RowOffers) -> Vec<(MenuEntry, Option
     if offers.reinstall {
         let reinstall = MenuItem::new("Reinstall").icon(IconName::RotateCcw);
         menu.push((reinstall.into(), Some(RowAction::Reinstall)));
+    }
+    if offers.check_updates {
+        let check = MenuItem::new("Check for updates").icon(IconName::RefreshCw);
+        menu.push((check.into(), Some(RowAction::CheckUpdates)));
     }
     if let (true, Some(version)) = (offers.rollback, previous) {
         let roll_back = MenuItem::new(format!("Roll back to {version}")).icon(IconName::History);
@@ -444,6 +462,7 @@ mod tests {
 
     fn all() -> RowOffers {
         RowOffers {
+            check_updates: true,
             update: true,
             reinstall: true,
             rollback: true,
@@ -460,6 +479,7 @@ mod tests {
             [
                 "Update",
                 "Reinstall",
+                "Check for updates",
                 "Roll back to 0.9.0",
                 "View log",
                 "Remove"
@@ -467,10 +487,11 @@ mod tests {
         );
         assert!(matches!(menu[0].1, Some(RowAction::Update)));
         assert!(matches!(menu[1].1, Some(RowAction::Reinstall)));
-        assert!(matches!(menu[2].1, Some(RowAction::Rollback)));
-        assert!(matches!(menu[3].1, Some(RowAction::ViewLog)));
-        assert!(matches!(menu[4].0, MenuEntry::Separator));
-        assert!(matches!(menu[5].1, Some(RowAction::Remove)));
+        assert!(matches!(menu[2].1, Some(RowAction::CheckUpdates)));
+        assert!(matches!(menu[3].1, Some(RowAction::Rollback)));
+        assert!(matches!(menu[4].1, Some(RowAction::ViewLog)));
+        assert!(matches!(menu[5].0, MenuEntry::Separator));
+        assert!(matches!(menu[6].1, Some(RowAction::Remove)));
     }
 
     #[test]

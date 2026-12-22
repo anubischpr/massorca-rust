@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{AccountSummary, AgentKind};
-use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionReview};
+use massorca_protocol::methods::extensions::{ExtensionItem, ExtensionReview, ProgramUpdateStatus};
 
 use super::types::{AccountId, MarketplaceItemId, MarketplaceSnapshot};
 use crate::service::{ExtensionHistory, Refusal};
@@ -25,6 +25,10 @@ pub trait MarketplaceSource: std::fmt::Debug {
     /// Takes the update check's review of each installed package, which offers the updates the reviews differ on.
     /// A source that lists no service's packages ignores them.
     fn follow_update_reviews(&mut self, _reviews: &[ExtensionReview]) {}
+
+    /// Takes the CLI program update check results for installed packages.
+    /// A source that lists no service's packages ignores them.
+    fn follow_program_updates(&mut self, _updates: &BTreeMap<String, ProgramUpdateStatus>) {}
 
     /// Takes what the connected service offers for rollback and the run log, with each installed package's runs.
     /// A source that lists no service's packages ignores it.

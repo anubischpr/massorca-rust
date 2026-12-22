@@ -2,8 +2,11 @@
 //! item. An installed package takes its catalogue entry's place with its installed state, and a package installed
 //! from a folder or archive, which the catalogue does not list, is an item of its own.
 
+use std::collections::BTreeMap;
+
 use massorca_protocol::methods::extensions::{
-    ExtensionItem, ExtensionReview, ExtensionState, Permission, RiskLevel, SourceKind,
+    ExtensionItem, ExtensionReview, ExtensionState, Permission, ProgramUpdateCheckState,
+    ProgramUpdateStatus, RiskLevel, SourceKind,
 };
 
 use super::HostTarget;
@@ -46,6 +49,7 @@ pub fn extension_items(
     agent_kind_ids: &[String],
     ids: &mut ExtensionIds,
     reviews: &[ExtensionReview],
+    program_updates: &BTreeMap<String, ProgramUpdateStatus>,
 ) -> Vec<MarketplaceItem> {
     let in_catalogue = |id: &str| catalogue.iter().any(|entry| entry.id == id);
     let listed = catalogue.iter().map(|entry| {
@@ -60,7 +64,7 @@ pub fn extension_items(
     listed
         .chain(installed_only)
         .filter(|entry| !is_listed_agent(entry, agent_kind_ids))
-        .map(|entry| item(ids.id_of(&entry.id), entry, reviews))
+        .map(|entry| item(ids.id_of(&entry.id), entry, reviews, program_updates))
         .collect()
 }
 
@@ -82,6 +86,7 @@ fn item(
     id: MarketplaceItemId,
     entry: &ExtensionItem,
     reviews: &[ExtensionReview],
+    program_updates: &BTreeMap<String, ProgramUpdateStatus>,
 ) -> MarketplaceItem {
     let developer = entry.listing.developer.as_ref().map_or_else(
         || entry.publisher.clone(),
@@ -97,7 +102,7 @@ fn item(
         version: entry.version.clone(),
         description: entry.description.clone(),
         adds: Vec::new(),
-        state: state_of(entry.state, update_version(entry, reviews)),
+        state: state_of(entry.state, update_version(entry, reviews, program_updates)),
         host: HostTarget::Local.id(),
         developer,
         category: kind.singular().to_owned(),
@@ -139,14 +144,40 @@ pub(super) fn state_of(state: ExtensionState, update: Option<String>) -> ItemSta
     }
 }
 
-/// The version a review offers an installed package: a review of the same package whose sha256 differs from the
-/// installed one. An equal review is the installed package itself, so it offers nothing (decision 0062).
-pub(super) fn update_version(entry: &ExtensionItem, reviews: &[ExtensionReview]) -> Option<String> {
-    let installed = entry.installed.as_ref()?;
-    reviews
-        .iter()
-        .find(|review| review.id == entry.id && review.sha256 != installed.sha256)
-        .map(|review| review.version.clone())
+/// The version a review or CLI update check offers an installed package: a package review whose sha256
+/// differs from the installed one takes precedence; otherwise a CLI `UpdateAvailable` status formats as
+/// `installed -> latest` (or `latest` when the installed version is unknown).
+pub(super) fn update_version(
+    entry: &ExtensionItem,
+    reviews: &[ExtensionReview],
+    program_updates: &BTreeMap<String, ProgramUpdateStatus>,
+) -> Option<String> {
+    if let Some(installed) = entry.installed.as_ref()
+        && let Some(review) = reviews
+            .iter()
+            .find(|review| review.id == entry.id && review.sha256 != installed.sha256)
+    {
+        return Some(review.version.clone());
+    }
+    program_updates
+        .get(&entry.id)
+        .and_then(program_update_label)
+}
+
+/// Formats a CLI `ProgramUpdateStatus` into the version badge text when an update is available.
+pub(super) fn program_update_label(status: &ProgramUpdateStatus) -> Option<String> {
+    if status.status != ProgramUpdateCheckState::UpdateAvailable {
+        return None;
+    }
+    match (
+        status.installed_version.as_deref(),
+        status.latest_version.as_deref(),
+    ) {
+        (Some(installed), Some(latest)) => Some(format!("{installed} -> {latest}")),
+        (None, Some(latest)) => Some(latest.to_owned()),
+        (Some(installed), None) => Some(format!("{installed} -> latest")),
+        (None, None) => Some("available".to_owned()),
+    }
 }
 
 /// The permissions as words, one per permission, or None when the package asks for none.
@@ -291,6 +322,7 @@ pub(super) mod tests {
             &kinds,
             &mut ExtensionIds::default(),
             &[],
+            &BTreeMap::new(),
         )
     }
 
