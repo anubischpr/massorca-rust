@@ -18,7 +18,8 @@
         "binary": "git",
         "verify": ["git", "--version"],
         "source": "https://git-scm.com/downloads",
-        "sourceChecked": "2026-11-25",
+        "sourceChecked": "2026-12-21",
+        "updateSource": { "kind": "github_release", "repo": "git-for-windows/git", "tagPrefix": "v" },
         "install": [
           { "os": "windows", "command": ["winget", "install", "--id", "Git.Git", "-e"] },
           { "os": "macos", "command": ["brew", "install", "git"] },

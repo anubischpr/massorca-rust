@@ -149,7 +149,10 @@ fn a_successful_installer_is_recorded() {
     s.install(&source, true).expect("installs");
     assert_eq!(
         s.host.runs(),
-        vec![vec!["npm", "install", "-g", "@openai/codex"]]
+        vec![
+            vec!["npm", "install", "-g", "@openai/codex"],
+            vec!["codex", "--version"],
+        ]
     );
     let lock = s.lock_json().expect("lockfile");
     let cli = &lock["packages"][0]["cli"][0];
@@ -231,8 +234,7 @@ fn no_command_for_this_os_registers_without_running() {
 }
 
 #[test]
-fn without_a_verify_command_an_installer_that_leaves_the_binary_registers() {
-    // Codex documents no verify command, so the binary resolving is the only check.
+fn codex_install_runs_its_verify_command_and_registers() {
     let s = setup(FakeHost::new());
     s.install(&Source::Catalogue("massorca.codex".to_owned()), true)
         .expect("installs");
@@ -240,14 +242,14 @@ fn without_a_verify_command_an_installer_that_leaves_the_binary_registers() {
         s.host
             .runs()
             .iter()
-            .all(|argv| argv.get(1).map(String::as_str) != Some("--version")),
-        "no verify command runs"
+            .any(|argv| argv == &vec!["codex", "--version"]),
+        "verify command runs"
     );
     assert!(s.lock_json().is_some());
 }
 
 #[test]
-fn without_a_verify_command_an_installer_that_leaves_no_binary_fails_and_installs_nothing() {
+fn an_installer_that_leaves_no_binary_fails_and_installs_nothing() {
     let s = setup(FakeHost::new().without_binary());
     let error = s
         .install(&Source::Catalogue("massorca.codex".to_owned()), true)
@@ -265,6 +267,10 @@ fn a_package_from_outside_the_catalogue_cannot_declare_a_vendor_command() {
             serde_json::json!([{ "os": "linux", "command": ["npm", "install", "-g", "kit"] }]),
         ),
         ("verify", serde_json::json!(["kit", "--version"])),
+        (
+            "updateSource",
+            serde_json::json!({ "kind": "npm", "package": "kit" }),
+        ),
         (
             "uninstall",
             serde_json::json!([{ "os": "linux", "command": ["npm", "uninstall", "-g", "kit"] }]),

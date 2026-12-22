@@ -18,7 +18,8 @@
         "binary": "node",
         "verify": ["node", "--version"],
         "source": "https://nodejs.org/en/download",
-        "sourceChecked": "2026-11-25",
+        "sourceChecked": "2026-12-21",
+        "updateSource": { "kind": "node_lts" },
         "install": [
           { "os": "windows", "command": ["winget", "install", "--id", "OpenJS.NodeJS.LTS", "-e"] },
           { "os": "macos", "command": ["brew", "install", "node"] },
