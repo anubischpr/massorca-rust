@@ -25,7 +25,7 @@ use massorca_protocol::methods::chat::{
     ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
 use massorca_protocol::methods::orchestration::{
-    DispatchStatus, OrchestrationRole, PauseReason, RunPhase,
+    DispatchStatus, GateStatus, GateType, OrchestrationRole, PauseReason, RunPhase,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
@@ -56,7 +56,7 @@ use massorca_ui::components::transcript::{
 use massorca_ui::components::work_panel_tabs::WorkTabKind;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, RADIUS_2XL, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_TITLE_SM,
+    TYPE_BODY_STRONG, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled};
 
@@ -250,6 +250,19 @@ pub(super) struct SessionTeamworkLink {
     pub(super) pending_gates: usize,
 }
 
+/// Actionable inline pending Decision Gate rendered above the composer for the session's
+/// prioritized Teamwork Run.
+pub(super) struct SessionTeamworkGate {
+    pub(super) workspace_id: String,
+    pub(super) run_id: String,
+    pub(super) gate_id: String,
+    pub(super) gate_type: GateType,
+    pub(super) title: String,
+    pub(super) body_preview: String,
+    pub(super) options: Vec<String>,
+    pub(super) busy: bool,
+}
+
 pub(super) fn teamwork_strip_status(
     snapshot: &TeamworkSnapshot,
 ) -> (GlyphState, String, BadgeTone) {
@@ -337,6 +350,7 @@ pub(super) struct SessionFrame {
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
     pub teamwork_link: Option<SessionTeamworkLink>,
+    pub teamwork_pending_gates: Vec<SessionTeamworkGate>,
     /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
     pub task_list: Option<TaskListData>,
     /// The agent is at work: a task in progress turns a spinner in the task list.
@@ -412,6 +426,168 @@ struct SessionPageView {
 pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
     install_frame_interval_log(cx);
     SessionPageView { frame }.into_any_element()
+}
+
+fn session_teamwork_gate_callout(
+    gate: SessionTeamworkGate,
+    shell: WeakEntity<Shell>,
+    cx: &App,
+) -> AnyElement {
+    let p = cx.theme().palette;
+    let gate_id = gate.gate_id;
+    let run_id = gate.run_id;
+    let workspace_id = gate.workspace_id;
+    let busy = gate.busy;
+    let badge_label = super::work_panel_teamwork::gate_type_label(gate.gate_type);
+
+    let mut actions = div().flex().flex_wrap().items_center().gap(px(SPACE_2));
+
+    if gate.gate_type == GateType::Ask {
+        for (idx, option) in gate.options.into_iter().enumerate() {
+            let sh = shell.clone();
+            let rid = run_id.clone();
+            let gid = gate_id.clone();
+            let opt = option.clone();
+            actions = actions.child(
+                Button::new(format!("session-tw-gate-{gate_id}-opt-{idx}"), option)
+                    .size(ButtonSize::Compact)
+                    .variant(if idx == 0 {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .disabled(busy)
+                    .on_click(move |window, cx| {
+                        let _ = sh.update(cx, |s, cx| {
+                            s.teamwork_resolve_gate(
+                                &rid,
+                                &gid,
+                                GateStatus::Resolved,
+                                Some(opt.clone()),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+    } else {
+        let sh_app = shell.clone();
+        let rid_app = run_id.clone();
+        let gid_app = gate_id.clone();
+        actions = actions.child(
+            Button::new(format!("session-tw-gate-{gate_id}-approve"), "Approve")
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::Primary)
+                .disabled(busy)
+                .on_click(move |window, cx| {
+                    let _ = sh_app.update(cx, |s, cx| {
+                        s.teamwork_resolve_gate(
+                            &rid_app,
+                            &gid_app,
+                            GateStatus::Approved,
+                            Some("approved".to_owned()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        );
+
+        let sh_rej = shell.clone();
+        let rid_rej = run_id.clone();
+        let gid_rej = gate_id.clone();
+        actions = actions.child(
+            Button::new(format!("session-tw-gate-{gate_id}-reject"), "Reject")
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::DangerGhost)
+                .disabled(busy)
+                .on_click(move |window, cx| {
+                    let _ = sh_rej.update(cx, |s, cx| {
+                        s.teamwork_resolve_gate(
+                            &rid_rej,
+                            &gid_rej,
+                            GateStatus::Rejected,
+                            Some("rejected".to_owned()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        );
+    }
+
+    let sh_review = shell;
+    let rid_review = run_id;
+    let ws_review = workspace_id;
+    actions = actions.child(
+        Button::new(
+            format!("session-tw-gate-{gate_id}-review"),
+            "Review in Work panel",
+        )
+        .size(ButtonSize::Compact)
+        .variant(ButtonVariant::Ghost)
+        .on_click(move |_, cx| {
+            let _ = sh_review.update(cx, |s, cx| {
+                s.open_teamwork_work_panel(&ws_review, &rid_review, cx);
+            });
+        }),
+    );
+
+    let selector_gid = gate_id.clone();
+    let card = div()
+        .id(SharedString::from(format!(
+            "session-tw-gate-card-{gate_id}"
+        )))
+        .debug_selector(move || format!("session-teamwork-gate-{selector_gid}"))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .rounded(px(RADIUS_2XL))
+        .border_1()
+        .border_color(p.status.warning_border)
+        .bg(p.status.warning_bg)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .min_w_0()
+                .child(Badge::tag(badge_label).tone(BadgeTone::Warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child(gate.title),
+                ),
+        )
+        .when(!gate.body_preview.is_empty(), |card| {
+            card.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(gate.body_preview),
+            )
+        })
+        .child(actions);
+
+    div()
+        .flex_none()
+        .px(px(SPACE_4))
+        .pb(px(SPACE_2))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(LAYOUT_CONVERSATION_READING))
+                .mx_auto()
+                .child(card),
+        )
+        .into_any_element()
 }
 
 fn session_work_strip(
@@ -752,6 +928,12 @@ impl RenderOnce for SessionPageView {
                     },
                 ))
             })
+            .children(
+                frame
+                    .teamwork_pending_gates
+                    .into_iter()
+                    .map(|gate| session_teamwork_gate_callout(gate, context_shell.clone(), cx)),
+            )
             .when(!frame.terminal_arm, |page| {
                 let task_list_banner = frame.task_list.map(|list| {
                     let task_list_id = format!("session-composer-task-list-{}", frame.session);
@@ -919,6 +1101,7 @@ impl Shell {
             teamwork_snapshot,
             swarm_link,
             teamwork_link,
+            teamwork_pending_gates,
             workspace_path,
         ) = {
             let state = self.store.read(cx).state();
@@ -941,10 +1124,7 @@ impl Shell {
                 let run = &snapshot.run;
                 let (status, status_label, status_tone) = teamwork_strip_status(snapshot);
                 SessionTeamworkLink {
-                    workspace_id: run
-                        .base_workspace_id
-                        .clone()
-                        .unwrap_or_else(|| session.workspace_id.clone()),
+                    workspace_id: session.workspace_id.clone(),
                     run_id: run.id.clone(),
                     title: run.title.clone(),
                     status,
@@ -953,6 +1133,26 @@ impl Shell {
                     pending_gates: snapshot.pending_gates_count(),
                 }
             });
+            let teamwork_pending_gates = teamwork_snapshot
+                .as_ref()
+                .map(|snapshot| {
+                    let busy = self.work_panel_teamwork.is_busy(&snapshot.run.id);
+                    snapshot
+                        .pending_gates()
+                        .into_iter()
+                        .map(|gate| SessionTeamworkGate {
+                            workspace_id: session.workspace_id.clone(),
+                            run_id: snapshot.run.id.clone(),
+                            gate_id: gate.id.clone(),
+                            gate_type: gate.gate_type,
+                            title: gate.title.clone(),
+                            body_preview: clamp_preview(&gate.body, 2, 180),
+                            options: gate.options.clone(),
+                            busy,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let swarm_link = swarm_snapshot.as_ref().map(|snap| {
                 let (status_label, status_tone) = match snap.mission.status {
                     WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
@@ -978,6 +1178,7 @@ impl Shell {
                 teamwork_snapshot,
                 swarm_link,
                 teamwork_link,
+                teamwork_pending_gates,
                 workspace_path,
             )
         };
@@ -1218,6 +1419,7 @@ impl Shell {
             transcript,
             swarm_link,
             teamwork_link,
+            teamwork_pending_gates,
             task_list,
             working: session_working,
             agent_descriptions: kinds

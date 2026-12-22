@@ -132,6 +132,8 @@ impl TeamworkPanelTab {
 pub(super) struct WorkPanelTeamworkState {
     active_tab: BTreeMap<String, TeamworkPanelTab>,
     dismissed_runs: BTreeSet<String>,
+    auto_opened_runs: BTreeSet<String>,
+    auto_opened_gates: BTreeSet<String>,
     selected_artifact: BTreeMap<String, String>,
     artifact_raw_mode: BTreeSet<String>,
     inspecting_dispatch: BTreeMap<String, String>,
@@ -148,6 +150,10 @@ pub(super) struct WorkPanelTeamworkState {
 }
 
 impl WorkPanelTeamworkState {
+    pub(super) fn is_busy(&self, run_id: &str) -> bool {
+        self.busy_runs.contains(run_id)
+    }
+
     pub(super) fn tab_for(&self, run_id: &str) -> TeamworkPanelTab {
         self.active_tab.get(run_id).copied().unwrap_or_default()
     }
@@ -308,10 +314,12 @@ impl Shell {
         workspace: &str,
     ) -> Vec<TeamworkTab> {
         let active_session_id = self.model.snapshot().active_session.as_deref();
+        let selected_run_id = self.side_questions.selection.selected_teamwork(workspace);
         workspace_teamwork_tabs(
             state,
             workspace,
             active_session_id,
+            selected_run_id,
             &self.work_panel_teamwork.dismissed_runs,
         )
     }
@@ -348,6 +356,12 @@ impl Shell {
         self.work_panel_teamwork
             .dismissed_runs
             .retain(|id| run_set.contains(id));
+        self.work_panel_teamwork
+            .auto_opened_runs
+            .retain(|id| run_set.contains(id));
+        self.work_panel_teamwork
+            .auto_opened_gates
+            .retain(|id| gate_set.contains(id));
         self.work_panel_teamwork
             .goal_heights
             .retain(|id, _| run_set.contains(id));
@@ -399,8 +413,98 @@ impl Shell {
         cx.notify();
     }
 
+    /// Synchronizes Teamwork Run state for the active session: prunes stale tracking IDs and
+    /// auto-opens `Region::WorkPanel` once per newly active Teamwork Run or newly pending
+    /// Decision Gate without fighting a user who later collapses the Work Panel.
+    pub(super) fn sync_workspace_teamwork(&mut self, cx: &mut Context<Self>) {
+        let active_session_id = self.model.snapshot().active_session.clone();
+        let (run_set, gate_set, target) = {
+            let state = self.store.read(cx).state();
+            let runs: BTreeSet<String> = state.teamwork_runs.keys().cloned().collect();
+            let gates: BTreeSet<String> = state
+                .teamwork_runs
+                .values()
+                .flat_map(|snap| snap.gates.iter())
+                .filter(|gate| gate.status == GateStatus::Pending)
+                .map(|gate| gate.id.clone())
+                .collect();
+            let target = active_session_id
+                .as_deref()
+                .and_then(|sid| state.newest_teamwork_for_session(sid))
+                .map(|snapshot| {
+                    let pending_gate_ids: Vec<String> = snapshot
+                        .pending_gates()
+                        .into_iter()
+                        .map(|gate| gate.id.clone())
+                        .collect();
+                    (
+                        snapshot.run.id.clone(),
+                        snapshot.run.base_workspace_id.clone(),
+                        snapshot.is_active(),
+                        pending_gate_ids,
+                    )
+                });
+            (runs, gates, target)
+        };
+
+        self.work_panel_teamwork
+            .dismissed_runs
+            .retain(|id| run_set.contains(id));
+        self.work_panel_teamwork
+            .auto_opened_runs
+            .retain(|id| run_set.contains(id));
+        self.work_panel_teamwork
+            .auto_opened_gates
+            .retain(|id| gate_set.contains(id));
+
+        let Some((run_id, base_workspace_id, is_active, pending_gate_ids)) = target else {
+            return;
+        };
+
+        let new_active_run =
+            is_active && !self.work_panel_teamwork.auto_opened_runs.contains(&run_id);
+        let new_pending_gate = pending_gate_ids
+            .iter()
+            .any(|gid| !self.work_panel_teamwork.auto_opened_gates.contains(gid));
+
+        if !new_active_run && !new_pending_gate {
+            return;
+        }
+
+        if is_active {
+            self.work_panel_teamwork
+                .auto_opened_runs
+                .insert(run_id.clone());
+        }
+        let has_pending_gates = !pending_gate_ids.is_empty();
+        for gate_id in pending_gate_ids {
+            self.work_panel_teamwork.auto_opened_gates.insert(gate_id);
+        }
+
+        self.work_panel_teamwork.dismissed_runs.remove(&run_id);
+        if let Some(current) = self.model.current_workspace().map(str::to_owned) {
+            self.browser.selected_by_workspace.remove(&current);
+            self.side_questions
+                .selection
+                .select_teamwork(&current, &run_id);
+        }
+        if let Some(base_ws) = base_workspace_id.as_deref() {
+            self.browser.selected_by_workspace.remove(base_ws);
+            self.side_questions
+                .selection
+                .select_teamwork(base_ws, &run_id);
+        }
+        if has_pending_gates {
+            self.work_panel_teamwork
+                .set_tab(&run_id, TeamworkPanelTab::Overview);
+        }
+        self.model.show_region(Region::WorkPanel);
+        self.prepare_teamwork_inputs(cx);
+        cx.notify();
+    }
+
     /// Opens `Region::WorkPanel` and selects `run_id`'s Teamwork tab for the active session's
-    /// workspace (or `workspace_id` when no different current workspace is active).
+    /// workspace and `workspace_id` (un-dismissing the tab if it was previously closed).
     pub(super) fn open_teamwork_work_panel(
         &mut self,
         workspace_id: &str,
@@ -408,18 +512,46 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.work_panel_teamwork.dismissed_runs.remove(run_id);
+        let (has_pending_gates, base_workspace_id) = {
+            let state = self.store.read(cx).state();
+            state
+                .teamwork_run(run_id)
+                .map(|snap| {
+                    (
+                        snap.pending_gates_count() > 0,
+                        snap.run.base_workspace_id.clone(),
+                    )
+                })
+                .unwrap_or((false, None))
+        };
+        if has_pending_gates {
+            self.work_panel_teamwork
+                .set_tab(run_id, TeamworkPanelTab::Overview);
+        }
         let current_workspace = self.model.current_workspace().map(str::to_owned);
-        if let Some(current) = current_workspace.as_deref()
-            && current != workspace_id
-        {
+        if let Some(current) = current_workspace.as_deref() {
+            self.browser.selected_by_workspace.remove(current);
             self.side_questions
                 .selection
                 .select_teamwork(current, run_id);
         }
-        self.side_questions
-            .selection
-            .select_teamwork(workspace_id, run_id);
+        if current_workspace.as_deref() != Some(workspace_id) {
+            self.browser.selected_by_workspace.remove(workspace_id);
+            self.side_questions
+                .selection
+                .select_teamwork(workspace_id, run_id);
+        }
+        if let Some(base_ws) = base_workspace_id.as_deref()
+            && base_ws != workspace_id
+            && current_workspace.as_deref() != Some(base_ws)
+        {
+            self.browser.selected_by_workspace.remove(base_ws);
+            self.side_questions
+                .selection
+                .select_teamwork(base_ws, run_id);
+        }
         self.model.show_region(Region::WorkPanel);
+        self.prepare_teamwork_inputs(cx);
         cx.notify();
     }
 
@@ -526,7 +658,7 @@ impl Shell {
         .detach();
     }
 
-    fn teamwork_resolve_gate(
+    pub(super) fn teamwork_resolve_gate(
         &mut self,
         run_id: &str,
         gate_id: &str,
@@ -3624,7 +3756,7 @@ fn task_status_badge(status: RunTaskStatus) -> (&'static str, BadgeTone) {
     }
 }
 
-fn gate_type_label(kind: GateType) -> &'static str {
+pub(super) fn gate_type_label(kind: GateType) -> &'static str {
     match kind {
         GateType::PlanApproval => "Plan Approval",
         GateType::Escalation => "Escalation",
@@ -5394,6 +5526,109 @@ mod tests {
                     .work_panel_teamwork
                     .dismissed_runs
                     .contains("run-done")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn sync_workspace_teamwork_auto_opens_new_gated_run_over_stale_selection_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::shell::service_tests::rig;
+        use massorca_protocol::methods::orchestration::{GateStatus, GateType, RunGate};
+
+        let (rig, cx) = rig(cx, &[("p1", "Identia")]);
+        let session = crate::service::fixtures::agent("s1", "w1", 10);
+        rig.updates
+            .send(crate::service::StoreUpdate::AgentsResync(vec![session]))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        let mut run1 = sample_snapshot();
+        run1.run.id = "run-1".to_owned();
+        run1.run.base_workspace_id = Some("w1".to_owned());
+        run1.run.origin_session_id = Some("s1".to_owned());
+        run1.run.phase = Some(RunPhase::Completed);
+        run1.run.created_at_ms = 100;
+        run1.gates.clear();
+
+        rig.updates
+            .send(crate::service::StoreUpdate::TeamworkRunsResync(vec![
+                run1.clone(),
+            ]))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s1", cx);
+            shell.select_teamwork_tab("w1", "run-1", cx);
+            shell
+                .work_panel_teamwork
+                .set_tab("run-1", TeamworkPanelTab::Inbox);
+            shell.model.close_region(Region::WorkPanel);
+            assert_eq!(
+                shell.side_questions.selection.selected_teamwork("w1"),
+                Some("run-1")
+            );
+            assert!(!shell.model.region_visible(Region::WorkPanel));
+        });
+
+        let mut run2 = sample_snapshot();
+        run2.run.id = "run-2".to_owned();
+        run2.run.base_workspace_id = Some("w2".to_owned());
+        run2.run.origin_session_id = Some("s1".to_owned());
+        run2.run.phase = Some(RunPhase::AwaitingPlanApproval);
+        run2.run.created_at_ms = 200;
+        run2.gates = vec![RunGate {
+            id: "g-plan-2".to_owned(),
+            run_id: "run-2".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Approve Run #2 plan".to_owned(),
+            body: "Review milestones".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 201,
+            resolved_at_ms: None,
+        }];
+
+        rig.updates
+            .send(crate::service::StoreUpdate::TeamworkRunsResync(vec![
+                run1.clone(),
+                run2.clone(),
+            ]))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            assert!(
+                shell.model.region_visible(Region::WorkPanel),
+                "new active/gated Run #2 auto-opens WorkPanel"
+            );
+            assert_eq!(
+                shell.side_questions.selection.selected_teamwork("w1"),
+                Some("run-2"),
+                "overrides stale Run #1 selection on session workspace"
+            );
+            assert_eq!(
+                shell.side_questions.selection.selected_teamwork("w2"),
+                Some("run-2"),
+                "selects Run #2 on its base workspace as well"
+            );
+            assert_eq!(
+                shell.work_panel_teamwork.tab_for("run-2"),
+                TeamworkPanelTab::Overview
+            );
+
+            // User collapses WorkPanel; subsequent sync with same run/gate must not re-open it.
+            shell.model.close_region(Region::WorkPanel);
+            shell.sync_workspace_teamwork(cx);
+            assert!(
+                !shell.model.region_visible(Region::WorkPanel),
+                "auto-open must not fight a user who collapsed WorkPanel"
             );
         });
     }
