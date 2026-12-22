@@ -1572,11 +1572,23 @@ impl Render for Shell {
             for (session_id, call) in &self.session_calls {
                 if *call == session_view::SessionCall::Sending
                     && let Some(session) = state.agents.iter().find(|s| &s.id == session_id)
-                    && crate::model::agent_sessions::session_state(session)
-                        != crate::model::shell::AgentState::Running
+                    && !session.unlisted
+                    && !crate::model::agent_sessions::is_teamwork_dispatch_session(
+                        Some(&state.teamwork_runs),
+                        &session.id,
+                    )
                     && !crate::model::service_view::is_bot_teams_session(state, session)
                 {
-                    breakdown.workspaces_running = breakdown.workspaces_running.saturating_add(1);
+                    let resolved =
+                        crate::model::agent_sessions::resolved_session_state(state, session);
+                    if resolved == crate::model::shell::AgentState::Waiting {
+                        breakdown.workspaces_waiting =
+                            breakdown.workspaces_waiting.saturating_sub(1);
+                    }
+                    if resolved != crate::model::shell::AgentState::Running {
+                        breakdown.workspaces_running =
+                            breakdown.workspaces_running.saturating_add(1);
+                    }
                 }
             }
             breakdown
