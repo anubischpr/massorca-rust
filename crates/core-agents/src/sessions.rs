@@ -79,6 +79,7 @@ pub use chat::ChatOpened;
 use chat::{ChatLaunch, ChatRun, RunStart, Started};
 use delegation::DelegationView;
 use fork::ForkFrom;
+pub use queue::InternalWakeDelivery;
 
 pub use delegation::{
     DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
