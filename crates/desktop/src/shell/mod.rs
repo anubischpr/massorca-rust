@@ -635,6 +635,7 @@ impl Shell {
             }
             shell.follow_bot_skills(cx);
             shell.sync_workspace_swarms(cx);
+            shell.sync_workspace_teamwork(cx);
             if !store.read(cx).is_sample() {
                 let state = store.read(cx).state();
                 shell.marketplace.follow_agent_kinds(&state.agent_kinds);
@@ -1105,6 +1106,7 @@ impl Shell {
         self.mark_seen_sent.remove(id);
         self.mark_session_seen_if_unread(id, cx);
         self.sync_workspace_swarms(cx);
+        self.sync_workspace_teamwork(cx);
     }
 
     /// Tells the service that `id`'s latest unread waiting/done activity was seen, deduplicated by `at_ms`.

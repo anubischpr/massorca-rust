@@ -1962,17 +1962,40 @@ fn chat_teamwork_link_keeps_work_panel_closed_until_clicked_then_opens_teamwork_
 
     rig.updates
         .send(StoreUpdate::TeamworkRunsResync(vec![
-            other,
+            other.clone(),
             snapshot("new", "s1", 2),
             snapshot("old", "s1", 1),
         ]))
         .expect("session teamwork runs");
     cx.run_until_parked();
     draw(cx);
+    // A newly active Teamwork Run auto-opens the Work panel once on the newest run.
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.model().region_visible(Region::WorkPanel));
+        assert_eq!(
+            shell.side_questions.selection.selected_teamwork("w1"),
+            Some("new")
+        );
+    });
+    assert!(cx.debug_bounds("session-teamwork-link").is_some());
+
+    // Once the user closes the Work panel, subsequent resyncs do not fight them until clicked.
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.close_region(Region::WorkPanel);
+        cx.notify();
+    });
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![
+            other,
+            snapshot("new", "s1", 2),
+            snapshot("old", "s1", 1),
+        ]))
+        .expect("resync after user close");
+    cx.run_until_parked();
+    draw(cx);
     rig.shell.read_with(cx, |shell, _| {
         assert!(!shell.model().region_visible(Region::WorkPanel));
     });
-    assert!(cx.debug_bounds("session-teamwork-link").is_some());
 
     click(cx, "session-teamwork-link");
     cx.run_until_parked();
@@ -1985,6 +2008,323 @@ fn chat_teamwork_link_keeps_work_panel_closed_until_clicked_then_opens_teamwork_
         );
     });
     assert!(cx.debug_bounds("teamwork-run-view-new").is_some());
+}
+
+#[gpui::test]
+fn multi_run_teamwork_auto_opens_work_panel_and_renders_inline_gate_callout_actions(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::regions::Region;
+    use crate::service::{Command, TeamworkSnapshot};
+    use crate::shell::work_panel_teamwork::TeamworkPanelTab;
+    use massorca_protocol::methods::orchestration::{
+        GateStatus, GateType, OrchestrationMode, OrchestrationRun, RunGate, RunPhase,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+
+    let run1 = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-1".to_owned(),
+            title: "Run #1".to_owned(),
+            origin_session_id: Some("s1".to_owned()),
+            base_workspace_id: Some("w1".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Completed),
+            created_at_ms: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![run1.clone()]))
+        .expect("run 1");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.select_teamwork_tab("w1", "run-1", cx);
+        shell.model.close_region(Region::WorkPanel);
+        cx.notify();
+    });
+    draw(cx);
+
+    let run2 = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-2".to_owned(),
+            title: "Run #2".to_owned(),
+            origin_session_id: Some("s1".to_owned()),
+            base_workspace_id: Some("w2".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::AwaitingPlanApproval),
+            created_at_ms: 200,
+            ..Default::default()
+        },
+        gates: vec![RunGate {
+            id: "g-plan-2".to_owned(),
+            run_id: "run-2".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Approve Run #2 plan".to_owned(),
+            body: "Review milestone plan before execution.".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 201,
+            resolved_at_ms: None,
+        }],
+        ..Default::default()
+    };
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![run1, run2]))
+        .expect("run 2 with pending gate");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.model().region_visible(Region::WorkPanel));
+        assert_eq!(
+            shell.side_questions.selection.selected_teamwork("w1"),
+            Some("run-2"),
+            "overrides stale Run #1 selection in w1"
+        );
+        assert_eq!(
+            shell.work_panel_teamwork.tab_for("run-2"),
+            TeamworkPanelTab::Overview
+        );
+    });
+    assert!(cx.debug_bounds("teamwork-run-view-run-2").is_some());
+    assert!(cx.debug_bounds("session-teamwork-gate-g-plan-2").is_some());
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-plan-2-approve")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-plan-2-reject")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-plan-2-review")
+            .is_some()
+    );
+
+    // Review button re-opens WorkPanel if the user collapsed it.
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.close_region(Region::WorkPanel);
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "button:session-tw-gate-g-plan-2-review");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.model().region_visible(Region::WorkPanel));
+        assert_eq!(
+            shell.side_questions.selection.selected_teamwork("w1"),
+            Some("run-2")
+        );
+    });
+
+    // Clicking Approve sends ResolveGate(Approved) and busy state blocks duplicate submits.
+    while rig.script.next().is_some() {}
+    click(cx, "button:session-tw-gate-g-plan-2-approve");
+    draw(cx);
+    let approve_cmd = std::iter::from_fn(|| rig.script.next())
+        .find_map(|cmd| match cmd {
+            Command::Teamwork(tw) => Some(tw),
+            _ => None,
+        })
+        .expect("expected Teamwork ResolveGate(Approved) command");
+    let approve_debug = format!("{approve_cmd:?}");
+    assert!(
+        approve_debug.contains("ResolveGate")
+            && approve_debug.contains("g-plan-2")
+            && approve_debug.contains("Approved"),
+        "expected ResolveGate(Approved) for g-plan-2, got {approve_debug}"
+    );
+    click(cx, "button:session-tw-gate-g-plan-2-approve");
+    let duplicate =
+        std::iter::from_fn(|| rig.script.next()).any(|cmd| matches!(cmd, Command::Teamwork(_)));
+    assert!(
+        !duplicate,
+        "in-flight busy_runs must block duplicate Approve clicks"
+    );
+    drop(approve_cmd);
+    cx.run_until_parked();
+    draw(cx);
+
+    // Clicking Reject sends ResolveGate(Rejected).
+    click(cx, "button:session-tw-gate-g-plan-2-reject");
+    let reject_cmd = std::iter::from_fn(|| rig.script.next())
+        .find_map(|cmd| match cmd {
+            Command::Teamwork(tw) => Some(tw),
+            _ => None,
+        })
+        .expect("expected Teamwork ResolveGate(Rejected) command");
+    let reject_debug = format!("{reject_cmd:?}");
+    assert!(
+        reject_debug.contains("ResolveGate")
+            && reject_debug.contains("g-plan-2")
+            && reject_debug.contains("Rejected"),
+        "expected ResolveGate(Rejected) for g-plan-2, got {reject_debug}"
+    );
+}
+
+#[gpui::test]
+fn closing_completed_teamwork_tab_and_clicking_composer_pill_reopens_same_and_cross_workspace(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::regions::Region;
+    use crate::service::TeamworkSnapshot;
+    use massorca_protocol::methods::orchestration::{
+        OrchestrationMode, OrchestrationRun, RunPhase,
+    };
+
+    for (run_id, base_ws, view_selector) in [
+        ("run-same-ws", "w1", "teamwork-run-view-run-same-ws"),
+        ("run-cross-ws", "w2", "teamwork-run-view-run-cross-ws"),
+    ] {
+        let (rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+        let completed = TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: run_id.to_owned(),
+                title: format!("Completed {run_id}"),
+                origin_session_id: Some("s1".to_owned()),
+                base_workspace_id: Some(base_ws.to_owned()),
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Completed),
+                created_at_ms: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        rig.updates
+            .send(StoreUpdate::TeamworkRunsResync(vec![completed]))
+            .expect("completed run");
+        cx.run_until_parked();
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_teamwork_work_panel("w1", run_id, cx);
+        });
+        draw(cx);
+        assert!(cx.debug_bounds(view_selector).is_some());
+
+        // Close the completed Teamwork tab: Work Panel becomes empty.
+        rig.shell.update(cx, |shell, cx| {
+            shell.close_teamwork_tab(run_id, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds(view_selector).is_none(),
+            "closing completed Teamwork tab must leave Work Panel without the run view"
+        );
+
+        // Clicking the composer pill un-dismisses, restores, selects, and renders the run view.
+        click(cx, "session-teamwork-link");
+        cx.run_until_parked();
+        draw(cx);
+        rig.shell.read_with(cx, |shell, cx| {
+            assert!(shell.model().region_visible(Region::WorkPanel));
+            assert_eq!(
+                shell.side_questions.selection.selected_teamwork("w1"),
+                Some(run_id)
+            );
+            let tabs = shell.workspace_teamwork_tabs(shell.store.read(cx).state(), "w1");
+            assert!(tabs.iter().any(|tab| tab.run_id == run_id));
+        });
+        assert!(
+            cx.debug_bounds(view_selector).is_some(),
+            "clicking composer pill must render {view_selector} for base_workspace_id={base_ws}"
+        );
+    }
+}
+
+#[gpui::test]
+fn ask_gate_on_subsequent_teamwork_run_renders_inline_options_and_resolves_gate(
+    cx: &mut TestAppContext,
+) {
+    use crate::service::{Command, TeamworkSnapshot};
+    use massorca_protocol::methods::orchestration::{
+        GateStatus, GateType, OrchestrationMode, OrchestrationRun, RunGate, RunPhase,
+    };
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let run1 = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-1".to_owned(),
+            title: "Run #1".to_owned(),
+            origin_session_id: Some("s1".to_owned()),
+            base_workspace_id: Some("w1".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Completed),
+            created_at_ms: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run2 = TeamworkSnapshot {
+        run: OrchestrationRun {
+            id: "run-2".to_owned(),
+            title: "Run #2".to_owned(),
+            origin_session_id: Some("s1".to_owned()),
+            base_workspace_id: Some("w2".to_owned()),
+            mode: Some(OrchestrationMode::Teamwork),
+            phase: Some(RunPhase::Running),
+            created_at_ms: 200,
+            ..Default::default()
+        },
+        gates: vec![RunGate {
+            id: "g-ask-2".to_owned(),
+            run_id: "run-2".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::Ask,
+            title: "Choose deployment target".to_owned(),
+            body: "Which target should workers configure?".to_owned(),
+            options: vec!["Staging".to_owned(), "Production".to_owned()],
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 201,
+            resolved_at_ms: None,
+        }],
+        ..Default::default()
+    };
+    rig.updates
+        .send(StoreUpdate::TeamworkRunsResync(vec![run1, run2]))
+        .expect("runs with ask gate");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("session-teamwork-gate-g-ask-2").is_some());
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-ask-2-opt-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-ask-2-opt-1")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:session-tw-gate-g-ask-2-review")
+            .is_some()
+    );
+
+    while rig.script.next().is_some() {}
+    click(cx, "button:session-tw-gate-g-ask-2-opt-1");
+    let ask_cmd = std::iter::from_fn(|| rig.script.next())
+        .find_map(|cmd| match cmd {
+            Command::Teamwork(tw) => Some(tw),
+            _ => None,
+        })
+        .expect("expected Teamwork ResolveGate(Resolved, Production) command");
+    let debug = format!("{ask_cmd:?}");
+    assert!(
+        debug.contains("ResolveGate")
+            && debug.contains("g-ask-2")
+            && debug.contains("Resolved")
+            && debug.contains("Production"),
+        "expected ResolveGate(Resolved, Production) for g-ask-2, got {debug}"
+    );
 }
 
 #[gpui::test]

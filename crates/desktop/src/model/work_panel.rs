@@ -321,24 +321,38 @@ pub fn workspace_swarm_tabs(
 }
 
 /// Builds the [`TeamworkTab`] entries visible in `workspace`'s Work panel strip from
-/// `state.teamwork_runs`, matching either `base_workspace_id == Some(workspace)` or
-/// `origin_session_id == active_session_id`, excluding locally dismissed runs, and sorting
-/// active runs first.
+/// `state.teamwork_runs`, matching any of:
+/// - `base_workspace_id == Some(workspace)`,
+/// - `active_session_id` matching `origin_session_id` or an orchestrator dispatch of the run, or
+/// - `selected_run_id` matching the run's ID (explicitly selected tab override for `workspace`),
+///
+/// excluding locally dismissed runs, and sorting runs with pending gates first, then active runs,
+/// then newest `created_at_ms` first.
 pub fn workspace_teamwork_tabs(
     state: &StoreState,
     workspace: &str,
     active_session_id: Option<&str>,
+    selected_run_id: Option<&str>,
     dismissed_runs: &BTreeSet<String>,
 ) -> Vec<TeamworkTab> {
-    state
-        .teamwork_runs()
-        .into_iter()
+    let mut runs: Vec<&crate::service::TeamworkSnapshot> = state
+        .teamwork_runs
+        .values()
         .filter(|snapshot| {
             !dismissed_runs.contains(&snapshot.run.id)
                 && (snapshot.run.base_workspace_id.as_deref() == Some(workspace)
-                    || active_session_id
-                        .is_some_and(|sid| snapshot.run.origin_session_id.as_deref() == Some(sid)))
+                    || active_session_id.is_some_and(|sid| snapshot.belongs_to_session(sid))
+                    || selected_run_id == Some(snapshot.run.id.as_str()))
         })
+        .collect();
+    runs.sort_by(|a, b| {
+        (b.pending_gates_count() > 0)
+            .cmp(&(a.pending_gates_count() > 0))
+            .then_with(|| b.is_active().cmp(&a.is_active()))
+            .then_with(|| b.run.created_at_ms.cmp(&a.run.created_at_ms))
+            .then_with(|| a.run.id.cmp(&b.run.id))
+    });
+    runs.into_iter()
         .map(|snapshot| {
             let title = if snapshot.run.title.trim().is_empty() {
                 "Teamwork".to_owned()
@@ -1189,7 +1203,7 @@ mod tests {
 
         assert_eq!(state.pending_teamwork_gates_count(), 2);
 
-        let tabs = workspace_teamwork_tabs(&state, "w1", None, &BTreeSet::new());
+        let tabs = workspace_teamwork_tabs(&state, "w1", None, None, &BTreeSet::new());
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0].run_id, "r-active");
         assert!(tabs[0].active);
@@ -1199,12 +1213,29 @@ mod tests {
         assert!(!tabs[1].active);
 
         // When active_session_id matches origin_session_id, the run appears even if base_workspace_id differs.
-        let with_origin = workspace_teamwork_tabs(&state, "w1", Some("s-origin"), &BTreeSet::new());
+        let with_origin =
+            workspace_teamwork_tabs(&state, "w1", Some("s-origin"), None, &BTreeSet::new());
         assert_eq!(with_origin.len(), 3);
         assert!(with_origin.iter().any(|tab| tab.run_id == "r-other"));
 
+        // When selected_run_id names a run from another workspace, it still appears in w1's strip
+        // (unless dismissed) so reopening a closed cross-workspace tab from the composer pill works.
+        let with_selected =
+            workspace_teamwork_tabs(&state, "w1", None, Some("r-other"), &BTreeSet::new());
+        assert_eq!(with_selected.len(), 3);
+        assert!(with_selected.iter().any(|tab| tab.run_id == "r-other"));
+
+        // Pending gates & active runs sort ahead of completed runs, and newer created_at_ms ranks first.
+        let mut newer_run = make_snap("r-run2", "w2", RunPhase::AwaitingPlanApproval, true);
+        newer_run.run.origin_session_id = Some("s-origin".to_owned());
+        newer_run.run.created_at_ms = 500;
+        state.teamwork_runs.insert("r-run2".to_owned(), newer_run);
+        let sorted =
+            workspace_teamwork_tabs(&state, "w1", Some("s-origin"), None, &BTreeSet::new());
+        assert_eq!(sorted[0].run_id, "r-run2");
+
         let dismissed = BTreeSet::from(["r-active".to_owned()]);
-        let after = workspace_teamwork_tabs(&state, "w1", None, &dismissed);
+        let after = workspace_teamwork_tabs(&state, "w1", None, None, &dismissed);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].run_id, "r-empty");
     }
