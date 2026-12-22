@@ -99,6 +99,37 @@ impl Store {
         )?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
+
+    /// Marks unread inbox messages in `run_id` targeting `recipient_dispatch_id` (or the `session_id`
+    /// associated with that dispatch in `orchestration_dispatches`) as read. Returns how many rows were updated.
+    pub fn orchestration_ack_recipient_messages(
+        &self,
+        run_id: &str,
+        recipient_dispatch_id: &str,
+    ) -> Result<usize, StoreError> {
+        let now = crate::now_ms();
+        let acked = self.lock().execute(
+            "UPDATE orchestration_messages SET read_at = ?3 \
+             WHERE run_id = ?1 AND read_at IS NULL \
+               AND (recipient = ?2 OR recipient IN ( \
+                   SELECT session_id FROM orchestration_dispatches \
+                   WHERE run_id = ?1 AND id = ?2 AND session_id IS NOT NULL \
+               ))",
+            params![run_id, recipient_dispatch_id, now],
+        )?;
+        Ok(acked)
+    }
+
+    /// Marks every unread inbox message of `run_id` as read (for terminal Run cleanup).
+    /// Returns how many rows were updated.
+    pub fn orchestration_ack_all_run_messages(&self, run_id: &str) -> Result<usize, StoreError> {
+        let now = crate::now_ms();
+        let acked = self.lock().execute(
+            "UPDATE orchestration_messages SET read_at = ?2 WHERE run_id = ?1 AND read_at IS NULL",
+            params![run_id, now],
+        )?;
+        Ok(acked)
+    }
 }
 
 /// Inserts one message with an atomically allocated per-run `seq = COALESCE(MAX(seq), 0) + 1`.

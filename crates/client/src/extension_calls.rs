@@ -9,7 +9,8 @@ use massorca_protocol::methods::extensions::{
     ExtensionSettingsSetParams, ExtensionUpdateParams, GitCancelParams, GitCancelResult,
     GitInspectParams, GitInspectResult, GitInstallExtensionParams, GitInstallSkillsParams,
     GitInstallSkillsResult, ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled,
-    ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
+    ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated, ProgramUpdatesCheckParams,
+    ProgramUpdatesCheckResult,
 };
 
 use massorca_protocol::methods::extension_points::{self, ExtensionPointsList};
@@ -111,6 +112,20 @@ impl Client {
         self.call(extensions::PROGRAM_UPDATE, params).await
     }
 
+    /// `extensions.program_updates.check`: checks installed vs. latest versions of host programs and agent CLIs
+    /// (decision 0265).
+    pub async fn extension_program_updates_check(
+        &self,
+        params: &ProgramUpdatesCheckParams,
+    ) -> Result<ProgramUpdatesCheckResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::EXTENSIONS_PROGRAM_UPDATES),
+            capabilities::EXTENSIONS_PROGRAM_UPDATES,
+            extensions::PROGRAM_UPDATES_CHECK,
+        )?;
+        self.call(extensions::PROGRAM_UPDATES_CHECK, params).await
+    }
+
     /// `extensions.program_reinstall_review`: what reinstalling a host program would run (decision 0155). Changes nothing.
     pub async fn extension_program_reinstall_review(
         &self,
@@ -206,5 +221,35 @@ impl Client {
             staging_id: staging_id.to_owned(),
         };
         self.call(extensions::GIT_CANCEL, &params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_updates_check_requires_extensions_program_updates_capability() {
+        let refused = require_offered(
+            false,
+            capabilities::EXTENSIONS_PROGRAM_UPDATES,
+            extensions::PROGRAM_UPDATES_CHECK,
+        )
+        .expect_err("refused without capability");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, extensions::PROGRAM_UPDATES_CHECK);
+                assert_eq!(capability, capabilities::EXTENSIONS_PROGRAM_UPDATES);
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(
+            require_offered(
+                true,
+                capabilities::EXTENSIONS_PROGRAM_UPDATES,
+                extensions::PROGRAM_UPDATES_CHECK,
+            )
+            .is_ok()
+        );
     }
 }
