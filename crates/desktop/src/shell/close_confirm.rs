@@ -10,7 +10,7 @@ use massorca_ui::tokens::{SPACE_2, TYPE_BODY_SM};
 use massorca_ui::{ActiveTheme, TextStyled};
 
 use super::Shell;
-use crate::model::close_confirm::{CloseDecision, CloseTrigger, plan_close};
+use crate::model::close_confirm::{CloseDecision, CloseTrigger, plan_close_for_state};
 use crate::ui_state;
 
 /// Says what happens to the sessions when the window goes.
@@ -77,11 +77,11 @@ impl Shell {
         } else {
             CloseTrigger::WindowClose
         };
-        match plan_close(
+        match plan_close_for_state(
             ui_state::saved_close_to_tray(cx),
             crate::tray::is_installed(cx),
             trigger,
-            &self.store.read(cx).state().agents,
+            self.store.read(cx).state(),
         ) {
             CloseDecision::HideToTray => {
                 self.hide_browser_webviews_for_overlay();
@@ -133,12 +133,16 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use gpui::{TestAppContext, VisualContext};
-    use massorca_protocol::methods::agents::{Activity, AgentSession};
+    use massorca_protocol::methods::agents::{Activity, ActivityState, AgentSession, Outcome};
     use massorca_protocol::methods::config::ConfigValue;
+    use massorca_protocol::methods::orchestration::{
+        OrchestrationMode, OrchestrationRun, RunPhase,
+    };
     use serde_json::json;
 
-    use crate::service::StoreUpdate;
+    use crate::model::close_confirm::CloseRisk;
     use crate::service::fixtures::agent;
+    use crate::service::{StoreUpdate, TeamworkSnapshot};
     use crate::shell::service_tests::{click, draw, rig};
     use crate::tray;
     use crate::ui_state;
@@ -261,5 +265,76 @@ mod tests {
 
         assert!(!cx.windows().contains(&window));
         assert!(tray_handle.snapshot().removed);
+    }
+
+    #[gpui::test]
+    fn window_may_close_confirms_when_orchestrator_turn_done_but_teamwork_run_active(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut orch = agent("s-orch", "w1", 10);
+        orch.activity = Some(Activity {
+            state: ActivityState::Done,
+            outcome: Some(Outcome::Success),
+            at_ms: 5,
+            ..crate::service::fixtures::base_activity()
+        });
+        let mut run = TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                origin_session_id: Some("s-orch".to_owned()),
+                title: "Active Run".to_owned(),
+                base_workspace_id: Some("w1".to_owned()),
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Running),
+                created_at_ms: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![orch]))
+            .expect("store listens");
+        rig.updates
+            .send(StoreUpdate::TeamworkRunsResync(vec![run.clone()]))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        let may_close = rig
+            .shell
+            .update_in(cx, |shell, window, cx| shell.window_may_close(window, cx));
+        assert!(
+            !may_close,
+            "active Teamwork run should block immediate close"
+        );
+        assert_eq!(
+            rig.shell.read_with(cx, |shell, _| shell.close_confirm),
+            Some(CloseRisk {
+                running_sessions: 1
+            })
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("dialog-panel").is_some());
+
+        // Once the Teamwork run finishes, closing is allowed again.
+        rig.shell.update(cx, |shell, cx| shell.cancel_close(cx));
+        run.run.phase = Some(RunPhase::Completed);
+        rig.updates
+            .send(StoreUpdate::TeamworkRunsResync(vec![run]))
+            .expect("store listens");
+        cx.run_until_parked();
+
+        let may_close_after = rig
+            .shell
+            .update_in(cx, |shell, window, cx| shell.window_may_close(window, cx));
+        assert!(
+            may_close_after,
+            "completed Teamwork run should allow closing"
+        );
+        assert_eq!(
+            rig.shell.read_with(cx, |shell, _| shell.close_confirm),
+            None
+        );
     }
 }
