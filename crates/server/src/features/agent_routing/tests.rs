@@ -8,9 +8,11 @@ use massorca_protocol::methods::usage::{
 };
 
 use super::{
-    BotCandidate, KEPT_MS, KindCandidate, STALE_FALLBACK_UTILIZATION_PCT, TaskLevel, TaskProfile,
-    TaskTier, decide_for_bots, decide_for_kinds, decide_for_kinds_with_loads,
-    decide_for_kinds_with_profile, select_model_and_effort, select_teamwork_model_and_effort,
+    BATCH_LOAD_PENALTY_PCT, BotCandidate, KEPT_MS, KindCandidate, MAX_RUN_HISTORY_PENALTY_PCT,
+    RUN_HISTORY_PENALTY_PCT, STALE_FALLBACK_UTILIZATION_PCT, TaskLevel, TaskProfile, TaskTier,
+    TeamworkBalance, decide_for_bots, decide_for_kinds, decide_for_kinds_with_balance,
+    decide_for_kinds_with_loads, decide_for_kinds_with_profile, decision_note,
+    select_model_and_effort, select_teamwork_model_and_effort, teamwork_rotation_seed,
 };
 
 const NOW: i64 = 1_000_000_000;
@@ -1455,4 +1457,376 @@ fn teamwork_kind_reservation_distributes_concurrent_dispatches_across_frontier_k
         3,
         "concurrent teamwork reservations must distribute across all 3 equal-usage Frontier kinds: {picked:?}"
     );
+}
+
+#[test]
+fn sw02_three_way_wave_spreads_across_all_three_frontier_kinds_instead_of_piling_on_antigravity() {
+    // Reproduces Obs 4: claude 1% weekly (resets in 6.5d), codex 0% weekly (resets in 6.5d),
+    // antigravity 20% 5h (resets in 10m -> favorable -5% reset horizon). Parent kind is antigravity.
+    let mut claude_w = win(WindowKind::Weekly, 1.0);
+    claude_w.resets_at_ms = Some(NOW + 6 * 24 * 60 * 60 * 1000);
+    let mut codex_w = win(WindowKind::Weekly, 0.0);
+    codex_w.resets_at_ms = Some(NOW + 6 * 24 * 60 * 60 * 1000);
+    let mut agy_w = win(WindowKind::Session, 20.0);
+    agy_w.resets_at_ms = Some(NOW + 10 * 60 * 1000);
+
+    let snapshots = vec![
+        usage_ok("antigravity", HOST_ACCOUNT, vec![agy_w]),
+        usage_ok("claude", "a1", vec![claude_w]),
+        usage_ok("codex", "a2", vec![codex_w]),
+    ];
+    let candidates = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+    ];
+
+    let mut active_loads: HashMap<String, usize> = HashMap::new();
+    let mut run_history: HashMap<String, usize> = HashMap::new();
+    let mut picked = Vec::new();
+    let mut notes = Vec::new();
+
+    for idx in 0..3 {
+        let balance = TeamworkBalance {
+            max_parallel: 3,
+            run_history: run_history.clone(),
+            rotation_seed: teamwork_rotation_seed("run-obs4", idx),
+            ignored_session_ids: std::collections::HashSet::new(),
+        };
+        let (winner, decision) = decide_for_kinds_with_balance(
+            &candidates,
+            "antigravity",
+            "antigravity",
+            &snapshots,
+            NOW,
+            &active_loads,
+            Some((TaskTier::Balanced, false)),
+            Some(&balance),
+        )
+        .expect("balanced route");
+        notes.push(decision_note(&decision));
+        picked.push(winner.kind.clone());
+        *active_loads.entry(winner.kind.clone()).or_insert(0) += 1;
+        *run_history.entry(winner.kind).or_insert(0) += 1;
+    }
+
+    assert_eq!(picked, vec!["codex", "claude", "antigravity"]);
+    assert!(
+        notes
+            .iter()
+            .all(|n| n.contains("cap=1/kind") && n.contains("pressure=")),
+        "decision notes must expose structured SW-02 balance metadata: {notes:?}"
+    );
+    const {
+        assert!(
+            BATCH_LOAD_PENALTY_PCT > 10.0,
+            "BATCH_LOAD_PENALTY_PCT must cleanly dominate RESET_HORIZON_WEIGHT_PCT"
+        );
+    }
+}
+
+#[test]
+fn sw02_per_kind_cap_enforces_wave_spread_and_overflows_gracefully_on_quota_exhaustion() {
+    let candidates = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+        kind_cand("gentle-shell", None),
+    ];
+
+    // (1) Cap enforcement even when third Frontier kind has much higher utilization (80% < 90%):
+    // max_parallel=3 with 3 eligible Frontier kinds -> cap = ceil(3/3) = 1.
+    let snapshots_all_eligible = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 80.0)],
+        ),
+        usage_ok("claude", "a1", vec![win(WindowKind::Session, 1.0)]),
+        usage_ok("codex", "a2", vec![win(WindowKind::Session, 0.0)]),
+    ];
+    let mut loads = HashMap::from([("codex".to_owned(), 1), ("claude".to_owned(), 1)]);
+    let balance = TeamworkBalance {
+        max_parallel: 3,
+        run_history: loads.clone(),
+        rotation_seed: teamwork_rotation_seed("run-cap", 2),
+        ignored_session_ids: std::collections::HashSet::new(),
+    };
+    let (third, third_decision) = decide_for_kinds_with_balance(
+        &candidates,
+        "antigravity",
+        "claude",
+        &snapshots_all_eligible,
+        NOW,
+        &loads,
+        Some((TaskTier::Heavy, false)),
+        Some(&balance),
+    )
+    .expect("third slot enforces per-kind cap");
+    assert_eq!(third.kind, "antigravity");
+    assert!(third_decision.reason.contains("cap=1/kind"));
+
+    // (2) When ALL 3 eligible Frontier kinds are already at cap=1 (overflow 4th concurrent task),
+    // cap lifts gracefully and picks the lowest-pressure Frontier kind (never dumping Heavy write
+    // onto Secondary gentle-shell).
+    loads.insert("antigravity".to_owned(), 1);
+    let overflow_balance = TeamworkBalance {
+        max_parallel: 3,
+        run_history: loads.clone(),
+        rotation_seed: teamwork_rotation_seed("run-cap", 3),
+        ignored_session_ids: std::collections::HashSet::new(),
+    };
+    let (fourth, fourth_decision) = decide_for_kinds_with_balance(
+        &candidates,
+        "antigravity",
+        "claude",
+        &snapshots_all_eligible,
+        NOW,
+        &loads,
+        Some((TaskTier::Heavy, false)),
+        Some(&overflow_balance),
+    )
+    .expect("fourth slot overflows gracefully across Frontier kinds");
+    assert_eq!(fourth.kind, "codex");
+    assert!(fourth_decision.reason.contains("cap=1/kind overflow"));
+
+    // (3) When claude hits >= 90% quota cutoff, eligible_frontier_kinds drops to 2, so
+    // cap = ceil(3/2) = 2 and the 3-way wave overflows gracefully across codex and antigravity.
+    let snapshots_claude_exhausted = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 20.0)],
+        ),
+        usage_ok("claude", "a1", vec![win(WindowKind::Session, 95.0)]),
+        usage_ok("codex", "a2", vec![win(WindowKind::Session, 0.0)]),
+    ];
+    let mut wave_loads: HashMap<String, usize> = HashMap::new();
+    let mut wave_hist: HashMap<String, usize> = HashMap::new();
+    let mut wave_picks = Vec::new();
+    for idx in 0..3 {
+        let b = TeamworkBalance {
+            max_parallel: 3,
+            run_history: wave_hist.clone(),
+            rotation_seed: teamwork_rotation_seed("run-exhausted", idx),
+            ignored_session_ids: std::collections::HashSet::new(),
+        };
+        let (w, d) = decide_for_kinds_with_balance(
+            &candidates,
+            "antigravity",
+            "claude",
+            &snapshots_claude_exhausted,
+            NOW,
+            &wave_loads,
+            Some((TaskTier::Balanced, false)),
+            Some(&b),
+        )
+        .expect("quota-exhausted overflow");
+        assert!(
+            d.reason.contains("cap=2/kind"),
+            "expected cap=2/kind: {}",
+            d.reason
+        );
+        wave_picks.push(w.kind.clone());
+        *wave_loads.entry(w.kind.clone()).or_insert(0) += 1;
+        *wave_hist.entry(w.kind).or_insert(0) += 1;
+    }
+    assert_eq!(wave_picks, vec!["codex", "antigravity", "codex"]);
+}
+
+#[test]
+fn sw02_sequential_waves_and_auditors_rotate_fairly_via_run_history_without_parent_or_alpha_bias() {
+    // Even with opposite reset horizons (-5% on antigravity, 0% on claude, +5% on codex) AND
+    // parent_kind="antigravity" + alphabetical first="antigravity", sequential dispatches with
+    // live_load=0 must rotate across all 3 Frontier kinds instead of snapping back to antigravity.
+    let mut agy_w = win(WindowKind::Session, 20.0);
+    agy_w.resets_at_ms = Some(NOW + 10 * 60 * 1000); // -5% reset adj
+    let mut claude_w = win(WindowKind::Session, 20.0);
+    claude_w.resets_at_ms = Some(NOW + 150 * 60 * 1000); // ~0% reset adj
+    let mut codex_w = win(WindowKind::Session, 20.0);
+    codex_w.resets_at_ms = Some(NOW + 295 * 60 * 1000); // ~+5% reset adj
+
+    let snapshots = vec![
+        usage_ok("antigravity", HOST_ACCOUNT, vec![agy_w]),
+        usage_ok("claude", "a1", vec![claude_w]),
+        usage_ok("codex", "a2", vec![codex_w]),
+    ];
+    let candidates = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+    ];
+
+    let empty_loads = HashMap::new();
+    let mut run_history: HashMap<String, usize> = HashMap::new();
+    let mut seq_picks = Vec::new();
+    for idx in 0..6 {
+        let balance = TeamworkBalance {
+            max_parallel: 3,
+            run_history: run_history.clone(),
+            rotation_seed: teamwork_rotation_seed("run-auditors", idx),
+            ignored_session_ids: std::collections::HashSet::new(),
+        };
+        let (winner, _) = decide_for_kinds_with_balance(
+            &candidates,
+            "antigravity",
+            "antigravity",
+            &snapshots,
+            NOW,
+            &empty_loads,
+            Some((TaskTier::Balanced, true)),
+            Some(&balance),
+        )
+        .expect("sequential auditor routed");
+        seq_picks.push(winner.kind.clone());
+        *run_history.entry(winner.kind).or_insert(0) += 1;
+    }
+
+    assert_eq!(run_history.get("antigravity"), Some(&2), "{seq_picks:?}");
+    assert_eq!(run_history.get("claude"), Some(&2), "{seq_picks:?}");
+    assert_eq!(run_history.get("codex"), Some(&2), "{seq_picks:?}");
+
+    // Pure tie-break order in balanced mode:
+    // 1. Lowest run_history breaks equal effective_pressure ties.
+    let tie_hist_snapshots = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 20.0)],
+        ),
+        usage_ok(
+            "claude",
+            "a1",
+            vec![win(WindowKind::Session, 20.0 + RUN_HISTORY_PENALTY_PCT)],
+        ),
+    ];
+    let two_cands = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("claude", Some("a1")),
+    ];
+    let hist_tie_balance = TeamworkBalance {
+        max_parallel: 2,
+        run_history: HashMap::from([("antigravity".to_owned(), 1), ("claude".to_owned(), 0)]),
+        rotation_seed: 0,
+        ignored_session_ids: std::collections::HashSet::new(),
+    };
+    let (hist_winner, hist_dec) = decide_for_kinds_with_balance(
+        &two_cands,
+        "antigravity",
+        "antigravity",
+        &tie_hist_snapshots,
+        NOW,
+        &empty_loads,
+        Some((TaskTier::Balanced, false)),
+        Some(&hist_tie_balance),
+    )
+    .expect("run_history tie-break");
+    assert_eq!(hist_winner.kind, "claude");
+    assert_eq!(hist_dec.tie_break_used.as_deref(), Some("run_history"));
+
+    // 2. Lowest active_load breaks equal effective_pressure + equal run_history ties.
+    let tie_load_snapshots = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 20.0)],
+        ),
+        usage_ok(
+            "codex",
+            "a2",
+            vec![win(WindowKind::Session, 20.0 + BATCH_LOAD_PENALTY_PCT)],
+        ),
+    ];
+    let load_cands = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("codex", Some("a2")),
+    ];
+    let load_tie_balance = TeamworkBalance {
+        max_parallel: 4, // cap=2 so neither load=1 nor load=0 is capped
+        run_history: HashMap::from([("antigravity".to_owned(), 1), ("codex".to_owned(), 1)]),
+        rotation_seed: 0,
+        ignored_session_ids: std::collections::HashSet::new(),
+    };
+    let (load_winner, load_dec) = decide_for_kinds_with_balance(
+        &load_cands,
+        "antigravity",
+        "antigravity",
+        &tie_load_snapshots,
+        NOW,
+        &HashMap::from([("antigravity".to_owned(), 1)]),
+        Some((TaskTier::Balanced, false)),
+        Some(&load_tie_balance),
+    )
+    .expect("active_load tie-break");
+    assert_eq!(load_winner.kind, "codex");
+    assert_eq!(load_dec.tie_break_used.as_deref(), Some("active_load"));
+
+    // 3. Equal pressure, equal run_history, equal active_load breaks by deterministic rotation seed
+    //    (ignoring parent_kind="antigravity" and alphabetical `"antigravity" < "claude" < "codex"`).
+    let equal_snapshots = vec![
+        usage_ok(
+            "antigravity",
+            HOST_ACCOUNT,
+            vec![win(WindowKind::Session, 25.0)],
+        ),
+        usage_ok("claude", "a1", vec![win(WindowKind::Session, 25.0)]),
+        usage_ok("codex", "a2", vec![win(WindowKind::Session, 25.0)]),
+    ];
+    let mut rotated = Vec::new();
+    for seed in 0..3u64 {
+        let b = TeamworkBalance {
+            max_parallel: 3,
+            run_history: HashMap::new(),
+            rotation_seed: seed,
+            ignored_session_ids: std::collections::HashSet::new(),
+        };
+        let (w, d) = decide_for_kinds_with_balance(
+            &candidates,
+            "antigravity",
+            "antigravity",
+            &equal_snapshots,
+            NOW,
+            &empty_loads,
+            Some((TaskTier::Balanced, false)),
+            Some(&b),
+        )
+        .expect("rotation tie-break");
+        assert_eq!(d.tie_break_used.as_deref(), Some("rotation"));
+        rotated.push(w.kind);
+    }
+    assert_eq!(rotated, vec!["antigravity", "claude", "codex"]);
+
+    // 4. Long-run normalization: after 10 dispatches each on Frontier kinds, Frontier pressure stays
+    //    at real quota (not +120%) and never loses Balanced writes to Secondary gentle-shell (0 hist).
+    let with_secondary = vec![
+        kind_cand("antigravity", Some(HOST_ACCOUNT)),
+        kind_cand("claude", Some("a1")),
+        kind_cand("codex", Some("a2")),
+        kind_cand("gentle-shell", None),
+    ];
+    let long_run_balance = TeamworkBalance {
+        max_parallel: 3,
+        run_history: HashMap::from([
+            ("antigravity".to_owned(), 10),
+            ("claude".to_owned(), 10),
+            ("codex".to_owned(), 15),
+        ]),
+        rotation_seed: 0,
+        ignored_session_ids: std::collections::HashSet::new(),
+    };
+    let (long_winner, _) = decide_for_kinds_with_balance(
+        &with_secondary,
+        "antigravity",
+        "claude",
+        &equal_snapshots,
+        NOW,
+        &empty_loads,
+        Some((TaskTier::Balanced, false)),
+        Some(&long_run_balance),
+    )
+    .expect("long-run frontier stays ahead of secondary");
+    assert_ne!(long_winner.kind, "gentle-shell");
+    const {
+        assert!(MAX_RUN_HISTORY_PENALTY_PCT >= 3.0 * RUN_HISTORY_PENALTY_PCT);
+    }
 }

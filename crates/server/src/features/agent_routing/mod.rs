@@ -1,16 +1,19 @@
-//! Shared quota-headroom, reset-horizon, and task-profile routing (`auto-route/1`, decision 0247) for
-//! `agent.delegate`, opt-in `team.delegate`, and Bot Teams Swarm ephemeral workers.
+//! Shared quota-headroom, reset-horizon, and task-profile routing (`auto-route/1`, decisions 0247 & 0260) for
+//! `agent.delegate`, opt-in `team.delegate`, Bot Teams Swarm ephemeral workers, and Teamwork dispatches.
 //!
 //! Routes by cached `usage/1` remaining quota headroom, estimated reset time (`resets_at_ms`), active batch load
-//! distribution, and task profile (complexity, error impact, verifiability, ambiguity) to choose the best installed
-//! agent kind, model, and effort without triggering extra polling or bypassing rate limits:
+//! distribution, Teamwork per-kind wave caps and run-history fairness, and task profile (complexity, error impact,
+//! verifiability, ambiguity) to choose the best installed agent kind, model, and effort without triggering extra
+//! polling or bypassing rate limits:
 //! - worst of `5h` (`Session`) and `weekly` (`Weekly`) windows, falling back to `30d` (`Monthly`) when neither exists;
 //! - stale, absent, or unusable readings score 60% with `stale_fallback: true`;
 //! - candidates at `>= 90%` utilized are ineligible (`agent.no_eligible_agent` when none remain);
-//! - ties break by parent/fallback kind, `agents.default_kind`, then alphabetical kind id (and bot competence/name).
+//! - single-shot delegation (`auto-route/1`) breaks ties by parent/fallback kind, `agents.default_kind`, then
+//!   alphabetical kind id; Teamwork waves (`SW-02`, decision 0260) break ties by lowest run-history count, lowest
+//!   active load, then deterministic per-tier rotation.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use massorca_core_agents::kind::ListingFormat;
@@ -33,10 +36,17 @@ pub(super) const CUTOFF_UTILIZATION_PCT: f64 = 90.0;
 pub(super) const STALE_FALLBACK_UTILIZATION_PCT: f64 = 60.0;
 /// Maximum pressure shift (percentage points) applied from window reset horizon (`-5.0..=+5.0`).
 const RESET_HORIZON_WEIGHT_PCT: f64 = 10.0;
-/// Per-task pressure penalty (percentage points) to spread concurrent Swarm workers across Frontier labs.
-const BATCH_LOAD_PENALTY_PCT: f64 = 8.0;
+/// Per-task pressure penalty (percentage points) to spread concurrent workers across Frontier labs,
+/// cleanly dominating the `10.0%` reset-horizon range (`-5.0..=+5.0`) (decision 0260).
+pub(super) const BATCH_LOAD_PENALTY_PCT: f64 = 25.0;
 /// Higher per-task penalty for Secondary/host agents whose rate-limit telemetry is absent and often uncached.
-const SECONDARY_BATCH_LOAD_PENALTY_PCT: f64 = 16.0;
+const SECONDARY_BATCH_LOAD_PENALTY_PCT: f64 = 35.0;
+/// Per-excess-dispatch fairness penalty (percentage points) across a Teamwork Run so sequential waves and
+/// auditors rotate across eligible kinds even when live load returns to 0 (`> RESET_HORIZON_WEIGHT_PCT`).
+pub(super) const RUN_HISTORY_PENALTY_PCT: f64 = 12.0;
+/// Ceiling on the run-history fairness penalty (3 excess dispatches) so low-utilization Frontier kinds
+/// never get pushed below near-cutoff kinds or Secondary fallbacks in long Runs.
+pub(super) const MAX_RUN_HISTORY_PENALTY_PCT: f64 = 36.0;
 /// Capability penalty for Secondary agents on Heavy tasks so Frontier labs always take them unless >= 90% cutoff.
 const SECONDARY_HEAVY_PENALTY_PCT: f64 = 35.0;
 /// Capability penalty for Secondary agents on non-read-only Balanced write tasks.
@@ -473,12 +483,39 @@ pub(super) struct SwarmWorkerSelection {
     pub(super) tier: TaskTier,
 }
 
-/// Complete smart-routing result for a Teamwork dispatch (`teamwork/1`).
+/// Per-run load-balancing context for Teamwork wave and sequential routing (`SW-02`, decision 0260).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TeamworkBalance {
+    /// Clamped `max_parallel` from the Run's `TeamworkConfig` for computing the per-kind wave cap.
+    pub(crate) max_parallel: usize,
+    /// Per-kind historical non-orchestrator dispatch counts in the current Teamwork Run.
+    pub(crate) run_history: HashMap<String, usize>,
+    /// Deterministic rotation seed (derived from `run_id` + total historical dispatches) so equal ties
+    /// rotate across kinds instead of favoring `parent_kind` or alphabetical order.
+    pub(crate) rotation_seed: u64,
+    /// Session IDs excluded from active worker load counts (e.g. the Run's own Orchestrator session
+    /// while mid-turn invoking `orchestration.dispatch`).
+    pub(crate) ignored_session_ids: HashSet<String>,
+}
+
+/// Computes a deterministic rotation seed for a Teamwork Run and dispatch sequence index.
+pub(crate) fn teamwork_rotation_seed(run_id: &str, total_dispatches: usize) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in run_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.wrapping_add(total_dispatches as u64)
+}
+
+/// Complete smart-routing result for a Teamwork dispatch (`teamwork/1`, decision 0260).
 #[derive(Debug)]
 pub(crate) struct TeamworkWorkerSelection {
     pub(crate) kind: String,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
+    pub(crate) decision: AutoRouteDecision,
+    pub(crate) decision_note: String,
     pub(crate) _reservation: Option<KindReservation>,
 }
 
@@ -514,6 +551,10 @@ struct ScoredCandidate {
     competence_matches: usize,
     utilization_pct: f64,
     effective_pressure: f64,
+    active_load: usize,
+    run_history: usize,
+    cap_exceeded: bool,
+    rotation_rank: usize,
     window: Option<String>,
     stale_fallback: bool,
     eligible: bool,
@@ -815,7 +856,7 @@ pub(super) fn route_swarm_worker(
         .collect();
     let default = default_kind(store)?;
     if !candidates.is_empty()
-        && let Ok((winner, _decision)) = decide_for_kinds_with_profile(
+        && let Ok((winner, decision)) = decide_for_kinds_with_profile(
             &candidates,
             fallback_kind,
             &default,
@@ -825,6 +866,13 @@ pub(super) fn route_swarm_worker(
             Some((tier, read_only)),
         )
     {
+        tracing::debug!(
+            kind = %winner.kind,
+            role,
+            read_only,
+            note = %decision_note(&decision),
+            "swarm worker auto-routed"
+        );
         let winner_account = candidates
             .iter()
             .find(|c| c.kind == winner.kind)
@@ -1050,9 +1098,10 @@ pub(super) fn assess_teamwork_task_profile(
     }
 }
 
-/// Selects the best installed agent kind, model, and effort for a Teamwork worker (`teamwork/1`, decision 0259),
-/// reusing `decide_for_kinds_with_profile`, `assess_teamwork_task_profile`, active working counts, and `UsageBook`
-/// snapshots (excluding kinds at `>= 90%` utilization and preferring Frontier-tier agents for heavy or writing work).
+/// Selects the best installed agent kind, model, and effort for a Teamwork worker (`teamwork/1`, decisions 0259
+/// & 0260), reusing `decide_for_kinds_with_balance`, `assess_teamwork_task_profile`, active working counts, and
+/// `UsageBook` snapshots (excluding kinds at `>= 90%` utilization and preferring Frontier-tier agents for heavy or
+/// writing work).
 #[expect(
     clippy::too_many_arguments,
     reason = "shared teamwork selector across agents, store, task context, usage snapshots, batch loads, and exclusions"
@@ -1072,6 +1121,48 @@ pub(crate) fn route_teamwork_worker(
     batch_loads: &HashMap<String, usize>,
     exclude_kinds: &[&str],
     reserve: bool,
+) -> Result<TeamworkWorkerSelection, ErrorBody> {
+    route_teamwork_worker_balanced(
+        agents,
+        store,
+        project_id,
+        role,
+        brief,
+        read_only,
+        fallback_kind,
+        explicit_model,
+        explicit_effort,
+        snapshots,
+        now_ms,
+        batch_loads,
+        exclude_kinds,
+        reserve,
+        None,
+    )
+}
+
+/// [`route_teamwork_worker`] with SW-02 Teamwork wave balancing (`max_parallel` per-kind cap, Run-history
+/// fairness penalty, unbiased tie-breaking, and structured `decision_note`, decision 0260).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared balanced teamwork selector across agents, store, task context, usage snapshots, loads, exclusions, and run balance"
+)]
+pub(crate) fn route_teamwork_worker_balanced(
+    agents: &Agents,
+    store: &Store,
+    project_id: Option<&str>,
+    role: &str,
+    brief: &str,
+    read_only: bool,
+    fallback_kind: Option<&str>,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    exclude_kinds: &[&str],
+    reserve: bool,
+    balance: Option<&TeamworkBalance>,
 ) -> Result<TeamworkWorkerSelection, ErrorBody> {
     let profile = assess_teamwork_task_profile(brief, role, read_only);
     let pool = agents.routable_kinds(project_id).map_err(ErrorBody::from)?;
@@ -1095,7 +1186,14 @@ pub(crate) fn route_teamwork_worker(
     }
     let default = default_kind(store)?;
     let fallback = fallback_kind.unwrap_or(&default);
-    let mut combined_loads = agents.active_working_kind_counts();
+    let ignored_sessions = balance.map(|b| &b.ignored_session_ids);
+    let mut combined_loads: HashMap<String, usize> = HashMap::new();
+    for (session_id, kind) in agents.active_working_session_kinds() {
+        if ignored_sessions.is_some_and(|ignored| ignored.contains(&session_id)) {
+            continue;
+        }
+        *combined_loads.entry(kind).or_insert(0) += 1;
+    }
     {
         let reserved = ACTIVE_DELEGATE_RESERVATIONS
             .lock()
@@ -1107,7 +1205,7 @@ pub(crate) fn route_teamwork_worker(
     for (kind, count) in batch_loads {
         *combined_loads.entry(kind.clone()).or_insert(0) += *count;
     }
-    let (winner, _decision) = decide_for_kinds_with_profile(
+    let (winner, mut decision) = decide_for_kinds_with_balance(
         &candidates,
         fallback,
         &default,
@@ -1115,6 +1213,7 @@ pub(crate) fn route_teamwork_worker(
         now_ms,
         &combined_loads,
         Some((profile.tier(), read_only)),
+        balance,
     )?;
     let reservation = reserve.then(|| KindReservation::acquire(&winner.kind));
     let winner_account = candidates
@@ -1129,10 +1228,25 @@ pub(crate) fn route_teamwork_worker(
         explicit_model,
         explicit_effort,
     );
+    enrich_decision_reason(&mut decision, profile, model.as_deref(), effort.as_deref());
+    let note = decision_note(&decision);
+    tracing::info!(
+        kind = %winner.kind,
+        model = ?model,
+        effort = ?effort,
+        role,
+        read_only,
+        utilization_pct = decision.utilization_pct,
+        tie_break = ?decision.tie_break_used,
+        note = %note,
+        "teamwork worker auto-routed"
+    );
     Ok(TeamworkWorkerSelection {
         kind: winner.kind,
         model,
         effort,
+        decision,
+        decision_note: note,
         _reservation: reservation,
     })
 }
@@ -1282,7 +1396,7 @@ pub(super) fn route_team_delegate(
 }
 
 /// Formats a single-line run note recording the routing decision.
-pub(super) fn decision_note(decision: &AutoRouteDecision) -> String {
+pub(crate) fn decision_note(decision: &AutoRouteDecision) -> String {
     format!(
         "Auto-routed to {} ({})",
         decision.chosen_kind, decision.reason
@@ -1798,23 +1912,158 @@ fn decide_for_kinds_with_profile(
     batch_loads: &HashMap<String, usize>,
     task_context: Option<(TaskTier, bool)>,
 ) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
+    decide_for_kinds_with_balance(
+        candidates,
+        parent_kind,
+        default_kind,
+        snapshots,
+        now_ms,
+        batch_loads,
+        task_context,
+        None,
+    )
+}
+
+/// Pure SW-02 balanced routing decision over candidate agent kinds with optional per-kind wave cap,
+/// run-history fairness penalty, and deterministic unbiased tie-breaking (decision 0260).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure deterministic routing decision taking candidates, context, snapshots, loads, profile, and Teamwork balance"
+)]
+fn decide_for_kinds_with_balance(
+    candidates: &[KindCandidate],
+    parent_kind: &str,
+    default_kind: &str,
+    snapshots: &[AccountUsage],
+    now_ms: i64,
+    batch_loads: &HashMap<String, usize>,
+    task_context: Option<(TaskTier, bool)>,
+    balance: Option<&TeamworkBalance>,
+) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
     let prefer_frontier = matches!(task_context, Some((TaskTier::Heavy, _) | (_, false)));
-    let scored: Vec<ScoredCandidate> = candidates
+    let mut scored: Vec<ScoredCandidate> = candidates
         .iter()
         .map(|candidate| {
             let usage =
                 lookup_account_usage(snapshots, &candidate.kind, candidate.account.as_deref());
             let load = batch_loads.get(&candidate.kind).copied().unwrap_or(0);
+            let run_history = balance
+                .and_then(|b| b.run_history.get(&candidate.kind).copied())
+                .unwrap_or(0);
             build_scored(
                 candidate.kind.clone(),
                 None,
                 None,
                 0,
+                load,
+                run_history,
                 score_usage(usage, now_ms, load, &candidate.kind, task_context),
             )
         })
         .collect();
-    select_winner(scored, parent_kind, default_kind, false, prefer_frontier)
+
+    let mut per_kind_cap: Option<usize> = None;
+    let mut cap_overflow = false;
+    if let Some(bal) = balance {
+        // Normalize run-history fairness relative to the least-used eligible candidate in the same
+        // tier so long Runs never inflate Frontier pressure above Secondary fallbacks.
+        let min_frontier_hist = scored
+            .iter()
+            .filter(|c| c.eligible && agent_tier(&c.kind) == AgentTier::Frontier)
+            .map(|c| c.run_history)
+            .min()
+            .unwrap_or(0);
+        let min_secondary_hist = scored
+            .iter()
+            .filter(|c| c.eligible && agent_tier(&c.kind) == AgentTier::Secondary)
+            .map(|c| c.run_history)
+            .min()
+            .unwrap_or(0);
+        for item in &mut scored {
+            if !item.eligible {
+                continue;
+            }
+            let min_hist = match agent_tier(&item.kind) {
+                AgentTier::Frontier => min_frontier_hist,
+                AgentTier::Secondary => min_secondary_hist,
+            };
+            let excess = item.run_history.saturating_sub(min_hist);
+            if excess > 0 {
+                let history_penalty =
+                    ((excess as f64) * RUN_HISTORY_PENALTY_PCT).min(MAX_RUN_HISTORY_PENALTY_PCT);
+                item.effective_pressure += history_penalty;
+            }
+        }
+
+        // Per-kind concurrency cap for Teamwork waves: ceil(max_parallel / eligible_frontier_kinds)
+        // when at least two eligible Frontier kinds have headroom, overflowing gracefully if every
+        // eligible Frontier kind is already at or above the cap.
+        let eligible_frontier_kinds = scored
+            .iter()
+            .filter(|c| c.eligible && agent_tier(&c.kind) == AgentTier::Frontier)
+            .count();
+        if bal.max_parallel > 0 && eligible_frontier_kinds >= 2 {
+            let cap = bal.max_parallel.div_ceil(eligible_frontier_kinds);
+            per_kind_cap = Some(cap);
+            let any_uncapped_frontier = scored.iter().any(|c| {
+                c.eligible && agent_tier(&c.kind) == AgentTier::Frontier && c.active_load < cap
+            });
+            if any_uncapped_frontier {
+                for item in &mut scored {
+                    if item.eligible
+                        && agent_tier(&item.kind) == AgentTier::Frontier
+                        && item.active_load >= cap
+                    {
+                        item.cap_exceeded = true;
+                    }
+                }
+            } else {
+                cap_overflow = true;
+            }
+        }
+
+        // Deterministic per-tier modular rotation so equal-pressure, equal-history, equal-load ties
+        // never systematically bias toward parent_kind or alphabetical `"antigravity"`.
+        let mut frontier_kinds: Vec<String> = scored
+            .iter()
+            .filter(|c| c.eligible && agent_tier(&c.kind) == AgentTier::Frontier)
+            .map(|c| c.kind.clone())
+            .collect();
+        frontier_kinds.sort();
+        frontier_kinds.dedup();
+        let mut secondary_kinds: Vec<String> = scored
+            .iter()
+            .filter(|c| c.eligible && agent_tier(&c.kind) == AgentTier::Secondary)
+            .map(|c| c.kind.clone())
+            .collect();
+        secondary_kinds.sort();
+        secondary_kinds.dedup();
+
+        for item in &mut scored {
+            let list = match agent_tier(&item.kind) {
+                AgentTier::Frontier => &frontier_kinds,
+                AgentTier::Secondary => &secondary_kinds,
+            };
+            let n = list.len();
+            if n > 0
+                && let Some(pos) = list.iter().position(|k| k == &item.kind)
+            {
+                let start = (bal.rotation_seed as usize) % n;
+                item.rotation_rank = (pos + n - start) % n;
+            }
+        }
+    }
+
+    select_winner(
+        scored,
+        parent_kind,
+        default_kind,
+        false,
+        prefer_frontier,
+        balance.is_some(),
+        per_kind_cap,
+        cap_overflow,
+    )
 }
 
 /// Pure routing decision over candidate teammate bots.
@@ -1835,11 +2084,22 @@ pub(super) fn decide_for_bots(
                 Some(candidate.bot.name.clone()),
                 Some(candidate.bot.clone()),
                 candidate.competence_matches,
+                0,
+                0,
                 score_usage(usage, now_ms, 0, &candidate.bot.kind, None),
             )
         })
         .collect();
-    let (winner, decision) = select_winner(scored, parent_kind, default_kind, true, false)?;
+    let (winner, decision) = select_winner(
+        scored,
+        parent_kind,
+        default_kind,
+        true,
+        false,
+        false,
+        None,
+        false,
+    )?;
     let bot = winner.bot_row.expect("bot candidate always carries BotRow");
     Ok((bot, decision))
 }
@@ -1849,6 +2109,8 @@ fn build_scored(
     bot_name: Option<String>,
     bot_row: Option<BotRow>,
     competence_matches: usize,
+    active_load: usize,
+    run_history: usize,
     score: Score,
 ) -> ScoredCandidate {
     let eligible = score.utilization_pct < CUTOFF_UTILIZATION_PCT;
@@ -1867,6 +2129,10 @@ fn build_scored(
         competence_matches,
         utilization_pct: score.utilization_pct,
         effective_pressure: score.effective_pressure,
+        active_load,
+        run_history,
+        cap_exceeded: false,
+        rotation_rank: 0,
         window: score.window,
         stale_fallback: score.stale_fallback,
         eligible,
@@ -1875,12 +2141,19 @@ fn build_scored(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sorts eligible and ineligible candidates with optional SW-02 balance and cap context"
+)]
 fn select_winner(
     scored: Vec<ScoredCandidate>,
     parent_kind: &str,
     default_kind: &str,
     with_bots: bool,
     prefer_frontier: bool,
+    balanced: bool,
+    per_kind_cap: Option<usize>,
+    cap_overflow: bool,
 ) -> Result<(ScoredCandidate, AutoRouteDecision), ErrorBody> {
     let mut eligible: Vec<ScoredCandidate> = Vec::new();
     let mut ineligible: Vec<ScoredCandidate> = Vec::new();
@@ -1891,8 +2164,10 @@ fn select_winner(
             ineligible.push(item);
         }
     }
-    eligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier));
-    ineligible.sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier));
+    eligible
+        .sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier, balanced));
+    ineligible
+        .sort_by(|a, b| cmp_candidates(a, b, parent_kind, default_kind, prefer_frontier, balanced));
 
     if eligible.is_empty() {
         return Err(no_eligible_agent_error(ineligible));
@@ -1906,8 +2181,15 @@ fn select_winner(
         default_kind,
         with_bots,
         prefer_frontier,
+        balanced,
     );
-    let reason = build_reason(&winner, tie_break_used.as_deref());
+    let reason = build_reason(
+        &winner,
+        tie_break_used.as_deref(),
+        balanced,
+        per_kind_cap,
+        cap_overflow,
+    );
 
     let mut all_candidates = eligible;
     all_candidates.extend(ineligible);
@@ -1934,22 +2216,39 @@ fn cmp_candidates(
     parent_kind: &str,
     default_kind: &str,
     prefer_frontier: bool,
+    balanced: bool,
 ) -> Ordering {
-    a.effective_pressure
-        .total_cmp(&b.effective_pressure)
-        .then_with(|| {
-            if prefer_frontier {
-                (agent_tier(&a.kind) != AgentTier::Frontier)
-                    .cmp(&(agent_tier(&b.kind) != AgentTier::Frontier))
-            } else {
-                Ordering::Equal
-            }
-        })
-        .then_with(|| (a.kind != parent_kind).cmp(&(b.kind != parent_kind)))
-        .then_with(|| (a.kind != default_kind).cmp(&(b.kind != default_kind)))
-        .then_with(|| a.kind.cmp(&b.kind))
-        .then_with(|| b.competence_matches.cmp(&a.competence_matches))
-        .then_with(|| a.bot_name.cmp(&b.bot_name))
+    let base = if balanced {
+        a.cap_exceeded
+            .cmp(&b.cap_exceeded)
+            .then_with(|| a.effective_pressure.total_cmp(&b.effective_pressure))
+    } else {
+        a.effective_pressure.total_cmp(&b.effective_pressure)
+    };
+    let with_tier = base.then_with(|| {
+        if prefer_frontier {
+            (agent_tier(&a.kind) != AgentTier::Frontier)
+                .cmp(&(agent_tier(&b.kind) != AgentTier::Frontier))
+        } else {
+            Ordering::Equal
+        }
+    });
+    if balanced {
+        with_tier
+            .then_with(|| a.run_history.cmp(&b.run_history))
+            .then_with(|| a.active_load.cmp(&b.active_load))
+            .then_with(|| a.rotation_rank.cmp(&b.rotation_rank))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| b.competence_matches.cmp(&a.competence_matches))
+            .then_with(|| a.bot_name.cmp(&b.bot_name))
+    } else {
+        with_tier
+            .then_with(|| (a.kind != parent_kind).cmp(&(b.kind != parent_kind)))
+            .then_with(|| (a.kind != default_kind).cmp(&(b.kind != default_kind)))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| b.competence_matches.cmp(&a.competence_matches))
+            .then_with(|| a.bot_name.cmp(&b.bot_name))
+    }
 }
 
 fn detect_tie_break(
@@ -1959,15 +2258,17 @@ fn detect_tie_break(
     default_kind: &str,
     with_bots: bool,
     prefer_frontier: bool,
+    balanced: bool,
 ) -> Option<String> {
     let tied: Vec<&ScoredCandidate> = sorted_eligible
         .iter()
         .skip(1)
         .filter(|other| {
-            other
-                .effective_pressure
-                .total_cmp(&winner.effective_pressure)
-                == Ordering::Equal
+            (!balanced || other.cap_exceeded == winner.cap_exceeded)
+                && other
+                    .effective_pressure
+                    .total_cmp(&winner.effective_pressure)
+                    == Ordering::Equal
         })
         .collect();
     if tied.is_empty() {
@@ -1988,7 +2289,41 @@ fn detect_tie_break(
             .iter()
             .any(|other| agent_tier(&other.kind) != AgentTier::Frontier)
     {
-        return Some("frontier_tier".to_owned());
+        if !balanced {
+            return Some("frontier_tier".to_owned());
+        }
+        let same_tier: Vec<&ScoredCandidate> = tied
+            .iter()
+            .copied()
+            .filter(|other| agent_tier(&other.kind) == AgentTier::Frontier)
+            .collect();
+        if same_tier.is_empty() {
+            return Some("frontier_tier".to_owned());
+        }
+    }
+    if balanced {
+        let same_tier: Vec<&ScoredCandidate> = if prefer_frontier {
+            tied.into_iter()
+                .filter(|other| agent_tier(&other.kind) == agent_tier(&winner.kind))
+                .collect()
+        } else {
+            tied
+        };
+        let after_hist: Vec<&ScoredCandidate> = same_tier
+            .into_iter()
+            .filter(|other| other.run_history == winner.run_history)
+            .collect();
+        if after_hist.is_empty() {
+            return Some("run_history".to_owned());
+        }
+        let after_load: Vec<&ScoredCandidate> = after_hist
+            .into_iter()
+            .filter(|other| other.active_load == winner.active_load)
+            .collect();
+        if after_load.is_empty() {
+            return Some("active_load".to_owned());
+        }
+        return Some("rotation".to_owned());
     }
     if winner.kind == parent_kind && tied.iter().any(|other| other.kind != parent_kind) {
         return Some("parent_kind".to_owned());
@@ -1999,12 +2334,29 @@ fn detect_tie_break(
     Some("alphabetical".to_owned())
 }
 
-fn build_reason(winner: &ScoredCandidate, tie_break: Option<&str>) -> String {
-    let base = if let Some(bot) = &winner.bot_name {
+fn build_reason(
+    winner: &ScoredCandidate,
+    tie_break: Option<&str>,
+    balanced: bool,
+    per_kind_cap: Option<usize>,
+    cap_overflow: bool,
+) -> String {
+    let mut base = if let Some(bot) = &winner.bot_name {
         format!("bot {bot} ({}) scored {}", winner.kind, winner.detail)
     } else {
         winner.detail.clone()
     };
+    if balanced {
+        let cap_info = match (per_kind_cap, cap_overflow) {
+            (Some(cap), true) => format!(", cap={cap}/kind overflow"),
+            (Some(cap), false) => format!(", cap={cap}/kind"),
+            (None, _) => String::new(),
+        };
+        base = format!(
+            "{base} [pressure={:.1}%, load={}, run_history={}{cap_info}]",
+            winner.effective_pressure, winner.active_load, winner.run_history
+        );
+    }
     match tie_break {
         Some(rule) => format!("{base}; tie broken by {rule}"),
         None => base,
