@@ -43,8 +43,8 @@ use crate::shutdown::ShutdownSignal;
 
 use super::integrate::MergeResolution;
 use super::{
-    dispatch, integrate, parse_config, parse_json_vec, publish_run_changed, stop_dispatch_session,
-    wake_orchestrator,
+    dispatch, integrate, parse_config, parse_json_vec, preamble, publish_run_changed,
+    purge_run_teamwork_wakeups, stop_dispatch_session, wake_orchestrator,
 };
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(20);
@@ -523,6 +523,7 @@ async fn startup_reconcile(state: &Arc<AppState>) -> bool {
                 status,
             } => {
                 let status_owned = status.to_owned();
+                let run_id_ack = run_id.clone();
                 let _ = blocking_state(state, move |store, _agents| {
                     let now = now_ms();
                     let _ = store.apply_orchestration_change(
@@ -530,7 +531,7 @@ async fn startup_reconcile(state: &Arc<AppState>) -> bool {
                         orchestration::DISPATCH,
                         "",
                         OrchestrationChange::UpdateDispatch {
-                            dispatch_id,
+                            dispatch_id: dispatch_id.clone(),
                             status: Some(status_owned),
                             session_id: None,
                             workspace_id: None,
@@ -543,6 +544,7 @@ async fn startup_reconcile(state: &Arc<AppState>) -> bool {
                         },
                         now,
                     );
+                    let _ = store.orchestration_ack_recipient_messages(&run_id_ack, &dispatch_id);
                     Ok(())
                 })
                 .await;
@@ -846,6 +848,7 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                 status,
             } => {
                 let status_owned = status.to_owned();
+                let run_id_ack = run_id.clone();
                 let _ = blocking_state(state, move |store, _agents| {
                     let now = now_ms();
                     let _ = store.apply_orchestration_change(
@@ -853,7 +856,7 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                         orchestration::DISPATCH,
                         "",
                         OrchestrationChange::UpdateDispatch {
-                            dispatch_id,
+                            dispatch_id: dispatch_id.clone(),
                             status: Some(status_owned),
                             session_id: None,
                             workspace_id: None,
@@ -866,6 +869,7 @@ async fn reconcile_runs(state: &Arc<AppState>) -> Result<(), ErrorBody> {
                         },
                         now,
                     );
+                    let _ = store.orchestration_ack_recipient_messages(&run_id_ack, &dispatch_id);
                     Ok(())
                 })
                 .await;
@@ -1106,6 +1110,7 @@ async fn settle_succeeded_dispatch(
             },
             now,
         );
+        let _ = store.orchestration_ack_recipient_messages(&run_id, &disp_id);
         Ok(())
     })
     .await;
@@ -1147,6 +1152,7 @@ async fn integrate_dispatch_branch(
                 MergeResolution::Merged { commit } => Some(format!("merged:{commit}")),
                 _ => Some("[merged:none]".to_owned()),
             };
+            let profile_dir = state.profile.dir().to_path_buf();
             blocking_state(state, move |store, _agents| {
                 let now = now_ms();
                 let current = store
@@ -1224,12 +1230,49 @@ async fn integrate_dispatch_branch(
                         );
                     }
                 }
+                let _ = store.orchestration_ack_recipient_messages(&run_id, &disp_id);
+                if let Some(ref tid) = task_id {
+                    preamble::clear_task_retry_context(&profile_dir, &run_id, tid);
+                }
                 Ok(())
             })
             .await?;
             publish_run_changed(state, &run.id);
+            let wake_detail = match &resolution {
+                MergeResolution::Merged { commit } => {
+                    let short = &commit[..commit.len().min(12)];
+                    match dispatch
+                        .summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(prev) => format!("{prev} (merged:{short})"),
+                        None => format!("dispatch `{}` merged:{short}", dispatch.id),
+                    }
+                }
+                _ => dispatch
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("dispatch `{}` completed", dispatch.id)),
+            };
+            let _ = wake_orchestrator(
+                state,
+                &run.id,
+                &format!(
+                    "[Teamwork worker_done (completed) for run {}]: {wake_detail}",
+                    run.id
+                ),
+                &format!("sup-wd-merged:{}", dispatch.id),
+            )
+            .await;
         }
         MergeResolution::ConflictGateOpened { gate_id, paths } => {
+            let gate_id_wake = gate_id.clone();
+            let paths_wake = paths.join(", ");
             blocking_state(state, move |store, _agents| {
                 let now = now_ms();
                 let _ = store.apply_orchestration_change(
@@ -1272,11 +1315,23 @@ async fn integrate_dispatch_branch(
             })
             .await?;
             publish_run_changed(state, &run.id);
+            let _ = wake_orchestrator(
+                state,
+                &run.id,
+                &format!(
+                    "[Teamwork merge_conflict gate {gate_id_wake} for run {}]: dispatch `{}` has merge conflicts on: {paths_wake}",
+                    run.id, dispatch.id
+                ),
+                &format!("sup-conflict-gate:{gate_id_wake}"),
+            )
+            .await;
         }
         MergeResolution::ConflictWorkerSpawned {
             task_id: conflict_tid,
             paths,
         } => {
+            let conflict_tid_wake = conflict_tid.clone();
+            let paths_wake = paths.join(", ");
             blocking_state(state, move |store, _agents| {
                 let now = now_ms();
                 let _ = store.apply_orchestration_change(
@@ -1319,6 +1374,16 @@ async fn integrate_dispatch_branch(
             })
             .await?;
             publish_run_changed(state, &run.id);
+            let _ = wake_orchestrator(
+                state,
+                &run.id,
+                &format!(
+                    "[Teamwork merge_conflict worker {conflict_tid_wake} for run {}]: spawned conflict resolution for dispatch `{}` on: {paths_wake}",
+                    run.id, dispatch.id
+                ),
+                &format!("sup-conflict-worker:{conflict_tid_wake}"),
+            )
+            .await;
         }
         MergeResolution::VerificationFailed { error } => {
             settle_failed_dispatch(state, run, dispatch, false, error).await?;
@@ -1341,6 +1406,7 @@ async fn settle_failed_dispatch(
     let task_id = dispatch.task_id.clone();
     let role_str = dispatch.role.clone();
     let err_for_wake = error.clone();
+    let profile_dir = state.profile.dir().to_path_buf();
 
     let (tripped, attempt_count) = blocking_state(state, move |store, _agents| {
         let now = now_ms();
@@ -1422,6 +1488,10 @@ async fn settle_failed_dispatch(
                     },
                     now,
                 );
+            }
+            let _ = store.orchestration_ack_recipient_messages(&run_id, &disp_id);
+            if let Some(ref tid) = task_id {
+                preamble::record_task_retry_context(&profile_dir, store, &run_id, tid);
             }
             if let massorca_core_store::OrchestrationOutcome::Applied(receipt) = outcome {
                 let detail: serde_json::Value =
@@ -1536,7 +1606,9 @@ async fn settle_failed_dispatch(
                 OrchestrationChange::SendMessage(message),
                 now,
             );
+            preamble::record_task_retry_context(&profile_dir, store, &run_id, tid);
         }
+        let _ = store.orchestration_ack_recipient_messages(&run_id, &disp_id);
         Ok((tripped, next_attempt))
     })
     .await?;
@@ -1613,7 +1685,7 @@ async fn check_quota_all_runs(state: &Arc<AppState>) -> Result<bool, ErrorBody> 
                         },
                         now,
                     );
-                    changed.push(run.id);
+                    changed.push((run.id, true));
                 }
             } else if is_quota_paused {
                 let any_recovered = pcts
@@ -1634,7 +1706,7 @@ async fn check_quota_all_runs(state: &Arc<AppState>) -> Result<bool, ErrorBody> 
                         },
                         now,
                     );
-                    changed.push(run.id);
+                    changed.push((run.id, false));
                     resumed_any = true;
                 }
             }
@@ -1644,7 +1716,10 @@ async fn check_quota_all_runs(state: &Arc<AppState>) -> Result<bool, ErrorBody> 
     .await?;
 
     let (changed, resumed_any) = transitions;
-    for run_id in changed {
+    for (run_id, paused) in changed {
+        if paused {
+            let _ = purge_run_teamwork_wakeups(state, &run_id).await;
+        }
         publish_run_changed(state, &run_id);
     }
     Ok(resumed_any)
@@ -2053,6 +2128,7 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
                 .await?;
                 publish_run_changed(state, &run.id);
                 if let Some((gate_id, title)) = strict_gate_info {
+                    let _ = purge_run_teamwork_wakeups(state, &run.id).await;
                     let _ = wake_orchestrator(
                         state,
                         &run.id,
@@ -2096,6 +2172,25 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
             .orchestration_gates(&rid, Some("pending"))
             .map_err(store_error)?;
 
+        let completed_dispatches = store
+            .orchestration_dispatches(&rid, None, Some("completed"))
+            .map_err(store_error)?;
+        let has_unmerged_writers = completed_dispatches.iter().any(|d| {
+            let role = OrchestrationRole::parse(&d.role);
+            role != OrchestrationRole::Orchestrator
+                && !role.is_read_only()
+                && d.branch.is_some()
+                && !is_dispatch_merged(d.summary.as_deref())
+                && !d
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(CONFLICT_TASK_PREFIX))
+                && d.workspace_id
+                    .as_deref()
+                    .and_then(|ws| store.get_workspace(ws).ok().flatten())
+                    .is_some()
+        });
+
         let all_milestones_done = milestones.iter().all(|m| m.status == "completed");
         let all_tasks_done = !tasks.is_empty() && tasks.iter().all(|t| t.status == "completed");
         let no_live_workers = live_dispatches.iter().all(|d| d.role == "orchestrator");
@@ -2112,6 +2207,7 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
         if all_milestones_done
             && all_tasks_done
             && no_live_workers
+            && !has_unmerged_writers
             && open_gates.is_empty()
             && success_auditor_ok
         {
@@ -2130,6 +2226,7 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
                 },
                 now,
             );
+            let _ = store.orchestration_ack_all_run_messages(&rid);
             return Ok(Some((true, Vec::new(), None)));
         }
 
@@ -2248,6 +2345,9 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
                     continue;
                 }
             }
+            if task.attempt_count > 0 {
+                preamble::record_task_retry_context(&profile_dir, store, &rid, &task.id);
+            }
             to_dispatch.push(task.id);
         }
 
@@ -2272,6 +2372,8 @@ async fn advance_single_run(state: &Arc<AppState>, run_id: &str) -> Result<(), E
         .await;
     }
     if completed {
+        let _ = purge_run_teamwork_wakeups(state, &run.id).await;
+        integrate::sweep_run_worker_worktrees(state, &run.id).await;
         publish_run_changed(state, &run.id);
         return Ok(());
     }

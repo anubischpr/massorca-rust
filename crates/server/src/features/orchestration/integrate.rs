@@ -355,7 +355,31 @@ pub(super) async fn merge_worker_branch(
                 && ws_id != &base_ws_id
                 && ws_id != &integration_ws_id
             {
-                remove_merged_worker_worktree(state, ws_id).await;
+                remove_worker_worktree(
+                    state,
+                    ws_id,
+                    Some(&integration_ws_id),
+                    Some(&integration_dir),
+                    Some(&worker_branch),
+                    false,
+                )
+                .await;
+            } else {
+                delete_worker_branch(state, &integration_dir, &worker_branch, false).await;
+            }
+
+            if let Some(ref tid) = task_id {
+                sweep_failed_task_worktrees(
+                    state,
+                    run_id,
+                    tid,
+                    dispatch_id,
+                    &integration_dir,
+                    &integration_branch,
+                    &integration_ws_id,
+                    &base_ws_id,
+                )
+                .await;
             }
 
             let dispatch_id_store = dispatch_id.to_owned();
@@ -540,6 +564,9 @@ pub(super) async fn merge_worker_branch(
             })
             .await?;
 
+            if matches!(outcome, ConflictOutcome::GateOpened(_)) {
+                let _ = super::purge_run_teamwork_wakeups(state, run_id).await;
+            }
             publish_run_changed(state, run_id);
 
             Ok(match outcome {
@@ -650,7 +677,17 @@ pub(super) async fn create_milestone_checkpoint(
     Ok(Some(refname))
 }
 
-async fn remove_merged_worker_worktree(state: &Arc<AppState>, ws_id: &str) {
+/// Removes a temporary worker worktree, reparenting exited sessions to `reparent_target_ws_id`
+/// before workspace deletion (so `agent_sessions` are never cascade-deleted), and deletes the
+/// worker branch against `branch_repo_dir` (e.g. `integration_dir` on `teamwork/<slug>`).
+async fn remove_worker_worktree(
+    state: &Arc<AppState>,
+    ws_id: &str,
+    reparent_target_ws_id: Option<&str>,
+    branch_repo_dir: Option<&Path>,
+    branch_to_delete: Option<&str>,
+    force_delete_branch: bool,
+) {
     let domain = match for_mutation_in(state).await {
         Ok(domain) => Arc::new(domain),
         Err(error) => {
@@ -672,67 +709,292 @@ async fn remove_merged_worker_worktree(state: &Arc<AppState>, ws_id: &str) {
 
     let selector = ws_id.to_owned();
     let domain_begin = Arc::clone(&domain);
-    let begun = match ws_blocking(move || domain_begin.begin_remove(&selector, waivers)).await {
-        Ok(begun) => begun,
-        Err(error) if error.code == codes::WORKSPACE_NOT_FOUND => return,
+    match ws_blocking(move || domain_begin.begin_remove(&selector, waivers)).await {
+        Ok(begun) => {
+            publish_in(state, TOPIC_WORKSPACE_REMOVING, &begun.id);
+
+            // Stop any still-exiting agent session/terminal scoped strictly to this temporary worker
+            // worktree so Windows directory locks release cleanly, without ever touching
+            // massorca-desktop or terminal-host.
+            let agents = state.agents.clone();
+            let terminals = state.terminals.clone();
+            let ws_stop = begun.id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(sessions) = agents.list(Some(&ws_stop)) {
+                    for session in sessions {
+                        if session.execution.state != TerminalState::Exited {
+                            let _ = agents.stop(&session.id, false);
+                        }
+                    }
+                }
+                for terminal in terminals.list(Some(&ws_stop)) {
+                    if terminal.exit.is_none() {
+                        let _ = terminals.kill(&terminal.id, true);
+                    }
+                }
+            })
+            .await;
+
+            // Reparent exited worker sessions before `finish_remove_releasing` calls
+            // `store.delete_workspace` so `agent_sessions` are preserved and `agent.show` /
+            // `agent.status` continue to succeed without `permission.run_scope`.
+            if let Some(target_ws_id) = reparent_target_ws_id
+                && target_ws_id != begun.id
+            {
+                let store = state.store.clone();
+                let from_ws = begun.id.clone();
+                let to_ws = target_ws_id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = store.reparent_exited_sessions_workspace(&from_ws, &to_ws) {
+                        tracing::warn!(
+                            from_workspace = %from_ws,
+                            to_workspace = %to_ws,
+                            "failed to reparent exited worker sessions before workspace deletion: {err}"
+                        );
+                    }
+                })
+                .await;
+            }
+
+            let id_finish = begun.id.clone();
+            let domain_finish = Arc::clone(&domain);
+            match ws_blocking(move || domain_finish.finish_remove_releasing(&id_finish, waivers))
+                .await
+            {
+                Ok((removed, released)) => {
+                    for child in released {
+                        publish_in(state, TOPIC_WORKSPACE_UPDATED, &child);
+                    }
+                    let terminals = state.terminals.clone();
+                    let ws_forget = begun.id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for terminal in terminals.list(Some(&ws_forget)) {
+                            let _ = terminals.close(&terminal.id);
+                        }
+                    })
+                    .await;
+                    publish_in(state, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        workspace_id = %begun.id,
+                        code = %error.code,
+                        "finish_remove_releasing failed for worker worktree: {}",
+                        error.message
+                    );
+                }
+            }
+        }
+        Err(error) if error.code == codes::WORKSPACE_NOT_FOUND => {}
         Err(error) => {
             tracing::warn!(
                 workspace_id = %ws_id,
                 code = %error.code,
-                "begin_remove skipped for merged worker worktree: {}",
+                "begin_remove skipped for worker worktree: {}",
                 error.message
             );
             return;
         }
-    };
+    }
 
-    publish_in(state, TOPIC_WORKSPACE_REMOVING, &begun.id);
+    if let (Some(repo_dir), Some(branch)) = (branch_repo_dir, branch_to_delete) {
+        delete_worker_branch(state, repo_dir, branch, force_delete_branch).await;
+    }
+}
 
-    // Stop any still-exiting agent session/terminal scoped strictly to this temporary worker worktree
-    // so Windows directory locks release cleanly, without ever touching massorca-desktop or terminal-host.
-    let agents = state.agents.clone();
-    let terminals = state.terminals.clone();
-    let ws_stop = begun.id.clone();
+async fn delete_worker_branch(
+    state: &Arc<AppState>,
+    repo_dir: &Path,
+    branch: &str,
+    force_if_unmerged: bool,
+) {
+    let git = state.git.clone();
+    let dir = repo_dir.to_path_buf();
+    let branch_owned = branch.to_owned();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(sessions) = agents.list(Some(&ws_stop)) {
-            for session in sessions {
-                if session.execution.state != TerminalState::Exited {
-                    let _ = agents.stop(&session.id, false);
+        if !git.branch_exists(&dir, &branch_owned).unwrap_or(false) {
+            return;
+        }
+        match git.delete_branch_if_merged(&dir, &branch_owned) {
+            Ok(true) => {}
+            Ok(false) if force_if_unmerged => {
+                let reference = format!("refs/heads/{branch_owned}");
+                if let Ok(Some(commit)) = git.resolve_commit(&dir, &reference)
+                    && let Err(err) = git.delete_branch_at(&dir, &branch_owned, &commit)
+                {
+                    tracing::warn!(
+                        branch = %branch_owned,
+                        "failed to force-delete temporary worker branch: {err}"
+                    );
                 }
             }
-        }
-        for terminal in terminals.list(Some(&ws_stop)) {
-            if terminal.exit.is_none() {
-                let _ = terminals.kill(&terminal.id, true);
+            Ok(false) => {
+                tracing::debug!(
+                    branch = %branch_owned,
+                    repo = %dir.display(),
+                    "worker branch not merged into target HEAD; skipping branch deletion"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    branch = %branch_owned,
+                    repo = %dir.display(),
+                    "failed to delete merged worker branch: {err}"
+                );
             }
         }
     })
     .await;
+}
 
-    let id_finish = begun.id.clone();
-    let domain_finish = Arc::clone(&domain);
-    match ws_blocking(move || domain_finish.finish_remove_releasing(&id_finish, waivers)).await {
-        Ok((removed, released)) => {
-            for child in released {
-                publish_in(state, TOPIC_WORKSPACE_UPDATED, &child);
-            }
-            let terminals = state.terminals.clone();
-            let ws_forget = begun.id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for terminal in terminals.list(Some(&ws_forget)) {
-                    let _ = terminals.close(&terminal.id);
-                }
-            })
-            .await;
-            publish_in(state, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
+/// Sweeps orphaned failed-attempt worktrees and temporary branches for `task_id` once a subsequent
+/// attempt merges cleanly into `integration_branch`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sweeps failed-attempt worktrees and branches while guarding integration and base targets"
+)]
+async fn sweep_failed_task_worktrees(
+    state: &Arc<AppState>,
+    run_id: &str,
+    task_id: &str,
+    current_dispatch_id: &str,
+    integration_dir: &Path,
+    integration_branch: &str,
+    integration_ws_id: &str,
+    base_ws_id: &str,
+) {
+    let run_id_owned = run_id.to_owned();
+    let task_id_owned = task_id.to_owned();
+    let failed = match blocking_state(state, move |store, _agents| {
+        store
+            .orchestration_task_failed_dispatches(&run_id_owned, &task_id_owned)
+            .map_err(store_error)
+    })
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+
+    let temp_branch_prefix = format!("teamwork/{}-", super::dispatch::run_slug(run_id));
+    for disp in failed {
+        if disp.id == current_dispatch_id {
+            continue;
         }
-        Err(error) => {
-            tracing::warn!(
-                workspace_id = %begun.id,
-                code = %error.code,
-                "finish_remove_releasing failed for merged worker worktree: {}",
-                error.message
-            );
+        let branch_to_delete = disp
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| {
+                !b.is_empty() && *b != integration_branch && b.starts_with(&temp_branch_prefix)
+            })
+            .map(str::to_owned);
+        if let Some(ref ws_id) = disp.workspace_id
+            && ws_id != base_ws_id
+            && ws_id != integration_ws_id
+        {
+            remove_worker_worktree(
+                state,
+                ws_id,
+                Some(integration_ws_id),
+                Some(integration_dir),
+                branch_to_delete.as_deref(),
+                true,
+            )
+            .await;
+        } else if let Some(ref branch) = branch_to_delete {
+            delete_worker_branch(state, integration_dir, branch, true).await;
+        }
+    }
+}
+
+/// Sweeps all temporary worker worktrees and temporary worker branches (`teamwork/<slug>-*`) for a
+/// completed or cancelled Run, while preserving the integration worktree (`tw-int-*`), integration
+/// branch (`teamwork/<slug>`), and base workspace.
+pub(super) async fn sweep_run_worker_worktrees(state: &Arc<AppState>, run_id: &str) {
+    struct RunSweepPlan {
+        base_ws_id: Option<String>,
+        integration_ws_id: Option<String>,
+        integration_branch: Option<String>,
+        repo_dir: PathBuf,
+        dispatches: Vec<(Option<String>, Option<String>)>,
+    }
+
+    let run_id_owned = run_id.to_owned();
+    let plan = match blocking_state(state, move |store, _agents| {
+        let Some(run) = store
+            .orchestration_run(&run_id_owned)
+            .map_err(store_error)?
+        else {
+            return Ok(None);
+        };
+        let Some(ref project_id) = run.project_id else {
+            return Ok(None);
+        };
+        let Some(project) = store.get_project(project_id).map_err(store_error)? else {
+            return Ok(None);
+        };
+        if project.kind != ProjectKind::Git {
+            return Ok(None);
+        }
+        let repo_dir = run
+            .integration_workspace_id
+            .as_deref()
+            .and_then(|ws_id| store.get_workspace(ws_id).ok().flatten())
+            .map(|ws| PathBuf::from(ws.path))
+            .unwrap_or_else(|| PathBuf::from(project.path));
+        let dispatches = store
+            .orchestration_dispatches(&run.id, None, None)
+            .map_err(store_error)?
+            .into_iter()
+            .filter(|d| d.role != OrchestrationRole::Orchestrator.as_str())
+            .map(|d| (d.workspace_id, d.branch))
+            .collect();
+        Ok(Some(RunSweepPlan {
+            base_ws_id: run.base_workspace_id,
+            integration_ws_id: run.integration_workspace_id,
+            integration_branch: run.integration_branch,
+            repo_dir,
+            dispatches,
+        }))
+    })
+    .await
+    {
+        Ok(Some(plan)) => plan,
+        _ => return,
+    };
+
+    let reparent_target = plan
+        .integration_ws_id
+        .as_deref()
+        .or(plan.base_ws_id.as_deref());
+    let temp_branch_prefix = format!("teamwork/{}-", super::dispatch::run_slug(run_id));
+
+    for (ws_opt, branch_opt) in plan.dispatches {
+        let branch_to_delete = branch_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| {
+                !b.is_empty()
+                    && plan.integration_branch.as_deref() != Some(*b)
+                    && b.starts_with(&temp_branch_prefix)
+            })
+            .map(str::to_owned);
+        if let Some(ref ws_id) = ws_opt
+            && plan.base_ws_id.as_deref() != Some(ws_id.as_str())
+            && plan.integration_ws_id.as_deref() != Some(ws_id.as_str())
+        {
+            remove_worker_worktree(
+                state,
+                ws_id,
+                reparent_target,
+                Some(&plan.repo_dir),
+                branch_to_delete.as_deref(),
+                true,
+            )
+            .await;
+        } else if let Some(ref branch) = branch_to_delete {
+            delete_worker_branch(state, &plan.repo_dir, branch, true).await;
         }
     }
 }

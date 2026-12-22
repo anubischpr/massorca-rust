@@ -3285,3 +3285,503 @@ async fn teamwork_bypass_auditor_start_failure_circuit_breaker_and_killed_exit()
     drop(owner);
     stop(running).await;
 }
+
+#[tokio::test]
+async fn teamwork_obs2_and_run1_incidents_regression() {
+    use massorca_protocol::methods::orchestration::{
+        IntegrityMode, MessageListParams, MessageSendParams, OrchestrationMode, RunPhase,
+        RunPhaseParams, RunRef, TeamworkConfig,
+    };
+
+    let home = temp_home();
+    let prof = profile(home.path(), "default");
+    let gate_file = prof.dir().join("tw_m2_gate.txt");
+    let kinds_dir = prof.dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&kinds_dir).expect("kinds dir");
+
+    let (program, args) = if cfg!(windows) {
+        let ps_gate = gate_file.to_string_lossy().replace('\'', "''");
+        let script = prof.dir().join("orch-m2-agent.ps1");
+        std::fs::write(
+            &script,
+            format!("while (-not (Test-Path -LiteralPath '{ps_gate}')) {{ Start-Sleep -Milliseconds 25 }}\r\n"),
+        )
+        .expect("ps1 script");
+        (
+            json!(["powershell"]),
+            json!(["-NoProfile", "-File", script.to_string_lossy()]),
+        )
+    } else {
+        let script = prof.dir().join("orch-m2-agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f \"{}\" ]; do sleep 0.025; done\n",
+                gate_file.to_string_lossy()
+            ),
+        )
+        .expect("sh script");
+        (json!(["sh"]), json!([script.to_string_lossy()]))
+    };
+
+    // Queue-capable kind (`env_command`) so orchestrator wakeups land in `queued_prompts`.
+    std::fs::write(
+        kinds_dir.join("orch-m2-queue.json"),
+        json!({
+            "id": "orch-m2-queue",
+            "name": "orch-m2-queue",
+            "program": program,
+            "args": args,
+            "prompt": { "mode": "argv" },
+            "status": { "mechanism": "env-command" }
+        })
+        .to_string(),
+    )
+    .expect("queue kind json");
+
+    let repo_dir = home.path().join("m2-repo");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    let run_git = |dir: &std::path::Path, git_args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(git_args)
+            .current_dir(dir)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: {}",
+            git_args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test"]);
+    std::fs::write(repo_dir.join("README.md"), "initial\n").expect("readme");
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial commit"]);
+
+    let running = start(home.path(), "default").await;
+    let owner = connect(home.path(), "default").await;
+
+    let project = owner
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().into_owned(),
+            name: Some("m2-repo".to_owned()),
+            kind: Some(ProjectKind::Git),
+            workspaces_root: None,
+            icon: None,
+        })
+        .await
+        .expect("project add");
+    let base_ws = owner
+        .workspace_create(&create_params(&project.id, "base"))
+        .await
+        .expect("base ws");
+
+    // Start a live queue-capable orchestrator session bound to the run.
+    let orch_started: Value = owner
+        .call(
+            "agent.start",
+            &json!({
+                "workspace": base_ws.id,
+                "kind": "orch-m2-queue",
+                "prompt": "orchestrator"
+            }),
+        )
+        .await
+        .expect("start orchestrator");
+    let orch_sid = orch_started["id"].as_str().expect("orch sid").to_owned();
+
+    // Verification command succeeds ONLY when `verified.flag` exists in the integration worktree.
+    #[cfg(windows)]
+    let verify_cmd =
+        "if exist verified.flag (exit /B 0) else (echo MISSING_VERIFIED_FLAG 1>&2 & exit /B 3)";
+    #[cfg(not(windows))]
+    let verify_cmd = "test -f verified.flag || { echo MISSING_VERIFIED_FLAG >&2; exit 3; }";
+
+    let run = owner
+        .orchestration_run_create(&RunCreateParams {
+            title: Some("M2 regression run".to_owned()),
+            terminal: None,
+            session_id: Some(orch_sid.clone()),
+            project: Some(project.id.clone()),
+            workspace: Some(base_ws.id.clone()),
+            mode: Some(OrchestrationMode::Teamwork),
+            integrity_mode: Some(IntegrityMode::Fast),
+            config: Some(TeamworkConfig {
+                max_parallel: 2,
+                verification_command: Some(verify_cmd.to_owned()),
+                auto_dispatch: false,
+                ..Default::default()
+            }),
+            auto_dispatch: Some(false),
+            request_id: None,
+        })
+        .await
+        .expect("create run")
+        .run
+        .expect("run row");
+    owner
+        .orchestration_run_phase(&RunPhaseParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            phase: RunPhase::Running,
+            pause_reason: None,
+            request_id: None,
+        })
+        .await
+        .expect("set running");
+
+    let task = owner
+        .orchestration_task_create(&RunTaskCreateParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            title: "Implement feature with verification".to_owned(),
+            body: Some("Add work.txt and verified.flag".to_owned()),
+            role: Some(OrchestrationRole::Worker),
+            owned_paths: vec!["work.txt".to_owned(), "verified.flag".to_owned()],
+            max_attempts: Some(3),
+            ..Default::default()
+        })
+        .await
+        .expect("create task")
+        .task
+        .expect("task row");
+
+    // --- Attempt 1: commit WITHOUT verified.flag so verification fails ---
+    let d1 = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: task.id.clone(),
+            kind: Some("orch-m2-queue".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch attempt 1")
+        .dispatch
+        .expect("d1");
+    let d1_sid = d1.session_id.clone().expect("d1 sid");
+    let d1_ws_id = d1.workspace_id.clone().expect("d1 ws");
+    let d1_branch = d1.branch.clone().expect("d1 branch");
+    let d1_ws = owner
+        .workspace_show(&WorkspaceRef {
+            workspace: d1_ws_id.clone(),
+        })
+        .await
+        .expect("d1 ws show");
+    let d1_dir = std::path::PathBuf::from(&d1_ws.path);
+    std::fs::write(d1_dir.join("work.txt"), "attempt 1\n").expect("write work.txt");
+    run_git(&d1_dir, &["add", "work.txt"]);
+    run_git(&d1_dir, &["commit", "-m", "feat: attempt 1"]);
+
+    // Send a directive message to d1 so we can verify auto-ack on worker_done + internal queue delivery.
+    owner
+        .orchestration_message_send(&MessageSendParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            recipient: d1.id.clone(),
+            body: "Check verification flag".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("send directive to d1");
+
+    // Report worker_done(success = true) on d1. Because d1 is a writing worker requiring integration,
+    // worker_done must NOT emit a premature `completed` wakeup before integration/verification settles.
+    owner
+        .orchestration_worker_done(&WorkerDoneParams {
+            dispatch_id: Some(d1.id.clone()),
+            success: true,
+            summary: Some("attempt 1 finished".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("worker_done d1");
+
+    // Wait for supervisor to attempt merge + fail verification and settle d1 as Failed (attempt 1).
+    let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let show = owner
+            .orchestration_run_show(&RunRef {
+                run: run.id.clone(),
+            })
+            .await
+            .expect("show after d1");
+        let d1_row = show
+            .dispatches
+            .iter()
+            .find(|d| d.id == d1.id)
+            .expect("d1 in show");
+        if d1_row.status == DispatchStatus::Failed {
+            assert!(
+                d1_row
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("MISSING_VERIFIED_FLAG")),
+                "expected verification stderr in d1 error: {:?}",
+                d1_row.error
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < fail_deadline,
+            "supervisor did not fail d1 verification in time: phase={:?} tasks={:?} d1={d1_row:?}",
+            show.run.phase,
+            show.tasks
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify Obs 5B: d1's unread message was auto-acked.
+    let d1_unread = owner
+        .orchestration_message_list(&MessageListParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            recipient: Some(d1.id.clone()),
+            unread_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("list d1 unread");
+    assert!(
+        d1_unread.messages.is_empty(),
+        "expected d1 unread messages to be auto-acked, got: {:?}",
+        d1_unread.messages
+    );
+
+    // Verify Obs 2 & Obs 5A: orchestrator queued prompt has `internal == true`, is hidden from
+    // `agent.queue.list`, and contains ONLY the authoritative `failed (attempt 1)` wakeup (never `completed`).
+    let visible_queue: Value = owner
+        .call("agent.queue.list", &json!({ "session": orch_sid }))
+        .await
+        .expect("queue list");
+    assert_eq!(
+        visible_queue["items"].as_array().map(Vec::len),
+        Some(0),
+        "Teamwork internal wakeups must stay hidden from user-visible agent.queue.list: {visible_queue}"
+    );
+    {
+        let store = Store::open(prof.store_path()).expect("open store");
+        let queued = store
+            .list_queued_prompts(&orch_sid)
+            .expect("list queued prompts");
+        assert!(
+            !queued.is_empty(),
+            "expected internal wakeup queued on orchestrator session"
+        );
+        assert!(
+            queued.iter().all(|row| row.internal),
+            "all Teamwork wakeups must have internal == true: {queued:?}"
+        );
+        let combined: String = queued
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            combined.contains("failed (attempt 1)"),
+            "expected authoritative failed (attempt 1) wakeup: {combined}"
+        );
+        assert!(
+            !combined.contains("worker_done (completed)"),
+            "must NOT emit contradictory premature completed wakeup before verification: {combined}"
+        );
+    }
+
+    // --- Attempt 2: verify Obs 5C retry context in PROMPT.md, commit fix, verify Obs 5D + 5E ---
+    let d2 = owner
+        .orchestration_dispatch(&DispatchParams {
+            selector: RunSelector {
+                run: Some(run.id.clone()),
+                ..Default::default()
+            },
+            task: task.id.clone(),
+            kind: Some("orch-m2-queue".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("dispatch attempt 2")
+        .dispatch
+        .expect("d2");
+    let d2_sid = d2.session_id.clone().expect("d2 sid");
+    let d2_ws_id = d2.workspace_id.clone().expect("d2 ws");
+    let d2_branch = d2.branch.clone().expect("d2 branch");
+
+    let d2_prompt = std::fs::read_to_string(&d2.prompt_path).expect("read d2 PROMPT.md");
+    assert!(
+        d2_prompt.contains("## Prior Attempt Failure Context"),
+        "retry PROMPT.md must include prior attempt failure section: {d2_prompt}"
+    );
+    assert!(
+        d2_prompt.contains("MISSING_VERIFIED_FLAG"),
+        "retry PROMPT.md must include prior failure error excerpt: {d2_prompt}"
+    );
+    assert!(
+        d2_prompt.contains(&d1_branch),
+        "retry PROMPT.md must include prior preserved branch `{d1_branch}`: {d2_prompt}"
+    );
+
+    let d2_ws = owner
+        .workspace_show(&WorkspaceRef {
+            workspace: d2_ws_id.clone(),
+        })
+        .await
+        .expect("d2 ws show");
+    let d2_dir = std::path::PathBuf::from(&d2_ws.path);
+    std::fs::write(d2_dir.join("work.txt"), "attempt 2 fixed\n").expect("write work.txt");
+    std::fs::write(d2_dir.join("verified.flag"), "ok\n").expect("write verified.flag");
+    run_git(&d2_dir, &["add", "work.txt", "verified.flag"]);
+    run_git(
+        &d2_dir,
+        &["commit", "-m", "feat: attempt 2 with verified flag"],
+    );
+
+    owner
+        .orchestration_worker_done(&WorkerDoneParams {
+            dispatch_id: Some(d2.id.clone()),
+            success: true,
+            summary: Some("attempt 2 fixed".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("worker_done d2");
+
+    // Wait for supervisor to merge d2, pass verification, sweep d2 + d1 worktrees/branches, and complete the run.
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let integration_ws_id = loop {
+        let show = owner
+            .orchestration_run_show(&RunRef {
+                run: run.id.clone(),
+            })
+            .await
+            .expect("show after d2");
+        if show.run.phase == Some(RunPhase::Completed) {
+            break show
+                .run
+                .integration_workspace_id
+                .clone()
+                .expect("integration ws id");
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "run did not complete after d2 merge: {:?}",
+            show.run.phase
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Verify Obs 5D: both merged worker branch (d2) and failed-attempt branch (d1) are deleted,
+    // both temporary worker workspaces are removed, while integration worktree & branch remain intact.
+    let branches = run_git(&repo_dir, &["branch", "--list"]);
+    assert!(
+        !branches.contains(&d2_branch),
+        "merged worker branch `{d2_branch}` must be deleted against integration_dir: {branches}"
+    );
+    assert!(
+        !branches.contains(&d1_branch),
+        "failed-attempt branch `{d1_branch}` must be swept on clean retry merge: {branches}"
+    );
+    let integration_branch = owner
+        .orchestration_run_show(&RunRef {
+            run: run.id.clone(),
+        })
+        .await
+        .expect("final show")
+        .run
+        .integration_branch
+        .expect("integration branch");
+    assert!(
+        branches.contains(&integration_branch),
+        "integration branch `{integration_branch}` must be preserved: {branches}"
+    );
+    assert!(
+        owner
+            .workspace_show(&WorkspaceRef {
+                workspace: d2_ws_id,
+            })
+            .await
+            .is_err(),
+        "d2 worker workspace must be removed"
+    );
+    assert!(
+        owner
+            .workspace_show(&WorkspaceRef {
+                workspace: d1_ws_id,
+            })
+            .await
+            .is_err(),
+        "d1 failed-attempt worktree must be swept"
+    );
+    assert!(
+        owner
+            .workspace_show(&WorkspaceRef {
+                workspace: integration_ws_id.clone(),
+            })
+            .await
+            .is_ok(),
+        "integration workspace must be preserved"
+    );
+
+    // Verify Obs 5E: exited worker sessions were reparented before workspace deletion so `agent.show` succeeds.
+    for (label, sid) in [("d1", &d1_sid), ("d2", &d2_sid)] {
+        let shown: Value = owner
+            .call("agent.show", &json!({ "session": sid }))
+            .await
+            .unwrap_or_else(|e| panic!("agent.show must succeed for {label} after cleanup: {e:?}"));
+        assert_eq!(
+            shown["workspace_id"].as_str(),
+            Some(integration_ws_id.as_str()),
+            "{label} session should be reparented to integration workspace"
+        );
+    }
+
+    // Verify Obs 5B & Obs 2 terminal cleanup: unread_messages == 0 and internal Teamwork wakeups purged.
+    let final_show = owner
+        .orchestration_run_show(&RunRef {
+            run: run.id.clone(),
+        })
+        .await
+        .expect("final run_show");
+    assert_eq!(
+        final_show.unread_messages, 0,
+        "completed run must report 0 unread_messages"
+    );
+    {
+        let store = Store::open(prof.store_path()).expect("open store");
+        let remaining_queued = store
+            .list_queued_prompts(&orch_sid)
+            .expect("list queued after completion");
+        assert!(
+            remaining_queued.is_empty(),
+            "queued internal [Teamwork notices must be purged when run completes: {remaining_queued:?}"
+        );
+        assert_eq!(
+            store
+                .orchestration_unread_count(&run.id, None)
+                .expect("db unread count"),
+            0,
+            "all run messages must be auto-acked when run completes"
+        );
+    }
+
+    std::fs::write(&gate_file, "done").expect("gate file");
+    let _ = owner
+        .call::<_, Value>("agent.stop", &json!({ "session": orch_sid, "force": true }))
+        .await;
+    drop(owner);
+    stop(running).await;
+}

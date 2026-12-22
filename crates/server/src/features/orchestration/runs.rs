@@ -467,9 +467,37 @@ pub(super) async fn run_show(ctx: RequestCtx, params: RunRef) -> Result<RunDetai
         let artifacts = store
             .orchestration_artifacts(&run.id, None, None)
             .map_err(store_error)?;
-        let unread_messages = store
-            .orchestration_unread_count(&run.id, None)
-            .map_err(store_error)?;
+        let unread_messages = if matches!(
+            run.phase,
+            Some(RunPhase::Completed | RunPhase::Cancelled | RunPhase::Failed)
+        ) {
+            0
+        } else {
+            let mut settled_recipients = std::collections::HashSet::new();
+            for d in &dispatches {
+                if !matches!(d.status.as_str(), "starting" | "running") {
+                    settled_recipients.insert(d.id.as_str());
+                    if let Some(ref sid) = d.session_id {
+                        settled_recipients.insert(sid.as_str());
+                    }
+                }
+            }
+            for d in &dispatches {
+                if matches!(d.status.as_str(), "starting" | "running") {
+                    settled_recipients.remove(d.id.as_str());
+                    if let Some(ref sid) = d.session_id {
+                        settled_recipients.remove(sid.as_str());
+                    }
+                }
+            }
+            let unread = store
+                .orchestration_messages(&run.id, None, None, true, None)
+                .map_err(store_error)?;
+            unread
+                .into_iter()
+                .filter(|m| !settled_recipients.contains(m.recipient.as_str()))
+                .count() as u64
+        };
         Ok(RunDetails {
             run,
             tasks: tasks.into_iter().map(task_view).collect(),
@@ -548,6 +576,7 @@ pub(super) async fn run_phase(
                 ),
             ));
         }
+        let run_id_for_ack = row.id.clone();
         let change = OrchestrationChange::UpdateRunPhase {
             run_id: row.id,
             phase: params.phase.as_str().to_owned(),
@@ -557,6 +586,14 @@ pub(super) async fn run_phase(
             integration_workspace_id: None,
         };
         let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        if !repeated
+            && matches!(
+                params.phase,
+                RunPhase::Completed | RunPhase::Cancelled | RunPhase::Failed
+            )
+        {
+            let _ = store.orchestration_ack_all_run_messages(&run_id_for_ack);
+        }
         run_answer(store, request, &receipt, repeated, None, None)
     })
     .await?;
@@ -606,6 +643,15 @@ pub(super) async fn run_phase(
             for sid in live_worker_sessions {
                 super::stop_dispatch_session(&ctx.state, sid, caller_sid).await;
             }
+        }
+        if matches!(
+            params.phase,
+            RunPhase::Paused | RunPhase::Completed | RunPhase::Cancelled | RunPhase::Failed
+        ) {
+            let _ = super::purge_run_teamwork_wakeups(&ctx.state, &run.id).await;
+        }
+        if matches!(params.phase, RunPhase::Completed | RunPhase::Cancelled) {
+            super::integrate::sweep_run_worker_worktrees(&ctx.state, &run.id).await;
         }
         publish_run_changed(&ctx.state, &run.id);
     }
