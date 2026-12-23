@@ -8,13 +8,14 @@ use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::badge::Badge;
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::IconButton;
+use crate::components::tooltip::{Tooltip, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, StateFill, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
-    Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMFORTABLE, SIZE_ICON_MD, SIZE_ICON_XS,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
-    TYPE_MONO_SM,
+    DURATION_TOOLTIP_DELAY, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMFORTABLE,
+    SIZE_ICON_MD, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_HALF, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_MONO_SM,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -732,6 +733,7 @@ fn node_row(index: usize, row: &Row, roots: &[DelegationNode], look: &Look) -> A
         .flex()
         .items_center()
         .gap(px(SPACE_2))
+        .min_w_0()
         .child(toggle)
         .child(AgentStatus::new(node.state).size(AgentStatusSize::Small))
         .child(AgentIcon::new(node.agent).size(AgentIconSize::Medium))
@@ -1132,10 +1134,13 @@ impl RenderOnce for DelegationTree {
 
         let header = (!card).then(|| {
             let toggle = state.clone();
+            let summary_text: SharedString = summary(totals).into();
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_2))
+                .min_w_0()
+                .w_full()
                 .child(
                     Icon::new(IconName::Users)
                         .size(IconSize::Small)
@@ -1143,36 +1148,49 @@ impl RenderOnce for DelegationTree {
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .flex_none()
                         .text_style(TYPE_BODY_STRONG)
                         .text_color(p.text.primary)
                         .child("Delegation"),
                 )
                 .child(
                     div()
+                        .id((id.clone(), "summary"))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_end()
                         .text_style(TYPE_CAPTION)
                         .tabular_figures()
                         .text_color(p.text.secondary)
-                        .child(summary(totals)),
+                        .tooltip(tooltip_view(Tooltip::new(summary_text.clone())))
+                        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                        .child(div().min_w_0().truncate().child(summary_text)),
                 )
                 .child(
-                    IconButton::new(
-                        "tree-collapse",
-                        if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        if open {
-                            "Collapse delegation"
-                        } else {
-                            "Expand delegation"
-                        },
-                    )
-                    .on_click(move |window, cx| {
-                        toggle.update(cx, |s, _| s.open = !s.open);
-                        window.refresh();
-                    }),
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "tree-collapse".to_owned())
+                        .child(
+                            IconButton::new(
+                                "tree-collapse",
+                                if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                if open {
+                                    "Collapse delegation"
+                                } else {
+                                    "Expand delegation"
+                                },
+                            )
+                            .size(ButtonSize::Compact)
+                            .on_click(move |window, cx| {
+                                toggle.update(cx, |s, _| s.open = !s.open);
+                                window.refresh();
+                            }),
+                        ),
                 )
         });
 
@@ -1235,6 +1253,7 @@ impl RenderOnce for DelegationTree {
             .flex_col()
             .gap(px(SPACE_2))
             .min_w_0()
+            .overflow_hidden()
             .when(!card, |el| {
                 el.p(px(SPACE_3))
                     .rounded(px(RADIUS_LG))
@@ -1641,5 +1660,98 @@ mod worker_tests {
             card_worker_line(&node).as_deref(),
             Some("Opus 5.5, high · swarm/w1")
         );
+    }
+
+    #[gpui::test]
+    fn header_collapse_button_stays_inside_card_bounds_at_summary_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::tokens::{LAYOUT_SUMMARY_DEFAULT, LAYOUT_SUMMARY_MIN};
+
+        struct CardHarness {
+            width: f32,
+            roots: Rc<Vec<DelegationNode>>,
+        }
+
+        impl gpui::Render for CardHarness {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(self.width))
+                    .debug_selector(|| "delegation-card".to_owned())
+                    .child(DelegationTree::new(
+                        "delegation-overflow",
+                        self.roots.clone(),
+                    ))
+            }
+        }
+
+        let make_roots = |running: usize, done: usize, failed: usize, idle: usize| {
+            let mut nodes = Vec::new();
+            for i in 0..running {
+                nodes.push(DelegationNode::new(
+                    format!("r-{i}"),
+                    AgentKind::Claude,
+                    AgentState::Running,
+                    format!("Running task {i}"),
+                ));
+            }
+            for i in 0..done {
+                nodes.push(DelegationNode::new(
+                    format!("d-{i}"),
+                    AgentKind::Codex,
+                    AgentState::Done,
+                    format!("Completed task {i}"),
+                ));
+            }
+            for i in 0..failed {
+                nodes.push(DelegationNode::new(
+                    format!("f-{i}"),
+                    AgentKind::Gemini,
+                    AgentState::Error,
+                    format!("Failed task {i}"),
+                ));
+            }
+            for i in 0..idle {
+                nodes.push(DelegationNode::new(
+                    format!("i-{i}"),
+                    AgentKind::Cursor,
+                    AgentState::Idle,
+                    format!("Idle task {i}"),
+                ));
+            }
+            Rc::new(nodes)
+        };
+
+        let cases = [
+            (make_roots(0, 10, 0, 9), "19 agents, 10 done"),
+            (
+                make_roots(2, 10, 1, 6),
+                "19 agents, 2 running, 10 done, 1 failed",
+            ),
+        ];
+
+        for (roots, expected_summary) in cases {
+            assert_eq!(summary(counts(&roots)), expected_summary);
+            for width in [LAYOUT_SUMMARY_DEFAULT, LAYOUT_SUMMARY_MIN] {
+                let (_view, cx) = cx.add_window_view(|_, _| CardHarness {
+                    width,
+                    roots: roots.clone(),
+                });
+                cx.run_until_parked();
+
+                let card_bounds = cx
+                    .debug_bounds("delegation-card")
+                    .expect("delegation card is drawn");
+                let collapse_bounds = cx
+                    .debug_bounds("tree-collapse")
+                    .expect("collapse button is drawn");
+                assert!(
+                    collapse_bounds.right() <= card_bounds.right(),
+                    "collapse button right ({:?}) overflowed delegation card right ({:?}) at width {width} with summary {expected_summary:?}",
+                    collapse_bounds.right(),
+                    card_bounds.right(),
+                );
+            }
+        }
     }
 }

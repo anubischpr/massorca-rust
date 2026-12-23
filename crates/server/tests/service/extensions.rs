@@ -790,3 +790,155 @@ async fn extension_settings_get_set_validate_and_clear_on_remove() {
         "remove clears ext:<package_id> settings rows"
     );
 }
+
+#[tokio::test]
+async fn program_updates_check_uses_mock_probe_caches_and_invalidates_on_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use massorca_protocol::capabilities;
+    use massorca_protocol::methods::extensions::{
+        ProgramUpdateCheckState, ProgramUpdateStatus, ProgramUpdatesCheckParams,
+    };
+    use massorca_server::{Service, ServiceConfig};
+
+    let home = temp_home();
+    let package = temp_home();
+    let manifest = json!({
+        "id": "acme.cli", "name": "Cli", "version": "1.0.0", "publisher": "acme",
+        "description": "A package with a CLI declaration.", "api": "1.0",
+        "requires": { "massorca": ">=0.1.0" },
+        "surfaces": ["desktop"], "modes": ["workspaces"],
+        "permissions": [
+            { "kind": "process", "scope": { "programs": ["acme-cli"] }, "reason": "Runs the CLI." }
+        ],
+        "contributes": {
+            "agentAdapters": [{
+                "id": "acme-cli",
+                "kind": "agents/acme-cli.json",
+                "cli": {
+                    "binary": "acme-cli",
+                    "source": "https://example.com/acme-cli"
+                }
+            }]
+        }
+    });
+    std::fs::create_dir_all(package.path().join("agents")).expect("agents folder");
+    std::fs::write(package.path().join("extension.json"), manifest.to_string()).expect("manifest");
+    std::fs::write(
+        package.path().join("agents/acme-cli.json"),
+        r#"{"id":"acme-cli"}"#,
+    )
+    .expect("declaration");
+    let source = format!("dir:{}", package.path().display());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_mock = Arc::clone(&calls);
+    let running = Service::start_with_program_update_mock(
+        ServiceConfig {
+            profile: profile(home.path(), "default"),
+            server_name: "massorca-test".to_owned(),
+            server_version: "0.0.0-test".to_owned(),
+        },
+        move |id, program, binary| {
+            calls_for_mock.fetch_add(1, Ordering::SeqCst);
+            ProgramUpdateStatus {
+                id: id.to_owned(),
+                program: program.to_owned(),
+                binary: binary.to_owned(),
+                installed_version: Some("1.0.0".to_owned()),
+                latest_version: Some("1.2.0".to_owned()),
+                status: ProgramUpdateCheckState::UpdateAvailable,
+                installed_by_package: false,
+                can_update: true,
+                source: Some("npm:acme-cli".to_owned()),
+                error: None,
+            }
+        },
+    )
+    .await
+    .expect("service starts");
+    let client = connect(home.path(), "default").await;
+    assert!(
+        client.has_capability(capabilities::EXTENSIONS_PROGRAM_UPDATES),
+        "server must advertise extensions-program-updates/1"
+    );
+
+    let review = client.extension_inspect(&source).await.expect("inspect");
+    client
+        .extension_install(&ExtensionInstallParams {
+            source,
+            consent: Some(review.consent),
+            run_installer: false,
+            sha256: None,
+            agent_token: None,
+        })
+        .await
+        .expect("install");
+
+    // First call probes; second call within TTL hits cache.
+    let first = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: None,
+            refresh: false,
+        })
+        .await
+        .expect("first check");
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].id, "acme.cli");
+    assert_eq!(
+        first.items[0].status,
+        ProgramUpdateCheckState::UpdateAvailable
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let second = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: None,
+            refresh: false,
+        })
+        .await
+        .expect("cached check");
+    assert_eq!(second, first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "expected cache hit");
+
+    // `refresh: true` bypasses the cache.
+    let refreshed = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: Some("acme.cli".to_owned()),
+            refresh: true,
+        })
+        .await
+        .expect("refreshed check");
+    assert_eq!(refreshed.items.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "expected refresh re-probe");
+
+    // Unknown/uninstalled id returns extension.not_installed.
+    let missing = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: Some("acme.missing".to_owned()),
+            refresh: true,
+        })
+        .await
+        .expect_err("uninstalled id fails");
+    assert_eq!(remote_code(&missing), codes::EXTENSION_NOT_INSTALLED);
+
+    // Removing the package invalidates the cache.
+    client
+        .extension_remove(&ExtensionRemoveParams {
+            id: "acme.cli".to_owned(),
+            ..ExtensionRemoveParams::default()
+        })
+        .await
+        .expect("remove");
+    let after_remove = client
+        .extension_program_updates_check(&ProgramUpdatesCheckParams {
+            id: None,
+            refresh: false,
+        })
+        .await
+        .expect("post-remove check");
+    assert!(after_remove.items.is_empty());
+
+    stop(running).await;
+}

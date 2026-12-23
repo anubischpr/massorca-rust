@@ -725,8 +725,10 @@ pub(super) fn workspace_project(
         .map(|workspace| workspace.project_id))
 }
 
-/// Wakes any bound or live Orchestrator session(s) for `run_id` via `agent-queue/1` (`host_admin = true`),
-/// swallowing `AGENT_QUEUE_UNAVAILABLE` (or non-live sessions) so the unread inbox row remains durable.
+/// Wakes any bound or live Orchestrator session(s) for `run_id` via `queue_internal_prompt`
+/// (`internal = true`), swallowing `AGENT_QUEUE_UNAVAILABLE` (or non-live sessions) so the unread
+/// inbox row remains durable while Teamwork notices stay hidden from user chat bubbles and the
+/// visible `Queued (N)` drawer.
 pub(super) async fn wake_orchestrator(
     state: &AppState,
     run_id: &str,
@@ -789,7 +791,7 @@ pub(super) async fn wake_orchestrator(
         let mut woke = false;
         for (idx, sid) in sessions.into_iter().enumerate() {
             let req = format!("{request_key}:{idx}");
-            match agents.queue_add(&sid, &single_line, Some(&req), true) {
+            match agents.queue_internal_prompt(&sid, &single_line, Some(&req)) {
                 Ok(_) => woke = true,
                 Err(err) if err.code == codes::AGENT_QUEUE_UNAVAILABLE => {
                     tracing::debug!(
@@ -814,9 +816,10 @@ pub(super) async fn wake_orchestrator(
     .unwrap_or(false)
 }
 
-/// Wakes live non-orchestrator worker dispatches named in `target_dispatch_ids` via `agent-queue/1`,
-/// falling back to `Agents::prompt` for hookless terminal-only kinds (`AGENT_QUEUE_UNAVAILABLE`) so
-/// Orchestrator directives reach active workers without waiting for manual polling.
+/// Wakes live non-orchestrator worker dispatches named in `target_dispatch_ids` via
+/// `wake_internal_live_or_queue` (`internal = true`, delivering directly mid-turn to actively
+/// working chat sessions when supported and falling back to the internal queue otherwise), with
+/// a final fallback to `Agents::prompt` for hookless terminal-only kinds (`AGENT_QUEUE_UNAVAILABLE`).
 pub(super) async fn wake_dispatch_targets(
     state: &AppState,
     run_id: &str,
@@ -860,7 +863,7 @@ pub(super) async fn wake_dispatch_targets(
         let mut delivered = 0usize;
         for (idx, sid) in sessions.into_iter().enumerate() {
             let req = format!("{request_key}:w{idx}");
-            match agents.queue_add(&sid, &single_line, Some(&req), true) {
+            match agents.wake_internal_live_or_queue(&sid, &single_line, Some(&req)) {
                 Ok(_) => delivered += 1,
                 Err(err) if err.code == codes::AGENT_QUEUE_UNAVAILABLE => {
                     if agents.prompt(&sid, &single_line, false).is_ok() {
@@ -878,6 +881,61 @@ pub(super) async fn wake_dispatch_targets(
             }
         }
         delivered
+    })
+    .await
+    .unwrap_or(0)
+}
+
+/// Purges queued internal `[Teamwork ` notices from every session bound to or dispatched by `run_id`.
+/// Called whenever a Run pauses, completes, fails, or cancels so stale notices never drain afterward.
+pub(super) async fn purge_run_teamwork_wakeups(state: &AppState, run_id: &str) -> usize {
+    let store = state.store.clone();
+    let agents = state.agents.clone();
+    let run_id_owned = run_id.to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let mut sessions = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(dispatches) = store.orchestration_dispatches(&run_id_owned, None, None) {
+            for dispatch in dispatches {
+                if let Some(sid) = dispatch.session_id
+                    && seen.insert(sid.clone())
+                {
+                    sessions.push(sid);
+                }
+            }
+        }
+
+        if let Ok(bindings) = store.orchestration_run_bindings(&run_id_owned) {
+            let live_sessions = agents.list(None).ok();
+            for binding in bindings {
+                if let Some(sid) = binding.session_id
+                    && seen.insert(sid.clone())
+                {
+                    sessions.push(sid);
+                }
+                if let Some(tid) = binding.terminal_id
+                    && let Some(ref listed) = live_sessions
+                {
+                    for s in listed {
+                        if s.terminal_id.as_deref() == Some(tid.as_str())
+                            && seen.insert(s.id.clone())
+                        {
+                            sessions.push(s.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut purged = 0usize;
+        for sid in sessions {
+            if let Ok(removed) = agents.purge_teamwork_wakeups(&sid) {
+                purged += removed;
+            }
+        }
+        purged
     })
     .await
     .unwrap_or(0)

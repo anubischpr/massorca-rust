@@ -4,6 +4,7 @@
 
 mod editing;
 mod element;
+mod markdown;
 mod pointer;
 mod render;
 mod shaping;
@@ -132,6 +133,8 @@ pub struct TextArea {
     selecting: bool,
     /// Highlight inline `@agent:`, `@file:`, and `@session:` mention tokens.
     highlight_mentions: bool,
+    /// Enable live Markdown visual styling and smart list/code-block keyboard editing.
+    markdown_formatting: bool,
     /// When true, Up/Down/Tab emit [`TextAreaKey`] events instead of moving the caret or tabbing away.
     intercept_menu_keys: bool,
     /// When true, Up at the first visual row or Down at the last visual row emits boundary events.
@@ -169,6 +172,7 @@ impl TextArea {
             ensure_caret: false,
             selecting: false,
             highlight_mentions: false,
+            markdown_formatting: false,
             intercept_menu_keys: false,
             emit_vertical_boundary: false,
             mentions: Vec::new(),
@@ -180,6 +184,12 @@ impl TextArea {
     /// Enables or disables inline `@agent:`/`@file:`/`@session:` token styling.
     pub fn highlight_mentions(mut self, enabled: bool) -> Self {
         self.highlight_mentions = enabled;
+        self
+    }
+
+    /// Enables or disables live Markdown formatting and smart list/code-block editing.
+    pub fn markdown_formatting(mut self, enabled: bool) -> Self {
+        self.markdown_formatting = enabled;
         self
     }
 
@@ -404,7 +414,7 @@ impl TextArea {
 
     /// Writes a line break at the caret without a window (Enter in the newline setting).
     pub fn insert_newline(&mut self, cx: &mut Context<Self>) {
-        self.edit_in_place(|buffer| buffer.insert("\n"), cx);
+        self.insert_newline_in_place(cx);
     }
 
     /// Replaces UTF-8 byte `range` with `replacement` without a window, moving the caret after it.
@@ -624,13 +634,11 @@ impl InputHost for TextArea {
         let shaped = self.shaped.as_ref()?;
         let start = shaped.point_for_offset(range.start)?;
         let end = shaped.point_for_offset(range.end)?;
+        let end_height = shaped.row_height_for_offset(range.end);
         let top = element_bounds.top() - self.scroll;
         Some(Bounds::from_corners(
             point(element_bounds.left() + start.x, top + start.y),
-            point(
-                element_bounds.left() + end.x,
-                top + end.y + shaped.line_height,
-            ),
+            point(element_bounds.left() + end.x, top + end.y + end_height),
         ))
     }
 
@@ -1082,5 +1090,230 @@ mod tests {
             area2.read_with(cx2, |area, _| area.mentions[0].range.clone()),
             7..25
         );
+    }
+
+    #[gpui::test]
+    fn markdown_shift_enter_continues_auto_increments_and_exits_lists(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| {
+            TextArea::new(cx)
+                .markdown_formatting(true)
+                .with_text("- first")
+        });
+        focus_and_draw(&area, cx);
+
+        // Non-empty bullet continues with matching marker.
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(text_of(&area, cx), "- first\n- ");
+
+        // Empty bullet clears the marker to exit the list.
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(text_of(&area, cx), "- first\n");
+
+        // Ordered list auto-increments and preserves delimiter (`1. ` -> `2. `, `2) ` -> `3) `).
+        area.update_in(cx, |area, window, cx| {
+            area.set_text("  1. alpha", window, cx);
+        });
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(text_of(&area, cx), "  1. alpha\n  2. ");
+
+        // `insert_newline` (used when `enter_inserts_newline` is true) shares the same behavior.
+        area.update(cx, |area, cx| {
+            area.set_text_in_place("2) beta", cx);
+            area.insert_newline(cx);
+        });
+        assert_eq!(text_of(&area, cx), "2) beta\n3) ");
+
+        // When mention menu is open (`intercept_menu_keys`), smart list continuation is suppressed.
+        area.update(cx, |area, cx| {
+            area.set_text_in_place("- item", cx);
+            area.set_intercept_menu_keys(true);
+            area.insert_newline(cx);
+        });
+        assert_eq!(text_of(&area, cx), "- item\n");
+    }
+
+    #[gpui::test]
+    fn markdown_tab_indents_lists_and_code_blocks_but_falls_through_on_plain_prose(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{
+            AppContext, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, div,
+        };
+
+        struct TabHost {
+            area: Entity<TextArea>,
+            bubbled_tabs: Rc<RefCell<usize>>,
+        }
+
+        impl Render for TabHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let bubbled = self.bubbled_tabs.clone();
+                div()
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "tab" {
+                            *bubbled.borrow_mut() += 1;
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(self.area.clone())
+            }
+        }
+
+        cx.update(bind_keys);
+        let bubbled = Rc::new(RefCell::new(0usize));
+        let bubbled_for_host = bubbled.clone();
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let area = cx.new(|cx| {
+                TextArea::new(cx)
+                    .markdown_formatting(true)
+                    .with_text("- item")
+            });
+            TabHost {
+                area,
+                bubbled_tabs: bubbled_for_host,
+            }
+        });
+        let area = host.read_with(cx, |host, _| host.area.clone());
+        focus_and_draw(&area, cx);
+
+        // List item: Tab indents by 2 spaces and stops propagation; Shift+Tab outdents.
+        cx.simulate_keystrokes("tab");
+        assert_eq!(text_of(&area, cx), "  - item");
+        assert_eq!(*bubbled.borrow(), 0);
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(text_of(&area, cx), "- item");
+        assert_eq!(*bubbled.borrow(), 0);
+
+        // Inside fenced code block: Tab indents by 2 spaces and stops propagation; Shift+Tab outdents.
+        area.update_in(cx, |area, window, cx| {
+            area.set_text("```\nlet x = 1;\n```", window, cx);
+            area.buffer.move_to("```\nlet".len());
+        });
+        cx.simulate_keystrokes("tab");
+        assert_eq!(text_of(&area, cx), "```\n  let x = 1;\n```");
+        assert_eq!(*bubbled.borrow(), 0);
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(text_of(&area, cx), "```\nlet x = 1;\n```");
+        assert_eq!(*bubbled.borrow(), 0);
+
+        // Plain prose: Tab must NOT indent and must bubble up for focus traversal.
+        area.update_in(cx, |area, window, cx| {
+            area.set_text("plain prose", window, cx);
+        });
+        cx.simulate_keystrokes("tab");
+        assert_eq!(text_of(&area, cx), "plain prose");
+        assert_eq!(*bubbled.borrow(), 1);
+    }
+
+    #[gpui::test]
+    fn markdown_backspace_removes_empty_list_prefix_and_indent_without_breaking_mentions(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::composer::{MentionChip, MentionKind};
+
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| {
+            TextArea::new(cx)
+                .markdown_formatting(true)
+                .with_text("  - ")
+        });
+        focus_and_draw(&area, cx);
+
+        // First Backspace clears the empty `- ` list marker, leaving the 2-space indent.
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text_of(&area, cx), "  ");
+        // Second Backspace clears the 2-space indent step in one press.
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text_of(&area, cx), "");
+
+        // Atomic mention deletion still deletes the whole mention token on Backspace.
+        let chip = MentionChip {
+            id: 1,
+            kind: MentionKind::File,
+            agent: None,
+            key: "a.rs".into(),
+            label: "a.rs".into(),
+            detail: None,
+            insert: "@file:a.rs".into(),
+        };
+        area.update(cx, |area, cx| {
+            area.set_text_in_place("- ", cx);
+            area.insert_mention_at_range(2..2, chip, cx);
+            // Move caret right after `@file:a.rs` (before trailing space).
+            let end = area.mentions[0].range.end;
+            area.buffer.move_to(end);
+        });
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(text_of(&area, cx), "-  ");
+        assert!(area.read_with(cx, |area, _| area.mentions.is_empty()));
+    }
+
+    #[gpui::test]
+    fn multiline_markdown_tab_and_shift_tab_preserve_inline_mentions(cx: &mut TestAppContext) {
+        use crate::components::composer::{MentionChip, MentionKind};
+
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).markdown_formatting(true));
+        focus_and_draw(&area, cx);
+
+        let main_chip = MentionChip {
+            id: 1,
+            kind: MentionKind::File,
+            agent: None,
+            key: "src/main.rs".into(),
+            label: "src/main.rs".into(),
+            detail: None,
+            insert: "@file:src/main.rs".into(),
+        };
+        let lib_chip = MentionChip {
+            id: 2,
+            kind: MentionKind::File,
+            agent: None,
+            key: "src/lib.rs".into(),
+            label: "src/lib.rs".into(),
+            detail: None,
+            insert: "@file:src/lib.rs".into(),
+        };
+        area.update(cx, |area, cx| {
+            area.set_text_in_place("- check \n- fix ", cx);
+            let first_slot = "- check ".len();
+            area.insert_mention_at_range(first_slot..first_slot, main_chip, cx);
+            let second_slot = area.buffer.text().len();
+            area.insert_mention_at_range(second_slot..second_slot, lib_chip, cx);
+            let len = area.buffer.text().len();
+            area.buffer.move_to(0);
+            area.buffer.select_to(len);
+        });
+
+        let expected_base = "- check @file:src/main.rs\n- fix @file:src/lib.rs ";
+        assert_eq!(text_of(&area, cx), expected_base);
+
+        // Multi-line Tab indents both list items and shifts both inline mentions losslessly.
+        cx.simulate_keystrokes("tab");
+        let expected_indented = "  - check @file:src/main.rs\n  - fix @file:src/lib.rs ";
+        assert_eq!(text_of(&area, cx), expected_indented);
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.mentions.len(), 2);
+            for mention in &area.mentions {
+                assert_eq!(
+                    area.buffer.text().get(mention.range.clone()),
+                    Some(mention.chip.insert.as_ref())
+                );
+            }
+        });
+
+        // Multi-line Shift+Tab outdents both list items and restores both inline mentions.
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(text_of(&area, cx), expected_base);
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.mentions.len(), 2);
+            for mention in &area.mentions {
+                assert_eq!(
+                    area.buffer.text().get(mention.range.clone()),
+                    Some(mention.chip.insert.as_ref())
+                );
+            }
+        });
     }
 }

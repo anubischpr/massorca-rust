@@ -22,13 +22,16 @@ pub const RESERVED_AGENT_IDS: [&str; 4] = ["claude", "codex", "antigravity", "ge
 /// The publisher allowed to use the reserved agent ids.
 pub const RESERVED_PUBLISHER: &str = "massorca";
 
-/// The programs a vendor install or uninstall command may start, on every OS (0062, second review). A command names one
-/// of these bare, never a path; the manifest refuses any other, and the install refuses it again before it runs.
-pub const VENDOR_PROGRAMS: [&str; 5] = ["winget", "brew", "npm", "powershell", "bash"];
+/// The programs a vendor install, update or uninstall command may start, on every OS (0062, second review; 0265). A
+/// command names one of these bare, never a path; the manifest refuses any other, and the runner refuses it again
+/// before it runs.
+pub const VENDOR_PROGRAMS: [&str; 6] = ["winget", "brew", "npm", "powershell", "bash", "agy"];
 
-/// Whether a cli block declares a vendor command: an install, an uninstall or a verify. Only a built-in may (0062, V1).
+/// Whether a cli block declares a vendor command or update source: an install, an update, an uninstall, a verify, or an
+/// update source. Only a built-in may (0062, V1; 0265).
 pub fn declares_vendor_commands(cli: &AgentCli) -> bool {
     cli.verify.is_some()
+        || cli.update_source.is_some()
         || !cli.install.is_empty()
         || !cli.update.is_empty()
         || !cli.uninstall.is_empty()
@@ -68,6 +71,25 @@ pub struct AgentAdapter {
     pub cli: Option<AgentCli>,
 }
 
+/// Where MassOrca checks for the latest published version of a host CLI (decision 0265).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpdateSource {
+    /// Latest version from the npm registry (`https://registry.npmjs.org/<package>/latest`).
+    Npm { package: String },
+    /// Latest release tag from GitHub Releases (`owner/repo`).
+    #[serde(rename_all = "camelCase")]
+    GithubRelease {
+        repo: String,
+        #[serde(default, alias = "tag_prefix", skip_serializing_if = "Option::is_none")]
+        tag_prefix: Option<String>,
+    },
+    /// Latest version from the Windows Package Manager (`winget`) catalogue.
+    Winget { id: String },
+    /// Latest Node.js LTS release from `https://nodejs.org/dist/index.json`.
+    NodeLts,
+}
+
 /// How the vendor CLI is obtained. Nothing here is bundled with the package.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,9 +103,12 @@ pub struct AgentCli {
     /// The day the vendor's install docs were read, `YYYY-MM-DD`, so a stale source is visible.
     #[serde(default, rename = "sourceChecked")]
     pub source_checked: Option<String>,
+    /// Where MassOrca checks for the latest published version of this CLI (decision 0265).
+    #[serde(default, rename = "updateSource")]
+    pub update_source: Option<UpdateSource>,
     #[serde(default)]
     pub install: Vec<CliStep>,
-    /// The vendor's update command, run only for a program the package installed (decision 0151).
+    /// The vendor's update command (decisions 0151, 0265).
     #[serde(default)]
     pub update: Vec<CliStep>,
     #[serde(default)]
@@ -355,6 +380,9 @@ fn validate_cli(cli: &AgentCli, base: &str, problems: &mut Problems) {
             "must be an https URL to the vendor's official install docs",
         );
     }
+    if let Some(update_source) = &cli.update_source {
+        validate_update_source(update_source, &at(base, "updateSource"), problems);
+    }
     check_steps(&cli.install, &at(base, "install"), true, false, problems);
     check_steps(&cli.update, &at(base, "update"), false, false, problems);
     check_steps(
@@ -453,6 +481,108 @@ fn is_date(text: &str) -> bool {
         && digits(8..10)
         && number(5..7).is_some_and(|month| (1..=12).contains(&month))
         && number(8..10).is_some_and(|day| (1..=31).contains(&day))
+}
+
+/// Validates a structured `updateSource` declaration (decision 0265).
+fn validate_update_source(source: &UpdateSource, base: &str, problems: &mut Problems) {
+    match source {
+        UpdateSource::Npm { package } => {
+            if !is_npm_package_name(package) {
+                problems.add(
+                    at(base, "package"),
+                    "must be a valid npm package name (e.g. `pkg` or `@scope/pkg`)",
+                );
+            }
+        }
+        UpdateSource::GithubRelease { repo, tag_prefix } => {
+            if !is_github_repo(repo) {
+                problems.add(
+                    at(base, "repo"),
+                    "must be a GitHub repository in `owner/repo` form",
+                );
+            }
+            if let Some(prefix) = tag_prefix
+                && !is_tag_prefix(prefix)
+            {
+                problems.add(
+                    at(base, "tagPrefix"),
+                    "must be a non-empty tag prefix with no whitespace or control characters",
+                );
+            }
+        }
+        UpdateSource::Winget { id } => {
+            if !is_winget_id(id) {
+                problems.add(
+                    at(base, "id"),
+                    "must be a valid winget package id (e.g. `Publisher.Package`)",
+                );
+            }
+        }
+        UpdateSource::NodeLts => {}
+    }
+}
+
+/// An npm package name: either `name` or `@scope/name`, lowercase ASCII segments with no traversal.
+fn is_npm_package_name(text: &str) -> bool {
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('.')
+            && !part.starts_with('_')
+            && part
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
+    };
+    if text.is_empty() || text.len() > 214 {
+        return false;
+    }
+    if let Some(rest) = text.strip_prefix('@') {
+        let Some((scope, name)) = rest.split_once('/') else {
+            return false;
+        };
+        !name.contains('/') && segment(scope) && segment(name)
+    } else {
+        !text.contains('/') && segment(text)
+    }
+}
+
+/// A GitHub `owner/repo` slug: exactly one `/`, non-empty ASCII segments, no `.` or `..`.
+fn is_github_repo(text: &str) -> bool {
+    let Some((owner, repo)) = text.split_once('/') else {
+        return false;
+    };
+    let part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    !repo.contains('/') && part(owner) && part(repo)
+}
+
+/// A tag prefix such as `"v"`: non-empty, short, and free of whitespace, control, or format chars.
+fn is_tag_prefix(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !display_chars::is_format(c))
+}
+
+/// A winget package identifier such as `Git.Git` or `OpenJS.NodeJS.LTS`.
+fn is_winget_id(text: &str) -> bool {
+    if text.is_empty() || text.len() > 128 || !text.contains('.') {
+        return false;
+    }
+    text.split('.').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
 }
 
 /// A program name with no path separator, drive or whitespace, so it is resolved on `PATH` only.

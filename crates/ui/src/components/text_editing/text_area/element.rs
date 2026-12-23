@@ -5,16 +5,18 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, DispatchPhase, Element, ElementId,
-    ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId, MouseButton, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Size, Style, Window, fill, point, px, relative, size,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, Corners, DispatchPhase, Element,
+    ElementId, ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId, MouseButton,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Size, Style, Window, fill, point, px,
+    quad, relative, size,
 };
 
 use super::TextArea;
 use crate::components::text_editing::layout::{
-    InlineLayout, InlinePaint, inline_mention_pill, scroll_for_caret,
+    InlineLayout, InlinePaint, LineBlockDecoration, inline_mention_pill, scroll_for_caret,
 };
 use crate::theme::ActiveTheme;
+use crate::tokens::{Palette, RADIUS_SM};
 
 /// Lays out the text, inline pills, paints them and registers the platform input handler.
 pub(super) struct TextAreaElement {
@@ -29,6 +31,7 @@ pub(super) struct RequestState {
 pub(super) struct Prepaint {
     shaped: Rc<InlineLayout>,
     scroll: Pixels,
+    backgrounds: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     pills: Vec<AnyElement>,
@@ -104,17 +107,17 @@ impl Element for TextAreaElement {
         cx: &mut App,
     ) -> Prepaint {
         let palette = cx.theme().palette;
-        let shaped = Rc::new(self.input.read(cx).shape_inline(
-            bounds.size.width,
-            &state.pill_sizes,
-            window,
-            cx,
-        ));
+        let shaped_inline =
+            self.input
+                .read(cx)
+                .shape_inline(bounds.size.width, &state.pill_sizes, window, cx);
+        let shaped = Rc::new(shaped_inline.layout);
         let input = self.input.read(cx);
         let focused = input.focus_handle.is_focused(window);
         let editable = input.editable();
         let selected = input.buffer.selected();
         let cursor = input.buffer.cursor();
+        let caret_row_height = shaped.row_height_for_offset(cursor);
         let caret_top = if input.ensure_caret {
             shaped.point_for_offset(cursor).map(|at| f32::from(at.y))
         } else {
@@ -123,11 +126,18 @@ impl Element for TextAreaElement {
         let scroll = px(scroll_for_caret(
             f32::from(input.scroll),
             caret_top,
-            f32::from(shaped.line_height),
+            f32::from(caret_row_height),
             f32::from(bounds.size.height),
             f32::from(shaped.content_height),
         ));
         let origin = point(bounds.left(), bounds.top() - scroll);
+        let backgrounds = build_decoration_quads(
+            &shaped,
+            &shaped_inline.inline_code_ranges,
+            origin,
+            bounds.size.width,
+            &palette,
+        );
         let (selection, caret) = if !selected.is_empty() {
             let quads = shaped.selection_quads(selected, origin, Hsla::from(palette.selection.bg));
             (quads, None)
@@ -136,7 +146,7 @@ impl Element for TextAreaElement {
                 fill(
                     Bounds::new(
                         point(origin.x + at.x, origin.y + at.y),
-                        size(px(1.), shaped.line_height),
+                        size(px(1.), caret_row_height),
                     ),
                     Hsla::from(palette.text.primary),
                 )
@@ -157,6 +167,7 @@ impl Element for TextAreaElement {
         Prepaint {
             shaped,
             scroll,
+            backgrounds,
             selection,
             caret,
             pills,
@@ -197,12 +208,14 @@ impl Element for TextAreaElement {
             });
         }
         let origin = point(bounds.left(), bounds.top() - prepaint.scroll);
+        let backgrounds = std::mem::take(&mut prepaint.backgrounds);
         let selection = std::mem::take(&mut prepaint.selection);
         let caret = prepaint.caret.take();
         prepaint.shaped.paint(
             InlinePaint {
                 bounds,
                 origin,
+                backgrounds,
                 selection,
                 pills: &mut prepaint.pills,
                 caret,
@@ -211,4 +224,110 @@ impl Element for TextAreaElement {
             cx,
         );
     }
+}
+
+/// Builds background quads for fenced code block containers, blockquote left accent bars,
+/// horizontal rules, and inline code pills painted behind text, selection, and caret.
+fn build_decoration_quads(
+    shaped: &InlineLayout,
+    inline_code_ranges: &[Range<usize>],
+    origin: Point<Pixels>,
+    width: Pixels,
+    palette: &Palette,
+) -> Vec<PaintQuad> {
+    let mut quads = Vec::new();
+    let sunken_bg: Hsla = palette.surface.sunken.into();
+    let subtle_border: Hsla = palette.border.subtle.into();
+    let quote_bar: Hsla = palette.accent.fg.into();
+
+    let mut code_run: Option<(Pixels, Pixels)> = None;
+    let mut quote_run: Option<(Pixels, Pixels)> = None;
+
+    let flush_code = |run: &mut Option<(Pixels, Pixels)>, out: &mut Vec<PaintQuad>| {
+        if let Some((top, bottom)) = run.take() {
+            let height = px((f32::from(bottom) - f32::from(top)).max(1.0));
+            let rect = Bounds::new(point(origin.x, origin.y + top), size(width, height));
+            out.push(quad(
+                rect,
+                Corners::all(px(RADIUS_SM)),
+                sunken_bg,
+                px(1.0),
+                subtle_border,
+                BorderStyle::Solid,
+            ));
+        }
+    };
+
+    let flush_quote = |run: &mut Option<(Pixels, Pixels)>, out: &mut Vec<PaintQuad>| {
+        if let Some((top, bottom)) = run.take() {
+            let pad_y = px(2.0);
+            let height = px((f32::from(bottom) - f32::from(top) - 4.0).max(2.0));
+            let bar = Bounds::new(
+                point(origin.x + px(2.0), origin.y + top + pad_y),
+                size(px(2.5), height),
+            );
+            out.push(fill(bar, quote_bar).corner_radii(Corners::all(px(1.5))));
+        }
+    };
+
+    for row in &shaped.rows {
+        let row_top = row.y;
+        let row_bottom = row.y + row.height;
+
+        match row.decoration {
+            Some(LineBlockDecoration::CodeFence {
+                open,
+                close,
+                inside: _,
+            }) => {
+                flush_quote(&mut quote_run, &mut quads);
+                if open && code_run.is_some() {
+                    // A new fenced block started directly after a previous one; only flush if we
+                    // are on the first visual row of this opening fence line (previous row closed).
+                    // Note: wrapped opening fence lines share `open: true`, so we only flush when
+                    // the previous run wasn't already this same opening line — handled by flushing
+                    // immediately after `close && hard_line_end`.
+                }
+                match &mut code_run {
+                    Some((_, bottom)) => *bottom = row_bottom,
+                    None => code_run = Some((row_top, row_bottom)),
+                }
+                if close && row.hard_line_end {
+                    flush_code(&mut code_run, &mut quads);
+                }
+            }
+            Some(LineBlockDecoration::Blockquote) => {
+                flush_code(&mut code_run, &mut quads);
+                match &mut quote_run {
+                    Some((_, bottom)) => *bottom = row_bottom,
+                    None => quote_run = Some((row_top, row_bottom)),
+                }
+            }
+            Some(LineBlockDecoration::HorizontalRule) => {
+                flush_code(&mut code_run, &mut quads);
+                flush_quote(&mut quote_run, &mut quads);
+                let rule_y = origin.y + row_top + row.height * 0.5;
+                let rect = Bounds::new(point(origin.x, rule_y), size(width, px(1.0)));
+                quads.push(fill(rect, subtle_border));
+            }
+            None => {
+                flush_code(&mut code_run, &mut quads);
+                flush_quote(&mut quote_run, &mut quads);
+            }
+        }
+    }
+    flush_code(&mut code_run, &mut quads);
+    flush_quote(&mut quote_run, &mut quads);
+
+    if !inline_code_ranges.is_empty() {
+        quads.extend(shaped.span_background_quads(
+            inline_code_ranges,
+            origin,
+            sunken_bg,
+            subtle_border,
+            px(RADIUS_SM),
+        ));
+    }
+
+    quads
 }

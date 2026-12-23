@@ -25,6 +25,15 @@ use crate::kind::StatusMechanism;
 use crate::launch;
 use crate::prompt;
 
+/// How an internal wakeup prompt was delivered by [`Agents::wake_internal_live_or_queue`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum InternalWakeDelivery {
+    /// Delivered directly mid-turn to an actively running chat session whose dialect supports `live_input`.
+    LiveInput { bytes: usize },
+    /// Enqueued into the session's internal prompt queue (`internal: true`).
+    Queued(QueuedPrompt),
+}
+
 impl Agents {
     /// Queues `text` at the end of the session's queue (decision 0084). A kind with no status mechanism has no queue and is
     /// refused with `agent.queue_unavailable`; a queue of [`MAX_QUEUED_PROMPTS`] prompts with `agent.queue_full`; a text
@@ -290,6 +299,68 @@ impl Agents {
         drop(live);
         self.drain_queue(&row.id);
         Ok(shown)
+    }
+
+    /// Delivers an internal wakeup prompt (`internal: true`) to `selector`: when the target is a live chat
+    /// session actively executing a turn whose dialect supports `live_input`, writes it directly mid-turn
+    /// without adding a visible user message; otherwise falls back cleanly to [`Self::queue_internal_prompt`].
+    pub fn wake_internal_live_or_queue(
+        &self,
+        selector: &str,
+        text: &str,
+        request_id: Option<&str>,
+    ) -> Result<InternalWakeDelivery, AgentError> {
+        launch::check_prompt(text)?;
+        let row = self.resolve(selector)?;
+        let can_try_live = self.run_type_of(&row.id)? == RunType::Chat
+            && self.refuse_while_merging(&row.workspace_id).is_ok()
+            && row.activity.as_ref().map(|act| act.state.as_str()) != Some("waiting")
+            && !self.is_closed_internal_wakeup(&row.id, true, text);
+        if can_try_live {
+            if let Some(req_id) = request_id {
+                if self
+                    .store()
+                    .find_delivered_request(&row.id, req_id)?
+                    .is_some()
+                {
+                    return Err(AgentError::new(
+                        codes::AGENT_QUEUE_ALREADY_DELIVERED,
+                        format!(
+                            "the prompt with request id {req_id} was already delivered to session {}",
+                            row.id
+                        ),
+                    ));
+                }
+                if self
+                    .store()
+                    .find_queued_prompt_by_request_id(&row.id, req_id)?
+                    .is_some()
+                {
+                    return self
+                        .queue_internal_prompt(&row.id, text, request_id)
+                        .map(InternalWakeDelivery::Queued);
+                }
+            }
+            if let Some(bytes) = self.try_deliver_internal_live_input(&row.id, text)? {
+                if let Some(req_id) = request_id
+                    && let Err(error) = self.store().record_delivered_request(
+                        &row.id,
+                        req_id,
+                        now_ms(),
+                        keep_delivered_request_ids(),
+                    )
+                {
+                    tracing::warn!(
+                        session = %row.id,
+                        %error,
+                        "a live-delivered internal request id could not be remembered"
+                    );
+                }
+                return Ok(InternalWakeDelivery::LiveInput { bytes });
+            }
+        }
+        self.queue_internal_prompt(&row.id, text, request_id)
+            .map(InternalWakeDelivery::Queued)
     }
 
     /// The session's user-visible queue, head first (decision 0084).
@@ -593,7 +664,7 @@ impl Agents {
         if head.state != QueuedState::Waiting || head.reason.is_some() {
             return None;
         }
-        if self.is_closed_swarm_wakeup(head) {
+        if self.is_closed_internal_wakeup(&head.session_id, head.internal, &head.text) {
             if self.store().delete_queued_prompt(&head.id).ok() == Some(true) {
                 self.notify(Change::Queue(session.to_owned()));
             }
@@ -776,9 +847,7 @@ impl Agents {
 
     /// Types a delivery's bytes outside the status lock, as a prompt is typed, then records how it ended.
     fn send_delivery(&self, delivery: Delivery, started: &AtomicBool) -> Result<(), AgentError> {
-        if is_swarm_board_wakeup(delivery.internal, &delivery.text)
-            && self.session_has_closed_swarm_mission(&delivery.session)
-        {
+        if self.is_closed_internal_wakeup(&delivery.session, delivery.internal, &delivery.text) {
             self.finish_delivery(&delivery.session, &delivery.item, Ok(()), false);
             return Ok(());
         }
@@ -893,14 +962,11 @@ impl Agents {
             if item.state == QueuedState::Sending {
                 return Err(sending_refusal(id));
             }
-            if self.is_closed_swarm_wakeup(&item) {
+            if let Some(reason) = self.closed_internal_wakeup_reason(&item) {
                 if self.store().delete_queued_prompt(&item.id).ok() == Some(true) {
                     self.notify(Change::Queue(session.clone()));
                 }
-                return Err(AgentError::new(
-                    codes::REQUEST_INVALID_PARAMS,
-                    "the swarm mission is already closed",
-                ));
+                return Err(AgentError::new(codes::REQUEST_INVALID_PARAMS, reason));
             }
             let view = self.view_with(&mut live, self.reload(&session)?)?;
             // A queued prompt's id and files never change, nor a session's workspace, so the check stands.
@@ -989,14 +1055,27 @@ impl Agents {
         }
     }
 
-    /// Removes any pending internal Swarm Board wakeups queued for `session`.
+    /// Removes any pending internal Swarm Board, Teamwork, or `[MassOrca ` wakeups queued for `session`.
     pub fn purge_swarm_wakeups(&self, session: &str) -> Result<usize, AgentError> {
+        self.purge_internal_wakeups_matching(session, is_purgeable_internal_wakeup)
+    }
+
+    /// Removes any pending internal Teamwork wakeups (`[Teamwork ...`) queued for `session`.
+    pub fn purge_teamwork_wakeups(&self, session: &str) -> Result<usize, AgentError> {
+        self.purge_internal_wakeups_matching(session, is_teamwork_wakeup)
+    }
+
+    fn purge_internal_wakeups_matching(
+        &self,
+        session: &str,
+        predicate: fn(bool, &str) -> bool,
+    ) -> Result<usize, AgentError> {
         let _live = lock(&self.inner.status);
         let rows = self.store().list_queued_prompts(session)?;
         let mut removed = 0usize;
         for row in rows {
             if row.state != QueuedState::Sending
-                && is_swarm_board_wakeup(row.internal, &row.text)
+                && predicate(row.internal, &row.text)
                 && self.store().delete_queued_prompt(&row.id)?
             {
                 removed += 1;
@@ -1008,9 +1087,23 @@ impl Agents {
         Ok(removed)
     }
 
-    fn is_closed_swarm_wakeup(&self, item: &QueuedPromptRow) -> bool {
-        is_swarm_board_wakeup(item.internal, &item.text)
+    fn closed_internal_wakeup_reason(&self, item: &QueuedPromptRow) -> Option<&'static str> {
+        if is_swarm_board_wakeup(item.internal, &item.text)
             && self.session_has_closed_swarm_mission(&item.session_id)
+        {
+            return Some("the swarm mission is already closed");
+        }
+        if is_teamwork_wakeup(item.internal, &item.text)
+            && self.session_has_closed_teamwork_run(&item.session_id)
+        {
+            return Some("the teamwork run is already closed");
+        }
+        None
+    }
+
+    fn is_closed_internal_wakeup(&self, session: &str, internal: bool, text: &str) -> bool {
+        (is_swarm_board_wakeup(internal, text) && self.session_has_closed_swarm_mission(session))
+            || (is_teamwork_wakeup(internal, text) && self.session_has_closed_teamwork_run(session))
     }
 
     fn session_has_closed_swarm_mission(&self, session: &str) -> bool {
@@ -1027,19 +1120,55 @@ impl Agents {
             });
         mission.is_some_and(|m| m.status != "active")
     }
+
+    fn session_has_closed_teamwork_run(&self, session: &str) -> bool {
+        let run = self
+            .store()
+            .orchestration_bound_run_by_session(session)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let dispatch = self
+                    .store()
+                    .orchestration_dispatch_by_session(session)
+                    .ok()
+                    .flatten()?;
+                self.store()
+                    .orchestration_run(&dispatch.run_id)
+                    .ok()
+                    .flatten()
+            });
+        run.is_some_and(|r| matches!(r.phase.as_str(), "completed" | "failed" | "cancelled"))
+    }
 }
 
 pub(super) fn is_swarm_board_wakeup(internal: bool, text: &str) -> bool {
-    internal && text.starts_with("[Swarm Board")
+    internal && text.starts_with("[Swarm ")
+}
+
+pub(super) fn is_teamwork_wakeup(internal: bool, text: &str) -> bool {
+    internal && text.starts_with("[Teamwork ")
+}
+
+pub(super) fn is_massorca_internal_notice(internal: bool, text: &str) -> bool {
+    internal && text.starts_with("[MassOrca ")
 }
 
 pub(super) fn is_child_session_notice(internal: bool, text: &str) -> bool {
-    internal && text.starts_with("MassOrca: child session ")
+    internal && (text.starts_with("MassOrca: child session ") || text.starts_with("[MassOrca "))
+}
+
+fn is_purgeable_internal_wakeup(internal: bool, text: &str) -> bool {
+    is_swarm_board_wakeup(internal, text)
+        || is_teamwork_wakeup(internal, text)
+        || is_massorca_internal_notice(internal, text)
 }
 
 const MAX_COALESCED_WAKEUP_BYTES: usize = 4096;
 const SWARM_WAKEUP_TRUNCATED_NOTE: &str =
     "\n(Additional Swarm Board updates truncated; run `massorca swarm read`.)";
+const TEAMWORK_WAKEUP_TRUNCATED_NOTE: &str =
+    "\n(Additional Teamwork updates truncated; run `massorca orchestration status`.)";
 const CHILD_NOTICE_TRUNCATED_NOTE: &str =
     "\n(Additional child session notices truncated; run `massorca agent list`.)";
 
@@ -1062,6 +1191,11 @@ pub(super) fn coalesce_swarm_wakeup(existing_text: &str, new_text: &str) -> Stri
     coalesce_bounded(existing_text, new_text, SWARM_WAKEUP_TRUNCATED_NOTE)
 }
 
+/// Appends a pending Teamwork wakeup onto an already waiting wakeup row, keeping size bounded.
+pub(super) fn coalesce_teamwork_wakeup(existing_text: &str, new_text: &str) -> String {
+    coalesce_bounded(existing_text, new_text, TEAMWORK_WAKEUP_TRUNCATED_NOTE)
+}
+
 /// Appends a pending child session completion notice onto an already waiting notice row, keeping size bounded.
 pub(super) fn coalesce_child_notice(existing_text: &str, new_text: &str) -> String {
     coalesce_bounded(existing_text, new_text, CHILD_NOTICE_TRUNCATED_NOTE)
@@ -1081,6 +1215,15 @@ pub(super) fn coalesce_waiting_internal_notice(
         return Some((
             existing.id.clone(),
             coalesce_swarm_wakeup(&existing.text, text),
+        ));
+    }
+    if is_teamwork_wakeup(internal, text) {
+        let existing = rows.iter().rev().find(|row| {
+            row.state == QueuedState::Waiting && is_teamwork_wakeup(row.internal, &row.text)
+        })?;
+        return Some((
+            existing.id.clone(),
+            coalesce_teamwork_wakeup(&existing.text, text),
         ));
     }
     if is_child_session_notice(internal, text) {
@@ -2821,5 +2964,468 @@ mod tests {
         );
 
         agents.stop_chat_run(&session, true);
+    }
+
+    #[test]
+    fn teamwork_internal_prompts_coalesce_purge_and_respect_closed_run_guard() {
+        use massorca_core_store::{OrchestrationChange, OrchestrationRunRow};
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let session = new_id();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session.clone(),
+                    kind: "claude".to_owned(),
+                    workspace_id: workspace_id.clone(),
+                    parent_id: None,
+                    title: Some("Teamwork orchestrator".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: Some(massorca_core_store::StoredActivity {
+                        state: "working".to_owned(),
+                        outcome: None,
+                        source: "output".to_owned(),
+                        at: now_ms(),
+                        seen_at: None,
+                    }),
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some("run-tw-q"),
+                false,
+            )
+            .unwrap();
+
+        let run_id = new_id();
+        agents
+            .store()
+            .apply_orchestration_change(
+                "req-create-run",
+                "orchestration.run.create",
+                "hash-create-run",
+                OrchestrationChange::CreateRun {
+                    run: OrchestrationRunRow::manual(
+                        run_id.clone(),
+                        "Teamwork run",
+                        None,
+                        Some(workspace_id.clone()),
+                        now_ms(),
+                    ),
+                    terminal: None,
+                    session_id: Some(session.clone()),
+                },
+                now_ms(),
+            )
+            .unwrap();
+
+        // 1. Waiting `[Teamwork ` wakeups coalesce into one internal row, hidden from queue_list.
+        let t1 = agents
+            .queue_internal_prompt(
+                &session,
+                "[Teamwork worker_done (completed) for run r1]: task-1 done",
+                Some("tw-1"),
+            )
+            .unwrap();
+        let t2 = agents
+            .queue_internal_prompt(
+                &session,
+                "[Teamwork worker_done (completed) for run r1]: task-2 done",
+                Some("tw-2"),
+            )
+            .unwrap();
+        assert_eq!(
+            t1.id, t2.id,
+            "waiting [Teamwork wakeups should coalesce into one row"
+        );
+        let user = agents
+            .queue_add(&session, "user follow-up stays", None, false)
+            .unwrap();
+        let visible = agents.queue_list(&session).unwrap().items;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, user.id);
+
+        let stored = agents.store().list_queued_prompts(&session).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored[0].text.contains("task-1 done"));
+        assert!(stored[0].text.contains("task-2 done"));
+
+        // 2. Purge on interrupt/close removes `[Teamwork ` wakeups while keeping user prompts.
+        assert_eq!(agents.purge_swarm_wakeups(&session).unwrap(), 1);
+        let remaining = agents.store().list_queued_prompts(&session).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, user.id);
+        agents.store().delete_queued_prompt(&user.id).unwrap();
+
+        // 3. Closed Teamwork run guard discards queued `[Teamwork ` wakeups on drain and send_now.
+        let late = agents
+            .queue_internal_prompt(
+                &session,
+                "[Teamwork stall alert for run r1]: late alert",
+                None,
+            )
+            .unwrap();
+        agents
+            .store()
+            .apply_orchestration_change(
+                "req-complete-run",
+                "orchestration.run.phase",
+                "hash-complete-run",
+                OrchestrationChange::UpdateRunPhase {
+                    run_id: run_id.clone(),
+                    phase: "completed".to_owned(),
+                    pause_reason: None,
+                    clear_pause_reason: false,
+                    integration_branch: None,
+                    integration_workspace_id: None,
+                },
+                now_ms(),
+            )
+            .unwrap();
+
+        let resolved = super::ResolvedFiles {
+            item: late.id.clone(),
+            attachments_json: "[]".to_owned(),
+            workspace_id: workspace_id.clone(),
+            files: Ok(Vec::new()),
+        };
+        let mut stale = false;
+        assert!(
+            agents
+                .prepare_drain_with(&session, &resolved, &mut stale)
+                .is_none()
+        );
+        assert!(
+            stale,
+            "closed Teamwork wakeup must be discarded and marked stale"
+        );
+        assert!(
+            agents
+                .store()
+                .get_queued_prompt(&late.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let late_send_now = agents
+            .store()
+            .insert_queued_prompt(&massorca_core_store::NewQueuedPrompt {
+                id: new_id(),
+                session_id: session.clone(),
+                text: "[Teamwork ask gate g1 on run r1]: late gate".to_owned(),
+                request_id: None,
+                at: now_ms(),
+                host_admin: true,
+                attachments_json: "[]".to_owned(),
+                reply_to_json: None,
+                wire_text: None,
+                internal: true,
+                annotations_json: None,
+            })
+            .unwrap();
+        let err = agents.queue_send_now(&late_send_now.id).unwrap_err();
+        assert_eq!(err.code, codes::REQUEST_INVALID_PARAMS);
+        assert!(err.message.contains("teamwork run is already closed"));
+        assert!(
+            agents
+                .store()
+                .get_queued_prompt(&late_send_now.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wake_internal_live_or_queue_routes_live_when_working_and_queues_when_idle() {
+        use massorca_protocol::methods::chat::{ChatHistoryParams, ChatItemBody};
+        use std::sync::{Arc, Mutex};
+
+        struct LiveCapableAdapter {
+            encoded: Arc<Mutex<Vec<String>>>,
+            supports_live: bool,
+        }
+
+        impl crate::chat::ChatAdapter for LiveCapableAdapter {
+            fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
+                planned
+            }
+
+            fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
+                self.encoded.lock().unwrap().push(text.to_owned());
+                format!("{text}\n").into_bytes()
+            }
+
+            fn encode_approval(
+                &mut self,
+                _request_id: &str,
+                _answer: &crate::chat::ApprovalAnswer,
+            ) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn forget_request(&mut self, _request_id: &str) {}
+
+            fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
+                Some(b"interrupt\n".to_vec())
+            }
+
+            fn live_input(&self) -> bool {
+                self.supports_live
+            }
+
+            fn translate(&mut self, _line: &str) -> Vec<crate::chat::JournalOp> {
+                Vec::new()
+            }
+        }
+
+        let (agents, workspace_id, _profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("powershell.exe"),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-Command".to_owned(),
+                    "while ($null -ne [Console]::In.ReadLine()) {}".to_owned(),
+                ],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+
+        // Session A: chat session whose adapter supports live_input.
+        let session_live = new_id();
+        let encoded_live = Arc::new(Mutex::new(Vec::new()));
+        let run_live = agents.spawn_test_chat_run(
+            &session_live,
+            program.clone(),
+            args.clone(),
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(LiveCapableAdapter {
+                encoded: Arc::clone(&encoded_live),
+                supports_live: true,
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session_live.clone(),
+                    kind: "codex".to_owned(),
+                    workspace_id: workspace_id.clone(),
+                    parent_id: None,
+                    title: Some("Live worker".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run_live.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state =
+                crate::chat::journal::JournalState::open(agents.store(), &session_live).unwrap();
+            journals.insert(session_live.clone(), state);
+        }
+
+        // 1. While idle (`in_turn == false`), wake_internal_live_or_queue routes through the internal queue.
+        let idle_msg = "[Teamwork message for run r1]: start when ready";
+        let first = agents
+            .wake_internal_live_or_queue(&session_live, idle_msg, Some("wake-idle"))
+            .unwrap();
+        assert!(
+            matches!(first, super::InternalWakeDelivery::Queued(_)),
+            "idle chat session must route through internal queue, got {first:?}"
+        );
+
+        // Wait for the drain thread to deliver `idle_msg` and put the session into an active turn.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if run_live.is_working()
+                && encoded_live
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line == idle_msg)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for idle internal wake to start turn"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 2. While actively executing a turn (`in_turn == true`) with `live_input == true`, delivers live!
+        let live_msg = "[Teamwork message for run r1]: mid-turn steer";
+        let second = agents
+            .wake_internal_live_or_queue(&session_live, live_msg, Some("wake-live"))
+            .unwrap();
+        assert!(
+            matches!(second, super::InternalWakeDelivery::LiveInput { bytes } if bytes > 0),
+            "working chat session with live_input must deliver live, got {second:?}"
+        );
+        assert!(
+            encoded_live
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == live_msg),
+            "live_msg must be encoded directly onto the chat pipe"
+        );
+        assert!(
+            agents
+                .store()
+                .list_queued_prompts(&session_live)
+                .unwrap()
+                .is_empty(),
+            "live delivery must not leave a queued prompt row"
+        );
+        let history = agents
+            .chat_history(&ChatHistoryParams {
+                session: session_live.clone(),
+                before: None,
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !history
+                .items
+                .iter()
+                .any(|item| matches!(item.body, ChatItemBody::UserMessage { .. })),
+            "internal live wake must never write a visible UserMessage"
+        );
+
+        // 3. Session B: working chat session whose adapter has `live_input == false` falls back to queue.
+        let session_no_live = new_id();
+        let encoded_no_live = Arc::new(Mutex::new(Vec::new()));
+        let run_no_live = agents.spawn_test_chat_run(
+            &session_no_live,
+            program,
+            args,
+            std::path::PathBuf::from(&workspace_path),
+            Box::new(LiveCapableAdapter {
+                encoded: Arc::clone(&encoded_no_live),
+                supports_live: false,
+            }),
+        );
+        agents
+            .store()
+            .insert_agent_session_started(
+                &AgentSessionRow {
+                    id: session_no_live.clone(),
+                    kind: "antigravity".to_owned(),
+                    workspace_id,
+                    parent_id: None,
+                    title: Some("No-live worker".to_owned()),
+                    read_only: false,
+                    agent_ref: None,
+                    terminal_id: None,
+                    request_id: None,
+                    created_at: now_ms(),
+                    exit: None,
+                    activity: None,
+                    result: None,
+                    brought_back_at: None,
+                    holds_secrets: false,
+                    mode: RunMode::default(),
+                    pending_permission_mode: None,
+                    retained: false,
+                    released_at: None,
+                    unlisted: false,
+                    side_question_of: None,
+                },
+                &massorca_core_store::SessionOrigin::default(),
+                Some(&run_no_live.run_id),
+                false,
+            )
+            .unwrap();
+        {
+            let mut journals = super::super::lock(&agents.inner.journals);
+            let state =
+                crate::chat::journal::JournalState::open(agents.store(), &session_no_live).unwrap();
+            journals.insert(session_no_live.clone(), state);
+        }
+
+        agents
+            .prompt(&session_no_live, "initial turn", false)
+            .unwrap();
+        assert!(run_no_live.is_working());
+        let fallback_msg = "[Teamwork message for run r1]: wait for next turn";
+        let fallback = agents
+            .wake_internal_live_or_queue(&session_no_live, fallback_msg, None)
+            .unwrap();
+        assert!(
+            matches!(fallback, super::InternalWakeDelivery::Queued(_)),
+            "working chat without live_input must fall back to internal queue, got {fallback:?}"
+        );
+        let queued = agents
+            .store()
+            .list_queued_prompts(&session_no_live)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].internal);
+        assert_eq!(queued[0].text, fallback_msg);
+
+        // Interrupting purges the queued `[Teamwork ` prompt.
+        let interrupted = agents.chat_interrupt(&session_no_live).unwrap();
+        assert!(interrupted.interrupted);
+        assert!(
+            agents
+                .store()
+                .list_queued_prompts(&session_no_live)
+                .unwrap()
+                .is_empty(),
+            "chat_interrupt must purge queued [Teamwork internal prompts"
+        );
+
+        agents.stop_chat_run(&session_live, true);
+        agents.stop_chat_run(&session_no_live, true);
     }
 }

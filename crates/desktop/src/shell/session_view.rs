@@ -24,6 +24,9 @@ use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatAnnotationComment,
     ChatApprovalAnswerParams, ChatHistoryParams, ChatItem, ChatItemBody, ChatReplyRef, RunType,
 };
+use massorca_protocol::methods::orchestration::{
+    DispatchStatus, GateStatus, GateType, OrchestrationRole, PauseReason, RunPhase,
+};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspace_swarm::{
     WorkspaceSwarmMissionStatus, WorkspaceSwarmSnapshot,
@@ -45,6 +48,7 @@ use massorca_ui::components::secret_request_card::SecretState;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::task_list::{TaskList, TaskListData, TaskListPresentation};
 use massorca_ui::components::terminal_surface::TerminalSurface;
+use massorca_ui::components::toast::{ToastKind, ToastSpec, Toasts};
 use massorca_ui::components::transcript::{
     ApprovalAnswer, QuoteBannerProps, TranscriptAction, TranscriptRow, TranscriptView,
     clamp_preview, quote_banner_view,
@@ -52,7 +56,7 @@ use massorca_ui::components::transcript::{
 use massorca_ui::components::work_panel_tabs::WorkTabKind;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, RADIUS_2XL, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_TITLE_SM,
+    TYPE_BODY_STRONG, TYPE_TITLE_SM,
 };
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled};
 
@@ -63,9 +67,11 @@ use super::session_summary::resolve_session_checklist;
 use super::sidebar_rows::glyph_state;
 use super::transcript_rows::{QuestionTracking, summarize_answer, transcript_rows_for_session};
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
+use super::work_panel_editor::reveal_path_in_file_explorer;
 use crate::model::agent_queue::{prompt_id, queued_items, send_now_path, sends_live};
 use crate::model::agent_sessions::{
-    agent_of_kind, checklist_has_incomplete, session_state, session_turn_busy,
+    SessionStateContext, agent_of_kind, session_state, session_state_with_context,
+    session_turn_busy, teamwork_has_active_dispatches,
 };
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
@@ -80,7 +86,7 @@ use crate::model::session_ended::{
 use crate::model::shell::AgentState;
 use crate::model::start_page::{VOICE_LATER, start_again_params};
 use crate::model::transcript_secret_cards::SecretCard;
-use crate::service::{Refusal, ServiceHandle, StoreUpdate};
+use crate::service::{Refusal, ServiceHandle, StoreUpdate, TeamworkSnapshot};
 
 /// What the composer of a session waits for. A session has at most one call in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +125,7 @@ struct TranscriptCacheKey {
     secrets_fingerprint: u64,
     question_state_fingerprint: u64,
     swarm_revision: u64,
+    teamwork_revision: u64,
     workspace_path: Option<String>,
 }
 
@@ -234,12 +241,72 @@ pub(super) struct SessionSwarmLink {
 
 /// The newest Teamwork Run invoked from this session, even after Orchestrator rotation.
 pub(super) struct SessionTeamworkLink {
-    workspace_id: String,
-    run_id: String,
-    title: String,
-    status_label: String,
-    status_tone: BadgeTone,
-    pending_gates: usize,
+    pub(super) workspace_id: String,
+    pub(super) run_id: String,
+    pub(super) title: String,
+    pub(super) status: GlyphState,
+    pub(super) status_label: String,
+    pub(super) status_tone: BadgeTone,
+    pub(super) pending_gates: usize,
+}
+
+/// Actionable inline pending Decision Gate rendered above the composer for the session's
+/// prioritized Teamwork Run.
+pub(super) struct SessionTeamworkGate {
+    pub(super) workspace_id: String,
+    pub(super) run_id: String,
+    pub(super) gate_id: String,
+    pub(super) gate_type: GateType,
+    pub(super) title: String,
+    pub(super) body_preview: String,
+    pub(super) options: Vec<String>,
+    pub(super) busy: bool,
+}
+
+pub(super) fn teamwork_strip_status(
+    snapshot: &TeamworkSnapshot,
+) -> (GlyphState, String, BadgeTone) {
+    let phase = snapshot.run.phase.unwrap_or_default();
+    if snapshot.pending_gates_count() > 0 || phase == RunPhase::AwaitingPlanApproval {
+        return (
+            GlyphState::Waiting,
+            "Waiting on approval".to_owned(),
+            BadgeTone::Warning,
+        );
+    }
+    if matches!(phase, RunPhase::Planning | RunPhase::Running)
+        || teamwork_has_active_dispatches(snapshot)
+    {
+        let active_workers = snapshot
+            .dispatches
+            .iter()
+            .filter(|dispatch| {
+                dispatch.role != OrchestrationRole::Orchestrator
+                    && matches!(
+                        dispatch.status,
+                        DispatchStatus::Starting | DispatchStatus::Running
+                    )
+            })
+            .count();
+        let label = match active_workers {
+            1 => "1 worker running".to_owned(),
+            n if n > 1 => format!("{n} workers running"),
+            _ if phase == RunPhase::Planning => "Planning…".to_owned(),
+            _ => "Working…".to_owned(),
+        };
+        return (GlyphState::Running, label, BadgeTone::Accent);
+    }
+    match phase {
+        RunPhase::Completed => (GlyphState::Done, "Completed".to_owned(), BadgeTone::Success),
+        RunPhase::Failed => (GlyphState::Error, "Failed".to_owned(), BadgeTone::Danger),
+        RunPhase::Cancelled => (GlyphState::Idle, "Cancelled".to_owned(), BadgeTone::Neutral),
+        RunPhase::Paused | RunPhase::Unknown => {
+            let (label, tone) =
+                super::work_panel_teamwork::phase_badge(phase, snapshot.run.pause_reason);
+            (GlyphState::Idle, label, tone)
+        }
+        RunPhase::Planning | RunPhase::AwaitingPlanApproval | RunPhase::Running => unreachable!(),
+    }
 }
 
 /// What the session view draws: the header's facts, the terminal's pane or the refusal of its attach, the refusal of
@@ -283,6 +350,7 @@ pub(super) struct SessionFrame {
     /// Active or recent Workspace Swarm mission link for this session.
     pub swarm_link: Option<SessionSwarmLink>,
     pub teamwork_link: Option<SessionTeamworkLink>,
+    pub teamwork_pending_gates: Vec<SessionTeamworkGate>,
     /// Resolved session checklist rendered as a collapsible `TaskList` above the composer.
     pub task_list: Option<TaskListData>,
     /// The agent is at work: a task in progress turns a spinner in the task list.
@@ -360,11 +428,174 @@ pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
     SessionPageView { frame }.into_any_element()
 }
 
+fn session_teamwork_gate_callout(
+    gate: SessionTeamworkGate,
+    shell: WeakEntity<Shell>,
+    cx: &App,
+) -> AnyElement {
+    let p = cx.theme().palette;
+    let gate_id = gate.gate_id;
+    let run_id = gate.run_id;
+    let workspace_id = gate.workspace_id;
+    let busy = gate.busy;
+    let badge_label = super::work_panel_teamwork::gate_type_label(gate.gate_type);
+
+    let mut actions = div().flex().flex_wrap().items_center().gap(px(SPACE_2));
+
+    if gate.gate_type == GateType::Ask {
+        for (idx, option) in gate.options.into_iter().enumerate() {
+            let sh = shell.clone();
+            let rid = run_id.clone();
+            let gid = gate_id.clone();
+            let opt = option.clone();
+            actions = actions.child(
+                Button::new(format!("session-tw-gate-{gate_id}-opt-{idx}"), option)
+                    .size(ButtonSize::Compact)
+                    .variant(if idx == 0 {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .disabled(busy)
+                    .on_click(move |window, cx| {
+                        let _ = sh.update(cx, |s, cx| {
+                            s.teamwork_resolve_gate(
+                                &rid,
+                                &gid,
+                                GateStatus::Resolved,
+                                Some(opt.clone()),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+    } else {
+        let sh_app = shell.clone();
+        let rid_app = run_id.clone();
+        let gid_app = gate_id.clone();
+        actions = actions.child(
+            Button::new(format!("session-tw-gate-{gate_id}-approve"), "Approve")
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::Primary)
+                .disabled(busy)
+                .on_click(move |window, cx| {
+                    let _ = sh_app.update(cx, |s, cx| {
+                        s.teamwork_resolve_gate(
+                            &rid_app,
+                            &gid_app,
+                            GateStatus::Approved,
+                            Some("approved".to_owned()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        );
+
+        let sh_rej = shell.clone();
+        let rid_rej = run_id.clone();
+        let gid_rej = gate_id.clone();
+        actions = actions.child(
+            Button::new(format!("session-tw-gate-{gate_id}-reject"), "Reject")
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::DangerGhost)
+                .disabled(busy)
+                .on_click(move |window, cx| {
+                    let _ = sh_rej.update(cx, |s, cx| {
+                        s.teamwork_resolve_gate(
+                            &rid_rej,
+                            &gid_rej,
+                            GateStatus::Rejected,
+                            Some("rejected".to_owned()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        );
+    }
+
+    let sh_review = shell;
+    let rid_review = run_id;
+    let ws_review = workspace_id;
+    actions = actions.child(
+        Button::new(
+            format!("session-tw-gate-{gate_id}-review"),
+            "Review in Work panel",
+        )
+        .size(ButtonSize::Compact)
+        .variant(ButtonVariant::Ghost)
+        .on_click(move |_, cx| {
+            let _ = sh_review.update(cx, |s, cx| {
+                s.open_teamwork_work_panel(&ws_review, &rid_review, cx);
+            });
+        }),
+    );
+
+    let selector_gid = gate_id.clone();
+    let card = div()
+        .id(SharedString::from(format!(
+            "session-tw-gate-card-{gate_id}"
+        )))
+        .debug_selector(move || format!("session-teamwork-gate-{selector_gid}"))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .rounded(px(RADIUS_2XL))
+        .border_1()
+        .border_color(p.status.warning_border)
+        .bg(p.status.warning_bg)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .min_w_0()
+                .child(Badge::tag(badge_label).tone(BadgeTone::Warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child(gate.title),
+                ),
+        )
+        .when(!gate.body_preview.is_empty(), |card| {
+            card.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(p.text.secondary)
+                    .child(gate.body_preview),
+            )
+        })
+        .child(actions);
+
+    div()
+        .flex_none()
+        .px(px(SPACE_4))
+        .pb(px(SPACE_2))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(LAYOUT_CONVERSATION_READING))
+                .mx_auto()
+                .child(card),
+        )
+        .into_any_element()
+}
+
 fn session_work_strip(
     kind: WorkTabKind,
     title: String,
     status: Badge,
     pending_gates: usize,
+    leading_status: Option<GlyphState>,
     cx: &App,
     open: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
@@ -375,6 +606,26 @@ fn session_work_strip(
         label.to_owned()
     } else {
         format!("{label} · {title}")
+    };
+    let leading = match leading_status {
+        Some(glyph) => {
+            let status_selector = match glyph {
+                GlyphState::Running => format!("session-{key}-status-running"),
+                GlyphState::Waiting => format!("session-{key}-status-waiting"),
+                GlyphState::Done => format!("session-{key}-status-done"),
+                GlyphState::Error => format!("session-{key}-status-error"),
+                GlyphState::Idle | GlyphState::Unreachable => format!("session-{key}-status-idle"),
+            };
+            div()
+                .debug_selector(move || status_selector.clone())
+                .flex_none()
+                .child(AgentStatus::new(glyph).size(AgentStatusSize::Small))
+                .into_any_element()
+        }
+        None => Icon::new(kind.icon())
+            .size(IconSize::Small)
+            .color(p.accent.fg)
+            .into_any_element(),
     };
     let strip = div()
         .id(SharedString::from(format!("session-open-{key}")))
@@ -391,11 +642,7 @@ fn session_work_strip(
         .cursor_pointer()
         .hover(move |s| s.bg(p.fill.hover_raised))
         .on_click(move |_, _, cx| open(cx))
-        .child(
-            Icon::new(kind.icon())
-                .size(IconSize::Small)
-                .color(p.accent.fg),
-        )
+        .child(leading)
         .child(
             div()
                 .flex_1()
@@ -652,6 +899,7 @@ impl RenderOnce for SessionPageView {
                     link.title,
                     Badge::tag(link.status_label).tone(link.status_tone),
                     0,
+                    None,
                     cx,
                     move |cx| {
                         let _ = open_shell.update(cx, |shell, cx| {
@@ -671,6 +919,7 @@ impl RenderOnce for SessionPageView {
                     link.title,
                     Badge::tag(link.status_label).tone(link.status_tone),
                     link.pending_gates,
+                    Some(link.status),
                     cx,
                     move |cx| {
                         let _ = open_shell.update(cx, |shell, cx| {
@@ -679,6 +928,12 @@ impl RenderOnce for SessionPageView {
                     },
                 ))
             })
+            .children(
+                frame
+                    .teamwork_pending_gates
+                    .into_iter()
+                    .map(|gate| session_teamwork_gate_callout(gate, context_shell.clone(), cx)),
+            )
             .when(!frame.terminal_arm, |page| {
                 let task_list_banner = frame.task_list.map(|list| {
                     let task_list_id = format!("session-composer-task-list-{}", frame.session);
@@ -843,8 +1098,10 @@ impl Shell {
             queue,
             waiting,
             swarm_snapshot,
+            teamwork_snapshot,
             swarm_link,
             teamwork_link,
+            teamwork_pending_gates,
             workspace_path,
         ) = {
             let state = self.store.read(cx).state();
@@ -859,27 +1116,43 @@ impl Shell {
                 .and_then(|queues| queues.get(&id).cloned());
             let waiting = child_wait(&state.agents, &session);
             let swarm_snapshot = state.workspace_swarms.get(&id).cloned();
+            let teamwork_snapshot = state.newest_teamwork_for_session(&id).cloned();
             let workspace_path = state
                 .workspace(&session.workspace_id)
                 .map(|ws| ws.path.clone());
-            let teamwork_link = state.newest_teamwork_for_session(&id).map(|snapshot| {
+            let teamwork_link = teamwork_snapshot.as_ref().map(|snapshot| {
                 let run = &snapshot.run;
-                let (status_label, status_tone) = super::work_panel_teamwork::phase_badge(
-                    run.phase.unwrap_or_default(),
-                    run.pause_reason,
-                );
+                let (status, status_label, status_tone) = teamwork_strip_status(snapshot);
                 SessionTeamworkLink {
-                    workspace_id: run
-                        .base_workspace_id
-                        .clone()
-                        .unwrap_or_else(|| session.workspace_id.clone()),
+                    workspace_id: session.workspace_id.clone(),
                     run_id: run.id.clone(),
                     title: run.title.clone(),
+                    status,
                     status_label,
                     status_tone,
                     pending_gates: snapshot.pending_gates_count(),
                 }
             });
+            let teamwork_pending_gates = teamwork_snapshot
+                .as_ref()
+                .map(|snapshot| {
+                    let busy = self.work_panel_teamwork.is_busy(&snapshot.run.id);
+                    snapshot
+                        .pending_gates()
+                        .into_iter()
+                        .map(|gate| SessionTeamworkGate {
+                            workspace_id: session.workspace_id.clone(),
+                            run_id: snapshot.run.id.clone(),
+                            gate_id: gate.id.clone(),
+                            gate_type: gate.gate_type,
+                            title: gate.title.clone(),
+                            body_preview: clamp_preview(&gate.body, 2, 180),
+                            options: gate.options.clone(),
+                            busy,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let swarm_link = swarm_snapshot.as_ref().map(|snap| {
                 let (status_label, status_tone) = match snap.mission.status {
                     WorkspaceSwarmMissionStatus::Active => ("Active", BadgeTone::Accent),
@@ -902,8 +1175,10 @@ impl Shell {
                 queue,
                 waiting,
                 swarm_snapshot,
+                teamwork_snapshot,
                 swarm_link,
                 teamwork_link,
+                teamwork_pending_gates,
                 workspace_path,
             )
         };
@@ -915,14 +1190,28 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
-        let session_working = session_state(&session) == AgentState::Running;
-        let chat_revision = {
+        let call = self.session_calls.get(&id).copied();
+        let question_sending = self.question_sending.iter().any(|(sess, _)| sess == &id);
+        let (chat_revision, resolved_status) = {
             let state = self.store.read(cx).state();
-            self.chat_transcripts
+            let source_transcript = self
+                .chat_transcripts
                 .get(&id)
-                .or_else(|| state.chat.get(&id))
-                .map(ChatTranscript::revision)
+                .or_else(|| state.chat.get(&id));
+            let revision = source_transcript.map(ChatTranscript::revision);
+            let status = session_state_with_context(
+                &session,
+                SessionStateContext {
+                    teamwork: teamwork_snapshot.as_ref(),
+                    chat_items: source_transcript.map(ChatTranscript::items),
+                    swarm: swarm_snapshot.as_ref(),
+                    question_sending,
+                },
+            );
+            (revision, status)
         };
+        let session_working =
+            resolved_status == AgentState::Running || call == Some(SessionCall::Sending);
         let cache_key = TranscriptCacheKey {
             chat_revision,
             session_working,
@@ -933,6 +1222,7 @@ impl Shell {
                 &self.question_answered,
             ),
             swarm_revision: swarm_revision(swarm_snapshot.as_ref()),
+            teamwork_revision: teamwork_revision(teamwork_snapshot.as_ref()),
             workspace_path: workspace_path.clone(),
         };
         let composer = self.session_composer(&id, cx);
@@ -1018,7 +1308,6 @@ impl Shell {
             .iter()
             .any(|kind| kind.id == session.kind && kind.resumable);
         let resumable = can_resume(&session, kind_resumable);
-        let call = self.session_calls.get(&id).copied();
         let terms = composer_terms(&session, resumable, call);
         let modes = kinds
             .iter()
@@ -1107,15 +1396,10 @@ impl Shell {
             title: session_title(&session, &kinds),
             kind: kind_name(&session.kind, &kinds),
             status: {
-                let base_status = session_state(&session);
                 if call == Some(SessionCall::Sending) {
                     GlyphState::Running
-                } else if base_status == AgentState::Done
-                    && task_list.as_ref().is_some_and(checklist_has_incomplete)
-                {
-                    GlyphState::Waiting
                 } else {
-                    glyph_state(base_status)
+                    glyph_state(resolved_status)
                 }
             },
             workspace: session.workspace_id.clone(),
@@ -1135,6 +1419,7 @@ impl Shell {
             transcript,
             swarm_link,
             teamwork_link,
+            teamwork_pending_gates,
             task_list,
             working: session_working,
             agent_descriptions: kinds
@@ -1980,8 +2265,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// Resolves a clicked transcript file reference inside the session's workspace (opening it in the
-    /// Work Panel editor and scrolling to `line` when present) or falls back to the OS opener outside it.
+    /// Resolves a clicked transcript file reference inside the session's workspace or parent project
+    /// (opening it in the Work Panel editor and scrolling to `line` when present). If the file is
+    /// outside both roots, shows a persistent actionable toast to reveal it in the OS file explorer
+    /// instead of launching it with the system opener.
     pub(super) fn open_transcript_file(
         &mut self,
         session: &str,
@@ -1989,63 +2276,94 @@ impl Shell {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        let (workspace_id, workspace_root) = {
+        let (workspace_id, workspace_root, project_target) = {
             let state = self.store.read(cx).state();
             let Some(agent) = state.agents.iter().find(|record| record.id == session) else {
                 return;
             };
-            let root = state
-                .workspace(&agent.workspace_id)
-                .map(|ws| PathBuf::from(&ws.path));
-            (agent.workspace_id.clone(), root)
+            let ws = state.workspace(&agent.workspace_id);
+            let root = ws.map(|ws| PathBuf::from(&ws.path));
+            let project = ws
+                .and_then(|ws| state.project(&ws.project_id))
+                .map(|proj| (proj.id.clone(), PathBuf::from(&proj.path)));
+            (agent.workspace_id.clone(), root, project)
         };
-        match resolve_workspace_file(raw_path, workspace_root.as_deref()) {
-            Ok(rel_path) => {
-                let tab_id = self.open_file_in_work_panel(&workspace_id, &rel_path, cx);
-                if let Some(line_1_based) = line {
-                    let target_line = line_1_based.saturating_sub(1) as usize;
-                    let already_loaded = self.editors.model.find(&tab_id).is_some_and(|tab| {
-                        !tab.loading && tab.error.is_none() && !tab.binary && !tab.too_large
-                    });
-                    let editor = self
-                        .editors
-                        .views
-                        .get(&tab_id)
-                        .map(|view| view.editor.clone());
-                    if let Some(editor) = editor {
-                        if already_loaded {
-                            editor.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
-                        } else if self
-                            .editors
-                            .model
-                            .find(&tab_id)
-                            .is_some_and(|tab| tab.loading)
-                        {
-                            let done = std::rc::Rc::new(std::cell::Cell::new(false));
-                            let tab_id_owned = tab_id;
-                            cx.observe(&editor, move |shell, ed, cx| {
-                                if done.get() {
-                                    return;
-                                }
-                                let Some(tab) = shell.editors.model.find(&tab_id_owned) else {
-                                    done.set(true);
-                                    return;
-                                };
-                                if tab.loading {
-                                    return;
-                                }
-                                done.set(true);
-                                if tab.error.is_none() && !tab.binary && !tab.too_large {
-                                    ed.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
-                                }
-                            })
-                            .detach();
-                        }
-                    }
+        let opened_tab_id = match resolve_workspace_file(raw_path, workspace_root.as_deref()) {
+            Ok(rel_path) => Some(self.open_file_in_work_panel(&workspace_id, &rel_path, cx)),
+            Err(outside_path) => {
+                if let Some((project_id, project_root)) = project_target
+                    && let Ok(rel_path) = resolve_workspace_file(
+                        &outside_path.to_string_lossy(),
+                        Some(project_root.as_path()),
+                    )
+                {
+                    Some(self.open_project_file_in_workspace_work_panel(
+                        &workspace_id,
+                        &project_id,
+                        &rel_path,
+                        cx,
+                    ))
+                } else {
+                    let file_name = outside_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("File");
+                    let message = format!(
+                        "{file_name} is outside this workspace and cannot be opened in the Work Panel."
+                    );
+                    let reveal_target = outside_path;
+                    Toasts::show_with_action(
+                        cx,
+                        ToastSpec::new(ToastKind::Info, message)
+                            .with_action("Show in file explorer", false),
+                        move |_, cx| {
+                            reveal_path_in_file_explorer(&reveal_target, cx);
+                        },
+                    );
+                    None
                 }
             }
-            Err(outside_path) => {
-                cx.open_with_system(&outside_path);
+        };
+        if let (Some(tab_id), Some(line_1_based)) = (opened_tab_id, line) {
+            let target_line = line_1_based.saturating_sub(1) as usize;
+            let already_loaded = self.editors.model.find(&tab_id).is_some_and(|tab| {
+                !tab.loading && tab.error.is_none() && !tab.binary && !tab.too_large
+            });
+            let editor = self
+                .editors
+                .views
+                .get(&tab_id)
+                .map(|view| view.editor.clone());
+            if let Some(editor) = editor {
+                if already_loaded {
+                    editor.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                } else if self
+                    .editors
+                    .model
+                    .find(&tab_id)
+                    .is_some_and(|tab| tab.loading)
+                {
+                    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let tab_id_owned = tab_id;
+                    cx.observe(&editor, move |shell, ed, cx| {
+                        if done.get() {
+                            return;
+                        }
+                        let Some(tab) = shell.editors.model.find(&tab_id_owned) else {
+                            done.set(true);
+                            return;
+                        };
+                        if tab.loading {
+                            return;
+                        }
+                        done.set(true);
+                        if tab.error.is_none() && !tab.binary && !tab.too_large {
+                            ed.update(cx, |ed, cx| ed.scroll_to_line(target_line, cx));
+                        }
+                    })
+                    .detach();
+                }
             }
         }
     }
@@ -2073,6 +2391,12 @@ impl Shell {
                     agent.id == session && session_state(agent) == AgentState::Running
                 });
         self.session_notices.remove(session);
+        let previous_call = self.session_calls.get(session).copied();
+        if previous_call.is_none() {
+            self.session_calls
+                .insert(session.to_owned(), SessionCall::Sending);
+        }
+        cx.notify();
         let id = session.to_owned();
         let summary = summarize_answer(&answer_text);
         let shell = cx.entity().downgrade();
@@ -2131,6 +2455,12 @@ impl Shell {
             };
             let _ = shell.update(cx, |shell, cx| {
                 shell.question_sending.remove(&key);
+                if previous_call.is_none()
+                    && matches!(shell.session_calls.get(&id), Some(SessionCall::Sending))
+                    && !shell.question_sending.iter().any(|(sess, _)| sess == &id)
+                {
+                    shell.session_calls.remove(&id);
+                }
                 match result {
                     Ok(()) => {
                         shell.question_answered.insert(key, summary);
@@ -2712,6 +3042,39 @@ fn swarm_revision(swarm: Option<&WorkspaceSwarmSnapshot>) -> u64 {
         std::mem::discriminant(&task.status).hash(&mut hasher);
         task.ordinal.hash(&mut hasher);
         task.updated_at_ms.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn teamwork_revision(teamwork: Option<&TeamworkSnapshot>) -> u64 {
+    let Some(snapshot) = teamwork else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    snapshot.run.id.hash(&mut hasher);
+    snapshot.run.title.hash(&mut hasher);
+    snapshot.run.phase.map(RunPhase::as_str).hash(&mut hasher);
+    snapshot
+        .run
+        .pause_reason
+        .map(PauseReason::as_str)
+        .hash(&mut hasher);
+    snapshot.dispatches.len().hash(&mut hasher);
+    for dispatch in &snapshot.dispatches {
+        dispatch.id.hash(&mut hasher);
+        dispatch.role.as_str().hash(&mut hasher);
+        dispatch.status.as_str().hash(&mut hasher);
+        dispatch.finished_at_ms.hash(&mut hasher);
+    }
+    snapshot.gates.len().hash(&mut hasher);
+    for gate in &snapshot.gates {
+        gate.id.hash(&mut hasher);
+        std::mem::discriminant(&gate.status).hash(&mut hasher);
+    }
+    snapshot.tasks.len().hash(&mut hasher);
+    for task in &snapshot.tasks {
+        task.id.hash(&mut hasher);
+        std::mem::discriminant(&task.status).hash(&mut hasher);
     }
     hasher.finish()
 }

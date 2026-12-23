@@ -5,7 +5,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::agent_sessions::{agent_of_kind, session_state, top_session_rows, workspace_title};
+use super::agent_sessions::{
+    agent_of_kind, is_teamwork_dispatch_session, resolved_session_state, top_session_rows,
+    workspace_title,
+};
 use super::hosts::{HostTone, host_state};
 use super::preflight::preflight_notice;
 use super::project_icon::ProjectGlyph;
@@ -126,8 +129,6 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
         session_title: None,
         active_session: None,
         prototypes: 0,
-        teamwork_pending_gates: u32::try_from(state.pending_teamwork_gates_count())
-            .unwrap_or(u32::MAX),
         service_status: Some(service_status(&state.connection, now)),
         service_notice: service_notice(state),
         preflight: preflight_notice(
@@ -288,8 +289,10 @@ fn placeholder_rows(state: &StoreState, keep: impl Fn(&Workspace) -> bool) -> Ve
 /// workers, side questions) are not counted: the status bar counts the sessions the Sidebar lists.
 pub fn agent_run_breakdown(state: &StoreState) -> AgentRunBreakdown {
     let mut breakdown = AgentRunBreakdown::default();
-    for session in state.agents.iter().filter(|session| !session.unlisted) {
-        let state_of = session_state(session);
+    for session in state.agents.iter().filter(|session| {
+        !session.unlisted && !is_teamwork_dispatch_session(Some(&state.teamwork_runs), &session.id)
+    }) {
+        let state_of = resolved_session_state(state, session);
         let is_team = is_bot_teams_session(state, session);
         match (is_team, state_of) {
             (false, AgentState::Waiting) => {
@@ -825,17 +828,17 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_tree_has_project_and_host_rows_and_no_workspace_rows() {
+    fn the_sidebar_tree_has_project_rows_and_no_host_or_workspace_rows() {
         let snapshot = service_snapshot(&loaded(Instant::now()), Instant::now());
         let SidebarContent::Workspaces { tree, .. } = sidebar_content(&snapshot, Mode::Workspaces)
         else {
             panic!("workspaces content expected");
         };
-        // 2 projects and their 2 hosts; the workspaces are not rows of the tree (A97).
-        assert_eq!(tree.len(), 4);
+        // 2 projects only; neither hosts nor workspaces are rows of the tree (A97).
+        assert_eq!(tree.len(), 2);
         assert!(
             tree.iter()
-                .all(|row| matches!(row, TreeRow::Project { .. } | TreeRow::Host { .. }))
+                .all(|row| matches!(row, TreeRow::Project { .. }))
         );
     }
 
@@ -1371,5 +1374,85 @@ mod tests {
             vec!["s-main"],
             "only the listed main session may appear in the sidebar (no Teamwork worktree placeholders or unlisted workers)"
         );
+    }
+
+    #[test]
+    fn agent_run_breakdown_reflects_teamwork_running_waiting_and_completed_states() {
+        use massorca_protocol::methods::agents::{Activity, ActivityState, Outcome};
+        use massorca_protocol::methods::orchestration::{
+            GateStatus, GateType, OrchestrationMode, OrchestrationRun, RunGate, RunPhase,
+        };
+
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        state.apply(
+            StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha")],
+                workspaces: vec![workspace("w1", "p1", "main", 1)],
+            },
+            now,
+        );
+        let mut orchestrator = agent("s-orch", "w1", 10);
+        orchestrator.activity = Some(Activity {
+            state: ActivityState::Done,
+            outcome: Some(Outcome::Success),
+            at_ms: 10,
+            ..crate::service::fixtures::base_activity()
+        });
+        orchestrator.result = Some("```massorca-checklist\n- [~] Phase 1\n```".to_owned());
+        state.apply(StoreUpdate::AgentsResync(vec![orchestrator]), now);
+
+        // 1. Active Teamwork run with 0 pending gates -> Running (NOT Waiting).
+        let active_run = crate::service::TeamworkSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".to_owned(),
+                origin_session_id: Some("s-orch".to_owned()),
+                title: "Active Run".to_owned(),
+                project_id: Some("p1".to_owned()),
+                base_workspace_id: Some("w1".to_owned()),
+                mode: Some(OrchestrationMode::Teamwork),
+                phase: Some(RunPhase::Running),
+                created_at_ms: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.apply(
+            StoreUpdate::TeamworkRunsResync(vec![active_run.clone()]),
+            now,
+        );
+        let breakdown = agent_run_breakdown(&state);
+        assert_eq!(breakdown.workspaces_running, 1);
+        assert_eq!(breakdown.workspaces_waiting, 0);
+
+        // 2. Pending gate -> Waiting.
+        let mut gated_run = active_run.clone();
+        gated_run.gates.push(RunGate {
+            id: "g1".to_owned(),
+            run_id: "run-1".to_owned(),
+            milestone_id: None,
+            task_id: None,
+            gate_type: GateType::PlanApproval,
+            title: "Approve plan".to_owned(),
+            body: "Review plan".to_owned(),
+            options: Vec::new(),
+            status: GateStatus::Pending,
+            decision: None,
+            resolved_by: None,
+            created_at_ms: 10,
+            resolved_at_ms: None,
+        });
+        state.apply(StoreUpdate::TeamworkRunsResync(vec![gated_run]), now);
+        let breakdown = agent_run_breakdown(&state);
+        assert_eq!(breakdown.workspaces_running, 0);
+        assert_eq!(breakdown.workspaces_waiting, 1);
+
+        // 3. Completed run -> clears stale Phase 1 waiting state.
+        let mut completed_run = active_run;
+        completed_run.run.phase = Some(RunPhase::Completed);
+        state.apply(StoreUpdate::TeamworkRunsResync(vec![completed_run]), now);
+        let breakdown = agent_run_breakdown(&state);
+        assert_eq!(breakdown.workspaces_running, 0);
+        assert_eq!(breakdown.workspaces_waiting, 0);
     }
 }

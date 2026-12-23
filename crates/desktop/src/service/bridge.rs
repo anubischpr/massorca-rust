@@ -1488,6 +1488,9 @@ impl Link {
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
+        self.emit(StoreUpdate::ProgramUpdatesOffered(client.has_capability(
+            massorca_protocol::capabilities::EXTENSIONS_PROGRAM_UPDATES,
+        )));
         self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
         )));

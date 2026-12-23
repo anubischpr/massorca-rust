@@ -5,9 +5,9 @@
 use massorca_client::{Client, ClientError};
 use massorca_protocol::methods::orchestration::{
     GateMutation, GateResolveParams, GateStatus, MessageListParams, MessageSendParams,
-    MessageSendResult, OrchestrationMode, OrchestrationRun, RotateParams, RotateResult,
-    RunArtifact, RunDispatch, RunGate, RunMessage, RunMilestone, RunMutation, RunPhase,
-    RunPhaseParams, RunRef, RunSelector, RunTask,
+    MessageSendResult, OrchestrationMode, OrchestrationRole, OrchestrationRun, RotateParams,
+    RotateResult, RunArtifact, RunDispatch, RunGate, RunMessage, RunMilestone, RunMutation,
+    RunPhase, RunPhaseParams, RunRef, RunSelector, RunTask,
 };
 use massorca_protocol::{capabilities, codes};
 use tokio::sync::{mpsc, oneshot};
@@ -34,19 +34,42 @@ pub struct TeamworkSnapshot {
 }
 
 impl StoreState {
-    /// Prefer the latest invocation, not the first active run in Work panel order.
+    /// Returns the prioritized Teamwork Run belonging to `session_id` (matching either
+    /// `origin_session_id` or an orchestrator dispatch for rotated orchestrators):
+    /// 1. Runs with pending Decision Gates (newest `created_at_ms`, then `id`)
+    /// 2. Active runs (newest `created_at_ms`, then `id`)
+    /// 3. Newest run overall (`created_at_ms`, then `id`)
     pub(crate) fn newest_teamwork_for_session(
         &self,
         session_id: &str,
     ) -> Option<&TeamworkSnapshot> {
         self.teamwork_runs
             .values()
-            .filter(|snapshot| snapshot.run.origin_session_id.as_deref() == Some(session_id))
-            .max_by_key(|snapshot| (snapshot.run.created_at_ms, &snapshot.run.id))
+            .filter(|snapshot| snapshot.belongs_to_session(session_id))
+            .max_by_key(|snapshot| {
+                let tier = if snapshot.pending_gates_count() > 0 {
+                    2u8
+                } else if snapshot.is_active() {
+                    1u8
+                } else {
+                    0u8
+                };
+                (tier, snapshot.run.created_at_ms, &snapshot.run.id)
+            })
     }
 }
 
 impl TeamworkSnapshot {
+    /// True when this Teamwork Run belongs to `session_id` as its origin session or via an
+    /// orchestrator dispatch (including rotated orchestrators).
+    pub fn belongs_to_session(&self, session_id: &str) -> bool {
+        self.run.origin_session_id.as_deref() == Some(session_id)
+            || self.dispatches.iter().any(|dispatch| {
+                dispatch.role == OrchestrationRole::Orchestrator
+                    && dispatch.session_id.as_deref() == Some(session_id)
+            })
+    }
+
     /// All Decision Gates on this Run currently awaiting a decision.
     pub fn pending_gates(&self) -> Vec<&RunGate> {
         self.gates
@@ -502,5 +525,95 @@ mod tests {
             script.next(),
             Some(Command::Teamwork(TeamworkCommand::RefreshAll))
         ));
+    }
+
+    #[test]
+    fn newest_teamwork_for_session_matches_rotated_orchestrator_and_prioritizes_gates_then_active()
+    {
+        use massorca_protocol::methods::orchestration::DispatchStatus;
+
+        let make_snap = |id: &str, phase: RunPhase, created_at_ms: i64, origin: Option<&str>| {
+            let mut run = sample_run(phase);
+            run.id = id.to_owned();
+            run.created_at_ms = created_at_ms;
+            run.origin_session_id = origin.map(str::to_owned);
+            TeamworkSnapshot {
+                run,
+                ..Default::default()
+            }
+        };
+
+        let mut state = StoreState::default();
+        // Completed newer run (created_at_ms = 300)
+        state.teamwork_runs.insert(
+            "run-completed".to_owned(),
+            make_snap("run-completed", RunPhase::Completed, 300, Some("s1")),
+        );
+        // Active run matched via rotated orchestrator dispatch (origin_session_id differs)
+        let mut rotated = make_snap("run-rotated", RunPhase::Running, 200, Some("s-old"));
+        rotated.dispatches.push(RunDispatch {
+            id: "d-orch".to_owned(),
+            run_id: "run-rotated".to_owned(),
+            task_id: None,
+            role: OrchestrationRole::Orchestrator,
+            session_id: Some("s1".to_owned()),
+            workspace_id: Some("w2".to_owned()),
+            kind: "claude".to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: DispatchStatus::Running,
+            attempt: 1,
+            prompt_path: "PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at_ms: None,
+            started_at_ms: 200,
+            finished_at_ms: None,
+        });
+        state
+            .teamwork_runs
+            .insert("run-rotated".to_owned(), rotated);
+
+        // Active run beats newer completed run.
+        assert_eq!(
+            state
+                .newest_teamwork_for_session("s1")
+                .map(|snap| snap.run.id.as_str()),
+            Some("run-rotated")
+        );
+
+        // Pending gate beats active run without pending gates even if older.
+        let mut gated = make_snap("run-gated", RunPhase::AwaitingPlanApproval, 100, Some("s1"));
+        gated
+            .gates
+            .push(sample_gate("g-pending", GateStatus::Pending));
+        state.teamwork_runs.insert("run-gated".to_owned(), gated);
+        assert_eq!(
+            state
+                .newest_teamwork_for_session("s1")
+                .map(|snap| snap.run.id.as_str()),
+            Some("run-gated")
+        );
+
+        // Among runs with pending gates, newest created_at_ms wins.
+        let mut newer_gated = make_snap(
+            "run-gated-2",
+            RunPhase::AwaitingPlanApproval,
+            250,
+            Some("s1"),
+        );
+        newer_gated
+            .gates
+            .push(sample_gate("g-pending-2", GateStatus::Pending));
+        state
+            .teamwork_runs
+            .insert("run-gated-2".to_owned(), newer_gated);
+        assert_eq!(
+            state
+                .newest_teamwork_for_session("s1")
+                .map(|snap| snap.run.id.as_str()),
+            Some("run-gated-2")
+        );
     }
 }

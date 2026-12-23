@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, CursorStyle, DragMoveEvent, EmptyView, FontWeight,
-    HighlightStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Styled, StyledText, WeakEntity, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, CursorStyle, DragMoveEvent, ElementId, EmptyView,
+    FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, RenderOnce, Role, Styled, StyledText, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -117,6 +119,7 @@ pub(super) struct WorkPanelSwarmState {
     watching_sessions: BTreeSet<String>,
     dismissed_missions: BTreeSet<String>,
     seen_board_seq: BTreeMap<String, i64>,
+    expanded_board_messages: BTreeSet<(String, i64)>,
     goal_heights: BTreeMap<String, f32>,
     goal_resize_drag: Option<GoalResizeDrag>,
 }
@@ -172,6 +175,18 @@ impl WorkPanelSwarmState {
 
     pub(super) fn reset_goal_body_height(&mut self, mission_id: &str) {
         self.goal_heights.remove(mission_id);
+    }
+
+    fn is_board_message_expanded(&self, mission_id: &str, seq: i64) -> bool {
+        self.expanded_board_messages
+            .contains(&(mission_id.to_owned(), seq))
+    }
+
+    fn toggle_board_message(&mut self, mission_id: &str, seq: i64) {
+        let key = (mission_id.to_owned(), seq);
+        if !self.expanded_board_messages.remove(&key) {
+            self.expanded_board_messages.insert(key);
+        }
     }
 }
 
@@ -317,6 +332,9 @@ impl Shell {
         self.work_panel_swarm
             .seen_board_seq
             .retain(|id, _| active_mission_ids.contains(id));
+        self.work_panel_swarm
+            .expanded_board_messages
+            .retain(|(id, _)| active_mission_ids.contains(id));
         self.work_panel_swarm
             .goal_heights
             .retain(|id, _| active_mission_ids.contains(id));
@@ -493,7 +511,7 @@ impl Shell {
                 WorkspaceSwarmPanelTab::Overview => {
                     self.render_overview_tab(&snapshot, &shell, &theme)
                 }
-                WorkspaceSwarmPanelTab::Board => render_board_tab(&snapshot, &theme),
+                WorkspaceSwarmPanelTab::Board => self.render_board_tab(&snapshot, &shell, &theme),
                 WorkspaceSwarmPanelTab::Members => {
                     self.render_members_tab(&snapshot, &shell, &theme)
                 }
@@ -1486,123 +1504,261 @@ fn empty_inspect_body(title: &'static str, detail: &'static str, theme: &Theme) 
         .into_any_element()
 }
 
-fn render_board_tab(snapshot: &WorkspaceSwarmSnapshot, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    if snapshot.messages.is_empty() {
-        return div()
-            .debug_selector(|| "workspace-swarm-board-empty".to_owned())
+fn board_message_preview(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+#[derive(IntoElement)]
+struct BoardMessageToggle {
+    id: ElementId,
+    debug_selector: String,
+    aria_label: String,
+    expanded: bool,
+    header: AnyElement,
+    preview: Option<AnyElement>,
+    on_toggle: Rc<dyn Fn(&mut App)>,
+}
+
+impl RenderOnce for BoardMessageToggle {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = cx.theme().palette;
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone()
+            .tab_stop(true);
+        let selector = self.debug_selector;
+        let on_click = self.on_toggle.clone();
+        let on_key = self.on_toggle;
+
+        div()
+            .id(self.id)
+            .debug_selector(move || selector.clone())
+            .role(Role::Button)
+            .aria_label(self.aria_label)
+            .aria_expanded(self.expanded)
+            .track_focus(&focus)
             .flex()
             .flex_col()
             .gap(px(SPACE_1))
-            .p(px(SPACE_3))
+            .p(px(SPACE_2))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.fill.hover_raised))
+            .on_click(move |_, _, cx| on_click(cx))
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    on_key(cx);
+                }
+            })
+            .child(self.header)
+            .when_some(self.preview, |el, preview| el.child(preview))
+    }
+}
+
+impl Shell {
+    fn render_board_tab(
+        &self,
+        snapshot: &WorkspaceSwarmSnapshot,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        if snapshot.messages.is_empty() {
+            return div()
+                .debug_selector(|| "workspace-swarm-board-empty".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .p(px(SPACE_3))
+                .rounded(px(RADIUS_2XL))
+                .border_1()
+                .border_color(p.border.subtle)
+                .bg(p.surface.sunken)
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_STRONG)
+                        .text_color(p.text.primary)
+                        .child("No Swarm Board messages yet"),
+                )
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("Coordinator prompts, worker handoffs, @mentions, and Monitor alerts appear here."),
+                )
+                .into_any_element();
+        }
+
+        let mut col = div()
+            .debug_selector(|| "workspace-swarm-board".to_owned())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2));
+
+        for msg in &snapshot.messages {
+            col = col.child(self.render_board_message_card(snapshot, msg, shell, theme));
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_board_message_card(
+        &self,
+        snapshot: &WorkspaceSwarmSnapshot,
+        msg: &WorkspaceSwarmMessage,
+        shell: &WeakEntity<Shell>,
+        theme: &Theme,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let sender_member = snapshot
+            .members
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&msg.sender));
+        let sender_tone = sender_badge_tone(&msg.sender, sender_member.map(|m| m.role));
+        let badges = board_signal_badges(msg.signal.as_deref(), &msg.text);
+        let time_label = format_board_time(msg.created_at_ms);
+
+        let seq = msg.seq;
+        let expanded = self
+            .work_panel_swarm
+            .is_board_message_expanded(&snapshot.mission.id, seq);
+        let chevron = if expanded {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(
+                div()
+                    .text_style(TYPE_MONO_SM)
+                    .text_color(p.text.tertiary)
+                    .child(format!("#{seq}")),
+            );
+
+        if let Some(member) = sender_member {
+            header = header.child(member_avatar(member, AgentIconSize::XSmall, theme));
+        }
+        header = header
+            .child(Badge::tag(msg.sender.clone()).tone(sender_tone))
+            .children(
+                badges
+                    .into_iter()
+                    .map(|(label, tone)| Badge::tag(label).tone(tone)),
+            )
+            .child(div().flex_1())
+            .when(!time_label.is_empty(), |row| {
+                row.child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child(time_label),
+                )
+            })
+            .child(
+                div()
+                    .debug_selector(move || {
+                        if expanded {
+                            format!("workspace-swarm-board-msg-chevron-up-{seq}")
+                        } else {
+                            format!("workspace-swarm-board-msg-chevron-down-{seq}")
+                        }
+                    })
+                    .flex_none()
+                    .child(
+                        Icon::new(chevron)
+                            .size(IconSize::Small)
+                            .color(p.text.tertiary),
+                    ),
+            );
+
+        let preview = (!expanded)
+            .then(|| board_message_preview(&msg.text))
+            .and_then(|text| {
+                (!text.is_empty()).then(|| {
+                    div()
+                        .debug_selector(move || format!("workspace-swarm-board-msg-preview-{seq}"))
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.secondary)
+                        .child(text)
+                        .into_any_element()
+                })
+            });
+
+        let mission_id = snapshot.mission.id.clone();
+        let shell_toggle = shell.clone();
+        let on_toggle: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            let _ = shell_toggle.update(cx, |shell, cx| {
+                shell
+                    .work_panel_swarm
+                    .toggle_board_message(&mission_id, seq);
+                cx.notify();
+            });
+        });
+
+        let toggle = BoardMessageToggle {
+            id: ElementId::from(format!(
+                "workspace-swarm-board-msg-toggle-{}-{seq}",
+                snapshot.mission.id
+            )),
+            debug_selector: format!("workspace-swarm-board-msg-toggle-{seq}"),
+            aria_label: format!("Swarm board message #{seq} from {}", msg.sender),
+            expanded,
+            header: header.into_any_element(),
+            preview,
+            on_toggle,
+        };
+
+        let mut card = div()
+            .debug_selector(move || format!("workspace-swarm-board-msg-{seq}"))
+            .flex()
+            .flex_col()
             .rounded(px(RADIUS_2XL))
             .border_1()
             .border_color(p.border.subtle)
             .bg(p.surface.sunken)
-            .child(
+            .overflow_hidden()
+            .child(toggle);
+
+        if expanded {
+            let highlight_style = HighlightStyle {
+                color: Some(p.accent.fg.into()),
+                background_color: Some(p.accent.subtle_raised.into()),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..HighlightStyle::default()
+            };
+            let runs: Vec<(Range<usize>, HighlightStyle)> =
+                mention_ranges(&msg.text, &msg.mentions)
+                    .into_iter()
+                    .map(|range| (range, highlight_style))
+                    .collect();
+
+            card = card.child(
                 div()
-                    .text_style(TYPE_BODY_STRONG)
-                    .text_color(p.text.primary)
-                    .child("No Swarm Board messages yet"),
-            )
-            .child(
-                div()
+                    .debug_selector(move || format!("workspace-swarm-board-msg-body-{seq}"))
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_2))
+                    .border_t_1()
+                    .border_color(p.border.subtle)
                     .text_style(TYPE_BODY_SM)
-                    .text_color(p.text.tertiary)
-                    .child("Coordinator prompts, worker handoffs, @mentions, and Monitor alerts appear here."),
-            )
-            .into_any_element();
+                    .text_color(p.text.secondary)
+                    .child(StyledText::new(msg.text.clone()).with_highlights(runs)),
+            );
+        }
+
+        card.into_any_element()
     }
-
-    let mut col = div()
-        .debug_selector(|| "workspace-swarm-board".to_owned())
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2));
-
-    for msg in &snapshot.messages {
-        col = col.child(render_board_message_card(snapshot, msg, theme));
-    }
-
-    col.into_any_element()
-}
-
-fn render_board_message_card(
-    snapshot: &WorkspaceSwarmSnapshot,
-    msg: &WorkspaceSwarmMessage,
-    theme: &Theme,
-) -> AnyElement {
-    let p = theme.palette;
-    let sender_member = snapshot
-        .members
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(&msg.sender));
-    let sender_tone = sender_badge_tone(&msg.sender, sender_member.map(|m| m.role));
-    let badges = board_signal_badges(msg.signal.as_deref(), &msg.text);
-    let time_label = format_board_time(msg.created_at_ms);
-
-    let highlight_style = HighlightStyle {
-        color: Some(p.accent.fg.into()),
-        background_color: Some(p.accent.subtle_raised.into()),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        ..HighlightStyle::default()
-    };
-    let runs: Vec<(Range<usize>, HighlightStyle)> = mention_ranges(&msg.text, &msg.mentions)
-        .into_iter()
-        .map(|range| (range, highlight_style))
-        .collect();
-
-    let seq = msg.seq;
-    let mut header = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(SPACE_1))
-        .child(
-            div()
-                .text_style(TYPE_MONO_SM)
-                .text_color(p.text.tertiary)
-                .child(format!("#{seq}")),
-        );
-
-    if let Some(member) = sender_member {
-        header = header.child(member_avatar(member, AgentIconSize::XSmall, theme));
-    }
-    header = header
-        .child(Badge::tag(msg.sender.clone()).tone(sender_tone))
-        .children(
-            badges
-                .into_iter()
-                .map(|(label, tone)| Badge::tag(label).tone(tone)),
-        )
-        .child(div().flex_1())
-        .when(!time_label.is_empty(), |row| {
-            row.child(
-                div()
-                    .text_style(TYPE_CAPTION)
-                    .text_color(p.text.tertiary)
-                    .child(time_label),
-            )
-        });
-
-    div()
-        .debug_selector(move || format!("workspace-swarm-board-msg-{seq}"))
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_1))
-        .p(px(SPACE_2))
-        .rounded(px(RADIUS_2XL))
-        .border_1()
-        .border_color(p.border.subtle)
-        .bg(p.surface.sunken)
-        .child(header)
-        .child(
-            div()
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.text.secondary)
-                .child(StyledText::new(msg.text.clone()).with_highlights(runs)),
-        )
-        .into_any_element()
 }
 
 fn render_member_card(
@@ -4123,5 +4279,170 @@ pub(super) mod tests {
                 .debug_bounds("workspace-swarm-summary-icon-waiting")
                 .is_some()
         );
+    }
+
+    #[gpui::test]
+    fn board_message_cards_collapse_by_default_toggle_and_prune_stale_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut coord = agent("s-coord", "w1", 1);
+        coord.run = RunType::Chat;
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![coord]))
+            .expect("agents");
+        let mut snap = sample_snapshot(2);
+        snap.messages = vec![
+            WorkspaceSwarmMessage {
+                mission_id: "m1".to_owned(),
+                seq: 1,
+                sender: "Coordinator".to_owned(),
+                text: "First line preview\nSecond line only visible when expanded.".to_owned(),
+                mentions: vec!["worker-1".to_owned()],
+                signal: None,
+                created_at_ms: 1_700_000_000_000,
+            },
+            WorkspaceSwarmMessage {
+                mission_id: "m1".to_owned(),
+                seq: 2,
+                sender: "worker-1".to_owned(),
+                text: "Done with parser [done]\nAdded unit tests.".to_owned(),
+                mentions: Vec::new(),
+                signal: Some("done".to_owned()),
+                created_at_ms: 1_700_000_060_000,
+            },
+        ];
+        snap.head_seq = 2;
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: Some(snap),
+            })
+            .expect("swarm");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s-coord", cx);
+            shell.open_workspace_swarm_panel("w1", "m1", cx);
+            shell
+                .work_panel_swarm
+                .set_tab("m1", WorkspaceSwarmPanelTab::Board);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        struct BoardProbe {
+            shell: gpui::WeakEntity<Shell>,
+        }
+        impl gpui::Render for BoardProbe {
+            fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let shell_weak = self.shell.clone();
+                let panel = self
+                    .shell
+                    .read_with(cx, |shell, cx| {
+                        shell.render_workspace_swarm_panel("m1", "s-coord", shell_weak, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element());
+                div().size_full().child(panel)
+            }
+        }
+
+        let shell_weak = rig.shell.downgrade();
+        let (_probe, probe_cx) = cx.add_window_view(|_, _| BoardProbe { shell: shell_weak });
+        draw(probe_cx);
+
+        // Default collapsed state: preview and ChevronDown render; full body does not.
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-preview-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-chevron-down-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-body-1")
+                .is_none()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-preview-2")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-body-2")
+                .is_none()
+        );
+
+        // Click to expand message #1: body and ChevronUp render; preview hides.
+        click(probe_cx, "workspace-swarm-board-msg-toggle-1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-body-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-chevron-up-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-preview-1")
+                .is_none()
+        );
+        // Message #2 remains collapsed.
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-body-2")
+                .is_none()
+        );
+
+        // Click again to collapse message #1.
+        click(probe_cx, "workspace-swarm-board-msg-toggle-1");
+        draw(probe_cx);
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-body-1")
+                .is_none()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-preview-1")
+                .is_some()
+        );
+        assert!(
+            probe_cx
+                .debug_bounds("workspace-swarm-board-msg-chevron-down-1")
+                .is_some()
+        );
+
+        // Re-expand message #1, then clear the mission so sync_workspace_swarms prunes stale state.
+        click(probe_cx, "workspace-swarm-board-msg-toggle-1");
+        draw(probe_cx);
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert!(shell.work_panel_swarm.is_board_message_expanded("m1", 1));
+        });
+        rig.updates
+            .send(StoreUpdate::WorkspaceSwarmRead {
+                coordinator_session_id: "s-coord".to_owned(),
+                swarm: None,
+            })
+            .expect("clear swarm");
+        probe_cx.run_until_parked();
+        rig.shell.read_with(probe_cx, |shell, _| {
+            assert!(!shell.work_panel_swarm.is_board_message_expanded("m1", 1));
+            assert!(shell.work_panel_swarm.expanded_board_messages.is_empty());
+        });
     }
 }

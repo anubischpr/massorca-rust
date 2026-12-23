@@ -820,6 +820,25 @@ impl Store {
         Ok(())
     }
 
+    /// Moves exited sessions (`exit_reason IS NOT NULL`) from `from_workspace_id` to
+    /// `to_workspace_id` so deleting `from_workspace_id` does not cascade-delete their rows
+    /// or null `orchestration_dispatches.session_id`. Live sessions (`exit_reason IS NULL`)
+    /// are left untouched. Returns how many rows were updated.
+    pub fn reparent_exited_sessions_workspace(
+        &self,
+        from_workspace_id: &str,
+        to_workspace_id: &str,
+    ) -> Result<usize, StoreError> {
+        if from_workspace_id == to_workspace_id {
+            return Ok(0);
+        }
+        let updated = self.lock().execute(
+            "UPDATE agent_sessions SET workspace_id = ?2 WHERE workspace_id = ?1 AND exit_reason IS NOT NULL",
+            params![from_workspace_id, to_workspace_id],
+        )?;
+        Ok(updated)
+    }
+
     /// Deletes every session row in `ids` in the given order inside one transaction. Returns how
     /// many rows were removed.
     pub fn delete_agent_sessions(&self, ids: &[String]) -> Result<usize, StoreError> {

@@ -455,7 +455,7 @@ pub struct ArtifactWriteArgs {
 #[derive(Debug, Args)]
 pub struct ArtifactReadArgs {
     /// Artifact id (optional when `--kind` and `--name` are passed).
-    #[arg(long, value_name = "ID")]
+    #[arg(long, visible_alias = "id", value_name = "ID")]
     pub artifact: Option<String>,
     /// Artifact kind.
     #[arg(long, value_enum, value_name = "KIND")]
@@ -1685,5 +1685,49 @@ mod tests {
         assert!(rot_lines.contains("rotated orchestrator in run run-1"));
         assert!(rot_lines.contains("retired previous orchestrator dispatch disp-old"));
         assert!(rot_lines.contains("wrote handoff artifact art-1 (rotation-1)"));
+    }
+
+    #[test]
+    fn artifact_read_accepts_id_alias_and_artifact_flag() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: OrchestrationCommand,
+        }
+
+        let by_id = TestCli::try_parse_from([
+            "orchestration",
+            "artifact-read",
+            "--run",
+            "run-1",
+            "--id",
+            "art-123",
+        ])
+        .expect("artifact-read --id parses");
+        match by_id.cmd {
+            OrchestrationCommand::ArtifactRead(args) => {
+                assert_eq!(args.artifact.as_deref(), Some("art-123"));
+                assert_eq!(args.run.run.as_deref(), Some("run-1"));
+            }
+            other => panic!("expected ArtifactRead, got {other:?}"),
+        }
+
+        let by_artifact = TestCli::try_parse_from([
+            "orchestration",
+            "artifact-read",
+            "--run",
+            "run-1",
+            "--artifact",
+            "art-456",
+        ])
+        .expect("artifact-read --artifact parses");
+        match by_artifact.cmd {
+            OrchestrationCommand::ArtifactRead(args) => {
+                assert_eq!(args.artifact.as_deref(), Some("art-456"));
+            }
+            other => panic!("expected ArtifactRead, got {other:?}"),
+        }
     }
 }

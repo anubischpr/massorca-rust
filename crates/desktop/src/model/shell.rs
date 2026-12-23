@@ -500,8 +500,6 @@ pub struct ShellSnapshot {
     pub active_session: Option<String>,
     /// How many prototypes the Workspaces navigation counts (D-SH-01).
     pub prototypes: u32,
-    /// How many Teamwork Decision Gates are currently awaiting resolution.
-    pub teamwork_pending_gates: u32,
     /// The service link, when the data comes from a service. Sample data has none.
     pub service_status: Option<ServiceStatus>,
     pub service_notice: Option<ServiceNotice>,

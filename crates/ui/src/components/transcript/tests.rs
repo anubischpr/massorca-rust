@@ -2274,3 +2274,53 @@ fn a_user_messages_attachments_draw_as_chips_that_ask_to_open_their_file(cx: &mu
         "the first chip is the first Tab stop of the message"
     );
 }
+
+#[test]
+fn prose_mention_parser_detects_backticked_and_bare_windows_absolute_paths_in_prose_and_tables() {
+    use crate::components::text_editing::layout::InlinePillTarget;
+
+    let sample = concat!(
+        "Built binary at D:\\projects\\massorca-rust\\target\\debug\\massorca-desktop.exe ",
+        "and backticked `D:\\projects\\massorca-rust\\target\\debug\\massorca-desktop.exe`.\n\n",
+        "| Deliverable | Path |\n",
+        "| --- | --- |\n",
+        "| Bare in table | D:\\projects\\massorca-rust\\target\\release\\app.exe |\n",
+        "| Tight pipes |D:\\projects\\massorca-rust\\src\\main.rs:42|\n",
+        "| Backticked in table | `C:\\Users\\dev\\report.pdf` |\n",
+    );
+    let parser = cards::ProseMentionParser {
+        msg_id: "win-1",
+        descriptions: None,
+    };
+    let parsed = parse_markdown(sample, &parser);
+    let targets: Vec<Option<InlinePillTarget>> = parsed
+        .pills
+        .iter()
+        .map(|p| p.click_target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            Some(InlinePillTarget::File {
+                path: r"D:\projects\massorca-rust\target\debug\massorca-desktop.exe".to_owned(),
+                line: None,
+            }),
+            Some(InlinePillTarget::File {
+                path: r"D:\projects\massorca-rust\target\debug\massorca-desktop.exe".to_owned(),
+                line: None,
+            }),
+            Some(InlinePillTarget::File {
+                path: r"D:\projects\massorca-rust\target\release\app.exe".to_owned(),
+                line: None,
+            }),
+            Some(InlinePillTarget::File {
+                path: r"D:\projects\massorca-rust\src\main.rs".to_owned(),
+                line: Some(42),
+            }),
+            Some(InlinePillTarget::File {
+                path: r"C:\Users\dev\report.pdf".to_owned(),
+                line: None,
+            }),
+        ]
+    );
+}

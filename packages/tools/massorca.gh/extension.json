@@ -18,7 +18,8 @@
         "binary": "gh",
         "verify": ["gh", "--version"],
         "source": "https://cli.github.com/",
-        "sourceChecked": "2026-11-25",
+        "sourceChecked": "2026-12-21",
+        "updateSource": { "kind": "github_release", "repo": "cli/cli", "tagPrefix": "v" },
         "install": [
           { "os": "windows", "command": ["winget", "install", "--id", "GitHub.cli", "-e"] },
           { "os": "macos", "command": ["brew", "install", "gh"] },

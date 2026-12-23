@@ -351,7 +351,7 @@ fn collect_background_tasks(
     items: &[wire::ChatItem],
 ) -> Vec<BackgroundTask> {
     let session_live = session.execution.state == TerminalState::Live;
-    items
+    let mut tasks: Vec<BackgroundTask> = items
         .iter()
         .filter_map(|item| {
             let wire::ChatItemBody::ToolUse(tool) = &item.body else {
@@ -378,7 +378,9 @@ fn collect_background_tasks(
                 duration: background_task_duration(tool).map(Into::into),
             })
         })
-        .collect()
+        .collect();
+    tasks.sort_by_key(|task| task.state != UiAgentState::Running);
+    tasks
 }
 
 /// Threshold (in ms) at or below which Antigravity `WaitMsBeforeAsync` indicates an async background command.
@@ -2320,12 +2322,8 @@ impl Shell {
             }
             SummaryAction::OpenFile(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
-                if let Some(url) = self
-                    .active_session_workspace_path(cx)
-                    .as_deref()
-                    .and_then(|ws| resolve_workspace_file_url(Path::new(ws), &path))
-                {
-                    cx.open_url(&url);
+                if let Some(session_id) = self.model.snapshot().active_session.clone() {
+                    self.open_transcript_file(&session_id, &path, None, cx);
                 }
             }
             SummaryAction::OpenArtifact(path) => {
@@ -4681,5 +4679,117 @@ mod tests {
         assert!(summary.checklist[0].done);
         assert_eq!(summary.checklist[1].text.as_ref(), "Staging approval");
         assert!(!summary.checklist[1].done);
+    }
+
+    #[test]
+    fn collect_background_tasks_places_running_tasks_first_preserving_relative_order() {
+        let mut session = agent("s1", "w1", 10);
+        session.execution.state = TerminalState::Live;
+
+        let make_bg = |id: &str, pos: u64, cmd: &str, status: wire::ToolStatus| {
+            chat_item(
+                id,
+                pos,
+                ChatItemBody::ToolUse(wire::ToolUse {
+                    tool_use_id: id.into(),
+                    name: "Bash".into(),
+                    input_summary: cmd.into(),
+                    output_summary: None,
+                    status,
+                    truncated: false,
+                    background: true,
+                }),
+            )
+        };
+
+        let items = vec![
+            make_bg("t1", 1, "first-done", wire::ToolStatus::Completed),
+            make_bg("t2", 2, "second-failed", wire::ToolStatus::Failed),
+            make_bg("t3", 3, "third-running", wire::ToolStatus::Started),
+            make_bg("t4", 4, "fourth-done", wire::ToolStatus::Completed),
+            make_bg("t5", 5, "fifth-running", wire::ToolStatus::Updated),
+        ];
+
+        let tasks = collect_background_tasks(&session, &items);
+        let summary: Vec<(&str, UiAgentState)> =
+            tasks.iter().map(|t| (t.name.as_ref(), t.state)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("third-running", UiAgentState::Running),
+                ("fifth-running", UiAgentState::Running),
+                ("first-done", UiAgentState::Done),
+                ("second-failed", UiAgentState::Error),
+                ("fourth-done", UiAgentState::Done),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn summary_open_file_action_opens_work_panel_editor_tab_instead_of_external_url(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::service::{Command, FileCommand, StoreUpdate};
+
+        let (mut rig, cx) = super::super::service_tests::rig(cx, &[]);
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("reports")).expect("create reports dir");
+        std::fs::write(ws_dir.path().join("reports/q4.csv"), "a,b\n1,2\n").expect("write csv");
+
+        let mut ws = workspace("w1", "p1", "main", 1);
+        ws.path = ws_dir.path().to_string_lossy().into_owned();
+        let session = agent("s1", "w1", 10);
+
+        rig.updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "massorca")],
+                workspaces: vec![ws],
+            })
+            .unwrap();
+        rig.updates
+            .send(StoreUpdate::AgentsResync(vec![session]))
+            .unwrap();
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_session("s1", cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        while rig.script.next().is_some() {}
+
+        rig.shell.update(cx, |shell, cx| {
+            shell.handle_session_summary_action(
+                SummaryAction::OpenFile("reports/q4.csv".into()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("reports/q4.csv".to_owned()),
+            "existing clipboard copy expectation must stay intact"
+        );
+        assert_eq!(
+            cx.opened_url(),
+            None,
+            "Results file click must not open an external OS URL"
+        );
+
+        let mut read_path = None;
+        while let Some(cmd) = rig.script.next() {
+            if let Command::Files(FileCommand::Read { params, .. }) = cmd {
+                assert_eq!(params.workspace, "w1");
+                assert_eq!(params.project, None);
+                read_path = Some(params.path);
+            }
+        }
+        assert_eq!(read_path.as_deref(), Some("reports/q4.csv"));
+        rig.shell.read_with(cx, |shell, _| {
+            let tabs = shell.editor_tabs_for_workspace("w1");
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].rel_path, "reports/q4.csv");
+        });
     }
 }

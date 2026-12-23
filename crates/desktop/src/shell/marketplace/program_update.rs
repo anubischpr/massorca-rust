@@ -13,15 +13,20 @@ use gpui::{App, Context, Window};
 use massorca_protocol::methods::extensions::{
     ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
 };
+use massorca_ui::IconName;
 use massorca_ui::components::menu::{MenuEntry, MenuItem};
 use massorca_ui::components::popover::OverlayLayer;
 
 impl Shell {
-    /// The host program Update acts on for `item`, when the service offers it and MassOrca installed the program.
+    /// The host program or agent CLI Update acts on for `item`, when the service offers it.
     pub(super) fn updatable_program(&self, item: MarketplaceItemId, cx: &App) -> Option<String> {
         let offered = self.store.read(cx).state().program_update;
         let found = self.model.marketplace().item(item)?;
-        updatable_program(found, offered, std::env::consts::OS)
+        let status = found
+            .extension
+            .as_deref()
+            .and_then(|entry| self.marketplace_updates.program_update(&entry.id));
+        updatable_program(found, offered, std::env::consts::OS, status)
     }
 
     /// Opens the update review and asks the service what the update would run. Nothing runs until Update.
@@ -125,8 +130,12 @@ impl Shell {
             })
         };
         match result {
-            Ok(_) if open(self) => self.marketplace_review = None,
-            Ok(_) => {}
+            Ok(updated) => {
+                if open(self) {
+                    self.marketplace_review = None;
+                }
+                self.refresh_program_update_for(updated.id, cx);
+            }
             Err(refusal) => {
                 if let Some(dialog) = self.marketplace_review.as_mut().filter(|dialog| {
                     dialog.item == Some(item) && dialog.program.is_some() && !dialog.reinstalling
@@ -148,15 +157,19 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let updatable = self.updatable_program(item, cx).is_some();
+        let checkable = self.can_check_updates(item, cx);
         let Some(found) = self.model.marketplace().item(item) else {
             return;
         };
-        let rows = item_menu(found, updatable);
+        let rows = item_menu(found, updatable, checkable);
         let entries = rows
             .iter()
             .map(|row| {
                 let item = match row {
                     ItemMenuId::Open => MenuItem::new("Open"),
+                    ItemMenuId::CheckUpdates => {
+                        MenuItem::new("Check for updates").icon(IconName::RefreshCw)
+                    }
                     ItemMenuId::Update => MenuItem::new("Update"),
                     ItemMenuId::Uninstall => MenuItem::new("Uninstall").destructive(),
                 };
@@ -182,6 +195,7 @@ impl Shell {
     ) {
         match row {
             ItemMenuId::Open => self.open_marketplace(MarketplacePage::Item(item), cx),
+            ItemMenuId::CheckUpdates => self.check_marketplace_updates(Some(item), cx),
             ItemMenuId::Update => self.open_program_update(item, cx),
             ItemMenuId::Uninstall => self.ask_marketplace_uninstall(item, cx),
         }

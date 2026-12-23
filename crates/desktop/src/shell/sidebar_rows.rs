@@ -7,10 +7,8 @@ use super::project_mark::decoded_image;
 use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
 use crate::model::project_icon::ProjectGlyph;
-use crate::model::shell::{Agent, AgentState, HostReach};
-use crate::model::sidebar::{
-    HOST_INDENT, NavKind, NavRow, SessionTeamCharacter, TreeRow, session_indent,
-};
+use crate::model::shell::{Agent, AgentState};
+use crate::model::sidebar::{NavKind, NavRow, SessionTeamCharacter, TreeRow, session_indent};
 use crate::model::workspace_flow::NO_PROJECT_LABEL;
 use gpui::{AnyElement, FocusHandle, SharedString, WeakEntity, div, prelude::*, px};
 use massorca_protocol::methods::teams::TeamCharacter;
@@ -21,14 +19,13 @@ use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::list_row::{ListRow, RowLeading, TREE_INDENT};
 use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
 use massorca_ui::components::row_tooltip::RowTooltipLine;
-use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
+use massorca_ui::components::sidebar_row::SidebarRow;
 use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
 use massorca_ui::style::Surface;
 use massorca_ui::tokens::{SIZE_ICON_SM, SPACE_1, SPACE_2};
 
-/// The tree level of each kind, for assistive tech: host 1, session 2, child sessions one deeper.
-const HOST_LEVEL: usize = 1;
-const SESSION_LEVEL: usize = 2;
+/// The tree level of each kind, for assistive tech: session 1 directly under its project, child sessions one deeper.
+const SESSION_LEVEL: usize = 1;
 
 /// A navigation row: an icon, its label and an optional count. A row with a page opens it.
 pub(super) fn nav_row(row: &NavRow, focus: &FocusHandle, shell: &WeakEntity<Shell>) -> SidebarRow {
@@ -272,8 +269,6 @@ fn build_tree_row(
                 None => row,
             })
         }
-        TreeRow::Host { name, reach } => RowKind::Sidebar(host_row(id, name, *reach)),
-        TreeRow::RemoteHost { name, state } => RowKind::Sidebar(remote_host_row(id, name, state)),
         TreeRow::Session {
             id: session_id,
             title,
@@ -294,9 +289,11 @@ fn build_tree_row(
             let row_dimmed = *dimmed || *archived;
             let mut row = match team_character {
                 Some(team_char) => RowKind::List(team_session_row(
-                    id, session_id, title, *state, *depth, *selected, row_dimmed, team_char,
+                    id, session_id, title, *state, *depth, *selected, row_dimmed, *local, team_char,
                 )),
-                None => RowKind::Sidebar(session_row(id, title, *agent, *state, *depth, *selected)),
+                None => RowKind::Sidebar(session_row(
+                    id, title, *agent, *state, *depth, *selected, *local,
+                )),
             };
             row = row.tooltip_lines(row_tooltip_lines(tooltip));
             if row_dimmed {
@@ -355,12 +352,22 @@ fn build_tree_row(
             archived,
             pinned,
             local,
+            host,
         } => {
             let mut row =
                 SidebarRow::session(id, title.clone(), GlyphState::Idle, agent_kind(*agent))
                     .level(SESSION_LEVEL);
-            if let Some(tooltip) = tooltip {
-                row = row.tooltip(tooltip.clone());
+            if !*local {
+                row = row.remote_host_icon(IconName::Server);
+            }
+            let placeholder_tooltip = match (tooltip, host) {
+                (Some(tip), Some(host_name)) => Some(format!("{tip} · Host: {host_name}")),
+                (None, Some(host_name)) => Some(format!("Host: {host_name}")),
+                (Some(tip), None) => Some(tip.clone()),
+                (None, None) => None,
+            };
+            if let Some(tooltip) = placeholder_tooltip {
+                row = row.tooltip(tooltip);
             }
             if *dimmed || *archived {
                 row = row.dimmed(true);
@@ -425,7 +432,6 @@ pub(super) fn tree_item(
 fn indent_padding(row: &TreeRow) -> f32 {
     let (indent, level) = match row {
         TreeRow::Project { .. } => return 0.0,
-        TreeRow::Host { .. } | TreeRow::RemoteHost { .. } => (HOST_INDENT, HOST_LEVEL),
         TreeRow::Session { depth, .. } => (session_indent(*depth), SESSION_LEVEL + depth),
         TreeRow::Placeholder { .. } => (session_indent(0), SESSION_LEVEL),
     };
@@ -450,7 +456,6 @@ fn row_selector(row: &TreeRow) -> Option<String> {
         TreeRow::Placeholder { workspace_id, .. } => {
             Some(format!("sidebar-placeholder-{workspace_id}"))
         }
-        _ => None,
     }
 }
 
@@ -467,41 +472,8 @@ fn bring_back_action(session: &str, shell: &WeakEntity<Shell>) -> IconButton {
     })
 }
 
-/// A host row. An unreachable host dims only itself and shows how long ago it was reached (A10).
-fn host_row(id: SharedString, name: &str, reach: HostReach) -> SidebarRow {
-    let row = match reach {
-        HostReach::Connected => SidebarRow::host(id, name.to_owned(), HostConnection::Connected),
-        HostReach::Unreachable { minutes } => {
-            SidebarRow::host(id, name.to_owned(), HostConnection::Unreachable)
-                .secondary(format!("Last known state, {minutes} min ago"))
-        }
-    };
-    row.level(HOST_LEVEL)
-}
-
-/// A paired remote host below the projects (D-HO-01). Only a connected host gets the connected glyph; the
-/// line under it says the state, or how long ago the host was last reached (X-CN-01).
-fn remote_host_row(
-    id: SharedString,
-    name: &str,
-    state: &crate::model::hosts::HostState,
-) -> SidebarRow {
-    use crate::model::hosts::HostTone;
-    let connection = match state.tone {
-        HostTone::Connected => HostConnection::Connected,
-        _ => HostConnection::Unreachable,
-    };
-    let line = match (state.tone, &state.detail) {
-        (HostTone::Unreachable, Some(detail)) => detail.clone(),
-        _ => state.word.to_owned(),
-    };
-    SidebarRow::host(id, name.to_owned(), connection)
-        .secondary(line)
-        .level(HOST_LEVEL)
-}
-
-/// A session row: its status glyph, its agent's mark, then its title (A84, A97). Nothing else shows on
-/// the row; the worktree and branch live in its tooltip.
+/// A session row: its status glyph, its agent's mark, an optional remote host icon, then its title
+/// (A84, A97). Nothing else shows on the row; the worktree, branch and host live in its tooltip.
 fn session_row(
     id: SharedString,
     title: &str,
@@ -509,13 +481,20 @@ fn session_row(
     state: AgentState,
     depth: usize,
     selected: bool,
+    local: bool,
 ) -> SidebarRow {
-    SidebarRow::session(id, title.to_owned(), glyph_state(state), agent_kind(agent))
+    let row = SidebarRow::session(id, title.to_owned(), glyph_state(state), agent_kind(agent))
         .level(SESSION_LEVEL + depth)
-        .selected(selected)
+        .selected(selected);
+    if local {
+        row
+    } else {
+        row.remote_host_icon(IconName::Server)
+    }
 }
 
-/// A Bot Teams session row: its status glyph, its controlling bot/role character mark, then its title.
+/// A Bot Teams session row: its status glyph, its controlling bot/role character mark, optional
+/// remote host icon, then its title.
 #[expect(
     clippy::too_many_arguments,
     reason = "row layout parameters mirror sidebar session row inputs"
@@ -528,6 +507,7 @@ fn team_session_row(
     depth: usize,
     selected: bool,
     dimmed: bool,
+    local: bool,
     team_char: SessionTeamCharacter,
 ) -> ListRow {
     let selector = format!("sidebar-session-character-{session_id}");
@@ -544,15 +524,17 @@ fn team_session_row(
                 .state(character_state(state, dimmed)),
         )
         .into_any_element();
-    ListRow::new(id, title.to_owned())
+    let mut row = ListRow::new(id, title.to_owned())
         .surface(Surface::Frame)
         .leading(RowLeading::Status(
             glyph_state(state),
             AgentStatusSize::XSmall,
         ))
-        .leading(RowLeading::Element(mark))
-        .level(SESSION_LEVEL + depth)
-        .selected(selected)
+        .leading(RowLeading::Element(mark));
+    if !local {
+        row = row.leading(RowLeading::Icon(IconName::Server));
+    }
+    row.level(SESSION_LEVEL + depth).selected(selected)
 }
 
 fn team_shape(character: TeamCharacter) -> TeamShape {
@@ -587,7 +569,6 @@ fn nav_icon(kind: NavKind) -> IconName {
         NavKind::Prototypes => IconName::Layers,
         NavKind::Tasks => IconName::ListChecks,
         NavKind::Automations => IconName::CalendarClock,
-        NavKind::Teamwork => IconName::Workflow,
         NavKind::Mobile => IconName::Smartphone,
     }
 }

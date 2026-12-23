@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use massorca_core_agents::Agents;
 use massorca_core_store::{
     OrchestrationChange, OrchestrationDispatchRow, OrchestrationGateRow, OrchestrationMessageRow,
-    OrchestrationRequestRow, Store, new_id, now_ms,
+    OrchestrationRequestRow, ProjectKind, Store, new_id, now_ms,
 };
 use massorca_protocol::ErrorBody;
 use massorca_protocol::methods::agents::ActivityState;
@@ -526,114 +526,159 @@ pub(super) async fn worker_done(
     }
 
     let principal = ctx.principal.clone();
-    let (run_id, outcome_msg, outcome_attempts, result) = blocking(&ctx, move |store, _agents| {
-        let dispatch = match dispatch_id_param {
-            Some(ref id) => store
-                .orchestration_dispatch(id)
-                .map_err(store_error)?
-                .ok_or_else(|| dispatch_not_found(id))?,
-            None => {
-                let Some(ref sid) = session_param else {
-                    return Err(invalid(
-                        "pass dispatch_id or call from a dispatched agent session",
-                    ));
-                };
-                store
-                    .orchestration_dispatch_by_session(sid)
+    let profile_dir = ctx.state.profile.dir().to_path_buf();
+    let (run_id, outcome_msg, outcome_attempts, requires_integration, result) =
+        blocking(&ctx, move |store, _agents| {
+            let dispatch = match dispatch_id_param {
+                Some(ref id) => store
+                    .orchestration_dispatch(id)
                     .map_err(store_error)?
-                    .ok_or_else(|| dispatch_not_found(sid))?
+                    .ok_or_else(|| dispatch_not_found(id))?,
+                None => {
+                    let Some(ref sid) = session_param else {
+                        return Err(invalid(
+                            "pass dispatch_id or call from a dispatched agent session",
+                        ));
+                    };
+                    store
+                        .orchestration_dispatch_by_session(sid)
+                        .map_err(store_error)?
+                        .ok_or_else(|| dispatch_not_found(sid))?
+                }
+            };
+            let run = stored_run_row(store, &dispatch.run_id)?;
+            require_run_scope(
+                &principal,
+                method,
+                run.base_workspace_id.as_deref(),
+                run.project_id.as_deref(),
+            )?;
+
+            let dispatch_role = OrchestrationRole::parse(&dispatch.role);
+            let has_worker_branch = dispatch
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|b| !b.is_empty());
+            let is_git_project = run.project_id.as_deref().is_some_and(|pid| {
+                store
+                    .get_project(pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.kind == ProjectKind::Git)
+            });
+            let ws_exists = dispatch
+                .workspace_id
+                .as_deref()
+                .is_some_and(|ws| store.get_workspace(ws).ok().flatten().is_some());
+            let requires_integration = params.success
+                && run.mode == "teamwork"
+                && !dispatch_role.is_read_only()
+                && dispatch_role != OrchestrationRole::Orchestrator
+                && has_worker_branch
+                && is_git_project
+                && run.base_workspace_id.is_some()
+                && ws_exists
+                && dispatch.branch != run.integration_branch;
+
+            let expected_session_id = principal.run().map(|r| r.session.clone());
+            let now = now_ms();
+            let body = if params.success {
+                summary
+                    .clone()
+                    .unwrap_or_else(|| format!("dispatch `{}` completed", dispatch.id))
+            } else {
+                error_text
+                    .clone()
+                    .or_else(|| summary.clone())
+                    .unwrap_or_else(|| format!("dispatch `{}` failed", dispatch.id))
+            };
+            let escalation_gate = (!params.success).then(|| OrchestrationGateRow {
+                id: new_id(),
+                run_id: run.id.clone(),
+                milestone_id: None,
+                task_id: dispatch.task_id.clone(),
+                gate_type: GateType::Escalation.as_str().to_owned(),
+                // Store fills `"Task failed {next_attempt} consecutive attempts"` atomically from `task.attempt_count`.
+                title: String::new(),
+                body: body.clone(),
+                options_json: serde_json::to_string(&["retry", "skip", "abort"])
+                    .unwrap_or_else(|_| "[]".to_owned()),
+                status: GateStatus::Pending.as_str().to_owned(),
+                decision: None,
+                resolved_by: None,
+                created_at: now,
+                resolved_at: None,
+            });
+            let message = OrchestrationMessageRow {
+                id: new_id(),
+                run_id: run.id.clone(),
+                seq: 0,
+                sender_dispatch_id: Some(dispatch.id.clone()),
+                sender_role: dispatch.role.clone(),
+                recipient: "orchestrator".to_owned(),
+                kind: MessageKind::WorkerDone.as_str().to_owned(),
+                task_id: dispatch.task_id.clone(),
+                dispatch_id: Some(dispatch.id.clone()),
+                reply_to_id: None,
+                body: body.clone(),
+                delivered_at: Some(now),
+                read_at: None,
+                created_at: now,
+            };
+
+            let change = OrchestrationChange::WorkerDone {
+                dispatch_id: dispatch.id.clone(),
+                expected_session_id,
+                success: params.success,
+                summary,
+                error: error_text,
+                escalation_gate,
+                message: Some(message),
+            };
+            let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+            if !repeated {
+                let _ = store.orchestration_ack_recipient_messages(&run.id, &dispatch.id);
+                if !params.success
+                    && let Some(ref tid) = dispatch.task_id
+                {
+                    super::preamble::record_task_retry_context(&profile_dir, store, &run.id, tid);
+                }
             }
-        };
-        let run = stored_run_row(store, &dispatch.run_id)?;
-        require_run_scope(
-            &principal,
-            method,
-            run.base_workspace_id.as_deref(),
-            run.project_id.as_deref(),
-        )?;
-
-        let expected_session_id = principal.run().map(|r| r.session.clone());
-        let now = now_ms();
-        let body = if params.success {
-            summary
-                .clone()
-                .unwrap_or_else(|| format!("dispatch `{}` completed", dispatch.id))
-        } else {
-            error_text
-                .clone()
-                .or_else(|| summary.clone())
-                .unwrap_or_else(|| format!("dispatch `{}` failed", dispatch.id))
-        };
-        let escalation_gate = (!params.success).then(|| OrchestrationGateRow {
-            id: new_id(),
-            run_id: run.id.clone(),
-            milestone_id: None,
-            task_id: dispatch.task_id.clone(),
-            gate_type: GateType::Escalation.as_str().to_owned(),
-            // Store fills `"Task failed {next_attempt} consecutive attempts"` atomically from `task.attempt_count`.
-            title: String::new(),
-            body: body.clone(),
-            options_json: serde_json::to_string(&["retry", "skip", "abort"])
-                .unwrap_or_else(|_| "[]".to_owned()),
-            status: GateStatus::Pending.as_str().to_owned(),
-            decision: None,
-            resolved_by: None,
-            created_at: now,
-            resolved_at: None,
-        });
-        let message = OrchestrationMessageRow {
-            id: new_id(),
-            run_id: run.id.clone(),
-            seq: 0,
-            sender_dispatch_id: Some(dispatch.id.clone()),
-            sender_role: dispatch.role.clone(),
-            recipient: "orchestrator".to_owned(),
-            kind: MessageKind::WorkerDone.as_str().to_owned(),
-            task_id: dispatch.task_id.clone(),
-            dispatch_id: Some(dispatch.id.clone()),
-            reply_to_id: None,
-            body: body.clone(),
-            delivered_at: Some(now),
-            read_at: None,
-            created_at: now,
-        };
-
-        let change = OrchestrationChange::WorkerDone {
-            dispatch_id: dispatch.id.clone(),
-            expected_session_id,
-            success: params.success,
-            summary,
-            error: error_text,
-            escalation_gate,
-            message: Some(message),
-        };
-        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
-        let (res, outcome) = worker_done_result(store, request, repeated, &receipt)?;
-        Ok((run.id, body, outcome.attempt_count, res))
-    })
-    .await?;
+            let (res, outcome) = worker_done_result(store, request, repeated, &receipt)?;
+            Ok((
+                run.id,
+                body,
+                outcome.attempt_count,
+                requires_integration,
+                res,
+            ))
+        })
+        .await?;
 
     if !result.repeated {
         publish_run_changed(&ctx.state, &run_id);
-        let attempt_suffix = match (params.success, outcome_attempts) {
-            (false, Some(n)) => format!(" (attempt {n})"),
-            _ => String::new(),
-        };
-        let wake_text = format!(
-            "[Teamwork worker_done ({status}{attempt_suffix}) for run {run_id}]: {outcome_msg}",
-            status = if params.success {
-                "completed"
-            } else {
-                "failed"
-            }
-        );
-        let _ = wake_orchestrator(
-            &ctx.state,
-            &run_id,
-            &wake_text,
-            &format!("orch-wd:{}", result.request_id),
-        )
-        .await;
+        if !requires_integration {
+            let attempt_suffix = match (params.success, outcome_attempts) {
+                (false, Some(n)) => format!(" (attempt {n})"),
+                _ => String::new(),
+            };
+            let wake_text = format!(
+                "[Teamwork worker_done ({status}{attempt_suffix}) for run {run_id}]: {outcome_msg}",
+                status = if params.success {
+                    "completed"
+                } else {
+                    "failed"
+                }
+            );
+            let _ = wake_orchestrator(
+                &ctx.state,
+                &run_id,
+                &wake_text,
+                &format!("orch-wd:{}", result.request_id),
+            )
+            .await;
+        }
         if let Some(ref settled_dispatch) = result.dispatch
             && settled_dispatch.role != OrchestrationRole::Orchestrator
             && let Some(ref sid) = settled_dispatch.session_id

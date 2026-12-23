@@ -112,6 +112,23 @@ impl Store {
             dispatch_from_row,
         )
     }
+
+    /// Prior failed or lost dispatches for `task_id` in `run`, ordered by attempt then start time.
+    pub fn orchestration_task_failed_dispatches(
+        &self,
+        run: &str,
+        task_id: &str,
+    ) -> Result<Vec<OrchestrationDispatchRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_DISPATCH} WHERE run_id = ?1 AND task_id = ?2 \
+                 AND status IN ('failed','lost') \
+                 ORDER BY attempt, started_at, id"
+            ),
+            params![run, task_id],
+            dispatch_from_row,
+        )
+    }
 }
 
 pub(super) fn insert_dispatch(

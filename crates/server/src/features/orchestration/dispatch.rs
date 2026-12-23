@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -446,6 +446,9 @@ struct PreparedDispatch {
     kind: String,
     model: Option<String>,
     effort: Option<String>,
+    routing_note: Option<String>,
+    routing_utilization_pct: Option<f64>,
+    routing_tie_break: Option<String>,
     permission_mode: Option<String>,
     allow_read_only_bypass: bool,
     _reservation: Option<agent_routing::KindReservation>,
@@ -455,6 +458,24 @@ struct PreparedDispatch {
     project_path: Option<String>,
     milestone: Option<massorca_core_store::OrchestrationMilestoneRow>,
     dependencies: Vec<preamble::DependencyContext>,
+}
+
+/// Counts historical non-orchestrator, non-cancelled dispatches per kind in the current Teamwork Run,
+/// returning `(per_kind_counts, total_count)` for SW-02 run-history fairness and rotation seeding.
+fn run_history_kind_counts(
+    dispatches: &[OrchestrationDispatchRow],
+) -> (HashMap<String, usize>, usize) {
+    let mut counts = HashMap::new();
+    let mut total = 0usize;
+    for dispatch in dispatches {
+        if dispatch.role == "orchestrator" || dispatch.status == DispatchStatus::Cancelled.as_str()
+        {
+            continue;
+        }
+        *counts.entry(dispatch.kind.clone()).or_insert(0) += 1;
+        total += 1;
+    }
+    (counts, total)
 }
 
 async fn blocking_with_principal<T, F>(
@@ -719,17 +740,15 @@ pub(super) async fn dispatch_with_state(
         let live = store
             .orchestration_live_dispatches(&run.id)
             .map_err(store_error)?;
+        let run_bindings = store
+            .orchestration_run_bindings(&run.id)
+            .unwrap_or_default();
         let reference_session_id = live
             .iter()
             .rev()
             .find(|d| d.role == "orchestrator")
             .and_then(|d| d.session_id.clone())
-            .or_else(|| {
-                store
-                    .orchestration_run_bindings(&run.id)
-                    .ok()
-                    .and_then(|bindings| bindings.into_iter().find_map(|b| b.session_id))
-            })
+            .or_else(|| run_bindings.iter().find_map(|b| b.session_id.clone()))
             .or_else(|| principal_prep.run().map(|r| r.session.clone()));
 
         let brief = if task.body.is_empty() {
@@ -737,7 +756,15 @@ pub(super) async fn dispatch_with_state(
         } else {
             format!("{}\n{}", task.title, task.body)
         };
-        let (kind, model, effort, reservation) = match explicit_kind {
+        let (
+            kind,
+            model,
+            effort,
+            reservation,
+            routing_note,
+            routing_utilization_pct,
+            routing_tie_break,
+        ) = match explicit_kind {
             Some(kind_name) if !kind_name.eq_ignore_ascii_case("auto") => {
                 // Validate kind exists before creating worktrees or dispatches.
                 let _ = agents.kinds();
@@ -752,17 +779,46 @@ pub(super) async fn dispatch_with_state(
                     explicit_model.as_deref(),
                     explicit_effort.as_deref(),
                 );
-                (kind_name, model, effort, None)
+                (kind_name, model, effort, None, None, None, None)
             }
             _ => {
-                let already_counted: HashSet<String> =
-                    agents.active_working_session_kinds().into_keys().collect();
+                let mut ignored_session_ids: HashSet<String> = live
+                    .iter()
+                    .filter(|d| d.role == "orchestrator")
+                    .filter_map(|d| d.session_id.clone())
+                    .collect();
+                for binding in &run_bindings {
+                    if let Some(sid) = &binding.session_id {
+                        ignored_session_ids.insert(sid.clone());
+                    }
+                }
+                if let Some(origin_sid) = &run.origin_session_id {
+                    ignored_session_ids.insert(origin_sid.clone());
+                }
+                let already_counted: HashSet<String> = agents
+                    .active_working_session_kinds()
+                    .into_keys()
+                    .filter(|sid| !ignored_session_ids.contains(sid))
+                    .collect();
                 let batch_loads = super::effective_dispatch_loads(&already_counted, &live);
+                let all_dispatches = store
+                    .orchestration_dispatches(&run.id, None, None)
+                    .map_err(store_error)?;
+                let (run_history, total_history) = run_history_kind_counts(&all_dispatches);
+                let max_parallel = super::parse_config(&run.config_json)
+                    .unwrap_or_default()
+                    .clamped_max_parallel();
+                let balance = agent_routing::TeamworkBalance {
+                    max_parallel,
+                    run_history,
+                    rotation_seed: agent_routing::teamwork_rotation_seed(&run.id, total_history),
+                    ignored_session_ids,
+                };
                 let fallback_kind = reference_session_id
                     .as_deref()
                     .and_then(|sid| agents.show(sid).ok())
                     .map(|s| s.kind);
-                let routed = agent_routing::route_teamwork_worker(
+                let routed = agent_routing::route_teamwork_worker_balanced(
                     agents,
                     store,
                     run.project_id.as_deref(),
@@ -777,12 +833,16 @@ pub(super) async fn dispatch_with_state(
                     &batch_loads,
                     &[],
                     !dry_run,
+                    Some(&balance),
                 )?;
                 (
                     routed.kind,
                     routed.model,
                     routed.effort,
                     routed._reservation,
+                    Some(routed.decision_note),
+                    Some(routed.decision.utilization_pct),
+                    routed.decision.tie_break_used,
                 )
             }
         };
@@ -807,6 +867,9 @@ pub(super) async fn dispatch_with_state(
             kind,
             model,
             effort,
+            routing_note,
+            routing_utilization_pct,
+            routing_tie_break,
             permission_mode,
             allow_read_only_bypass,
             _reservation: reservation,
@@ -841,6 +904,23 @@ pub(super) async fn dispatch_with_state(
         &preview_dispatch_id,
         prepared.role,
     )?;
+
+    if let Some(ref note) = prepared.routing_note {
+        tracing::info!(
+            run_id = %prepared.run.id,
+            task_id = %prepared.task.id,
+            dispatch_id = %preview_dispatch_id,
+            role = %prepared.role.as_str(),
+            kind = %prepared.kind,
+            model = ?prepared.model,
+            effort = ?prepared.effort,
+            utilization_pct = ?prepared.routing_utilization_pct,
+            tie_break = ?prepared.routing_tie_break,
+            dry_run,
+            routing_note = %note,
+            "teamwork dispatch routing decision"
+        );
+    }
 
     if dry_run {
         return Ok(DispatchResult {
@@ -1064,11 +1144,15 @@ pub(super) async fn dispatch_with_state(
     .await;
 
     let run_id_for_event = prepared.run.id.clone();
+    let routing_note = prepared.routing_note;
     match start_res {
         Ok(session) => {
             let disp_id = dispatch_id.clone();
             let sid = session.id.clone();
-            let settled_res = blocking_with_principal(state, principal, move |store, _agents| {
+            let settled_res = blocking_with_principal(state, principal, move |store, agents| {
+                if let Some(ref note) = routing_note {
+                    agents.record_run_note(&sid, note);
+                }
                 let ts = now_ms();
                 apply(
                     store,
@@ -1402,5 +1486,42 @@ mod tests {
             "src/lib.rs",
             false
         ));
+    }
+
+    #[test]
+    fn run_history_kind_counts_skips_orchestrator_and_cancelled_dispatches() {
+        let mk = |id: &str, role: &str, kind: &str, status: &str| OrchestrationDispatchRow {
+            id: id.to_owned(),
+            run_id: "run-1".to_owned(),
+            task_id: Some("t1".to_owned()),
+            role: role.to_owned(),
+            session_id: None,
+            workspace_id: None,
+            kind: kind.to_owned(),
+            model: None,
+            effort: None,
+            branch: None,
+            status: status.to_owned(),
+            attempt: 1,
+            prompt_path: "/tmp/PROMPT.md".to_owned(),
+            summary: None,
+            error: None,
+            last_activity_at: Some(1_000),
+            started_at: 1_000,
+            finished_at: None,
+        };
+        let dispatches = vec![
+            mk("d-orch", "orchestrator", "antigravity", "running"),
+            mk("d-1", "worker", "codex", "completed"),
+            mk("d-2", "worker", "claude", "running"),
+            mk("d-3", "auditor", "antigravity", "failed"),
+            mk("d-4", "worker", "claude", "cancelled"),
+            mk("d-5", "worker", "codex", "lost"),
+        ];
+        let (counts, total) = run_history_kind_counts(&dispatches);
+        assert_eq!(total, 4);
+        assert_eq!(counts.get("codex"), Some(&2));
+        assert_eq!(counts.get("claude"), Some(&1));
+        assert_eq!(counts.get("antigravity"), Some(&1));
     }
 }

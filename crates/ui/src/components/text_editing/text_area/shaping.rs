@@ -8,6 +8,7 @@ use gpui::{App, Hsla, Pixels, SharedString, Size, UnderlineStyle, Window, px};
 use gpui::{Font, TextRun};
 
 use super::TextArea;
+use super::markdown;
 use crate::components::composer::MentionKind;
 use crate::components::text_editing::layout::{
     InlineLayout, InlinePillIcon, InlinePillSpec, InlinePillTone, InlineShapeRequest,
@@ -67,6 +68,12 @@ fn classify_mention_token(token: &str) -> Option<InlineMentionKind> {
     } else {
         None
     }
+}
+
+/// Shaped layout plus inline code byte ranges for rounded pill background painting.
+pub(super) struct ShapedInline {
+    pub(super) layout: InlineLayout,
+    pub(super) inline_code_ranges: Vec<Range<usize>>,
 }
 
 impl TextArea {
@@ -147,7 +154,7 @@ impl TextArea {
         pills: &[(Range<usize>, Size<Pixels>)],
         window: &Window,
         cx: &App,
-    ) -> InlineLayout {
+    ) -> ShapedInline {
         let palette = cx.theme().palette;
         let empty = self.buffer.is_empty();
         let text = if empty {
@@ -166,13 +173,34 @@ impl TextArea {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let highlight_palette = (!empty && self.highlight_mentions).then_some(&palette);
-        let spans = if empty {
-            Vec::new()
+        let (md_spans, line_styles, inline_code_ranges) = if !empty && self.markdown_formatting {
+            let mut excluded: Vec<Range<usize>> =
+                self.mentions.iter().map(|m| m.range.clone()).collect();
+            if let Some(marked) = self
+                .buffer
+                .marked()
+                .map(|r| r.start.min(text.len())..r.end.min(text.len()))
+                .filter(|r| r.start < r.end)
+            {
+                excluded.push(marked);
+            }
+            excluded.sort_by_key(|r| r.start);
+            let analysis =
+                markdown::analyze_markdown(&text, font_size, line_height, &palette, &excluded);
+            (
+                analysis.spans,
+                analysis.line_styles,
+                analysis.inline_code_ranges,
+            )
         } else {
-            self.inline_spans(&text, highlight_palette)
+            (Vec::new(), Vec::new(), Vec::new())
         };
+        let mut spans = md_spans;
+        if !empty {
+            spans.extend(self.inline_spans(&text, highlight_palette));
+        }
         let pill_slices = if empty { &[][..] } else { pills };
-        InlineLayout::shape(
+        let layout = InlineLayout::shape(
             InlineShapeRequest {
                 text: &text,
                 font: style.font(),
@@ -182,9 +210,14 @@ impl TextArea {
                 wrap_width: Some(width),
                 spans: &spans,
                 pills: pill_slices,
+                line_styles: &line_styles,
             },
             window,
-        )
+        );
+        ShapedInline {
+            layout,
+            inline_code_ranges,
+        }
     }
 
     fn inline_spans(&self, text: &str, palette: Option<&Palette>) -> Vec<InlineTextSpan> {
@@ -209,7 +242,7 @@ impl TextArea {
                     range,
                     color: Some(color),
                     background_color: Some(bg),
-                    underline: None,
+                    ..Default::default()
                 });
             }
         }
@@ -221,13 +254,12 @@ impl TextArea {
         {
             out.push(InlineTextSpan {
                 range: marked,
-                color: None,
-                background_color: None,
                 underline: Some(UnderlineStyle {
                     color: None,
                     thickness: px(1.),
                     wavy: false,
                 }),
+                ..Default::default()
             });
         }
         out
@@ -322,7 +354,11 @@ impl TextArea {
         window: &Window,
         cx: &App,
     ) -> Pixels {
-        let content = f32::from(self.shape_inline(width, pills, window, cx).content_height);
+        let content = f32::from(
+            self.shape_inline(width, pills, window, cx)
+                .layout
+                .content_height,
+        );
         px(content.clamp(self.min_height, self.max_height))
     }
 

@@ -63,7 +63,6 @@ mod start_page;
 mod start_placement;
 mod status_bar;
 mod teams;
-mod teamwork_page;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
@@ -453,7 +452,7 @@ pub struct Shell {
     side_questions: work_panel::SideQuestionsState,
     /// Workspace `/massorca:swarm` panel state hosted in the Work panel.
     work_panel_swarm: work_panel_swarm::WorkPanelSwarmState,
-    /// Teamwork Mode (`teamwork/1`) UI state for Work panel tabs and `Page::Teamwork`.
+    /// Teamwork Mode (`teamwork/1`) UI state for Work panel tabs.
     work_panel_teamwork: work_panel_teamwork::WorkPanelTeamworkState,
     /// Open lightweight code editor tabs hosted in the Work panel.
     editors: work_panel_editor::WorkPanelEditorsState,
@@ -636,6 +635,7 @@ impl Shell {
             }
             shell.follow_bot_skills(cx);
             shell.sync_workspace_swarms(cx);
+            shell.sync_workspace_teamwork(cx);
             if !store.read(cx).is_sample() {
                 let state = store.read(cx).state();
                 shell.marketplace.follow_agent_kinds(&state.agent_kinds);
@@ -1106,6 +1106,7 @@ impl Shell {
         self.mark_seen_sent.remove(id);
         self.mark_session_seen_if_unread(id, cx);
         self.sync_workspace_swarms(cx);
+        self.sync_workspace_teamwork(cx);
     }
 
     /// Tells the service that `id`'s latest unread waiting/done activity was seen, deduplicated by `at_ms`.
@@ -1546,8 +1547,6 @@ impl Render for Shell {
                     .then(|| self.automations_frame(&shell)),
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
-                teamwork: (self.model.canvas() == Canvas::Page(Page::Teamwork))
-                    .then(|| self.render_teamwork_page(shell.clone(), cx)),
                 start,
                 home,
                 setup_rows,
@@ -1575,11 +1574,23 @@ impl Render for Shell {
             for (session_id, call) in &self.session_calls {
                 if *call == session_view::SessionCall::Sending
                     && let Some(session) = state.agents.iter().find(|s| &s.id == session_id)
-                    && crate::model::agent_sessions::session_state(session)
-                        != crate::model::shell::AgentState::Running
+                    && !session.unlisted
+                    && !crate::model::agent_sessions::is_teamwork_dispatch_session(
+                        Some(&state.teamwork_runs),
+                        &session.id,
+                    )
                     && !crate::model::service_view::is_bot_teams_session(state, session)
                 {
-                    breakdown.workspaces_running = breakdown.workspaces_running.saturating_add(1);
+                    let resolved =
+                        crate::model::agent_sessions::resolved_session_state(state, session);
+                    if resolved == crate::model::shell::AgentState::Waiting {
+                        breakdown.workspaces_waiting =
+                            breakdown.workspaces_waiting.saturating_sub(1);
+                    }
+                    if resolved != crate::model::shell::AgentState::Running {
+                        breakdown.workspaces_running =
+                            breakdown.workspaces_running.saturating_add(1);
+                    }
                 }
             }
             breakdown

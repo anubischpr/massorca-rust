@@ -66,6 +66,11 @@ Rotation writes a durable `handoff` artifact (`rotation-<seq>`), starts a new fl
 - Completed Git worker branches merge sequentially into `teamwork/<run_slug>`, run any configured `--verification-command`, and clean up merged worker worktrees.
 - On merge conflict: `fast` mode spawns a conflict-resolution worker; `balanced`/`strict` modes preserve the worker worktree, open a `merge_conflict` Decision Gate, and pause the Run (`pause_reason = gate`). Resolve the conflict in the preserved worktree and run `massorca teamwork approve <gate_id>` to retry the merge.
 
+#### Clean-Chat & Verification Rules
+
+- **Board/Inbox isolation**: Keep routine coordination on the Teamwork Board and Inbox (`massorca orchestration message-send`, `artifact-write`, `gate-create`). Do NOT narrate routine `massorca orchestration` or `massorca teamwork` bookkeeping in chat; only surface concise milestone checkpoints, blockers/gates, or final deliverables to the user.
+- **Windows formatting check**: On Windows, always run per-package `cargo fmt -p <pkg> -- --check` instead of workspace-wide `cargo fmt --check`, which can fail with OS error 206 due to command-line length limits.
+
 ## Integrity Modes
 
 - `fast`: Minimal gates; auto-dispatches a conflict-resolution worker on merge conflicts before escalating; does not require milestone `auditor` or final `success_auditor` tasks to advance/complete.

@@ -238,7 +238,10 @@ fn is_legacy_internal_user_message(body: &wire::ChatItemBody) -> bool {
             reply_to: None,
             annotations,
         } if annotations.is_empty()
-            && (text.starts_with("MassOrca: child session ") || text.starts_with("[Swarm Board"))
+            && (text.starts_with("MassOrca: child session ")
+                || text.starts_with("[Swarm ")
+                || text.starts_with("[Teamwork ")
+                || text.starts_with("[MassOrca "))
     )
 }
 
@@ -1619,7 +1622,10 @@ fn is_internal_massorca_segment(seg: &str) -> bool {
     let Some(sub) = tokens.get(idx + 1) else {
         return false;
     };
-    matches!(sub.to_ascii_lowercase().as_str(), "swarm" | "agent")
+    matches!(
+        sub.to_ascii_lowercase().as_str(),
+        "swarm" | "agent" | "teamwork" | "orchestration"
+    )
 }
 
 fn is_child_worktree_cd_segment(seg: &str, workspace_path: Option<&str>) -> bool {
@@ -4085,5 +4091,112 @@ mod attachment_tests {
             attachments,
             &vec![sent(".massorca/attachments/17-0-shot.png", "shot.png")]
         );
+    }
+
+    #[test]
+    fn legacy_teamwork_and_massorca_prompts_and_orchestration_commands_are_hidden_from_chat() {
+        let transcript = {
+            let mut transcript = ChatTranscript::default();
+            transcript.apply(wire::ChatEvent::Snapshot(Box::new(wire::ChatSnapshot {
+                cursor: wire::ChatCursor {
+                    seq: 6,
+                    ..crate::service::fixtures::base_chat_cursor()
+                },
+                items: vec![
+                    wire::ChatItem {
+                        id: "u-tw".to_owned(),
+                        position: 1,
+                        seq: 1,
+                        body: wire::ChatItemBody::UserMessage {
+                            text: "[Teamwork run-1] worker finished task M3-T1".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    wire::ChatItem {
+                        id: "u-mo".to_owned(),
+                        position: 2,
+                        seq: 2,
+                        body: wire::ChatItemBody::UserMessage {
+                            text: "[MassOrca system] internal wake".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    wire::ChatItem {
+                        id: "u-sw".to_owned(),
+                        position: 3,
+                        seq: 3,
+                        body: wire::ChatItemBody::UserMessage {
+                            text: "[Swarm worker-1] done".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    wire::ChatItem {
+                        id: "u-real".to_owned(),
+                        position: 4,
+                        seq: 4,
+                        body: wire::ChatItemBody::UserMessage {
+                            text: "Ship it".to_owned(),
+                            reply_to: None,
+                            annotations: Vec::new(),
+                        },
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    wire::ChatItem {
+                        id: "t-orch".to_owned(),
+                        position: 5,
+                        seq: 5,
+                        body: wire::ChatItemBody::ToolUse(wire::ToolUse {
+                            tool_use_id: "tu-orch".to_owned(),
+                            name: "Bash".to_owned(),
+                            input_summary: r#"{"command":"massorca orchestration worker-done --dispatch d1 --summary ok"}"#.to_owned(),
+                            status: wire::ToolStatus::Completed,
+                            output_summary: None,
+                            truncated: false,
+                            background: false,
+                        }),
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                    wire::ChatItem {
+                        id: "t-tw".to_owned(),
+                        position: 6,
+                        seq: 6,
+                        body: wire::ChatItemBody::ToolUse(wire::ToolUse {
+                            tool_use_id: "tu-tw".to_owned(),
+                            name: "Bash".to_owned(),
+                            input_summary: r#"{"command":"massorca teamwork status --run r1"}"#.to_owned(),
+                            status: wire::ToolStatus::Completed,
+                            output_summary: None,
+                            truncated: false,
+                            background: false,
+                        }),
+                        ..crate::service::fixtures::base_chat_item()
+                    },
+                ],
+                ..crate::service::fixtures::base_chat_snapshot()
+            })));
+            transcript
+        };
+
+        let rows = transcript_rows_for_activity(&transcript, &[], false);
+        assert_eq!(
+            rows.len(),
+            1,
+            "expected only the real user message, got {rows:?}"
+        );
+        match &rows[0] {
+            TranscriptRow::UserMessage { text, .. } => assert_eq!(text.as_ref(), "Ship it"),
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+        assert!(is_internal_massorca_segment(
+            "massorca orchestration run-show --run r1"
+        ));
+        assert!(is_internal_massorca_segment("massorca teamwork status"));
+        assert!(!is_internal_massorca_segment("massorca doctor"));
     }
 }

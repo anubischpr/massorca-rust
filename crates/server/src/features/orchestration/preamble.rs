@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use massorca_core_store::{
     OrchestrationArtifactRow, OrchestrationDispatchRow, OrchestrationMilestoneRow,
-    OrchestrationRunRow, OrchestrationTaskRow,
+    OrchestrationRunRow, OrchestrationTaskRow, Store,
 };
 use massorca_protocol::ErrorBody;
 use massorca_protocol::methods::orchestration::{
@@ -11,6 +13,23 @@ use massorca_protocol::methods::orchestration::{
 };
 
 use crate::features::teams::invalid;
+
+const MAX_PRIOR_ERROR_CHARS: usize = 2_000;
+const MAX_PROMPT_PROFILE_ENTRIES: usize = 256;
+
+static PROMPT_PROFILE_DIRS: LazyLock<Mutex<HashMap<(String, String), PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PriorAttemptContext {
+    pub(super) attempt: i64,
+    pub(super) dispatch_id: String,
+    pub(super) status: String,
+    pub(super) error: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) workspace_id: Option<String>,
+    pub(super) workspace_path: Option<String>,
+}
 
 pub(super) fn dispatch_dir(profile_dir: &Path, run_id: &str, dispatch_id: &str) -> PathBuf {
     profile_dir
@@ -22,7 +41,104 @@ pub(super) fn dispatch_dir(profile_dir: &Path, run_id: &str, dispatch_id: &str) 
 }
 
 pub(super) fn prompt_path(profile_dir: &Path, run_id: &str, dispatch_id: &str) -> PathBuf {
+    let mut map = PROMPT_PROFILE_DIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= MAX_PROMPT_PROFILE_ENTRIES {
+        map.clear();
+    }
+    map.insert(
+        (run_id.to_owned(), dispatch_id.to_owned()),
+        profile_dir.to_path_buf(),
+    );
     dispatch_dir(profile_dir, run_id, dispatch_id).join("PROMPT.md")
+}
+
+pub(super) fn task_retry_context_path(profile_dir: &Path, run_id: &str, task_id: &str) -> PathBuf {
+    profile_dir
+        .join("orchestration")
+        .join("runs")
+        .join(run_id)
+        .join("tasks")
+        .join(task_id)
+        .join("retry_context.json")
+}
+
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{prefix}…")
+}
+
+/// Persists prior failed/lost attempt summaries and preserved branch/worktree context for `task_id`
+/// so retry dispatches (`attempt > 1`) inject actionable error context into `PROMPT.md`.
+pub(super) fn record_task_retry_context(
+    profile_dir: &Path,
+    store: &Store,
+    run_id: &str,
+    task_id: &str,
+) {
+    let Ok(failed) = store.orchestration_task_failed_dispatches(run_id, task_id) else {
+        return;
+    };
+    if failed.is_empty() {
+        return;
+    }
+    let contexts: Vec<PriorAttemptContext> = failed
+        .into_iter()
+        .map(|d| {
+            let workspace_path = d
+                .workspace_id
+                .as_deref()
+                .and_then(|ws_id| store.get_workspace(ws_id).ok().flatten())
+                .map(|ws| ws.path);
+            let error = d
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    d.summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|s| truncate_excerpt(s, MAX_PRIOR_ERROR_CHARS));
+            PriorAttemptContext {
+                attempt: d.attempt,
+                dispatch_id: d.id,
+                status: d.status,
+                error,
+                branch: d.branch.filter(|b| !b.trim().is_empty()),
+                workspace_id: d.workspace_id,
+                workspace_path,
+            }
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&contexts) {
+        let path = task_retry_context_path(profile_dir, run_id, task_id);
+        let _ = write_atomic(&path, &json);
+    }
+}
+
+pub(super) fn clear_task_retry_context(profile_dir: &Path, run_id: &str, task_id: &str) {
+    let path = task_retry_context_path(profile_dir, run_id, task_id);
+    let _ = fs::remove_file(path);
+}
+
+fn load_task_retry_context(
+    profile_dir: &Path,
+    run_id: &str,
+    task_id: &str,
+) -> Vec<PriorAttemptContext> {
+    let path = task_retry_context_path(profile_dir, run_id, task_id);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 pub(super) fn owned_paths_file(profile_dir: &Path, run_id: &str, dispatch_id: &str) -> PathBuf {
@@ -164,6 +280,46 @@ pub(super) fn render_dispatch_prompt(
     owned_paths: &[String],
     dependencies: &[DependencyContext],
 ) -> String {
+    let profile_dir = PROMPT_PROFILE_DIRS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(run.id.clone(), dispatch_id.to_owned()));
+    let prior_attempts = if attempt > 1 {
+        profile_dir
+            .as_deref()
+            .map(|dir| load_task_retry_context(dir, &run.id, &task.id))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    render_dispatch_prompt_with_retry_context(
+        run,
+        milestone,
+        task,
+        dispatch_id,
+        role,
+        attempt,
+        owned_paths,
+        dependencies,
+        &prior_attempts,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders complete PROMPT.md from run, milestone, task, owned paths, dependencies, retry context, and role"
+)]
+pub(super) fn render_dispatch_prompt_with_retry_context(
+    run: &OrchestrationRunRow,
+    milestone: Option<&OrchestrationMilestoneRow>,
+    task: &OrchestrationTaskRow,
+    dispatch_id: &str,
+    role: OrchestrationRole,
+    attempt: u32,
+    owned_paths: &[String],
+    dependencies: &[DependencyContext],
+    prior_attempts: &[PriorAttemptContext],
+) -> String {
     let mut out = String::new();
     out.push_str("# Teamwork Dispatch Prompt\n\n");
     if role.is_read_only() {
@@ -219,6 +375,38 @@ pub(super) fn render_dispatch_prompt(
         out.push_str(task.body.trim());
     }
     out.push('\n');
+
+    if attempt > 1 && !prior_attempts.is_empty() {
+        out.push_str("\n## Prior Attempt Failure Context\n");
+        out.push_str(
+            "This is a retry after a prior failed attempt. Inspect the failure details below and fix the root cause rather than repeating the same mistake.\n",
+        );
+        for prev in prior_attempts {
+            out.push_str(&format!(
+                "- Attempt `{}` (dispatch `{}`, status `{}`):\n",
+                prev.attempt, prev.dispatch_id, prev.status
+            ));
+            if let Some(err) = &prev.error
+                && !err.trim().is_empty()
+            {
+                out.push_str(&format!("  - Failure reason: {}\n", err.trim()));
+            }
+            if let Some(branch) = &prev.branch {
+                out.push_str(&format!("  - Prior branch: `{branch}`\n"));
+            }
+            match (&prev.workspace_id, &prev.workspace_path) {
+                (Some(ws_id), Some(ws_path)) => {
+                    out.push_str(&format!(
+                        "  - Preserved worktree: `{ws_path}` (workspace `{ws_id}`)\n"
+                    ));
+                }
+                (Some(ws_id), None) => {
+                    out.push_str(&format!("  - Prior workspace: `{ws_id}` (cleaned up)\n"));
+                }
+                _ => {}
+            }
+        }
+    }
 
     if !dependencies.is_empty() {
         out.push_str("\n## Upstream Dependencies\n");

@@ -11,7 +11,7 @@ pub(super) mod commands;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::usage;
@@ -603,22 +603,54 @@ async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageLis
     list(state, params).await
 }
 
-/// Refreshes accounts whose usage snapshot is missing or due, bounded by `timeout` so Swarm startup and
-/// smart routing get fresh telemetry without blocking indefinitely.
-pub(crate) async fn refresh_missing_or_stale(state: &Arc<AppState>, timeout: Duration) {
+/// Runs `work` for each item concurrently in a `JoinSet`, bounding both each provider task and the
+/// overall join by `timeout`.
+async fn join_bounded<T, F, Fut>(items: Vec<T>, timeout: Duration, work: F)
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    if items.is_empty() || timeout.is_zero() {
+        return;
+    }
     let _ = tokio::time::timeout(timeout, async {
-        let Ok(rows) = accounts(state).await else {
-            return;
-        };
-        let now = now_ms();
-        for row in &rows {
+        let mut tasks = tokio::task::JoinSet::new();
+        for item in items {
+            let fut = work(item);
+            tasks.spawn(async move {
+                let _ = tokio::time::timeout(timeout, fut).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+/// Refreshes accounts whose usage snapshot is missing or due in parallel, bounded by `timeout` per
+/// provider and overall so Swarm startup and Teamwork smart routing get fresh telemetry across
+/// providers (`claude`, `codex`, `antigravity`, etc.) without sequential 3s stalls.
+pub(crate) async fn refresh_missing_or_stale(state: &Arc<AppState>, timeout: Duration) {
+    let started = Instant::now();
+    let Ok(Ok(rows)) = tokio::time::timeout(timeout, accounts(state)).await else {
+        return;
+    };
+    let now = now_ms();
+    let due_rows: Vec<AgentAccountRow> = rows
+        .into_iter()
+        .filter(|row| {
             if signed_out(row) {
-                continue;
+                return false;
             }
             let key = (row.kind.clone(), row.id.clone());
-            if state.usage.due(&key, now) {
-                fetch_for(state, row, MIN_GAP_MS, false).await;
-            }
+            state.usage.due(&key, now) || state.usage.in_flight_watch(&key).is_some()
+        })
+        .collect();
+    let remaining = timeout.saturating_sub(started.elapsed());
+    join_bounded(due_rows, remaining, |row| {
+        let state = Arc::clone(state);
+        async move {
+            fetch_with(&state, &row, MIN_GAP_MS, false, true).await;
         }
     })
     .await;
@@ -685,6 +717,19 @@ async fn fetch(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64) {
 
 /// [`fetch`], for a fetch the person asked for when `asked` (see [`UsageBook::skips_fetch_for`]).
 async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked: bool) {
+    fetch_with(state, row, gap, asked, asked).await;
+}
+
+/// [`fetch_for`] allowing background callers (such as [`refresh_missing_or_stale`]) to wait for a
+/// host-level row's completion signal (`wait_host = true`) while still honoring backoff and cooldowns
+/// (`asked = false`).
+async fn fetch_with(
+    state: &Arc<AppState>,
+    row: &AgentAccountRow,
+    gap: i64,
+    asked: bool,
+    wait_host: bool,
+) {
     if signed_out(row) {
         if state.usage.sign_out(row) {
             publish(state, format!("{}/{}", row.kind, row.id));
@@ -698,7 +743,7 @@ async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked
         .usage
         .skips_fetch_for(&key, now_ms(), gap_of(row, gap), asked)
     {
-        let pending = if asked {
+        let pending = if wait_host {
             state.usage.in_flight_watch(&key)
         } else {
             None
@@ -712,7 +757,7 @@ async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked
     if let Some(reader) = host::reader_of(row) {
         let mut rx = start_host_fetch(state, row, reader);
         drop(held);
-        if asked {
+        if wait_host {
             let _ = rx.wait_for(|&done| done).await;
         }
         return;
@@ -1610,5 +1655,61 @@ mod tests {
         assert!(expired_copy[0].windows.is_empty());
         // Original entry stays untouched until refresher sweeps/expires it.
         assert_eq!(book.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn join_bounded_runs_provider_refreshes_in_parallel_and_bounds_stalled_providers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        // 3 providers taking 90ms each must complete together in parallel well under a 220ms budget
+        // (sequential execution would require >= 270ms and drop the 3rd provider).
+        let completed = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        super::join_bounded(
+            vec!["claude", "codex", "antigravity"],
+            Duration::from_millis(220),
+            |_provider| {
+                let completed = Arc::clone(&completed);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+        assert_eq!(completed.load(Ordering::SeqCst), 3);
+        assert!(
+            start.elapsed() < Duration::from_millis(220),
+            "expected parallel completion under 220ms, took {:?}",
+            start.elapsed()
+        );
+
+        // One stalled provider must not block fast providers or exceed the bounded timeout.
+        let fast_done = Arc::new(AtomicUsize::new(0));
+        let start_stalled = Instant::now();
+        super::join_bounded(
+            vec![
+                ("claude", 25u64),
+                ("codex", 25u64),
+                ("antigravity", 5_000u64),
+            ],
+            Duration::from_millis(160),
+            |(_provider, delay_ms)| {
+                let fast_done = Arc::clone(&fast_done);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    fast_done.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+        assert_eq!(fast_done.load(Ordering::SeqCst), 2);
+        assert!(
+            start_stalled.elapsed() < Duration::from_millis(450),
+            "stalled provider should be bounded by timeout, took {:?}",
+            start_stalled.elapsed()
+        );
     }
 }
